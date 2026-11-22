@@ -15,6 +15,7 @@ import type {
   UniversalProjectScaffold,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
+import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import {
@@ -308,15 +309,17 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     activeSkill: 'GovernanceProject_Planner',
   })
 
+  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
   const llmPlan = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: `Fase 1: Propuesta de Solución Técnica y DAG — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     maxToolIterations: 3,
+    images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Arquitecto de Soluciones Técnicas y Planificador de LocalLoop. Tu misión es evaluar los requerimientos técnicos y funcionales de la Fase 0 junto con la propuesta de componentes de alto nivel y diseñar una Propuesta de Solución Técnica completa que debe ser aprobada por el usuario antes de entrar al bucle iterativo de construcción. Debes proponer el marco de referencia tecnológico, manifiestos base, dependencias y ciclo de vida mediante la herramienta propose_project_scaffold. Si el proyecto involucra tecnologías web (HTML, CSS, DOM, PWA), puedes consultar search_web_guidance y read_web_guidance_doc. Responde en Markdown estructurado y profesional.`,
     userPrompt: `Iniciativa: ${state.phase0Data?.step1?.rawBusinessLanguageText || state.useCases[0]?.title || 'Desarrollo de Software'}
 Estándar de Arquitectura: ${state.marketArchStandard}
-Necesidades de Negocio y Requerimientos:
+${designDoc ? `Diseño Gráfico Conceptual o Sistema de Diseño (Contexto Base):\n- Archivo: ${designDoc.name} (${designDoc.mimeType})\n${designDoc.description ? `- Detalle del diseño: ${designDoc.description}\n` : ''}- IMPORTANTE: Este documento gráfico y la narrativa de negocio constituyen el contexto base del workflow. Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura técnica.\n` : ''}Necesidades de Negocio y Requerimientos:
 ${state.phase0Data?.step1?.needsList?.map((n) => `- ${n.id}: ${n.description} (Impacto: ${n.expectedImpact})`).join('\n') || 'Definición de funcionalidades base.'}
 Situación Actual As-Is: ${state.phase0Data?.step2?.currentSituation?.title || 'Sistemas legados existentes'}
 Situación Deseada To-Be: ${state.phase0Data?.step2?.desiredSituation?.title || 'Arquitectura modular limpia'}
@@ -573,7 +576,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
 
   // Recuperar la última respuesta del usuario en la conversación abierta
   const userMessages = state.messages.filter((m) => m.role === 'user')
-  const lastUserText = userMessages[userMessages.length - 1]?.content || ''
+  const lastUserText = messageContentToString(userMessages[userMessages.length - 1]?.content) || ''
 
   const initiativeTitle =
     state.phase0Data?.step1?.featureTitle ||

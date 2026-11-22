@@ -22,6 +22,7 @@ import {
   procesarNodoScope,
   streamChatCompletion,
   type ChatMessage,
+  type MessageContent,
   type OpenAiToolSpec,
   type ParsedToolCall,
 } from '../../../llm/llm-client'
@@ -111,6 +112,7 @@ export async function streamLlmPhase(params: {
   workspacePath?: string
   systemPrompt: string
   userPrompt: string
+  images?: Array<{ dataUrl: string; mimeType?: string; detail?: string }>
   tools?: OpenAiToolSpec[]
   toolChoice?: 'auto' | 'required' | 'none'
   maxToolIterations?: number
@@ -239,9 +241,20 @@ export async function streamLlmPhase(params: {
   const subagentDeliverables: SubagentComponentDeliverable[] = []
 
   try {
+    const userContent: MessageContent =
+      params.images && params.images.length > 0
+        ? [
+            { type: 'text', text: userPrompt },
+            ...params.images.map((img) => ({
+              type: 'image_url' as const,
+              image_url: { url: img.dataUrl, detail: img.detail ?? 'auto' },
+            })),
+          ]
+        : userPrompt
+
     const conversationMessages: ChatMessage[] = [
       { role: 'system', content: enrichedSystemPrompt },
-      { role: 'user', content: userPrompt },
+      { role: 'user', content: userContent },
     ]
 
     for (let iteration = 0; iteration < maxToolIterations; iteration++) {

@@ -3,6 +3,7 @@ import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engr
 import type { ProjectProgressEvent, RcaDiagnosis, SDLCStateType } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
+import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 
 /**
@@ -12,7 +13,7 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
   const stakeholderFeedback =
     state.businessApproval?.stakeholderComments?.trim() ||
-    [...state.messages].reverse().find((m) => m.role === 'user')?.content?.trim() ||
+    messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
     ''
 
   const failedUnits = Object.entries(state.unitEvidences || {}).filter(
@@ -194,7 +195,7 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 
   const stakeholderFeedback =
     state.businessApproval?.stakeholderComments?.trim() ||
-    [...state.messages].reverse().find((m) => m.role === 'user')?.content?.trim() ||
+    messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
     ''
 
   // Identificar el componente a corregir en Fase 3

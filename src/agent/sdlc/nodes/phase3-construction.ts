@@ -110,10 +110,14 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
   const useCasesContextLines = (state.useCases || [])
     .map((u) => `- **${u.id} (${u.title})**: Actor: ${u.actor} | Resultado esperado: ${u.expectedBusinessOutcome}`)
     .join('\n')
+  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
   const businessContextBlock = [
     state.phase0Data?.step1?.featureTitle ? `Iniciativa de Negocio: ${state.phase0Data.step1.featureTitle}` : '',
     state.phase0Data?.step1?.rawBusinessLanguageText
       ? `Narrativa de Negocio: ${state.phase0Data.step1.rawBusinessLanguageText}`
+      : '',
+    designDoc
+      ? `Diseño Gráfico Conceptual o Sistema de Diseño (Contexto Base):\n- Documento: ${designDoc.name} (${designDoc.mimeType})${designDoc.description ? `\n- Detalle del diseño: ${designDoc.description}` : ''}\n- El diseño visual y la narrativa de negocio forman el contexto base indispensable para la implementación.`
       : '',
     needsContextLines ? `Necesidades de Negocio que la solución debe cubrir:\n${needsContextLines}` : '',
     state.phase0Data?.step2?.desiredSituation?.description
@@ -124,11 +128,13 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     .filter(Boolean)
     .join('\n\n')
 
+  const isUiComponent = hasUI || comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
   const llmCode = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     maxToolIterations: 5,
+    images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Desarrollador de Software de LocalLoop dentro del bucle iterativo de construcción tras la aprobación de la Propuesta de Solución Técnica.
 Tu misión es implementar el componente "${comp.name}" (\`${compId}\`) materializando fielmente las decisiones tecnológicas y arquitectónicas pactadas en la fase de diseño técnico y planificación.
 

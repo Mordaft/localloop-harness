@@ -139,6 +139,16 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                   </select>
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.renderThinkingHint}</p>
                 </div>
+
+                <div class="md:col-span-2">
+                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="supportsVision">${i18n.settings.supportsVisionLabel}</label>
+                  <select id="supportsVision" name="supportsVision" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
+                    <option value="auto" ${config.supportsVision === undefined ? 'selected' : ''}>${i18n.settings.supportsVisionAuto}</option>
+                    <option value="true" ${config.supportsVision === true ? 'selected' : ''}>${i18n.settings.supportsVisionEnabled}</option>
+                    <option value="false" ${config.supportsVision === false ? 'selected' : ''}>${i18n.settings.supportsVisionDisabled}</option>
+                  </select>
+                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.supportsVisionHint}</p>
+                </div>
               </div>
 
               <!-- Test connection inside LLM / SLM Engine group -->
@@ -533,6 +543,10 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
         baseUrl: String(fd.get('runtimeUrl') ?? config.baseUrl),
         model: String(fd.get('model') ?? config.model),
         renderThinking: fd.get('renderThinking') === 'true',
+        supportsVision:
+          fd.get('supportsVision') === 'auto'
+            ? undefined
+            : fd.get('supportsVision') === 'true',
         temperature: Number(fd.get('temperature') ?? config.temperature),
         maxTokens: Number(fd.get('maxTokens') ?? config.maxTokens),
         maxTurns: Number(fd.get('maxTurns') ?? config.maxTurns),

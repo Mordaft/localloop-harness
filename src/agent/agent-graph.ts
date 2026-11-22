@@ -4,6 +4,7 @@ import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../fs/fs-tools'
 import { readWorkspaceFile } from '../fs/workspace-fs'
 import {
+  messageContentToString,
   procesarNodoScope,
   SlmConcurrencyGate,
   streamChatCompletion,
@@ -335,7 +336,7 @@ async function llmRouterNode(state: AgentGraphState): Promise<Partial<AgentGraph
   let engramMemoryContext = ''
   try {
     engramMemoryContext = await retrieveEngramMemoryContext({
-      query: latestUserMsg?.content || 'arquitectura desarrollo',
+      query: messageContentToString(latestUserMsg?.content) || 'arquitectura desarrollo',
       project: `session-${state.sessionId}`,
       limit: 3,
     })
@@ -417,21 +418,22 @@ async function llmRouterNode(state: AgentGraphState): Promise<Partial<AgentGraph
       : {}),
   }
 
-  if (assistantMsg.content || assistantMsg.thought || response.toolCalls.length === 0) {
+  const assistantContentStr = messageContentToString(assistantMsg.content)
+  if (assistantContentStr || assistantMsg.thought || response.toolCalls.length === 0) {
     await appendSessionMessage({
       sessionId: state.sessionId,
       role: 'assistant',
       content:
-        assistantMsg.content ||
+        assistantContentStr ||
         `Invocando ${response.toolCalls.map((tc) => tc.name).join(', ')}...`,
       thought: assistantMsg.thought,
     })
     try {
       await saveEpisodicTurnMemory({
         sessionId: state.sessionId,
-        userPrompt: latestUserMsg?.content,
+        userPrompt: messageContentToString(latestUserMsg?.content),
         assistantReply:
-          assistantMsg.content ||
+          assistantContentStr ||
           `Invocando ${response.toolCalls.map((tc) => tc.name).join(', ')}...`,
         thought: assistantMsg.thought,
         phase: `Turno ${nextTurns}`,

@@ -12,6 +12,7 @@ export interface LlmConfig {
   fsWriteMode: FsWriteModeType
   systemPrompt: string
   renderThinking: boolean
+  supportsVision?: boolean
 }
 
 const STORAGE_KEY = 'localloop-llm-config'
@@ -36,6 +37,55 @@ export const defaultLlmConfig: LlmConfig = {
   fsWriteMode: FsWriteMode.CONFIRM,
   systemPrompt: defaultSystemPrompt,
   renderThinking: false,
+  supportsVision: false,
+}
+
+export const VISION_MODEL_PATTERN =
+  /(?:vision|[-_]vl\b|vl[-_]|llava|pixtral|minicpm-v|moondream|bakllava|gpt-4o|gpt-4-turbo|gpt-4-vision|gemini|claude-3|omni|qwen2\.5-vl)/i
+
+export function isModelVisionCapable(modelName: string): boolean {
+  if (!modelName || typeof modelName !== 'string') return false
+  return VISION_MODEL_PATTERN.test(modelName.trim())
+}
+
+export function isVisionSupported(config?: LlmConfig): boolean {
+  const cfg = config ?? getLlmConfig()
+  if (typeof cfg.supportsVision === 'boolean') {
+    return cfg.supportsVision
+  }
+  return isModelVisionCapable(cfg.model)
+}
+
+export async function checkModelVisionSupport(config?: LlmConfig): Promise<boolean> {
+  const cfg = config ?? getLlmConfig()
+  if (typeof cfg.supportsVision === 'boolean') {
+    return cfg.supportsVision
+  }
+  if (isModelVisionCapable(cfg.model)) {
+    return true
+  }
+  try {
+    const url = new URL(cfg.baseUrl)
+    const showEndpoint = `${url.origin}/api/show`
+    const res = await fetch(showEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: cfg.model }),
+    })
+    if (res.ok) {
+      const data = (await res.json()) as {
+        details?: { families?: string[] }
+        capabilities?: string[]
+        model_info?: Record<string, unknown>
+      }
+      if (data.capabilities?.includes('vision')) return true
+      if (data.details?.families?.some((f) => /clip|mllama/i.test(f))) return true
+      if (data.model_info && Object.keys(data.model_info).some((k) => /clip|projector|vision/i.test(k))) return true
+    }
+  } catch {
+    // Ignore network probe failures
+  }
+  return false
 }
 
 let workerConfigOverride: LlmConfig | undefined
@@ -71,6 +121,7 @@ export function getLlmConfig(): LlmConfig {
       parsed.systemPrompt = defaultSystemPrompt
     }
     parsed.renderThinking = typeof parsed.renderThinking === 'boolean' ? parsed.renderThinking : false
+    parsed.supportsVision = typeof parsed.supportsVision === 'boolean' ? parsed.supportsVision : undefined
     return parsed
   } catch {
     return { ...defaultLlmConfig }
@@ -101,6 +152,7 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
     fsWriteMode: config.fsWriteMode === FsWriteMode.AUTO ? FsWriteMode.AUTO : FsWriteMode.CONFIRM,
     systemPrompt: config.systemPrompt?.trim() ? config.systemPrompt.trim() : defaultSystemPrompt,
     renderThinking: Boolean(config.renderThinking),
+    supportsVision: typeof config.supportsVision === 'boolean' ? config.supportsVision : undefined,
   }
   workerConfigOverride = normalized
   if (typeof localStorage !== 'undefined') {

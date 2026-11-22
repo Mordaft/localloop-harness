@@ -155,6 +155,11 @@ export interface TranslationDictionary {
     renderThinkingHint: string
     renderThinkingEnabled: string
     renderThinkingDisabled: string
+    supportsVisionLabel: string
+    supportsVisionHint: string
+    supportsVisionAuto: string
+    supportsVisionEnabled: string
+    supportsVisionDisabled: string
     budgetEyebrow: string
     budgetTitle: string
     budgetDesc: string

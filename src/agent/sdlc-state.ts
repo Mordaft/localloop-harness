@@ -33,9 +33,18 @@ export interface BusinessNeedItem {
   expectedImpact: string
 }
 
+export interface Phase0DesignDocument {
+  name: string
+  mimeType: string
+  dataUrl: string
+  size?: number
+  description?: string
+}
+
 export interface Phase0Step1BusinessNeeds {
   featureTitle?: string
   rawBusinessLanguageText: string
+  designDocument?: Phase0DesignDocument
   needsList: BusinessNeedItem[]
 }
 
@@ -276,6 +285,10 @@ export const SDLCState = Annotation.Root({
   }),
   phase0Data: Annotation<Phase0ThreeStepData | null>({
     reducer: (curr, next) => next ?? curr,
+    default: () => null,
+  }),
+  designDocument: Annotation<Phase0DesignDocument | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
   }),
 

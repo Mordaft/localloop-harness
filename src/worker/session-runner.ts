@@ -215,6 +215,9 @@ export async function executeSessionTurn(
 
         if (phase0Data) {
           updatePayload.phase0Data = phase0Data
+          if (phase0Data.step1?.designDocument) {
+            updatePayload.designDocument = phase0Data.step1.designDocument
+          }
           if (phase0Data.step2?.marketStandard) {
             updatePayload.marketArchStandard = phase0Data.step2.marketStandard
           }
@@ -235,6 +238,11 @@ export async function executeSessionTurn(
             workspacePath: session.workspacePath,
             messages: historyMessages,
             ...(phase0Data ? { phase0Data } : {}),
+            ...(phase0Data?.step1?.designDocument
+              ? { designDocument: phase0Data.step1.designDocument }
+              : session.phase0Data?.step1?.designDocument
+                ? { designDocument: session.phase0Data.step1.designDocument }
+                : {}),
             ...(phase0Data?.step2?.marketStandard ? { marketArchStandard: phase0Data.step2.marketStandard } : {}),
             ...(phase0Data?.step2?.mcpUrl ? { mcpServerConfig: { connected: true, url: phase0Data.step2.mcpUrl } } : {}),
           },
@@ -246,13 +254,19 @@ export async function executeSessionTurn(
       const storedContents = new Set(storedAfterInvoke.map((m) => m.content.trim()))
       const graphMessages = finalState.messages || []
       for (const gm of graphMessages) {
-        if (gm.content && !storedContents.has(gm.content.trim())) {
+        const gmContentStr =
+          typeof gm.content === 'string'
+            ? gm.content
+            : Array.isArray(gm.content)
+              ? gm.content.map((p: any) => (p.type === 'text' ? p.text : '[Imagen adjunta]')).join('\n')
+              : String(gm.content ?? '')
+        if (gmContentStr && !storedContents.has(gmContentStr.trim())) {
           await appendSessionMessage({
             sessionId,
             role: gm.role,
-            content: gm.content,
+            content: gmContentStr,
           })
-          storedContents.add(gm.content.trim())
+          storedContents.add(gmContentStr.trim())
         }
       }
 

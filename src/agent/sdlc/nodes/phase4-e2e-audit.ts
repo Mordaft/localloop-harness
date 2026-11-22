@@ -13,6 +13,7 @@ import { FsWriteMode, SessionStatus } from '../../../enums'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import type { ProjectFrameworkConfig, ProjectProgressEvent, SDLCStateType, TechnicalDebtRecord } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
+import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { verifyAndRepairApplicationCompilation } from '../verification/compilation-verifier'
 
@@ -827,7 +828,7 @@ Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cóm
  */
 export async function node_phase4_business_decision(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   trace('[SDLCGraph] Evaluando decisión de negocio...')
-  const lastUserMsg = [...state.messages].reverse().find((m) => m.role === 'user')?.content || ''
+  const lastUserMsg = messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content) || ''
   const trimmedUser = lastUserMsg.trim()
   const lowerUser = trimmedUser.toLowerCase()
 

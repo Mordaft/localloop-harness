@@ -6,6 +6,7 @@ import { SessionStatus } from '../../../enums'
 import { getSessionCallbacks } from '../../agent-graph'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { isAbsoluteOsPath, isTetherServer } from '../../../mcp/mcp-client'
+import { messageContentToString } from '../../../llm/llm-client'
 import type { BusinessUseCase, SDLCStateType } from '../../sdlc-state'
 
 export class CriticalWorkspacePathError extends Error {
@@ -126,6 +127,7 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   const hasUseCases = state.useCases && state.useCases.length > 0
   const hasStandard = Boolean(state.marketArchStandard && state.marketArchStandard.trim().length > 0)
 
+  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
   if (hasUseCases && hasStandard) {
     if (state.sessionId) {
       try {
@@ -138,8 +140,9 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
             useCases: state.useCases,
             standard: state.marketArchStandard,
             phase0Data: state.phase0Data,
+            designDocument: designDoc,
           },
-          tags: ['discovery', 'use_cases'],
+          tags: ['discovery', 'use_cases', ...(designDoc ? ['design_system', 'conceptual_design'] : [])],
         })
       } catch (err) {
         trace(`[SDLCGraph] Aviso guardando discovery inicial en engram: ${err}`)
@@ -149,6 +152,7 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
       discoveryInputValid: true,
       currentPhase: '1_STRATEGY_AND_PLAN',
       workspacePath: resolvedWsPath,
+      ...(designDoc ? { designDocument: designDoc } : {}),
     }
   }
 
@@ -205,7 +209,7 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
   const engram = await getPersistentEngram()
 
   const userMessages = (state.messages || []).filter((m) => m.role === 'user')
-  const latestUserText = userMessages[userMessages.length - 1]?.content?.trim() || ''
+  const latestUserText = messageContentToString(userMessages[userMessages.length - 1]?.content).trim()
 
   // Si el usuario respondió en el chat sin phase0Data estructurado, sintetizamos phase0Data a partir de su respuesta
   let phase0Data = state.phase0Data
@@ -228,12 +232,12 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
 
     const bulletLines = latestUserText
       .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^[-*\d]/.test(l))
+      .map((l: string) => l.trim())
+      .filter((l: string) => /^[-*\d]/.test(l))
 
     const needsList =
       bulletLines.length > 0
-        ? bulletLines.slice(0, 5).map((l, idx) => ({
+        ? bulletLines.slice(0, 5).map((l: string, idx: number) => ({
             id: `NEED-${idx + 1}`,
             description: l.replace(/^[-*\d\.\)\s]+/, '').trim(),
             expectedImpact: 'Cumplimiento directo del requerimiento indicado por el usuario.',
@@ -262,7 +266,7 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
         desiredSituation: {
           title: `Solución completa para: ${featureTitle}`,
           description: latestUserText,
-          limitationsOrCapabilities: needsList.map((n) => n.description),
+          limitationsOrCapabilities: needsList.map((n: { description: string }) => n.description),
         },
       },
       step3: {
@@ -418,6 +422,7 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
   }
 
   // Persistir la definición detallada en 3 pasos si está presente
+  const designDoc = state.designDocument || phase0Data?.step1?.designDocument
   if (phase0Data) {
     await engram.save({
       title: 'Caso de Negocio Arquitectónico (As-Is / To-Be / Transición)',
@@ -433,8 +438,33 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
     })
   }
 
+  if (designDoc) {
+    try {
+      await engram.save({
+        title: `Diseño Gráfico Conceptual o Sistema de Diseño: ${designDoc.name}`,
+        type: 'conceptual_design_document',
+        project: 'localloop',
+        tags: ['design_system', 'conceptual_design', 'base_context'],
+        records: [
+          {
+            title: designDoc.name,
+            content: JSON.stringify({
+              name: designDoc.name,
+              mimeType: designDoc.mimeType,
+              size: designDoc.size,
+              description: designDoc.description,
+            }),
+          },
+        ],
+      })
+    } catch (err) {
+      trace(`[SDLCGraph] Aviso guardando diseño conceptual en engram: ${err}`)
+    }
+  }
+
   return {
     ...(phase0Data ? { phase0Data } : {}),
+    ...(designDoc ? { designDocument: designDoc } : {}),
     useCases,
     discoveryCompleted: true,
     currentPhase: '1_STRATEGY_AND_PLAN',

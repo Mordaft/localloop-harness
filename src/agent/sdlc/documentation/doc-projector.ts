@@ -39,6 +39,14 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
   const nowIso = new Date().toISOString()
 
   // 1. Fase 0: Descubrimiento & Arquitectura Empresarial
+  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
+  const designDocSection = designDoc
+    ? `## Diseño Gráfico Conceptual y Sistema de Diseño (Contexto Base)\n` +
+      `* **Documento:** ${designDoc.name} (${designDoc.mimeType})\n` +
+      (designDoc.description ? `* **Notas de Diseño:** ${designDoc.description}\n` : '') +
+      `* Este documento y la narrativa de negocio constituyen el contexto base del workflow.\n\n`
+    : ''
+
   const p0BusinessDoc =
     `# Fase 0: Casos de Uso y Requisitos de Negocio\n\n` +
     `Generado el ${nowIso}\n\n` +
@@ -46,6 +54,7 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
     `**${state.phase0Data?.step1?.featureTitle || 'Desarrollo de Funcionalidad Empresarial'}**\n\n` +
     `## Narrativa de Negocio\n` +
     `${state.phase0Data?.step1?.rawBusinessLanguageText || 'Especificación de negocio para el ciclo de desarrollo.'}\n\n` +
+    designDocSection +
     `## Lista de Necesidades de Negocio\n` +
     (state.phase0Data?.step1?.needsList && state.phase0Data.step1.needsList.length > 0
       ? state.phase0Data.step1.needsList

@@ -89,9 +89,15 @@ export interface OpenAiToolSpec {
   }
 }
 
+export type MessageContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: string } }
+
+export type MessageContent = string | MessageContentPart[]
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
-  content: string
+  content: MessageContent
   tool_call_id?: string
   name?: string
   thought?: string
@@ -103,6 +109,17 @@ export interface ChatMessage {
       arguments: string
     }
   }>
+}
+
+export function messageContentToString(content?: MessageContent): string {
+  if (!content) return ''
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part.type === 'text' ? part.text : `[Imagen: ${part.image_url?.url?.slice(0, 30)}...]`))
+      .join('\n')
+  }
+  return String(content)
 }
 
 export interface LlmStreamResponse {
@@ -239,10 +256,21 @@ export function safeParseJsonObject(raw: string): Record<string, unknown> {
 }
 
 export function estimateMessageTokens(messages: ChatMessage[], completionText = ''): number {
-  const inputChars = messages.reduce(
-    (acc, m) => acc + (m.content?.length ?? 0) + JSON.stringify(m.tool_calls ?? '').length,
-    0,
-  )
+  const inputChars = messages.reduce((acc, m) => {
+    let contentLen = 0
+    if (typeof m.content === 'string') {
+      contentLen = m.content.length
+    } else if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part.type === 'text') {
+          contentLen += part.text.length
+        } else if (part.type === 'image_url') {
+          contentLen += 1200
+        }
+      }
+    }
+    return acc + contentLen + JSON.stringify(m.tool_calls ?? '').length
+  }, 0)
   return Math.max(1, Math.ceil((inputChars + completionText.length) / 4))
 }
 

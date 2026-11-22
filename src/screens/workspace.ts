@@ -11,7 +11,7 @@ import {
 } from '../fs/workspace-fs'
 import { isAbsoluteOsPath } from '../mcp/mcp-client'
 import { t, translateStatus } from '../i18n'
-import { getLlmConfig } from '../llm/llm-config'
+import { getLlmConfig, isVisionSupported } from '../llm/llm-config'
 import {
   getSessionById,
   listSessionMessages,
@@ -32,7 +32,7 @@ import {
   type AgentStreamChunkEvent,
 } from '../worker/agent-bridge'
 import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleTheme } from './shared'
-import type { Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
+import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
 import { renderMermaidInDom } from '../mermaid'
 
 let isFileDrawerOpen = false
@@ -50,6 +50,7 @@ export const p0State = {
   // Paso 1: Negocio
   rawBusinessLanguageText:
     'Como equipo de producto, necesitamos construir una aplicación modular, interactiva y de alto rendimiento que permita gestionar las operaciones clave de los usuarios con contratos tipados y validación automatizada en sandbox.',
+  designDocument: null as Phase0DesignDocument | null,
   needsList: [
     {
       id: 'NEED-1',
@@ -114,6 +115,11 @@ export const p0State = {
 export function restoreP0StateFromData(data: Phase0ThreeStepData): void {
   if (data.step1?.featureTitle) p0State.featureTitle = data.step1.featureTitle
   if (data.step1?.rawBusinessLanguageText) p0State.rawBusinessLanguageText = data.step1.rawBusinessLanguageText
+  if (data.step1?.designDocument) {
+    p0State.designDocument = data.step1.designDocument
+  } else if (data.step1) {
+    p0State.designDocument = null
+  }
   if (Array.isArray(data.step1?.needsList) && data.step1.needsList.length > 0) {
     p0State.needsList = data.step1.needsList.map((n, idx) => ({
       id: n.id || `NEED-${idx + 1}`,
@@ -164,6 +170,7 @@ export function resetP0State(options?: {
 
   p0State.featureTitle = options?.initiativeTitle || 'Plataforma Web Modular'
   p0State.rawBusinessLanguageText = ''
+  p0State.designDocument = null
   p0State.needsList = [
     {
       id: 'NEED-1',
@@ -211,7 +218,11 @@ export function generateP0Markdown(state: typeof p0State): string {
   let md = `# Especificación de Fase 0: Descubrimiento y Arquitectura\n\n`
   md += `## 1. Necesidades de Negocio\n`
   md += `* **Iniciativa:** ${state.featureTitle}\n`
-  md += `* **Narrativa:**\n${state.rawBusinessLanguageText}\n\n`
+  md += `* **Narrativa:**\n${state.rawBusinessLanguageText}\n`
+  if (state.designDocument) {
+    md += `* **Diseño Conceptual / Sistema de Diseño:** ${state.designDocument.name} (${state.designDocument.mimeType})${state.designDocument.description ? ` - ${state.designDocument.description}` : ''}\n`
+  }
+  md += `\n`
   md += `### Lista de Necesidades de Negocio\n`
   state.needsList.forEach((n, idx) => {
     let desc = (n.description || '').trim()
@@ -271,9 +282,39 @@ export function parseP0Markdown(raw: string): void {
     p0State.featureTitle = titleMatch[1].trim()
   }
 
-  const narrativeMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Narrativa:\*\*\s*\r?\n([\s\S]*?)(?=\r?\n###|\r?\n##|$)/i)
+  const narrativeMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Narrativa:\*\*\s*\r?\n([\s\S]*?)(?=\r?\n###|\r?\n##|\r?\n\*\s*\*\*Diseño|$)/i)
   if (narrativeMatch && narrativeMatch[1]?.trim()) {
     p0State.rawBusinessLanguageText = narrativeMatch[1].trim()
+  }
+
+  const designMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*(?:Diseño Conceptual \/ Sistema de Diseño|Diseño Gráfico Conceptual o Sistema de Diseño):\*\*\s*([^\r\n]+)/i)
+  if (designMatch && designMatch[1]?.trim()) {
+    const val = designMatch[1].trim()
+    let name = val
+    let mime = 'image/png'
+    let desc = ''
+    const parenMatch = val.match(/^(.*?)\s*\(([^)]+)\)(?:\s*(?:-|\u2013)\s*(.*))?$/)
+    if (parenMatch) {
+      name = parenMatch[1]?.trim() || ''
+      mime = parenMatch[2]?.trim() || 'image/png'
+      desc = parenMatch[3]?.trim() || ''
+    } else {
+      const dashIdx = val.indexOf(' - ')
+      if (dashIdx !== -1) {
+        name = val.slice(0, dashIdx).trim()
+        desc = val.slice(dashIdx + 3).trim()
+      } else {
+        name = val.trim()
+      }
+    }
+    if (name) {
+      p0State.designDocument = {
+        name,
+        mimeType: mime,
+        dataUrl: p0State.designDocument?.name === name ? p0State.designDocument.dataUrl : '',
+        description: desc,
+      }
+    }
   }
 
   const marcoMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Marco Estándar:\*\*\s*([^\r\n|]+)/i)
@@ -398,6 +439,10 @@ function syncP0StateFromDom(root: HTMLElement): void {
   if (titleIn && titleIn.value.trim().length > 0) p0State.featureTitle = titleIn.value.trim()
   const rawIn = root.querySelector<HTMLTextAreaElement>('#step1-raw-text-input')
   if (rawIn) p0State.rawBusinessLanguageText = rawIn.value.trim()
+  const designDescIn = root.querySelector<HTMLInputElement>('#step1-design-desc-input')
+  if (designDescIn && p0State.designDocument) {
+    p0State.designDocument.description = designDescIn.value.trim()
+  }
 
   root.querySelectorAll<HTMLInputElement>('[data-need-desc]').forEach((input) => {
     const idx = Number(input.dataset.needDesc)
@@ -1583,6 +1628,7 @@ export async function renderWorkspaceScreen(
 
   const handle = getWorkspaceDirectoryHandle()
   const config = getLlmConfig()
+  const isVisionAvailable = isVisionSupported(config)
   const running = isSessionRunning(sessionId)
   const thinkingState = getSessionThinkingState(sessionId)
   const effectiveStatus: SessionStatusType = running ? SessionStatus.RUNNING : session.status
@@ -1831,6 +1877,58 @@ export async function renderWorkspaceScreen(
                                     <label class="block text-xs font-semibold text-text-primary mb-1.5">Narrativa en Lenguaje de Negocio (Texto multilínea)</label>
                                     <textarea id="step1-raw-text-input" rows="3" placeholder="Pega aquí la descripción en lenguaje de negocio con las necesidades, dolores operativos y objetivos..." class="w-full rounded-xl border border-border-default bg-bg-app px-3.5 py-2 text-xs text-text-primary outline-none focus:border-primary">${escapeHtml(p0State.rawBusinessLanguageText)}</textarea>
                                   </div>
+
+                                  ${isVisionAvailable
+            ? `
+                                        <div id="step1-design-upload-section" class="rounded-xl border border-border-default bg-bg-app p-3 space-y-2.5">
+                                          <div class="flex items-center justify-between">
+                                            <label class="block text-xs font-semibold text-text-primary flex items-center gap-1.5">
+                                              ${heroIcon('photo', 'h-4 w-4 text-primary')}
+                                              <span>Diseño Gráfico Conceptual o Sistema de Diseño (Opcional)</span>
+                                            </label>
+                                            <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-primary/10 text-primary border border-primary/20">
+                                              Multimodal LLM Activo
+                                            </span>
+                                          </div>
+                                          <p class="text-[11px] text-text-muted">
+                                            Carga un diagrama conceptual, wireframe, captura de pantalla o guía del sistema de diseño (PNG, JPG, SVG, WebP). Este documento y la narrativa de negocio serán parte del contexto base del workflow.
+                                          </p>
+
+                                          ${p0State.designDocument
+                ? `
+                                              <div class="flex items-start gap-3 rounded-xl border border-border-default bg-bg-card p-2.5">
+                                                <div class="shrink-0 relative group">
+                                                  <img src="${p0State.designDocument.dataUrl}" alt="Diseño conceptual" class="h-20 w-28 object-cover rounded-lg border border-border-default shadow-sm" />
+                                                </div>
+                                                <div class="flex-1 space-y-1.5 min-w-0">
+                                                  <div class="flex items-center justify-between gap-2">
+                                                    <div class="truncate">
+                                                      <span class="text-xs font-semibold text-text-primary truncate block" title="${escapeHtml(p0State.designDocument.name)}">${escapeHtml(p0State.designDocument.name)}</span>
+                                                      <span class="text-[10px] text-text-muted">${p0State.designDocument.mimeType} • ${p0State.designDocument.size ? Math.round(p0State.designDocument.size / 1024) + ' KB' : 'Cargado'}</span>
+                                                    </div>
+                                                    <button type="button" id="step1-remove-design-btn" class="p-1.5 text-text-muted hover:text-red-400 hover:bg-bg-elevated rounded-lg transition" title="Eliminar diseño">
+                                                      ${heroIcon('trash', 'h-4 w-4')}
+                                                    </button>
+                                                  </div>
+                                                  <input id="step1-design-desc-input" value="${escapeHtml(p0State.designDocument.description || '')}" placeholder="Nota opcional del diseño (ej. Guía Tailwind, vista mobile, pantalla principal)..." class="w-full rounded-lg border border-border-default bg-bg-app px-2.5 py-1 text-xs text-text-primary outline-none focus:border-primary" />
+                                                </div>
+                                              </div>
+                                            `
+                : `
+                                              <input type="file" id="step1-design-file-input" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/*" class="hidden" />
+                                              <div id="step1-design-dropzone" class="flex flex-col items-center justify-center border-2 border-dashed border-border-default hover:border-primary/60 rounded-xl p-4 cursor-pointer transition bg-bg-card hover:bg-bg-elevated text-center group">
+                                                <div class="p-2 rounded-full bg-primary/10 text-primary mb-1.5 group-hover:scale-105 transition-transform">
+                                                  ${heroIcon('arrow-up-tray', 'h-5 w-5')}
+                                                </div>
+                                                <span class="text-xs font-medium text-text-primary">Arrastra un diseño gráfico conceptual o <span class="text-primary underline">explora tus archivos</span></span>
+                                                <span class="text-[10px] text-text-muted mt-0.5">Formatos admitidos: PNG, JPG, WebP, SVG (No obligatorio)</span>
+                                              </div>
+                                            `
+              }
+                                        </div>
+                                      `
+            : ''
+          }
 
                                   <div>
                                     <div class="flex items-center justify-between mb-1.5">
@@ -2464,6 +2562,66 @@ export async function renderWorkspaceScreen(
     void renderWorkspaceScreen(root, sessionId, rerender)
   })
 
+  // Handlers para carga de diseño conceptual o sistema de diseño en Paso 1
+  const designDropzone = root.querySelector<HTMLElement>('#step1-design-dropzone')
+  const designFileInput = root.querySelector<HTMLInputElement>('#step1-design-file-input')
+
+  const handleDesignFile = (file: File) => {
+    if (!file) return
+    if (!file.type.startsWith('image/') && !file.name.toLowerCase().endsWith('.svg')) {
+      alert('Por favor selecciona un archivo de imagen válido (PNG, JPG, WebP, SVG).')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      syncP0StateFromDom(root)
+      p0State.designDocument = {
+        name: file.name,
+        mimeType: file.type || 'image/png',
+        dataUrl: reader.result as string,
+        size: file.size,
+        description: p0State.designDocument?.description || '',
+      }
+      void renderWorkspaceScreen(root, sessionId, rerender)
+    }
+    reader.readAsDataURL(file)
+  }
+
+  if (designDropzone && designFileInput) {
+    designDropzone.addEventListener('click', () => {
+      designFileInput.click()
+    })
+    designFileInput.addEventListener('change', () => {
+      const file = designFileInput.files?.[0]
+      if (file) handleDesignFile(file)
+    })
+    designDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault()
+      designDropzone.classList.add('border-primary', 'bg-primary/5')
+    })
+    designDropzone.addEventListener('dragleave', () => {
+      designDropzone.classList.remove('border-primary', 'bg-primary/5')
+    })
+    designDropzone.addEventListener('drop', (e) => {
+      e.preventDefault()
+      designDropzone.classList.remove('border-primary', 'bg-primary/5')
+      const file = e.dataTransfer?.files?.[0]
+      if (file) handleDesignFile(file)
+    })
+  }
+
+  root.querySelector<HTMLButtonElement>('#step1-remove-design-btn')?.addEventListener('click', () => {
+    syncP0StateFromDom(root)
+    p0State.designDocument = null
+    void renderWorkspaceScreen(root, sessionId, rerender)
+  })
+
+  root.querySelector<HTMLInputElement>('#step1-design-desc-input')?.addEventListener('input', (e) => {
+    if (p0State.designDocument) {
+      p0State.designDocument.description = (e.target as HTMLInputElement).value
+    }
+  })
+
   // Añadir / eliminar elementos en Paso 1 (Necesidades)
   root.querySelector<HTMLButtonElement>('#add-need-btn')?.addEventListener('click', () => {
     syncP0StateFromDom(root)
@@ -2633,6 +2791,7 @@ export async function renderWorkspaceScreen(
       step1: {
         featureTitle: p0State.featureTitle,
         rawBusinessLanguageText: p0State.rawBusinessLanguageText,
+        designDocument: p0State.designDocument || undefined,
         needsList: p0State.needsList.filter((n) => n.description.trim().length > 0),
       },
       step2: {
@@ -2673,6 +2832,9 @@ export async function renderWorkspaceScreen(
       `### 1. Necesidades de Negocio\n` +
       `* **Iniciativa:** ${p0State.featureTitle}\n` +
       `* **Narrativa:** ${p0State.rawBusinessLanguageText}\n` +
+      (p0State.designDocument
+        ? `* **Diseño Gráfico Conceptual / Sistema de Diseño:** Documento adjunto "${p0State.designDocument.name}" (${p0State.designDocument.mimeType}${p0State.designDocument.description ? ` - ${p0State.designDocument.description}` : ''}). Documento integrado en el contexto base del workflow.\n`
+        : '') +
       p0State.needsList.map((n) => `  - **${n.id}:** ${n.description} (Impacto: ${n.expectedImpact})`).join('\n') +
       `\n\n### 2. Arquitectura Empresarial (As-Is / To-Be / Transición)\n` +
       `* **Marco:** ${p0State.marketStandard} ${p0State.mcpUrl ? `| MCP: ${p0State.mcpUrl}` : ''}\n` +
@@ -2904,6 +3066,7 @@ export async function renderWorkspaceScreen(
         step1: {
           featureTitle: p0State.featureTitle,
           rawBusinessLanguageText: p0State.rawBusinessLanguageText,
+          designDocument: p0State.designDocument || undefined,
           needsList: p0State.needsList.filter((n) => n.description.trim().length > 0),
         },
         step2: {

@@ -35,6 +35,8 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
   ]
 
   if (hasLoadedWebGuidanceDocs()) {
+    const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
+    const isUiComp = comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
     const resolvedSkill = RuntimeSkillLoader.resolveContext({
       ...state,
       activeSkill: 'ComponentTechnical_Designer',
@@ -43,8 +45,9 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       sessionId: state.sessionId,
       phaseName: `Fase 2.1: Diseño Técnico — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      images: isUiComp && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
       systemPrompt: `${resolvedSkill.systemPrompt}\n\nIMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos TypeScript SIN hacer preguntas al usuario ni pedir confirmación.`,
-      userPrompt: `Componente: ${comp.name} (${compId})\nDescripción: ${comp.description}\nEstándar: ${state.marketArchStandard}\nDefine el diseño técnico definitivo y sus contratos TypeScript consultando search_web_guidance y read_web_guidance_doc si aplica.`,
+      userPrompt: `Componente: ${comp.name} (${compId})\nDescripción: ${comp.description}\nEstándar: ${state.marketArchStandard}${designDoc ? `\nDiseño Gráfico Conceptual o Sistema de Diseño (Contexto Base): ${designDoc.name} (${designDoc.mimeType})${designDoc.description ? ` - ${designDoc.description}` : ''}` : ''}\nDefine el diseño técnico definitivo y sus contratos TypeScript consultando search_web_guidance y read_web_guidance_doc si aplica.`,
       tools: resolvedSkill.tools,
       maxToolIterations: 3,
       defaultFallback: () => ({
