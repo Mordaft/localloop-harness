@@ -1,4 +1,5 @@
 import type {
+  ComponentNode,
   UniversalProjectScaffold,
   ScaffoldValidationResult,
 } from '../../sdlc-state'
@@ -25,6 +26,7 @@ import { getSandboxToolSpec } from '../../../sandbox/code-runner'
 import {
   inferUniversalScaffoldFromContext,
   extractScaffoldProposalFromText,
+  extractComponentsFromText,
   resolveScaffoldProposal,
   type InferScaffoldContextParams,
   type ResolveScaffoldParams,
@@ -33,6 +35,7 @@ import {
 export {
   inferUniversalScaffoldFromContext,
   extractScaffoldProposalFromText,
+  extractComponentsFromText,
   resolveScaffoldProposal,
   type InferScaffoldContextParams,
   type ResolveScaffoldParams,
@@ -87,6 +90,7 @@ export interface BuildScaffoldParams {
   inferFromContext?: boolean
   validationCommand?: string
   authContext?: McpAuthConnectContext
+  componentsGraph?: Record<string, ComponentNode>
   onProgress?: (info: {
     iteration: number
     maxIterations: number
@@ -708,6 +712,7 @@ export function buildUniversalScaffold(
       contextInitiative: params.contextInitiative,
       declaredDependencies: params.declaredDependencies,
       declaredDevDependencies: params.declaredDevDependencies,
+      componentsGraph: params.componentsGraph,
     })
   }
 

@@ -20,6 +20,7 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import {
   buildUniversalScaffold,
+  extractComponentsFromText,
   materializeUniversalScaffold,
   resolveScaffoldProposal,
   ScaffoldAssistanceRequiredError,
@@ -190,33 +191,6 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     }
   }
 
-  const compList = Object.values(componentsGraph)
-    .map((c) => {
-      const prop = initialTechnicalDesigns[c.id]?.[0]
-      const contractSummary =
-        prop?.contracts
-          .map((ct: { name: string; schema: string }) => `\`${ct.name}\``)
-          .join(', ') || 'Contrato estándar'
-      const requiresDecomp =
-        c.dependsOn.length > 0 ||
-        c.description.length > 90 ||
-        /ui|interfaz|portal|motor|engine|service|orquest/i.test(`${c.name} ${c.description}`)
-      const buildStrategy = requiresDecomp
-        ? 'Descomposición previa en subtareas verificables (`plan_and_delegate_tasks`)'
-        : 'Construcción directa atómica (`fs_write_file` + test unitario)'
-      return (
-        `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${
-          c.dependsOn.length > 0
-            ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
-            : 'Ninguno (Componente Raíz)'
-        }\n` +
-        `  > *Responsabilidad:* ${c.description}\n` +
-        `  > *Enfoque Técnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
-        `  > *Estrategia de Construcción:* ${buildStrategy}`
-      )
-    })
-    .join('\n')
-
   // Si el marco de referencia y propuesta técnica ya fueron aprobados previamente, avanzamos directamente al bucle de componentes
   if (state.phase1FrameworkAgreed) {
     return {
@@ -228,14 +202,6 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
     }
   }
-
-  const contractsMarkdown = Object.values(componentsGraph)
-    .map((c) => {
-      const prop = initialTechnicalDesigns[c.id]?.[0]
-      const schemas = prop?.contracts.map((ct: { name: string; schema: string }) => ct.schema).join('\n\n') || ''
-      return `##### Componente \`${c.id}\` (${c.name})\n* **Enfoque:** ${prop?.approachName}\n* **Trade-offs:** ${prop?.tradeOffAnalysis}\n\`\`\`typescript\n${schemas}\n\`\`\``
-    })
-    .join('\n\n')
 
   const initiativeTitle =
     state.phase0Data?.step1?.featureTitle ||
@@ -254,7 +220,10 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
           .map((u) => `  - **${u.id} (${u.title}):** ${u.expectedBusinessOutcome}`)
           .join('\n')
 
-  const fallbackPlan = () => {
+  const generateProposalMarkdown = (
+    comps: Record<string, ComponentNode> = componentsGraph,
+    designs: Record<string, TechnicalDesignProposal[]> = initialTechnicalDesigns,
+  ) => {
     let presetTitle = 'Arquitectura Propuesta'
     let presetManifests = 'Manifiestos del proyecto'
     try {
@@ -264,6 +233,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         contextInitiative: initiativeTitle,
         skipMaterialize: true,
         inferFromContext: true,
+        componentsGraph: comps,
       })
       presetTitle = probe.frameworkTitle
       presetManifests = probe.manifestFiles.map((m) => `\`${m.path}\``).join(', ')
@@ -271,38 +241,76 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       // Si no hay propuesta ni preset, se refleja en el informe
     }
 
-    return {
-      content:
-        `### 📋 Fase 1: Evaluación de Requerimientos y Propuesta de Solución Técnica (DAG Fin-Inicio)\n\n` +
-        `He procesado tu definición de la **Fase 0** para **${initiativeTitle}** y he diseñado la **Propuesta de Solución Técnica** que servirá de base para el bucle iterativo de construcción:\n\n` +
-        `#### 0. Síntesis de tu Definición y Requerimientos Capturados (Fase 0)\n` +
-        `* **Iniciativa:** ${initiativeTitle}\n` +
-        `* **Narrativa / Objetivo:** ${initiativeNarrative}\n` +
-        `* **Requerimientos de Negocio Incorporados:**\n${capturedNeedsMd}\n\n` +
-        `#### 1. Plan de Hitos de Negocio (WBS)\n` +
-        `* **Hito 1 (Diseño de Solución Técnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
-        `* **Hito 2 (Bucle Iterativo de Construcción de Componentes):** Construcción por componente (directa o mediante descomposición previa en subtareas) y validación unitaria en Sandbox.\n` +
-        `* **Hito 3 (Transición & Auditoría E2E):** Convivencia con sistemas existentes, verificación E2E y auditoría de resultados de negocio.\n\n` +
-        `#### 2. Diseño de Componentes, Estrategia de Construcción y Dependencias Fin-Inicio (DAG)\n` +
-        `${compList}\n\n` +
-        `#### 3. Topología Visual del Grafo (Diagrama Mermaid)\n` +
-        `${generateMermaidDag(componentsGraph)}\n\n` +
-        `#### 4. Contratos Técnicos Base Propuestos\n` +
-        `${contractsMarkdown}\n\n` +
-        `#### 5. Marco de Referencia del Desarrollo y Estructura Propuesta\n` +
-        `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estándar:\n` +
-        `* **Framework / Stack sugerido:** \`${presetTitle}\`\n` +
-        `* **Manifiestos y scripts previstos:** ${presetManifests}\n\n` +
-        `💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia y Aprobación de Propuesta Técnica):**\n` +
-        `Por favor, revisa esta **Propuesta de Solución Técnica** e indícame en el chat si la apruebas o si deseas ajustar algún componente, contrato o el marco tecnológico.\n` +
-        `Con tu aprobación:\n` +
-        `1. Generaré los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raíz del workspace.\n` +
-        `2. Entraremos en el **bucle autónomo de construcción de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la solución integrable.\n\n` +
-        `> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu aprobación o ajustes de la propuesta técnica en el chat para formalizar el setup e iniciar el bucle de construcción.`,
-      thought:
-        'Evaluando requerimientos técnicos junto a los componentes de alto nivel, diseñando contratos de solución técnica y preparando propuesta para aprobación HITL...',
-    }
+    const cList = Object.values(comps)
+      .map((c) => {
+        const prop = designs[c.id]?.[0]
+        const contractSummary =
+          prop?.contracts
+            .map((ct: { name: string; schema: string }) => `\`${ct.name}\``)
+            .join(', ') || 'Contrato estándar'
+        const requiresDecomp =
+          c.dependsOn.length > 0 ||
+          c.description.length > 90 ||
+          /ui|interfaz|portal|motor|engine|service|orquest/i.test(`${c.name} ${c.description}`)
+        const buildStrategy = requiresDecomp
+          ? 'Descomposición previa en subtareas verificables (`plan_and_delegate_tasks`)'
+          : 'Construcción directa atómica (`fs_write_file` + test unitario)'
+        return (
+          `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${
+            c.dependsOn.length > 0
+              ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
+              : 'Ninguno (Componente Raíz)'
+          }\n` +
+          `  > *Responsabilidad:* ${c.description}\n` +
+          `  > *Enfoque Técnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
+          `  > *Estrategia de Construcción:* ${buildStrategy}`
+        )
+      })
+      .join('\n')
+
+    const cMarkdown = Object.values(comps)
+      .map((c) => {
+        const prop = designs[c.id]?.[0]
+        const schemas = prop?.contracts.map((ct: { name: string; schema: string }) => ct.schema).join('\n\n') || ''
+        return `##### Componente \`${c.id}\` (${c.name})\n* **Enfoque:** ${prop?.approachName || 'Modular'}\n* **Trade-offs:** ${prop?.tradeOffAnalysis || 'Equilibrio entre extensibilidad y simplicidad'}\n\`\`\`typescript\n${schemas}\n\`\`\``
+      })
+      .join('\n\n')
+
+    return (
+      `### 📋 Fase 1: Evaluación de Requerimientos y Propuesta de Solución Técnica (DAG Fin-Inicio)\n\n` +
+      `He procesado tu definición de la **Fase 0** para **${initiativeTitle}** y he diseñado la **Propuesta de Solución Técnica** que servirá de base para el bucle iterativo de construcción:\n\n` +
+      `#### 0. Síntesis de tu Definición y Requerimientos Capturados (Fase 0)\n` +
+      `* **Iniciativa:** ${initiativeTitle}\n` +
+      `* **Narrativa / Objetivo:** ${initiativeNarrative}\n` +
+      `* **Requerimientos de Negocio Incorporados:**\n${capturedNeedsMd}\n\n` +
+      `#### 1. Plan de Hitos de Negocio (WBS)\n` +
+      `* **Hito 1 (Diseño de Solución Técnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
+      `* **Hito 2 (Bucle Iterativo de Construcción de Componentes):** Construcción por componente (directa o mediante descomposición previa en subtareas) y validación unitaria en Sandbox.\n` +
+      `* **Hito 3 (Transición & Auditoría E2E):** Convivencia con sistemas existentes, verificación E2E y auditoría de resultados de negocio.\n\n` +
+      `#### 2. Diseño de Componentes, Estrategia de Construcción y Dependencias Fin-Inicio (DAG)\n` +
+      `${cList}\n\n` +
+      `#### 3. Topología Visual del Grafo (Diagrama Mermaid)\n` +
+      `${generateMermaidDag(comps)}\n\n` +
+      `#### 4. Contratos Técnicos Base Propuestos\n` +
+      `${cMarkdown}\n\n` +
+      `#### 5. Marco de Referencia del Desarrollo y Estructura Propuesta\n` +
+      `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estándar:\n` +
+      `* **Framework / Stack sugerido:** \`${presetTitle}\`\n` +
+      `* **Manifiestos y scripts previstos:** ${presetManifests}\n\n` +
+      `💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia y Aprobación de Propuesta Técnica):**\n` +
+      `Por favor, revisa esta **Propuesta de Solución Técnica** e indícame en el chat si la apruebas o si deseas ajustar algún componente, contrato o el marco tecnológico.\n` +
+      `Con tu aprobación:\n` +
+      `1. Generaré los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raíz del workspace.\n` +
+      `2. Entraremos en el **bucle autónomo de construcción de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la solución integrable.\n\n` +
+      `> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu aprobación o ajustes de la propuesta técnica en el chat para formalizar el setup e iniciar el bucle de construcción.`
+    )
   }
+
+  const fallbackPlan = () => ({
+    content: generateProposalMarkdown(),
+    thought:
+      'Evaluando requerimientos técnicos junto a los componentes de alto nivel, diseñando contratos de solución técnica y preparando propuesta para aprobación HITL...',
+  })
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
@@ -316,7 +324,8 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     maxToolIterations: 3,
     images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Arquitecto de Soluciones Técnicas y Planificador de LocalLoop. Tu misión es evaluar los requerimientos técnicos y funcionales de la Fase 0 junto con la propuesta de componentes de alto nivel y diseñar una Propuesta de Solución Técnica completa que debe ser aprobada por el usuario antes de entrar al bucle iterativo de construcción. Debes proponer el marco de referencia tecnológico, manifiestos base, dependencias y ciclo de vida mediante la herramienta propose_project_scaffold. Si el proyecto involucra tecnologías web (HTML, CSS, DOM, PWA), puedes consultar search_web_guidance y read_web_guidance_doc. Responde en Markdown estructurado y profesional.`,
+    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Arquitecto de Soluciones Técnicas y Planificador de LocalLoop. Tu misión es evaluar los requerimientos técnicos y funcionales de la Fase 0 junto con la propuesta de componentes de alto nivel y diseñar una Propuesta de Solución Técnica completa, rigurosa y visual en Markdown estructurado que debe ser aprobada por el usuario antes de entrar al bucle iterativo de construcción.
+IMPORTANTE: Tu entrega principal y obligatoria es el informe completo en Markdown (secciones 0 a 5). Detalla con máximo rigor el WBS, los componentes, la topología visual en bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`), los contratos TypeScript y el marco tecnológico propuesto. Si utilizas herramientas como propose_project_scaffold o create_components_dag, debes hacerlo de forma complementaria: NUNCA sustituyas la redacción del informe técnico por llamadas a herramientas, ya que el usuario necesita leer la propuesta completa para validarla y aprobarla.`,
     userPrompt: `Iniciativa: ${state.phase0Data?.step1?.rawBusinessLanguageText || state.useCases[0]?.title || 'Desarrollo de Software'}
 Estándar de Arquitectura: ${state.marketArchStandard}
 ${designDoc ? `Diseño Gráfico Conceptual o Sistema de Diseño (Contexto Base):\n- Archivo: ${designDoc.name} (${designDoc.mimeType})\n${designDoc.description ? `- Detalle del diseño: ${designDoc.description}\n` : ''}- IMPORTANTE: Este documento gráfico y la narrativa de negocio constituyen el contexto base del workflow. Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura técnica.\n` : ''}Necesidades de Negocio y Requerimientos:
@@ -327,11 +336,11 @@ Situación de Transición: ${state.phase0Data?.step2?.transitionSituation?.title
 Propuesta de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
 
-Elabora la Propuesta de Solución Técnica completa para aprobación del usuario incluyendo:
+Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación del usuario incluyendo:
 1. Evaluación Técnica de Requerimientos y Plan de Hitos (WBS)
 2. Diseño de la Solución Técnica por Componente: contratos/interfaces principales, responsabilidades técnicas, análisis de trade-offs y si cada componente se construirá de forma directa o mediante descomposición previa en subtareas verificables.
-3. Grafo de Dependencias Fin-Inicio (DAG) explicando la precedencia de cada componente y representándolo en un bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`).
-4. Marco de Referencia del Desarrollo y Estructura Propuesta (debes invocar propose_project_scaffold para definir manifiestos, configuraciones y comandos de ciclo de vida).
+3. Grafo de Dependencias Fin-Inicio (DAG): Explica la precedencia y represéntalo en un bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`) detallando todos los componentes arquitectónicos de la solución técnica, sus IDs únicos, nombres descriptivos y dependencias Fin-Inicio. (Puedes acompañarlo complementariamente con create_components_dag sin omitir el diagrama Mermaid ni la descripción en el informe).
+4. Marco de Referencia del Desarrollo y Estructura Propuesta (proponiendo manifiestos, configuraciones y comandos de ciclo de vida con propose_project_scaffold).
 5. Solicitud explícita de aprobación al usuario (Iteración con el Usuario - Marco de Referencia y Propuesta Técnica) para pasar al bucle iterativo de construcción de componentes.`,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackPlan,
@@ -359,33 +368,53 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
     } else if (tc.name === 'propose_project_scaffold') {
       rawProposedScaffold = tc.args as Record<string, any>
     } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
-      for (const rawComp of tc.args.components) {
-        if (!rawComp || typeof rawComp !== 'object') continue
-        const rc = rawComp as Record<string, unknown>
-        const cid = String(rc.id || '').trim()
-        if (!cid) continue
-        const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
-        componentsGraph[cid] = {
-          id: cid,
-          name: String(rc.name || componentsGraph[cid]?.name || cid),
-          description: String(rc.description || componentsGraph[cid]?.description || ''),
-          targetState: componentsGraph[cid]?.targetState || 'DESIRED',
-          dependsOn: deps,
-          status: deps.length > 0 ? 'BLOCKED' : 'READY',
+      const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
+      if (validComps.length > 0) {
+        // Purgar los componentes canónicos de plantilla inicial si el modelo proporciona componentes específicos
+        const hasNonCanonical = validComps.some(
+          (c: any) => !['comp_core', 'comp_service', 'comp_integration'].includes(String(c.id).trim()),
+        )
+        if (hasNonCanonical) {
+          for (const existingId of Object.keys(componentsGraph)) {
+            if (
+              ['comp_core', 'comp_service', 'comp_integration'].includes(existingId) ||
+              existingId.endsWith('_core') ||
+              existingId.endsWith('_service') ||
+              existingId.endsWith('_ui')
+            ) {
+              delete componentsGraph[existingId]
+              delete initialTechnicalDesigns[existingId]
+              delete initialGatekeeperDecisions[existingId]
+            }
+          }
         }
-        if (!initialTechnicalDesigns[cid]) {
-          const gen = generateComponentDesign(componentsGraph[cid], state.marketArchStandard)
-          initialTechnicalDesigns[cid] = [
-            {
-              componentId: cid,
-              approachName: gen.approachName,
-              isChosen: true,
-              description: gen.description,
-              contracts: gen.contracts,
-              dependencies: deps,
-              tradeOffAnalysis: gen.tradeOffAnalysis,
-            },
-          ]
+        for (const rawComp of validComps) {
+          const rc = rawComp as Record<string, unknown>
+          const cid = String(rc.id || '').trim()
+          if (!cid) continue
+          const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
+          componentsGraph[cid] = {
+            id: cid,
+            name: String(rc.name || componentsGraph[cid]?.name || cid),
+            description: String(rc.description || componentsGraph[cid]?.description || ''),
+            targetState: componentsGraph[cid]?.targetState || 'DESIRED',
+            dependsOn: deps,
+            status: deps.length > 0 ? 'BLOCKED' : 'READY',
+          }
+          if (!initialTechnicalDesigns[cid]) {
+            const gen = generateComponentDesign(componentsGraph[cid], state.marketArchStandard)
+            initialTechnicalDesigns[cid] = [
+              {
+                componentId: cid,
+                approachName: gen.approachName,
+                isChosen: true,
+                description: gen.description,
+                contracts: gen.contracts,
+                dependencies: deps,
+                tradeOffAnalysis: gen.tradeOffAnalysis,
+              },
+            ]
+          }
         }
       }
     } else if (tc.name === 'propose_design_options' && Array.isArray(tc.args.approaches)) {
@@ -413,7 +442,52 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
     }
   }
 
+  // Respaldo de componentes: si el LLM no ejecutó create_components_dag pero detalló el DAG en Mermaid o texto
+  const calledCreateDag = llmPlan.toolCalls.some(
+    (tc) => tc.name === 'create_components_dag' && Array.isArray(tc.args.components) && tc.args.components.length > 0,
+  )
+  if (!calledCreateDag && llmPlan.content) {
+    const parsedComponents = extractComponentsFromText(llmPlan.content)
+    if (parsedComponents.length > 0) {
+      const hasNonCanonical = parsedComponents.some(
+        (c) => !['comp_core', 'comp_service', 'comp_integration'].includes(c.id),
+      )
+      if (hasNonCanonical) {
+        for (const existingId of Object.keys(componentsGraph)) {
+          if (
+            ['comp_core', 'comp_service', 'comp_integration'].includes(existingId) ||
+            existingId.endsWith('_core') ||
+            existingId.endsWith('_service') ||
+            existingId.endsWith('_ui')
+          ) {
+            delete componentsGraph[existingId]
+            delete initialTechnicalDesigns[existingId]
+            delete initialGatekeeperDecisions[existingId]
+          }
+        }
+      }
+      for (const comp of parsedComponents) {
+        componentsGraph[comp.id] = comp
+        if (!initialTechnicalDesigns[comp.id]) {
+          const gen = generateComponentDesign(comp, state.marketArchStandard)
+          initialTechnicalDesigns[comp.id] = [
+            {
+              componentId: comp.id,
+              approachName: gen.approachName,
+              isChosen: true,
+              description: gen.description,
+              contracts: gen.contracts,
+              dependencies: comp.dependsOn,
+              tradeOffAnalysis: gen.tradeOffAnalysis,
+            },
+          ]
+        }
+      }
+    }
+  }
+
   // Resolución inteligente y universal de scaffolding (extracción de texto o inferencia contextual)
+  // alimentado con componentsGraph para garantizar que manifiestos, scripts y dependencias queden 100% alineados
   rawProposedScaffold = resolveScaffoldProposal({
     rawProposed: rawProposedScaffold,
     llmContent: llmPlan.content,
@@ -423,6 +497,7 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
     marketArchStandard: state.marketArchStandard,
     declaredDependencies,
     declaredDevDependencies,
+    componentsGraph,
   })
 
   // Validación e instanciación estricta del scaffolding
@@ -440,6 +515,7 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
       sessionId: state.sessionId,
       skipMaterialize: true,
       inferFromContext: true,
+      componentsGraph,
     })
   } catch (err) {
     if (err instanceof ScaffoldAssistanceRequiredError) {
@@ -449,6 +525,23 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
     }
     trace(`[SDLCGraph] Fallo de viabilidad técnica de scaffolding: ${scaffoldViabilityFailure}`)
   }
+
+  // Sanitizar cualquier fragmento residual de <tool_call> del texto del LLM
+  const sanitizedPlanContent = llmPlan.content
+    ? llmPlan.content
+        .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
+        .replace(/<function=[^>]+>/gi, '')
+        .replace(/<parameter=[^>]+>/gi, '')
+        .trim()
+    : ''
+
+  const isCompleteProposal =
+    sanitizedPlanContent.length >= 250 &&
+    (sanitizedPlanContent.includes('###') || sanitizedPlanContent.includes('####'))
+
+  const effectiveProposalContent = isCompleteProposal
+    ? sanitizedPlanContent
+    : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns)
 
   // REGLA FUNDAMENTAL DE GOBERNANZA:
   // Si el LLM no detalló la información necesaria o está offline, ese error invalida completamente
@@ -468,7 +561,7 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
 
     const proposalMsg = {
       role: 'assistant' as const,
-      content: llmPlan.content,
+      content: effectiveProposalContent,
       thought: llmPlan.thought,
     }
 
@@ -490,7 +583,7 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
     }
 
     // Preservar siempre la propuesta redactada por el LLM en el historial para que no desaparezca de la vista
-    if (llmPlan.content?.trim()) {
+    if (effectiveProposalContent.trim()) {
       await emitSDLCProgress(
         state.sessionId,
         proposalMsg,
@@ -515,7 +608,7 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
       currentPhase: '1_STRATEGY_AND_PLAN',
       phase1FrameworkAgreed: false,
       projectScaffold: undefined,
-      messages: llmPlan.content?.trim()
+      messages: effectiveProposalContent.trim()
         ? [...state.messages, proposalMsg, failureMsg]
         : [...state.messages, failureMsg],
     }
@@ -523,9 +616,9 @@ Elabora la Propuesta de Solución Técnica completa para aprobación del usuario
 
   const phase1Msg = {
     role: 'assistant' as const,
-    content: llmPlan.content.includes('Pausa de Fase 1') || llmPlan.content.includes('Iteración con el Usuario (Fase 1')
-      ? llmPlan.content
-      : `${llmPlan.content}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia):** Responde en el chat aprobando la propuesta o indicando tus ajustes de arquitectura/framework.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para generar \`setup.cmd\`/\`setup.sh\` e iniciar la construcción.`,
+    content: effectiveProposalContent.includes('Pausa de Fase 1') || effectiveProposalContent.includes('Iteración con el Usuario (Fase 1')
+      ? effectiveProposalContent
+      : `${effectiveProposalContent}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia):** Responde en el chat aprobando la propuesta o indicando tus ajustes de arquitectura/framework.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para generar \`setup.cmd\`/\`setup.sh\` e iniciar la construcción.`,
     thought: llmPlan.thought,
   }
 
@@ -598,6 +691,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
         declaredDependencies: state.declaredDependencies,
         declaredDevDependencies: state.declaredDevDependencies,
         sessionId: state.sessionId,
+        componentsGraph: state.componentsGraph,
       })
       if (userScaffold) {
         scaffold = userScaffold
@@ -623,6 +717,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
         sessionId: state.sessionId,
         workspacePath: state.workspacePath,
         onProposalCreated: callbacks?.onProposalCreated,
+        componentsGraph: state.componentsGraph,
       })
     } else {
       await materializeUniversalScaffold(scaffold, {
@@ -722,6 +817,17 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
   }
 
   const userDecisionSummary = lastUserText.trim() || 'Aprobación de la propuesta de solución técnica estándar'
+  const compSummaryList =
+    Object.values(updatedComponents).length > 0
+      ? Object.values(updatedComponents)
+          .map(
+            (c) =>
+              `  - **\`${c.id}\`** (${c.name}): *Estado:* \`${c.status}\` | *Depende de:* ${
+                c.dependsOn.length > 0 ? c.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguno (Raíz)'
+              }`,
+          )
+          .join('\n')
+      : '  - Ningún componente pendiente.'
 
   const fallbackConfirm = () => ({
     content:
@@ -735,6 +841,8 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
       `  - Directorio de Servicios y Lógica: \`${scaffold.serviceDirectory}/\`\n` +
       `  - Directorio de Tests: \`${scaffold.testDirectory}/\`\n` +
       `  - Manifiestos y Configuración: ${scaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')}${scaffold.configFiles.length > 0 ? ', ' + scaffold.configFiles.map((c) => `\`${c.path}\``).join(', ') : ''}\n\n` +
+      `#### 🧩 Componentes del DAG Formalizados para Construcción:\n` +
+      `${compSummaryList}\n\n` +
       `#### 🚀 Scripts de Setup Generados en la Raíz del Workspace\n` +
       `Se han creado los scripts de inicialización en la raíz de tu proyecto:\n` +
       `* 🪟 **Windows:** \`setup.cmd\`\n` +
@@ -765,8 +873,10 @@ Marco determinado: ${scaffold.frameworkTitle}
 Estructura:
 ${frameworkConfig.projectStructureSummary}
 Scripts generados en raíz: setup.cmd, setup.sh, ${scaffold.manifestFiles.map((m) => m.path).join(', ')}.
+Componentes formalizados del DAG que se construirán en las siguientes fases:
+${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}
 
-Genera el informe de formalización reflejando explícitamente la respuesta del usuario, indicándole cómo usar los scripts de setup y confirmando el inicio inmediato de la construcción autónoma.`,
+Genera el informe de formalización reflejando explícitamente la respuesta del usuario, resumiendo los componentes aprobados que se construirán, indicándole cómo usar los scripts de setup y confirmando el inicio inmediato de la construcción autónoma.`,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackConfirm,
   })

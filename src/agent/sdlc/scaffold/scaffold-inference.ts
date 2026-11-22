@@ -1,4 +1,4 @@
-import type { UniversalProjectScaffold } from '../../sdlc-state'
+import type { ComponentNode, UniversalProjectScaffold } from '../../sdlc-state'
 
 export const defaultTsconfigJson = {
   compilerOptions: {
@@ -19,6 +19,7 @@ export interface InferScaffoldContextParams {
   marketArchStandard?: string
   declaredDependencies?: Record<string, string>
   declaredDevDependencies?: Record<string, string>
+  componentsGraph?: Record<string, ComponentNode>
 }
 
 export interface ResolveScaffoldParams {
@@ -30,6 +31,7 @@ export interface ResolveScaffoldParams {
   marketArchStandard?: string
   declaredDependencies?: Record<string, string>
   declaredDevDependencies?: Record<string, string>
+  componentsGraph?: Record<string, ComponentNode>
 }
 
 /**
@@ -152,6 +154,209 @@ export function extractScaffoldProposalFromText(content: string): Partial<Univer
   }
 
   return null
+}
+
+/**
+ * Extrae componentes arquitectónicos y dependencias Fin-Inicio a partir de
+ * llamadas a herramientas JSON, diagramas Mermaid (graph TD/flowchart TD)
+ * o listas Markdown estructuradas generadas en la propuesta técnica por el LLM.
+ */
+export function extractComponentsFromText(content: string): ComponentNode[] {
+  if (!content || typeof content !== 'string') return []
+
+  const componentsMap = new Map<string, ComponentNode>()
+
+  // 0. Bloques <tool_call> o <function=create_components_dag>
+  const toolCallTagRegex = /<tool_call>[\s\S]*?<\/tool_call>|<function=create_components_dag>[\s\S]*?(?:<\/tool_call>|$)/gi
+  let tcMatch: RegExpExecArray | null
+  while ((tcMatch = toolCallTagRegex.exec(content)) !== null) {
+    const block = tcMatch[0]
+    const paramMatch = block.match(/<parameter=components>/i)
+    if (paramMatch && paramMatch.index !== undefined) {
+      const rest = block.slice(paramMatch.index + paramMatch[0].length).trim()
+      const startBracket = rest.indexOf('[')
+      if (startBracket !== -1) {
+        let depth = 0
+        let endBracket = -1
+        for (let i = startBracket; i < rest.length; i++) {
+          if (rest[i] === '[') depth++
+          else if (rest[i] === ']') {
+            depth--
+            if (depth === 0) {
+              endBracket = i
+              break
+            }
+          }
+        }
+        if (endBracket !== -1) {
+          try {
+            const jsonText = rest.slice(startBracket, endBracket + 1)
+            const parsedList = JSON.parse(jsonText)
+            if (Array.isArray(parsedList)) {
+              for (const c of parsedList) {
+                if (c?.id) {
+                  const cid = String(c.id).trim()
+                  componentsMap.set(cid, {
+                    id: cid,
+                    name: String(c.name || c.id).trim(),
+                    description: String(c.description || '').trim(),
+                    targetState: c.targetState || 'DESIRED',
+                    dependsOn: Array.isArray(c.dependsOn) ? c.dependsOn.map(String) : [],
+                    status: Array.isArray(c.dependsOn) && c.dependsOn.length > 0 ? 'BLOCKED' : 'READY',
+                  })
+                }
+              }
+            }
+          } catch {
+            // Ignorar JSON no conforme
+          }
+        }
+      }
+    }
+  }
+
+  if (componentsMap.size > 0) {
+    return Array.from(componentsMap.values())
+  }
+
+  // 1. Bloques JSON que contengan create_components_dag o lista de components
+  const codeBlockRegex = /```(?:json)?\s*([\s\S]*?)```/gi
+  let match: RegExpExecArray | null
+
+  while ((match = codeBlockRegex.exec(content)) !== null) {
+    const rawCode = match[1]?.trim()
+    if (!rawCode || (!rawCode.startsWith('{') && !rawCode.startsWith('['))) continue
+    try {
+      const parsed = JSON.parse(rawCode)
+      let compList: any[] = []
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.name === 'create_components_dag' && Array.isArray(parsed.args?.components)) {
+          compList = parsed.args.components
+        } else if (Array.isArray(parsed.components)) {
+          compList = parsed.components
+        } else if (Array.isArray(parsed)) {
+          const found = parsed.find((p) => p?.name === 'create_components_dag')
+          if (Array.isArray(found?.args?.components)) compList = found.args.components
+        }
+      }
+      for (const c of compList) {
+        if (c?.id) {
+          const cid = String(c.id).trim()
+          componentsMap.set(cid, {
+            id: cid,
+            name: String(c.name || c.id).trim(),
+            description: String(c.description || '').trim(),
+            targetState: c.targetState || 'DESIRED',
+            dependsOn: Array.isArray(c.dependsOn) ? c.dependsOn.map(String) : [],
+            status: Array.isArray(c.dependsOn) && c.dependsOn.length > 0 ? 'BLOCKED' : 'READY',
+          })
+        }
+      }
+    } catch {
+      // Ignorar bloques JSON no conformes
+    }
+  }
+
+  if (componentsMap.size > 0) {
+    return Array.from(componentsMap.values())
+  }
+
+  // 2. Bloques Mermaid (```mermaid ... ```)
+  const mermaidRegex = /```mermaid\s*([\s\S]*?)```/gi
+  while ((match = mermaidRegex.exec(content)) !== null) {
+    const mermaidText = match[1] || ''
+    // Definiciones de nodos: comp_id["Nombre"] o comp_id[Nombre] o comp_id("Nombre")
+    const nodeDefRegex = /\b([a-zA-Z0-9_-]+)\s*(?:\[["']?([^\]"']+)["']?\]|\(["']?([^)"']+)["']?\))/g
+    let nodeMatch: RegExpExecArray | null
+    while ((nodeMatch = nodeDefRegex.exec(mermaidText)) !== null) {
+      const cid = nodeMatch[1].trim()
+      const label = (nodeMatch[2] || nodeMatch[3] || cid).trim()
+      if (['graph', 'flowchart', 'subgraph', 'end', 'TD', 'LR', 'TB', 'RL', 'BT'].includes(cid)) continue
+      if (!componentsMap.has(cid)) {
+        componentsMap.set(cid, {
+          id: cid,
+          name: label,
+          description: label,
+          targetState: 'DESIRED',
+          dependsOn: [],
+          status: 'READY',
+        })
+      }
+    }
+
+    // Aristas y dependencias Fin-Inicio: A["Label"] --> B["Label"], A --> B, A -->|texto| B
+    const edgeRegex =
+      /\b([a-zA-Z0-9_-]+)(?:\s*(?:\[[^\]]*\]|\([^\)]*\)))?\s*(?:-->|-.->|==>|--\s*.*?\s*-->)\s*(?:\|[^|]*\|\s*)?([a-zA-Z0-9_-]+)\b/g
+    let edgeMatch: RegExpExecArray | null
+    while ((edgeMatch = edgeRegex.exec(mermaidText)) !== null) {
+      const source = edgeMatch[1].trim()
+      const target = edgeMatch[2].trim()
+      if (
+        ['graph', 'flowchart', 'subgraph', 'end', 'TD', 'LR', 'TB', 'RL', 'BT'].includes(source) ||
+        ['graph', 'flowchart', 'subgraph', 'end', 'TD', 'LR', 'TB', 'RL', 'BT'].includes(target)
+      ) {
+        continue
+      }
+
+      if (!componentsMap.has(source)) {
+        componentsMap.set(source, {
+          id: source,
+          name: source,
+          description: source,
+          targetState: 'DESIRED',
+          dependsOn: [],
+          status: 'READY',
+        })
+      }
+      if (!componentsMap.has(target)) {
+        componentsMap.set(target, {
+          id: target,
+          name: target,
+          description: target,
+          targetState: 'DESIRED',
+          dependsOn: [],
+          status: 'READY',
+        })
+      }
+
+      // En precedencia Fin-Inicio: source precede a target (source --> target), luego target depende de source
+      const targetNode = componentsMap.get(target)!
+      if (!targetNode.dependsOn.includes(source)) {
+        targetNode.dependsOn.push(source)
+        targetNode.status = 'BLOCKED'
+      }
+    }
+  }
+
+  // 3. Listas estructuradas Markdown: * **`comp_id`** (Nombre): Descripción... Depende de: `x`, `y`
+  if (componentsMap.size === 0) {
+    const listRegex = /[-*]\s*\*\*[`'"]?([a-zA-Z0-9_-]+)[`'"]?\*\*\s*(?:\((.*?)\))?:\s*([^\n\r]+)/g
+    while ((match = listRegex.exec(content)) !== null) {
+      const cid = match[1].trim()
+      const name = (match[2] || cid).trim()
+      const desc = match[3].trim()
+      if (['hito', 'fase', 'paso', 'nota', 'requisito'].includes(cid.toLowerCase())) continue
+      if (!componentsMap.has(cid)) {
+        const depMatch = desc.match(/depende\s+de:\s*([^|;\n\r]+)/i)
+        const deps = depMatch
+          ? Array.from(depMatch[1].matchAll(/[`'"]?([a-zA-Z0-9_-]+)[`'"]?/g))
+              .map((m) => m[1].trim())
+              .filter((d) => d && !['ninguno', 'nada', 'ninguna', 'ningún'].includes(d.toLowerCase()))
+          : []
+
+        componentsMap.set(cid, {
+          id: cid,
+          name,
+          description: desc,
+          targetState: 'DESIRED',
+          dependsOn: deps,
+          status: deps.length > 0 ? 'BLOCKED' : 'READY',
+        })
+      }
+    }
+  }
+
+  return Array.from(componentsMap.values())
 }
 
 /**
@@ -726,7 +931,11 @@ export function inferUniversalScaffoldFromContext(
       <h1 class="text-lg font-bold text-slate-800">${cleanTitle}</h1>
     </header>
     <main id="app-workspace" class="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
-      <div id="components-viewport" class="grid gap-6"></div>
+      <div id="components-viewport" class="grid gap-6">
+        ${Object.values(params.componentsGraph || {})
+          .map((c) => `<div id="${c.id}" class="component-slot" data-component="${c.id}" data-name="${c.name}"></div>`)
+          .join('\n        ')}
+      </div>
     </main>
   </div>
   <script type="module" src="/src/main.ts"></script>
@@ -737,7 +946,7 @@ export function inferUniversalScaffoldFromContext(
       },
       {
         path: 'src/main.ts',
-        content: `import './style.css'\n\nexport function bootstrapApplication(): { initialized: string[]; mounted: number } {\n  console.log('[App] ${cleanTitle} inicializada.');\n  return { initialized: [], mounted: 0 };\n}\n\nif (typeof document !== 'undefined') {\n  if (document.readyState === 'loading') {\n    document.addEventListener('DOMContentLoaded', () => bootstrapApplication());\n  } else {\n    bootstrapApplication();\n  }\n}\n`,
+        content: `import './style.css'\n\nexport function bootstrapApplication(): { initialized: string[]; mounted: number } {\n  console.log('[App] ${cleanTitle} inicializada con componentes del DAG: ${Object.keys(params.componentsGraph || {}).join(', ')}');\n  return {\n    initialized: [${Object.keys(params.componentsGraph || {}).map((id) => `'${id}'`).join(', ')}],\n    mounted: ${Object.keys(params.componentsGraph || {}).length},\n  };\n}\n\nif (typeof document !== 'undefined') {\n  if (document.readyState === 'loading') {\n    document.addEventListener('DOMContentLoaded', () => bootstrapApplication());\n  } else {\n    bootstrapApplication();\n  }\n}\n`,
         purpose: 'Bootstrap TypeScript de la WebApp',
       },
     ],
@@ -788,6 +997,7 @@ export function resolveScaffoldProposal(
       marketArchStandard: params.marketArchStandard,
       declaredDependencies: params.declaredDependencies,
       declaredDevDependencies: params.declaredDevDependencies,
+      componentsGraph: params.componentsGraph,
     })
 
     return {
@@ -837,6 +1047,7 @@ export function resolveScaffoldProposal(
     marketArchStandard: params.marketArchStandard,
     declaredDependencies: params.declaredDependencies,
     declaredDevDependencies: params.declaredDevDependencies,
+    componentsGraph: params.componentsGraph,
   })
 
   const finalManifests =

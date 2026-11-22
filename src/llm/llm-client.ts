@@ -389,6 +389,8 @@ export async function streamChatCompletion(params: {
 
     let inThinkTag = false
     let thinkTagBuffer = ''
+    let inToolCallTag = false
+    let toolCallTagBuffer = ''
 
     const toolCallsMap = new Map<number, { id: string; name: string; arguments: string }>()
 
@@ -411,30 +413,105 @@ export async function streamChatCompletion(params: {
       toolCallsMap.set(idx, existing)
     }
 
+    function parseAndRecordTextToolCall(rawText: string) {
+      const trimmed = rawText.trim()
+      if (!trimmed) return
+
+      // Formato XML abierto: <function=NAME>\n<parameter=PARAM>\nVALUE
+      const funcMatch = trimmed.match(/<function=([a-zA-Z0-9_-]+)>/i)
+      if (funcMatch) {
+        const fnName = funcMatch[1].trim()
+        const paramMatch = trimmed.match(/<parameter=([a-zA-Z0-9_-]+)>\s*([\s\S]*)/i)
+        let argsString = '{}'
+        if (paramMatch) {
+          const paramName = paramMatch[1].trim()
+          let cleanVal = paramMatch[2].trim()
+          const firstChar = cleanVal[0]
+          if (firstChar === '[' || firstChar === '{') {
+            const openChar = firstChar
+            const closeChar = firstChar === '[' ? ']' : '}'
+            let depth = 0
+            let endIdx = -1
+            for (let i = 0; i < cleanVal.length; i++) {
+              if (cleanVal[i] === openChar) depth++
+              else if (cleanVal[i] === closeChar) {
+                depth--
+                if (depth === 0) {
+                  endIdx = i
+                  break
+                }
+              }
+            }
+            if (endIdx !== -1) {
+              cleanVal = cleanVal.slice(0, endIdx + 1)
+            }
+          }
+          try {
+            const parsed = JSON.parse(cleanVal)
+            argsString = JSON.stringify({ [paramName]: parsed })
+          } catch {
+            argsString = JSON.stringify({ [paramName]: cleanVal })
+          }
+        } else {
+          const after = trimmed.slice(funcMatch.index! + funcMatch[0].length).trim()
+          if (after.startsWith('{')) argsString = after
+        }
+        recordToolCallDelta(toolCallsMap.size, undefined, fnName, argsString)
+        return
+      }
+
+      // Formato JSON: {"name": "...", "arguments": {...}} o {"function": "...", "parameters": {...}}
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (parsed && typeof parsed === 'object') {
+            const name = parsed.name || parsed.function?.name || parsed.function
+            if (name) {
+              const args = parsed.arguments || parsed.parameters || parsed.function?.arguments || {}
+              const argsStr = typeof args === 'string' ? args : JSON.stringify(args)
+              recordToolCallDelta(toolCallsMap.size, undefined, String(name).trim(), argsStr)
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     function processContentDelta(text: string): string {
-      let combined = thinkTagBuffer + text
+      let combined = thinkTagBuffer + toolCallTagBuffer + text
       thinkTagBuffer = ''
+      toolCallTagBuffer = ''
       let clean = ''
 
       while (combined.length > 0) {
-        if (!inThinkTag) {
-          const openIdx = combined.indexOf('<think>')
-          if (openIdx !== -1) {
-            clean += combined.slice(0, openIdx)
+        if (!inThinkTag && !inToolCallTag) {
+          const thinkIdx = combined.indexOf('<think>')
+          const toolCallIdx = combined.indexOf('<tool_call>')
+
+          if (thinkIdx !== -1 && (toolCallIdx === -1 || thinkIdx < toolCallIdx)) {
+            clean += combined.slice(0, thinkIdx)
             inThinkTag = true
-            combined = combined.slice(openIdx + 7)
+            combined = combined.slice(thinkIdx + 7)
+          } else if (toolCallIdx !== -1) {
+            clean += combined.slice(0, toolCallIdx)
+            inToolCallTag = true
+            combined = combined.slice(toolCallIdx + 11)
           } else {
-            const possiblePartial = combined.match(/<t(?:h(?:i(?:n(?:k)?)?)?)?$/)
-            if (possiblePartial && possiblePartial.index !== undefined) {
-              clean += combined.slice(0, possiblePartial.index)
-              thinkTagBuffer = possiblePartial[0]
+            const possibleThink = combined.match(/<t(?:h(?:i(?:n(?:k)?)?)?)?$/)
+            const possibleTool = combined.match(/<t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?$/)
+            const partialMatch = possibleThink || possibleTool
+            if (partialMatch && partialMatch.index !== undefined) {
+              clean += combined.slice(0, partialMatch.index)
+              if (possibleThink) thinkTagBuffer = partialMatch[0]
+              else toolCallTagBuffer = partialMatch[0]
               combined = ''
             } else {
               clean += combined
               combined = ''
             }
           }
-        } else {
+        } else if (inThinkTag) {
           const closeIdx = combined.indexOf('</think>')
           if (closeIdx !== -1) {
             const thinkChunk = combined.slice(0, closeIdx)
@@ -468,6 +545,26 @@ export async function streamChatCompletion(params: {
               } catch {
                 // Ignore callback error
               }
+            }
+          }
+        } else if (inToolCallTag) {
+          const closeIdx = combined.indexOf('</tool_call>')
+          if (closeIdx !== -1) {
+            const toolCallChunk = combined.slice(0, closeIdx)
+            toolCallTagBuffer += toolCallChunk
+            inToolCallTag = false
+            combined = combined.slice(closeIdx + 12)
+            parseAndRecordTextToolCall(toolCallTagBuffer)
+            toolCallTagBuffer = ''
+          } else {
+            const possiblePartial = combined.match(/<\/t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?$/)
+            if (possiblePartial && possiblePartial.index !== undefined) {
+              const toolCallChunk = combined.slice(0, possiblePartial.index)
+              toolCallTagBuffer += toolCallChunk
+              combined = ''
+            } else {
+              toolCallTagBuffer += combined
+              combined = ''
             }
           }
         }
@@ -622,6 +719,16 @@ export async function streamChatCompletion(params: {
       } else {
         contentBuffer += thinkTagBuffer
       }
+    }
+
+    if (toolCallTagBuffer.length > 0) {
+      parseAndRecordTextToolCall(toolCallTagBuffer)
+      toolCallTagBuffer = ''
+    }
+
+    // Asegurar que ningún bloque residual de <tool_call> contamine contentBuffer
+    if (contentBuffer.includes('<tool_call>') || contentBuffer.includes('</tool_call>')) {
+      contentBuffer = contentBuffer.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim()
     }
 
     const toolCalls: ParsedToolCall[] = [...toolCallsMap.entries()]

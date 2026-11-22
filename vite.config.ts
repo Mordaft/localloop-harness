@@ -141,6 +141,17 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
+  server: {
+    proxy: {
+      // Todo lo que empiece por /api se redirige a tu servidor Halogen
+      '/api': {
+        target: 'http://192.168.1.33:8731', // Ejemplo: 'http://192.168.1.50:8731' o 'http://localhost:8731'
+        changeOrigin: true,
+        // Elimina "/api" de la ruta antes de enviarla a Halogen
+        rewrite: (path) => path.replace(/^\/api/, ''),
+      },
+    },
+  },
   plugins: [mcpLocalProxyPlugin(), pwaVersionPlugin()],
   worker: {
     format: 'es',
