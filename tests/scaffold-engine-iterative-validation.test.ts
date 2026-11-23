@@ -6,6 +6,7 @@ import {
   resolveValidationCommand,
 } from '../src/agent/sdlc/scaffold/scaffold-engine'
 import { clearVirtualFiles, getVirtualFile } from '../src/fs/workspace-fs'
+import { getTraceEntries, clearDiagnostics } from '../src/diagnostics'
 import type { UniversalProjectScaffold } from '../src/agent/sdlc-state'
 
 async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
@@ -337,6 +338,68 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
   } finally {
     setWorkspaceDirectoryHandle(undefined)
   }
+
+  // -------------------------------------------------------------------------
+  // Test 8: Monitorización y trazabilidad integral en buildUniversalScaffold
+  // -------------------------------------------------------------------------
+  console.log('[Test 8] Verificando monitorización y trazas en buildUniversalScaffold...')
+  clearDiagnostics()
+
+  // Caso 1: Error registrado en monitorización ante falta de propuesta
+  assert.throws(() => {
+    buildUniversalScaffold({ initiativeTitle: 'App Invalida' })
+  }, (err: any) => err instanceof ScaffoldViabilityError)
+
+  const tracesError = getTraceEntries()
+  const traceStartErr = tracesError.find((t) => t.step === 'scaffold.build.start')
+  const traceErr = tracesError.find((t) => t.step === 'scaffold.build.error')
+  assert.ok(traceStartErr, 'Debe emitir scaffold.build.start')
+  assert.strictEqual(traceStartErr?.detail?.initiativeTitle, 'App Invalida')
+  assert.ok(traceErr, 'Debe emitir scaffold.build.error ante propuesta ausente')
+  assert.strictEqual(traceErr?.detail?.reason, 'missing_proposal')
+
+  // Caso 2: Ciclo exitoso con trazas start, assembled y complete
+  clearDiagnostics()
+  const monitoredProposal: Partial<UniversalProjectScaffold> = {
+    runtime: 'node',
+    archetype: 'WEB_APP',
+    frameworkTitle: 'Vite Monitored App',
+    manifestFiles: [{ path: 'package.json', content: '{"name":"monitored"}', purpose: 'Manifest' }],
+    lifecycle: {
+      setupCmd: '@echo off\necho setup ok',
+      setupSh: '#!/usr/bin/env bash\necho setup ok',
+      startCmd: '@echo off\necho start ok',
+      startSh: '#!/usr/bin/env bash\necho start ok',
+      testCmd: 'echo test ok',
+      testSh: 'echo test ok',
+    },
+  }
+
+  const scaffoldMonitored = await buildUniversalScaffold({
+    initiativeTitle: 'Monitored Initiative',
+    sessionId: 999,
+    proposedScaffold: monitoredProposal,
+    executeCommand: async () => ({ ok: true, output: 'All tests green', exitCode: 0 }),
+  })
+
+  const tracesSuccess = getTraceEntries()
+  const startTrace = tracesSuccess.find((t) => t.step === 'scaffold.build.start')
+  const assembledTrace = tracesSuccess.find((t) => t.step === 'scaffold.build.assembled')
+  const completeTrace = tracesSuccess.find((t) => t.step === 'scaffold.build.complete')
+
+  assert.ok(startTrace, 'Debe emitir scaffold.build.start')
+  assert.strictEqual(startTrace?.detail?.initiativeTitle, 'Monitored Initiative')
+  assert.strictEqual(startTrace?.detail?.sessionId, 999)
+
+  assert.ok(assembledTrace, 'Debe emitir scaffold.build.assembled')
+  assert.strictEqual(assembledTrace?.detail?.frameworkTitle, 'Vite Monitored App')
+  assert.strictEqual(assembledTrace?.detail?.runtime, 'node')
+
+  assert.ok(completeTrace, 'Debe emitir scaffold.build.complete')
+  assert.strictEqual(completeTrace?.detail?.ok, true)
+  assert.strictEqual(completeTrace?.detail?.attempts, 1)
+  assert.ok(typeof completeTrace?.detail?.elapsedMs === 'number', 'Debe registrar elapsedMs')
+  console.log('✓ Monitorización de buildUniversalScaffold (start, assembled, complete, error) verificada.')
 
   console.log('\n=== Todas las Pruebas de Scaffolding Iterativo (LLD) Pasaron con Éxito ===')
 }

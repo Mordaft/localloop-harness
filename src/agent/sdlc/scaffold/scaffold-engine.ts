@@ -690,7 +690,19 @@ async function runIterativeScaffoldValidation(
 export function buildUniversalScaffold(
   params: BuildScaffoldParams,
 ): UniversalProjectScaffold & PromiseLike<UniversalProjectScaffold> {
+  const startMs = Date.now()
+  trace('scaffold.build.start', {
+    initiativeTitle: params.initiativeTitle,
+    sessionId: params.sessionId,
+    hasProposedScaffold: Boolean(params.proposedScaffold),
+    inferFromContext: Boolean(params.inferFromContext),
+    skipMaterialize: Boolean(params.skipMaterialize),
+    hasCustomPreset: Boolean(customScaffoldPresetProvider),
+    componentsCount: params.componentsGraph ? Object.keys(params.componentsGraph).length : 0,
+  })
+
   let proposal = params.proposedScaffold
+  let resolutionSource: 'provided' | 'preset' | 'inferred' = 'provided'
 
   // Consulta de fixture de prueba registrada (solo para suites de test deterministas sin LLM en vivo)
   if (!proposal && customScaffoldPresetProvider) {
@@ -701,6 +713,14 @@ export function buildUniversalScaffold(
     })
     if (preset) {
       proposal = preset
+      resolutionSource = 'preset'
+      trace('scaffold.build.preset_resolved', {
+        initiativeTitle: params.initiativeTitle,
+        sessionId: params.sessionId,
+        runtime: preset.runtime,
+        archetype: preset.archetype,
+        frameworkTitle: preset.frameworkTitle,
+      })
     }
   }
 
@@ -714,12 +734,27 @@ export function buildUniversalScaffold(
       declaredDevDependencies: params.declaredDevDependencies,
       componentsGraph: params.componentsGraph,
     })
+    resolutionSource = 'inferred'
+    trace('scaffold.build.inferred', {
+      initiativeTitle: params.initiativeTitle,
+      sessionId: params.sessionId,
+      runtime: proposal?.runtime,
+      archetype: proposal?.archetype,
+      frameworkTitle: proposal?.frameworkTitle,
+    })
   }
 
   if (!proposal) {
-    throw new ScaffoldViabilityError(
-      'El Arquitecto de Solución Técnica (LLM) no ha detallado la propuesta formal de arquitectura y scaffolding del proyecto. La viabilidad del proyecto queda invalidada.',
-    )
+    const errorMsg =
+      'El Arquitecto de Solución Técnica (LLM) no ha detallado la propuesta formal de arquitectura y scaffolding del proyecto. La viabilidad del proyecto queda invalidada.'
+    trace('scaffold.build.error', {
+      error: errorMsg,
+      reason: 'missing_proposal',
+      initiativeTitle: params.initiativeTitle,
+      sessionId: params.sessionId,
+      elapsedMs: Date.now() - startMs,
+    })
+    throw new ScaffoldViabilityError(errorMsg)
   }
 
   // Asegurar valores por defecto robustos si el modelo omitió runtime, archetype o manifiestos
@@ -742,7 +777,57 @@ export function buildUniversalScaffold(
   }
 
   const cleanScaffold = assembleScaffoldDefinition(proposal, params)
-  const validationPromise = runIterativeScaffoldValidation(cleanScaffold, params)
+
+  trace('scaffold.build.assembled', {
+    resolutionSource,
+    runtime: cleanScaffold.runtime,
+    archetype: cleanScaffold.archetype,
+    frameworkTitle: cleanScaffold.frameworkTitle,
+    packageManager: cleanScaffold.packageManager,
+    manifestFilesCount: cleanScaffold.manifestFiles.length,
+    configFilesCount: cleanScaffold.configFiles.length,
+    skeletonFilesCount: cleanScaffold.skeletonFiles.length,
+    hasUI: cleanScaffold.hasUI,
+    sessionId: params.sessionId,
+  })
+
+  const callbacks = params.sessionId ? getSessionCallbacks(params.sessionId) : undefined
+  if (callbacks && params.sessionId) {
+    callbacks.onThinking?.({
+      sessionId: params.sessionId,
+      thought: `[Scaffold Engine] Andamiaje formalizado (${cleanScaffold.frameworkTitle}, runtime: ${cleanScaffold.runtime}, origen: ${resolutionSource}). Procediendo a validación...`,
+      phase: 'thinking',
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      activeTool: 'build_universal_scaffold',
+    })
+  }
+
+  const rawValidationPromise = runIterativeScaffoldValidation(cleanScaffold, params)
+  const validationPromise = rawValidationPromise
+    .then((result) => {
+      trace('scaffold.build.complete', {
+        initiativeTitle: params.initiativeTitle,
+        sessionId: params.sessionId,
+        runtime: result.runtime,
+        archetype: result.archetype,
+        frameworkTitle: result.frameworkTitle,
+        attempts: result.validationResult?.attempts ?? 1,
+        ok: result.validationResult?.ok ?? true,
+        manifestFiles: result.manifestFiles.map((m) => m.path),
+        elapsedMs: Date.now() - startMs,
+      })
+      return result
+    })
+    .catch((err) => {
+      trace('scaffold.build.error', {
+        initiativeTitle: params.initiativeTitle,
+        sessionId: params.sessionId,
+        error: err instanceof Error ? err.message : String(err),
+        requiresUserAssistance: err instanceof ScaffoldAssistanceRequiredError,
+        elapsedMs: Date.now() - startMs,
+      })
+      throw err
+    })
 
   // Prevenir unhandled rejection en contextos donde se acceda sincrónicamente sin await
   validationPromise.catch(() => {})
