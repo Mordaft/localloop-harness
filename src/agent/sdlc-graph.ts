@@ -67,7 +67,9 @@ const workflow = new StateGraph(SDLCState)
   .addConditionalEdges('phase1_strategy_and_plan', (state) => {
     return state.phase1FrameworkAgreed ? 'component_scheduler' : 'phase1_confirm_framework'
   })
-  .addEdge('phase1_confirm_framework', 'component_scheduler')
+  .addConditionalEdges('phase1_confirm_framework', (state) => {
+    return state.phase1FrameworkAgreed ? 'component_scheduler' : 'phase1_confirm_framework'
+  })
 
   // Enrutamiento del Scheduler de Componentes
   .addConditionalEdges('component_scheduler', (state) => {

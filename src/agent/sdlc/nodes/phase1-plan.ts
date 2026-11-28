@@ -35,6 +35,7 @@ import {
   extractExplicitScaffoldToolPayloadFromText,
   materializeUniversalScaffold,
   ScaffoldAssistanceRequiredError,
+  syncScaffoldFromWorkspaceDisk,
 } from '../scaffold/scaffold-engine'
 
 /**
@@ -576,6 +577,7 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
   const phase1LearnedGuardrails: LearnedGuardrail[] = []
   let proposedScaffold: UniversalProjectScaffold | undefined = undefined
+  let assistancePreservedScaffold: UniversalProjectScaffold | undefined = undefined
   let scaffoldViabilityFailure: string | null = null
   let scaffoldRequiresAssistance = false
 
@@ -597,6 +599,7 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
   } catch (err) {
     if (err instanceof ScaffoldAssistanceRequiredError) {
       scaffoldRequiresAssistance = true
+      assistancePreservedScaffold = err.scaffold
       scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos. Se requiere asistencia del usuario: ${err.message}`
     } else {
       scaffoldViabilityFailure = err instanceof Error ? err.message : String(err)
@@ -619,7 +622,7 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
 
   const effectiveProposalContent = isCompleteProposal
     ? sanitizedPlanContent
-    : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns, proposedScaffold)
+    : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns, proposedScaffold ?? assistancePreservedScaffold)
 
   const combinedThought = [llmPlan.thought, formalizeThought].filter((t) => Boolean(t && t.trim())).join('\n\n') || undefined
   const combinedTokenUsage = formalizeTokenUsage
@@ -631,15 +634,38 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     : llmPlan.tokenUsage
 
   // REGLA FUNDAMENTAL DE GOBERNANZA:
-  // Si el LLM no detalló la información necesaria o está offline, ese error invalida completamente
-  // la viabilidad del proyecto: se detiene inmediatamente el flujo informando al usuario del problema.
+  // - Si falló la validación CLI tras 3 intentos (ScaffoldAssistanceRequiredError), la definición y los archivos
+  //   del scaffolding SE PRESERVAN en el estado y workspace para que el usuario resuelva el bloqueo externo
+  //   (ej. `pnpm approve-builds`, permisos, SDKs) y continúe sin reiniciar Fase 1.
+  // - Si el LLM no detalló una arquitectura/scaffolding formal en absoluto, se invalida la viabilidad.
   if (!proposedScaffold) {
     const isAssistanceRequired = scaffoldRequiresAssistance || scaffoldViabilityFailure?.includes('asistencia del usuario')
+    const preservedFilePaths = assistancePreservedScaffold
+      ? [
+          ...assistancePreservedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
+          ...assistancePreservedScaffold.configFiles.map((c) => `\`${c.path}\``),
+          ...assistancePreservedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
+          '`setup.cmd`',
+          '`setup.sh`',
+          '`start.cmd`',
+          '`start.sh`',
+        ]
+      : []
+
+    const proposalContentToPersist =
+      isAssistanceRequired && assistancePreservedScaffold && !effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
+        ? `${effectiveProposalContent}\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD — Pendiente de Validación)\n` +
+          `* **Stack / Marco Tecnológico:** \`${assistancePreservedScaffold.frameworkTitle}\` (Runtime: \`${assistancePreservedScaffold.runtime}\`, Arquetipo: \`${assistancePreservedScaffold.archetype}\`${assistancePreservedScaffold.packageManager ? `, Gestor: \`${assistancePreservedScaffold.packageManager}\`` : ''})\n` +
+          `* **Archivos Consolidados (${preservedFilePaths.length}):** ${preservedFilePaths.join(', ')}\n` +
+          `* **Estado:** ⚠️ Pausado esperando asistencia manual del usuario para completar la validación.`
+        : effectiveProposalContent
+
     const failureContent = isAssistanceRequired
       ? `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-      `El proceso iterativo del LLD ha copiado los archivos en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
+      `El proceso iterativo del LLD ha consolidado los archivos del scaffolding en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
       `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
-      `💬 **Solicitud de Asistencia al Usuario:** Por favor, revisa en el chat los comandos de inicialización, las dependencias o el entorno para que el proyecto pueda validarse correctamente.`
+      `> ✅ **Definición y Scaffolding Conservados:** Toda la arquitectura propuesta (${assistancePreservedScaffold?.frameworkTitle || 'stack definido por el LLD'}) y los archivos copiados en tu workspace se mantienen intactos. **No se reiniciará la Fase 1.**\n\n` +
+      `💬 **Solicitud de Asistencia al Usuario:** Soluciona el bloqueo en tu entorno local (p. ej. aprobando builds con \`pnpm approve-builds\`, instalando dependencias del sistema o ajustando archivos locales) y responde aquí en el chat o pulsa **Revalidar Scaffolding y Continuar** para reanudar exactamente desde este punto.`
       : `### ❌ Detención Inmediata del SDLC — Viabilidad del Proyecto Invalidada\n\n` +
       `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
       `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
@@ -648,7 +674,7 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
 
     const proposalMsg = {
       role: 'assistant' as const,
-      content: effectiveProposalContent,
+      content: proposalContentToPersist,
       thought: combinedThought,
     }
 
@@ -656,7 +682,7 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
       role: 'assistant' as const,
       content: failureContent,
       thought: isAssistanceRequired
-        ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; esperando asistencia del usuario (HITL).'
+        ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; preservando scaffolding en el estado y esperando asistencia del usuario (HITL).'
         : 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
     }
 
@@ -672,14 +698,14 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     }
 
     // Preservar siempre la propuesta redactada por el LLM en el historial para que no desaparezca de la vista
-    if (effectiveProposalContent.trim()) {
+    if (proposalContentToPersist.trim()) {
       await emitSDLCProgress(
         state.sessionId,
         proposalMsg,
-        'Fase 1: Propuesta Técnica (Borrador)',
+        'Fase 1: Propuesta Técnica y Scaffolding Consolidado',
         '1_STRATEGY_AND_PLAN',
         combinedTokenUsage,
-        'Fase 1: Propuesta de Solución Técnica',
+        'Fase 1: Propuesta de Solución Técnica y Scaffolding',
       )
     }
 
@@ -700,9 +726,12 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
       technicalDebtList: initialDebtList,
       currentPhase: '1_STRATEGY_AND_PLAN',
       phase1FrameworkAgreed: false,
-      projectScaffold: undefined,
+      phase1ProposalDraft: proposalContentToPersist,
+      declaredDependencies,
+      declaredDevDependencies,
+      projectScaffold: isAssistanceRequired ? assistancePreservedScaffold : undefined,
       ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
-      messages: effectiveProposalContent.trim()
+      messages: proposalContentToPersist.trim()
         ? [...state.messages, proposalMsg, failureMsg]
         : [...state.messages, failureMsg],
     }
@@ -812,9 +841,24 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
   let scaffold: Partial<UniversalProjectScaffold> | UniversalProjectScaffold | null = state.projectScaffold
   const scaffoldLearnedGuardrails: LearnedGuardrail[] = []
 
+  const isAssistanceRecovery = Boolean(
+    scaffold &&
+      scaffold.validationResult &&
+      !scaffold.validationResult.ok &&
+      scaffold.validationResult.requiresUserAssistance,
+  )
+
+  let syncedDiskFiles: string[] = []
+  if (isAssistanceRecovery && scaffold && 'manifestFiles' in scaffold && Array.isArray(scaffold.manifestFiles)) {
+    // Absorber cualquier modificación manual hecha por el usuario o por comandos externos (ej. `pnpm approve-builds` actualizando `package.json`)
+    const synced = await syncScaffoldFromWorkspaceDisk(scaffold as UniversalProjectScaffold)
+    scaffold = synced.scaffold
+    syncedDiskFiles = synced.syncedFiles
+  }
+
   // 1. Primero el LLD procesa la respuesta HITL del usuario:
-  //    - Si el usuario solicita cambiar tecnología/stack/dependencias/estructura, el LLD emite un nuevo `propose_project_scaffold`.
-  //    - Si el usuario aprueba la propuesta actual, el LLD la formaliza sin alteraciones no solicitadas.
+  //    - En recuperación tras asistencia manual: NO reinicia la definición de Fase 1; respeta el scaffolding existente salvo que el usuario pida explícitamente cambiar stack/comandos.
+  //    - En aprobación normal: si el usuario solicita cambiar tecnología/stack/dependencias/estructura, el LLD emite un nuevo `propose_project_scaffold`.
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'GovernanceProject_Planner',
@@ -822,9 +866,11 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
 
   const currentScaffoldSummary = scaffold
     ? `- Marco Tecnológico Propuesto: ${scaffold.frameworkTitle || `${scaffold.runtime} (${scaffold.archetype})`}\n` +
-    `- Runtime: ${scaffold.runtime} | Arquetipo: ${scaffold.archetype} | UI: ${scaffold.hasUI ? 'Sí' : 'No'}\n` +
+    `- Runtime: ${scaffold.runtime} | Arquetipo: ${scaffold.archetype} | UI: ${scaffold.hasUI ? 'Sí' : 'No'}${scaffold.packageManager ? ` | Gestor: ${scaffold.packageManager}` : ''}\n` +
     `- Directorios: componentes=${scaffold.componentDirectory || 'N/D'}, servicios=${scaffold.serviceDirectory || 'N/D'}, tests=${scaffold.testDirectory || 'N/D'}\n` +
-    `- Manifiestos: ${(scaffold.manifestFiles || []).map((m) => m.path).join(', ')}`
+    `- Manifiestos: ${(scaffold.manifestFiles || []).map((m) => m.path).join(', ')}\n` +
+    `- Comando setup: ${scaffold.lifecycle?.setupCmd || 'N/D'}` +
+    (syncedDiskFiles.length > 0 ? `\n- Cambios manuales detectados en disco y sincronizados: ${syncedDiskFiles.join(', ')}` : '')
     : 'Ningún scaffolding previo definido (DEBE invocarse propose_project_scaffold).'
 
   const confirmAssembled = assemblePhaseContext({
@@ -832,14 +878,34 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: `Cierre y Formalización HITL de Fase 1 (gobernado íntegramente por LLD):
+    roleAddendum: isAssistanceRecovery
+      ? `Reanudación tras Asistencia del Usuario en Validación de Scaffolding (Fase 1):
+El scaffolding ya está formalizado y consolidado en el workspace, pero se pausó porque falló la validación previa (${scaffold?.validationResult?.validationCommand || 'setup'}): ${scaffold?.validationResult?.error || 'error externo'}.
+Analiza la respuesta del usuario ("${userDecisionSummary}"):
+- Si el usuario indica que ya resolvió el problema manualmente en su entorno (ej. ejecutó \`pnpm approve-builds\`, instaló herramientas, corrigió permisos o editó archivos locales) SIN pedir cambiar el stack, **NO reinicies la definición de Fase 1 ni invoques \`propose_project_scaffold\`**: confirma brevemente la reanudación para revalidar el scaffolding existente preservando sus cambios locales.
+- SOLO si el usuario solicita explícitamente cambiar de stack, gestor de paquetes, dependencias, archivos o comandos del scaffolding, invoca \`propose_project_scaffold\` con la versión completa y actualizada.
+IMPORTANTE: No hagas nuevas preguntas ni vuelvas a redactar todo el plan desde cero.`
+      : `Cierre y Formalización HITL de Fase 1 (gobernado íntegramente por LLD):
 Analiza la respuesta exacta del usuario ("${userDecisionSummary}").
 - Si el usuario aprueba la propuesta actual sin cambios tecnológicos, confírmala y formaliza el paso a construcción autónoma.
 - Si el usuario solicita cambiar el stack, framework, lenguaje, gestor de paquetes, dependencias o estructura de carpetas, DEBES invocar "propose_project_scaffold" con el scaffolding completo y actualizado conforme a su decisión (y "create_components_dag" si cambian los componentes).
 IMPORTANTE: No hagas nuevas preguntas al usuario; aplica su directriz y da paso a la construcción autónoma.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-    ephemeralTaskPrompt: `Respuesta exacta del usuario en el HITL de Fase 1: "${userDecisionSummary}"
+    ephemeralTaskPrompt: isAssistanceRecovery
+      ? `Respuesta del usuario tras resolver la asistencia manual en Fase 1: "${userDecisionSummary}"
+
+Scaffolding existente preservado en el workspace:
+${currentScaffoldSummary}
+
+Fallo previo que solicitó asistencia:
+${scaffold?.validationResult?.error || 'Fallo de validación previo'}
+
+Componentes actuales del DAG:
+${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}
+
+Si el usuario solo confirmó que resolvió el problema externo/manual, redacta una confirmación breve de reanudación y revalidación SIN invocar propose_project_scaffold. Solo invoca propose_project_scaffold si el usuario pidió cambiar stack, gestor o archivos.`
+      : `Respuesta exacta del usuario en el HITL de Fase 1: "${userDecisionSummary}"
 
 Scaffolding propuesto actualmente:
 ${currentScaffoldSummary}
@@ -852,7 +918,9 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
 
   const llmConfirm = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 1: Marco de Referencia — [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: isAssistanceRecovery
+      ? `Fase 1: Reanudación y Revalidación de Scaffolding — [Skill: ${resolvedSkill.skill.name}]`
+      : `Fase 1: Marco de Referencia — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     assembledContext: confirmAssembled,
@@ -861,7 +929,9 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     tools: resolvedSkill.tools,
     defaultFallback: () => ({
       content: '',
-      thought: 'Formalizando marco de referencia con la respuesta del usuario, generando scripts setup.cmd / setup.sh y sincronizando estructura...',
+      thought: isAssistanceRecovery
+        ? 'Reanudando validación del scaffolding preservado tras la asistencia del usuario...'
+        : 'Formalizando marco de referencia con la respuesta del usuario, generando scripts setup.cmd / setup.sh y sincronizando estructura...',
     }),
   })
 
@@ -901,9 +971,17 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
   }
 
   if (lldProposedNewScaffold) {
-    // El LLD definió un nuevo scaffolding tras el feedback del usuario; limpiar validación previa para revalidar
-    scaffold = { ...lldProposedNewScaffold, validationResult: undefined }
-  } else if (llmConfirm.usedFallback && (lastUserText.trim() || !scaffold)) {
+    const isFullReplacement = Boolean(
+      lldProposedNewScaffold.runtime &&
+      lldProposedNewScaffold.archetype &&
+      Array.isArray(lldProposedNewScaffold.manifestFiles) &&
+      lldProposedNewScaffold.manifestFiles.length > 0,
+    )
+    // Si es un reemplazo completo del LLD usarlo íntegro; si es un ajuste parcial, fusionarlo sobre el scaffold preservado
+    scaffold = isFullReplacement || !scaffold
+      ? { ...lldProposedNewScaffold, validationResult: undefined }
+      : { ...scaffold, ...lldProposedNewScaffold, validationResult: undefined }
+  } else if (llmConfirm.usedFallback && !isAssistanceRecovery && (lastUserText.trim() || !scaffold)) {
     // Exclusivamente en modo offline de pruebas unitarias (sin LLM vivo) con fixture de test registrado
     try {
       const fixtureScaffold = await buildUniversalScaffold({
@@ -933,10 +1011,11 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
 
   // 2. Validación iterativa gobernada por LLD y materialización física del scaffolding en el workspace
   let validatedScaffold: UniversalProjectScaffold
+  const needsValidation = !scaffold.validationResult || !scaffold.validationResult.ok
   try {
-    if (!scaffold.validationResult) {
+    if (needsValidation) {
       validatedScaffold = await buildUniversalScaffold({
-        proposedScaffold: scaffold,
+        proposedScaffold: { ...scaffold, validationResult: undefined },
         declaredDependencies,
         declaredDevDependencies,
         initiativeTitle,
@@ -946,6 +1025,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
         onProposalCreated: callbacks?.onProposalCreated,
         componentsGraph: updatedComponents,
         sdlcState: state,
+        preserveExistingDiskFilesOnFirstAttempt: isAssistanceRecovery && !lldProposedNewScaffold,
         onLearnedGuardrail: (g) => scaffoldLearnedGuardrails.push(g),
       })
     } else {
@@ -955,20 +1035,21 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
         onProposalCreated: callbacks?.onProposalCreated,
       })
     }
-    if (previousScaffold && previousScaffold !== validatedScaffold) {
+    if (previousScaffold && previousScaffold !== validatedScaffold && (!isAssistanceRecovery || Boolean(lldProposedNewScaffold))) {
       await cleanupObsoleteScaffoldFiles(previousScaffold, validatedScaffold)
     }
   } catch (err) {
     if (err instanceof ScaffoldAssistanceRequiredError) {
+      const preservedForRetry = err.scaffold || (scaffold as UniversalProjectScaffold)
       const assistanceMsg = {
         role: 'assistant' as const,
         content:
           `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-          `El proceso iterativo del LLD ha copiado los archivos en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
+          `El proceso iterativo del LLD ha reintentado la validación del scaffolding (\`${preservedForRetry.frameworkTitle || preservedForRetry.runtime}\`) durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
           `> 🛑 **Detalle de la Validación:** ${err.message}\n\n` +
-          `💬 **Solicitud de Asistencia al Usuario:** Por favor, revisa en el chat los comandos de inicialización (\`setup.cmd\`/\`setup.sh\`), dependencias o entorno para que el proyecto pueda validarse correctamente antes de iniciar la construcción de componentes.`,
+          `> ✅ **Definición y Scaffolding Conservados:** Tu propuesta y los archivos en el workspace permanecen intactos. Soluciona el bloqueo manual en tu entorno y responde en el chat o pulsa **Revalidar Scaffolding y Continuar** para reintentar sin perder la definición.`,
         thought:
-          'Se han completado 3 intentos de validación del scaffolding sin éxito. Solicitando asistencia al usuario (HITL).',
+          'Se han completado 3 intentos de validación del scaffolding sin éxito. Preservando scaffolding y solicitando asistencia al usuario (HITL).',
       }
       if (state.sessionId) {
         await updateSessionMetrics(state.sessionId, {
@@ -986,6 +1067,11 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
         messages: [...state.messages, assistanceMsg],
         currentPhase: '1_STRATEGY_AND_PLAN',
         phase1FrameworkAgreed: false,
+        projectScaffold: preservedForRetry,
+        declaredDependencies,
+        declaredDevDependencies,
+        componentsGraph: updatedComponents,
+        ...(scaffoldLearnedGuardrails.length > 0 ? { learnedGuardrails: scaffoldLearnedGuardrails } : {}),
       }
     }
     throw err

@@ -3,7 +3,9 @@ import {
   buildUniversalScaffold,
   extractExplicitScaffoldToolPayloadFromText,
   registerScaffoldPresetProvider,
+  ScaffoldAssistanceRequiredError,
   ScaffoldViabilityError,
+  syncScaffoldFromWorkspaceDisk,
 } from '../src/agent/sdlc/scaffold/scaffold-engine'
 import {
   node_phase1_confirm_framework,
@@ -11,7 +13,7 @@ import {
 } from '../src/agent/sdlc/nodes/phase1-plan'
 import { buildGlobalPhase0Anchor } from '../src/agent/context/context-assembler'
 import { streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
-import { clearVirtualFiles, getVirtualFile } from '../src/fs/workspace-fs'
+import { clearVirtualFiles, getVirtualFile, setVirtualFile } from '../src/fs/workspace-fs'
 import { listSessionMessages } from '../src/memory/app-db'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 
@@ -383,6 +385,153 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
     )
     assert.strictEqual(multiRes.toolCalls.length, 2, 'Debe registrar las tool calls de ambas iteraciones')
     console.log('✓ Preservación multi-iteración de streamLlmPhase verificada.')
+
+    // Test 5: Asistencia manual del usuario en scaffolding (ej. `pnpm approve-builds`) sin perder definición ni sobrescribir cambios locales
+    console.log('[Test 5] Verificando preservación de scaffold ante ScaffoldAssistanceRequiredError y reanudación tras solución manual (pnpm approve-builds)...')
+    clearVirtualFiles()
+
+    const pnpmProposal = {
+      runtime: 'node' as const,
+      archetype: 'WEB_APP' as const,
+      hasUI: true,
+      frameworkTitle: 'Vite + TypeScript (pnpm)',
+      packageManager: 'pnpm',
+      componentDirectory: 'src/components',
+      serviceDirectory: 'src/services',
+      testDirectory: 'tests',
+      fileExtension: 'ts',
+      manifestFiles: [
+        {
+          path: 'package.json',
+          content: JSON.stringify(
+            {
+              name: 'pnpm-demo',
+              version: '0.1.0',
+              dependencies: { esbuild: '^0.24.0' },
+            },
+            null,
+            2,
+          ),
+          purpose: 'Manifiesto pnpm',
+        },
+      ],
+      configFiles: [],
+      skeletonFiles: [{ path: 'src/main.ts', content: 'console.log("init")', purpose: 'Entry' }],
+      lifecycle: {
+        setupCmd: 'pnpm install',
+        setupSh: 'pnpm install',
+        startCmd: 'pnpm dev',
+        startSh: 'pnpm dev',
+        testCmd: 'pnpm test',
+        testSh: 'pnpm test',
+      },
+    }
+
+    // Paso 5.1: Simular fallo de validación por `pnpm approve-builds` tras 3 intentos -> debe preservar `err.scaffold`
+    let capturedAssistanceErr: ScaffoldAssistanceRequiredError | null = null
+    try {
+      await buildUniversalScaffold({
+        proposedScaffold: pnpmProposal,
+        initiativeTitle: 'PNPM Demo',
+        maxIterations: 2,
+        executeCommand: async () => ({
+          ok: false,
+          exitCode: 1,
+          output: 'Warning: Ignored build scripts: esbuild. Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.',
+        }),
+        validateWithLld: async () => ({
+          isValid: false,
+          reason: 'pnpm requiere aprobación manual mediante pnpm approve-builds',
+          validatedBy: 'custom_validator',
+        }),
+      })
+    } catch (err) {
+      if (err instanceof ScaffoldAssistanceRequiredError) {
+        capturedAssistanceErr = err
+      }
+    }
+
+    assert.ok(capturedAssistanceErr, 'Debe lanzar ScaffoldAssistanceRequiredError al agotar intentos')
+    assert.ok(capturedAssistanceErr.scaffold, 'ScaffoldAssistanceRequiredError DEBE preservar el objeto scaffold completo')
+    assert.strictEqual(capturedAssistanceErr.scaffold?.frameworkTitle, 'Vite + TypeScript (pnpm)')
+    assert.strictEqual(capturedAssistanceErr.scaffold?.validationResult?.requiresUserAssistance, true)
+    assert.strictEqual(capturedAssistanceErr.scaffold?.validationResult?.ok, false)
+
+    // Paso 5.2: El usuario ejecuta `pnpm approve-builds` en su terminal, lo que modifica `package.json` en el workspace
+    const userApprovedPkgJson = JSON.stringify(
+      {
+        name: 'pnpm-demo',
+        version: '0.1.0',
+        dependencies: { esbuild: '^0.24.0' },
+        pnpm: { onlyBuiltDependencies: ['esbuild'] },
+      },
+      null,
+      2,
+    )
+    setVirtualFile('package.json', userApprovedPkgJson)
+
+    // Verificar syncScaffoldFromWorkspaceDisk absorbe los cambios de disco
+    const diskSyncCheck = await syncScaffoldFromWorkspaceDisk(capturedAssistanceErr.scaffold!)
+    assert.ok(
+      diskSyncCheck.syncedFiles.includes('package.json'),
+      'syncScaffoldFromWorkspaceDisk debe detectar y absorber package.json modificado por pnpm approve-builds',
+    )
+    assert.ok(
+      diskSyncCheck.scaffold.manifestFiles[0].content.includes('onlyBuiltDependencies'),
+      'El contenido del manifiesto en el scaffold debe reflejar el cambio manual del usuario en disco',
+    )
+
+    // Paso 5.3: El usuario responde en chat "Ya he ejecutado pnpm approve-builds, puedes continuar"
+    // El LLD confirma en prosa SIN re-invocar propose_project_scaffold y NO debe reiniciar Fase 1 ni perder el scaffold
+    let capturedRecoveryUserPrompt = ''
+    globalThis.fetch = (async (_url: any, init: any) => {
+      const body = JSON.parse(String(init?.body || '{}'))
+      capturedRecoveryUserPrompt = String(body.messages?.[1]?.content || '')
+      const sse = `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              content:
+                'Perfecto, recibida la confirmación de `pnpm approve-builds`. Revalidando el scaffolding existente y continuando con la construcción.',
+            },
+          },
+        ],
+      })}\n\ndata: [DONE]\n\n`
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as typeof fetch
+
+    const recoveryState = {
+      ...baseState,
+      projectScaffold: capturedAssistanceErr.scaffold,
+      phase1ProposalDraft: '## Propuesta Técnica\nAplicación Vite + TypeScript con pnpm.',
+      messages: [
+        { role: 'user' as const, content: 'Ya he ejecutado pnpm approve-builds en la terminal, puedes continuar.' },
+      ],
+    } as SDLCStateType
+
+    const recoveryRes = await node_phase1_confirm_framework(recoveryState)
+    assert.strictEqual(recoveryRes.phase1FrameworkAgreed, true, 'Tras resolver la asistencia y revalidar, debe aprobar Fase 1')
+    assert.strictEqual(recoveryRes.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe avanzar limpiamente a Fase 2')
+    assert.strictEqual(
+      recoveryRes.projectScaffold?.frameworkTitle,
+      'Vite + TypeScript (pnpm)',
+      'Debe preservar íntegro el scaffolding definido por el LLD',
+    )
+    assert.strictEqual(recoveryRes.projectScaffold?.validationResult?.ok, true, 'La revalidación del scaffolding debe quedar marcada como exitosa')
+    assert.ok(
+      capturedRecoveryUserPrompt.includes('Reanudación tras Asistencia del Usuario'),
+      'El prompt al LLD debe indicar explícitamente reanudación tras asistencia y no reiniciar Fase 1',
+    )
+    assert.ok(
+      !capturedRecoveryUserPrompt.includes('Ningún scaffolding previo definido'),
+      'NUNCA debe decir al LLD que no existe scaffolding previo cuando se recupera de asistencia',
+    )
+    const finalPkgOnDisk = getVirtualFile('package.json') || ''
+    assert.ok(
+      finalPkgOnDisk.includes('onlyBuiltDependencies'),
+      'NO debe sobrescribir ni borrar los cambios manuales del usuario (`onlyBuiltDependencies`) en package.json',
+    )
+    console.log('✓ Reanudación tras asistencia del usuario (pnpm approve-builds) verificada sin pérdida de definición ni sobrescritura.')
   } finally {
     globalThis.fetch = originalFetch
   }

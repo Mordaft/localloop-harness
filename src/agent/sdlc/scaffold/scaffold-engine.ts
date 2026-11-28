@@ -6,7 +6,11 @@ import type {
   ScaffoldValidationResult,
 } from '../../sdlc-state'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
-import { deleteWorkspaceFileDirect, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import {
+  deleteWorkspaceFileDirect,
+  readWorkspaceFile,
+  writeWorkspaceFileDirect,
+} from '../../../fs/workspace-fs'
 import { FsWriteMode } from '../../../enums'
 import { trace } from '../../../diagnostics'
 import {
@@ -51,12 +55,19 @@ export class ScaffoldViabilityError extends Error {
 export class ScaffoldAssistanceRequiredError extends ScaffoldViabilityError {
   public validationResult?: ScaffoldValidationResult
   public requiresUserAssistance: boolean
+  /** Definición completa de scaffolding preservada para reanudar tras asistencia del usuario sin reiniciar Fase 1 */
+  public scaffold?: UniversalProjectScaffold
 
-  constructor(message: string, validationResult?: ScaffoldValidationResult) {
+  constructor(
+    message: string,
+    validationResult?: ScaffoldValidationResult,
+    scaffold?: UniversalProjectScaffold,
+  ) {
     super(message)
     this.name = 'ScaffoldAssistanceRequiredError'
     this.requiresUserAssistance = true
     this.validationResult = validationResult
+    this.scaffold = scaffold
   }
 }
 
@@ -87,6 +98,8 @@ export interface BuildScaffoldParams {
   workspacePath?: string
   maxIterations?: number
   skipMaterialize?: boolean
+  /** En reanudación tras asistencia del usuario, evita sobrescribir en el intento 1 archivos ya modificados por el usuario en disco (ej. pnpm approve-builds) */
+  preserveExistingDiskFilesOnFirstAttempt?: boolean
   validationCommand?: string
   authContext?: McpAuthConnectContext
   componentsGraph?: Record<string, ComponentNode>
@@ -425,6 +438,7 @@ async function runIterativeScaffoldValidation(
     await materializeUniversalScaffold(currentScaffold, {
       sessionId: params.sessionId,
       onProposalCreated: params.onProposalCreated,
+      skipIfExists: Boolean(params.preserveExistingDiskFilesOnFirstAttempt && attempt === 1),
     })
 
     // 2. Ejecutar comandos de validación informando del resultado
@@ -743,12 +757,17 @@ Corrige los archivos necesarios para que el comando de validación finalice con 
 
   if (!isClean) {
     trace(`[Scaffold LLD] Validación fallida tras ${attempt} intentos. Solicitando asistencia al usuario.`)
+    const preservedScaffold: UniversalProjectScaffold = { ...currentScaffold }
+    delete (preservedScaffold as any).then
+    delete (preservedScaffold as any).catch
+    delete (preservedScaffold as any).finally
     if (params.onUserAssistanceRequired) {
       await params.onUserAssistanceRequired(validationResult.error || 'Fallo de validación', validationResult)
     }
     throw new ScaffoldAssistanceRequiredError(
       `Validación de scaffolding fallida tras ${attempt} intentos. Se requiere asistencia del usuario para revisar la configuración y comandos del proyecto: ${lastOutput.slice(0, 500)}`,
       validationResult,
+      preservedScaffold,
     )
   }
 
@@ -907,6 +926,7 @@ export async function materializeUniversalScaffold(
   options?: {
     sessionId?: number
     onProposalCreated?: (id: number, path: string) => void
+    skipIfExists?: boolean
   },
 ): Promise<Array<{ path: string; bytesWritten: number }>> {
   const allFiles: Array<{ path: string; content: string; reason: string }> = [
@@ -939,6 +959,18 @@ export async function materializeUniversalScaffold(
       typeof f.reason === 'string' && f.reason !== '-1' && f.reason.trim().length > 0
         ? f.reason.trim()
         : 'Archivo de scaffolding'
+
+    if (options?.skipIfExists) {
+      try {
+        const existing = await readWorkspaceFile(rawPath)
+        if (existing && typeof existing.content === 'string' && existing.content.length > 0) {
+          results.push({ path: rawPath, bytesWritten: existing.content.length })
+          continue
+        }
+      } catch {
+        // El archivo aún no existe: proceder a crearlo normalmente
+      }
+    }
 
     let written = false
     try {
@@ -1022,4 +1054,69 @@ export async function cleanupObsoleteScaffoldFiles(
     trace('scaffold.cleanup.obsolete_files', { removedCount: removed.length, removed })
   }
   return removed
+}
+
+/**
+ * Sincroniza un scaffolding existente con los cambios manuales que el usuario o herramientas CLI
+ * (por ejemplo `pnpm approve-builds` modificando `package.json`, ajustes en `.env` o scripts)
+ * hayan realizado directamente sobre el workspace antes de reanudar la validación.
+ */
+export async function syncScaffoldFromWorkspaceDisk(
+  scaffold: UniversalProjectScaffold,
+): Promise<{ scaffold: UniversalProjectScaffold; syncedFiles: string[] }> {
+  const syncedFiles: string[] = []
+  const readDiskIfPresent = async (path: string, currentContent: string): Promise<string> => {
+    try {
+      const res = await readWorkspaceFile(path)
+      if (res && typeof res.content === 'string' && res.content.trim().length > 0 && res.content !== currentContent) {
+        syncedFiles.push(path)
+        return res.content
+      }
+    } catch {
+      // El archivo puede no existir aún en disco; conservar definición actual
+    }
+    return currentContent
+  }
+
+  const manifestFiles = await Promise.all(
+    scaffold.manifestFiles.map(async (f) => ({
+      ...f,
+      content: await readDiskIfPresent(f.path, f.content),
+    })),
+  )
+  const configFiles = await Promise.all(
+    scaffold.configFiles.map(async (f) => ({
+      ...f,
+      content: await readDiskIfPresent(f.path, f.content),
+    })),
+  )
+  const skeletonFiles = await Promise.all(
+    scaffold.skeletonFiles.map(async (f) => ({
+      ...f,
+      content: await readDiskIfPresent(f.path, f.content),
+    })),
+  )
+
+  const lifecycle = {
+    ...scaffold.lifecycle,
+    setupCmd: await readDiskIfPresent('setup.cmd', scaffold.lifecycle.setupCmd),
+    setupSh: await readDiskIfPresent('setup.sh', scaffold.lifecycle.setupSh),
+    startCmd: await readDiskIfPresent('start.cmd', scaffold.lifecycle.startCmd),
+    startSh: await readDiskIfPresent('start.sh', scaffold.lifecycle.startSh),
+  }
+
+  if (syncedFiles.length > 0) {
+    trace('scaffold.sync_from_disk.applied', { syncedCount: syncedFiles.length, syncedFiles })
+  }
+
+  return {
+    scaffold: {
+      ...scaffold,
+      manifestFiles,
+      configFiles,
+      skeletonFiles,
+      lifecycle,
+    },
+    syncedFiles,
+  }
 }

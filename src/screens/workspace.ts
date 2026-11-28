@@ -1693,7 +1693,14 @@ async function renderWorkspaceScreenImpl(
         effectiveStatus === SessionStatus.WAITING_APPROVAL &&
         (lastMessage.includes('Iteración con el Usuario (Fase 1') ||
           lastMessage.includes('Pausa de Fase 1') ||
-          lastMessage.includes('Marco de Referencia del Desarrollo'))))
+          lastMessage.includes('Marco de Referencia del Desarrollo') ||
+          lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario'))))
+
+  const isScaffoldAssistanceWaiting =
+    isPhase1Waiting &&
+    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    (lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario') ||
+      lastMessage.includes('Solicitud de Asistencia al Usuario'))
 
   const isPhase0Waiting =
     !running &&
@@ -2165,9 +2172,37 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
-            <!-- NOTIFICACIÓN HITL: FASE 1 (MARCO DE REFERENCIA DEL DESARROLLO) -->
+            <!-- NOTIFICACIÓN HITL: FASE 1 (MARCO DE REFERENCIA O ASISTENCIA DE SCAFFOLDING) -->
             ${isPhase1Waiting
-      ? `
+      ? isScaffoldAssistanceWaiting
+        ? `
+                  <div class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-5 shadow-sm space-y-3">
+                    <div class="flex items-start gap-3">
+                      <div class="text-amber-400 mt-0.5">
+                        ${heroIcon('exclamation-triangle', 'h-5 w-5')}
+                      </div>
+                      <div class="space-y-1">
+                        <h3 class="font-display text-sm font-bold text-text-primary">Asistencia Requerida en Scaffolding (Fase 1 - HITL)</h3>
+                        <p class="text-xs text-text-muted">
+                          La propuesta arquitectónica y el scaffolding generados por el LLD <strong>se han conservado íntegros</strong> y sus archivos están en tu workspace. Resuelve el bloqueo manual en tu entorno (p. ej. <code>pnpm approve-builds</code>, permisos, dependencias del sistema o ajustes locales) y confirma aquí para revalidar y continuar <strong>sin reiniciar la Fase 1</strong>.
+                        </p>
+                      </div>
+                    </div>
+                    <div class="rounded-xl border border-amber-500/30 bg-bg-app p-3 text-xs text-text-secondary">
+                      <p>🛠️ <em>Al reanudar, LocalLoop absorberá automáticamente cualquier cambio que hayas hecho en los archivos del workspace (como <code>package.json</code> actualizado por <code>pnpm approve-builds</code>), revalidará el scaffolding y continuará hacia la construcción. También puedes escribir en el chat si prefieres cambiar de gestor, dependencias o stack.</em></p>
+                    </div>
+                    <div class="flex items-center justify-between pt-1">
+                      <button id="hitl-phase1-reset-btn" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
+                        ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                        <span>${i18n.common.restartFromScratch}</span>
+                      </button>
+                      <button id="hitl-phase1-approve-btn" type="button" class="inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
+                        <span>&gt; Revalidar Scaffolding y Continuar Construcción</span>
+                      </button>
+                    </div>
+                  </div>
+                `
+        : `
                   <div class="max-w-3xl w-full rounded-2xl border border-primary/40 bg-bg-card p-5 shadow-sm space-y-3">
                     <div class="flex items-start gap-3">
                       <div class="text-primary mt-0.5">
@@ -2981,7 +3016,9 @@ async function renderWorkspaceScreenImpl(
       sessionId,
       customText && customText.length > 0
         ? customText
-        : 'Aprobada la propuesta de solución técnica y el marco de referencia propuesto. Proceder con el setup y la construcción.',
+        : isScaffoldAssistanceWaiting
+          ? 'He resuelto el bloqueo manualmente en el entorno local. Revalida el scaffolding existente preservando la definición y continúa con la construcción.'
+          : 'Aprobada la propuesta de solución técnica y el marco de referencia propuesto. Proceder con el setup y la construcción.',
     )
     await renderWorkspaceScreen(root, sessionId, rerender)
   })
