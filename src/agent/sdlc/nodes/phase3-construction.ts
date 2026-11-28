@@ -21,7 +21,15 @@ import {
   saveSdlcPhaseArtifact,
   upsertScopedEngramArtifact,
 } from '../../../memory/engram-memory'
-import { FsWriteMode } from '../../../enums'
+import { appendSessionMessage, updateSessionMetrics } from '../../../memory/app-db'
+import { FsWriteMode, SessionStatus } from '../../../enums'
+import {
+  executeCliViaMcp,
+  findCliExecutionTool,
+  isTetherAvailable,
+  type McpAuthConnectContext,
+} from '../../../mcp/mcp-client'
+import { messageContentToString } from '../../../llm/llm-client'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
@@ -36,16 +44,28 @@ import {
   recordRepairAttempt,
 } from '../../context/error-learning'
 import type {
+  AssistedExecutionRequest,
+  AssistedExecutionResponse,
   ComponentInterfaceDigest,
+  ComponentNode,
   ComponentScaffoldContract,
   GeneratedComponentFile,
   LearnedGuardrail,
   ProjectProgressEvent,
   SDLCStateType,
+  VerificationRoutingContext,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
-import { generateComponentCode } from '../codegen/component-codegen'
+import { generateComponentCode, type GeneratedComponentArtifacts } from '../codegen/component-codegen'
+import { validateExecutionWithLld } from '../verification/lld-execution-validator'
+import {
+  ASSISTED_EXECUTION_TOOL_NAME,
+  buildAssistedUnitExecutionPromptMarkdown,
+  detectSandboxUnviability,
+  parseAssistedExecutionUserResponse,
+  resolveComponentUnitTestCommand,
+} from '../verification/assisted-execution'
 
 const VALID_CODE_EXT_RE =
   /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html?|css|scss|less|json|webmanifest|vue|svelte|py|go|rs|cs|java|kt|rb|php|zig|ex|exs|cpp|c|h|hpp|sql|ya?ml|toml|xml|svg|sh|cmd|md)$/i
@@ -270,7 +290,8 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     contracts: state.technicalDesigns?.[compId]?.[0]?.contracts,
     targetPath: defaultTarget,
   })
-  const existingFiles = comp.files && comp.files.length > 0 ? comp.files : undefined
+  const existingFiles =
+    !defaultGen.fromPreset && comp.files && comp.files.length > 0 ? comp.files : undefined
   const defaultFiles: GeneratedComponentFile[] =
     existingFiles ||
     (defaultGen.files && defaultGen.files.length > 0
@@ -353,6 +374,20 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
       ? resolvedSkill.tools
       : [...getFileSystemToolSpecs(), getBrowserSandboxToolSpec(), getSandboxToolSpec()]
 
+  const unitFailureRemedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
+    ?.unitFailureRemediation as
+    | {
+        componentId: string
+        attempt: number
+        error: string
+        logs?: string[]
+        sourceMode?: string
+        repairLedgerMarkdown?: string
+      }
+    | undefined
+  const activeUnitRemedy =
+    unitFailureRemedy && unitFailureRemedy.componentId === compId ? unitFailureRemedy : undefined
+
   const phase3ImplAssembled = assemblePhaseContext({
     state,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
@@ -366,7 +401,18 @@ ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vi
     allowedToolNames: implTools.map((t) => t.function.name),
     componentId: compId,
     engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+    repairLedgerMarkdown: activeUnitRemedy?.repairLedgerMarkdown,
     ephemeralTaskPrompt: `${
+      activeUnitRemedy
+        ? `🔧 REALIMENTACIÓN DE AUTORECUPERACIÓN EN FASE 3 (INTENTO #${activeUnitRemedy.attempt} — ORIGEN: ${activeUnitRemedy.sourceMode || 'unit_test'}):
+- Componente afectado: ${comp.name} (\`${compId}\`)
+- Error reportado en prueba unitaria / compilación: ${activeUnitRemedy.error}
+${activeUnitRemedy.logs && activeUnitRemedy.logs.length > 0 ? `- Salida / Logs de ejecución:\n\`\`\`\n${activeUnitRemedy.logs.slice(-20).join('\n')}\n\`\`\`\n` : ''}- Archivos actuales del componente a corregir:
+${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
+
+Corrige de forma completa y quirúrgica los errores detectados en los archivos del componente para superar la validación unitaria.\n\n`
+        : ''
+    }${
       state.rcaDiagnosis
         ? `🚨 SOLICITUD DE REMEDIACIÓN Y CORRECCIÓN DE DEFECTO (RCA):
 - Fallo detectado: ${state.rcaDiagnosis.failureSummary}
@@ -825,9 +871,235 @@ describe('${comp.name} (${compId})', () => {
   }
 }
 
+function composeBrowserSandboxPayload(
+  compId: string,
+  comp: ComponentNode,
+  state: SDLCStateType,
+  defaultGen: GeneratedComponentArtifacts,
+): BrowserSandboxOptions {
+  const htmlFile =
+    comp.files?.find((f) => f.path.endsWith('.html'))?.content ||
+    defaultGen.files?.find((f) => f.path.endsWith('.html'))?.content
+  const cssFile =
+    comp.files?.find((f) => f.path.endsWith('.css'))?.content ||
+    defaultGen.files?.find((f) => f.path.endsWith('.css'))?.content
+
+  const allCompFiles: Array<{ path: string; content: string }> = []
+  for (const c of Object.values(state.componentsGraph)) {
+    const sourceFiles = c.id === compId ? comp.files : c.files
+    if (sourceFiles) {
+      for (const f of sourceFiles) {
+        const existingIdx = allCompFiles.findIndex((x) => x.path === f.path)
+        if (existingIdx >= 0) allCompFiles[existingIdx] = f
+        else allCompFiles.push(f)
+      }
+    }
+  }
+  if (defaultGen.files) {
+    for (const f of defaultGen.files) {
+      if (!allCompFiles.some((x) => x.path === f.path)) {
+        allCompFiles.push(f)
+      }
+    }
+  }
+
+  const customImplFiles = (comp.files || []).filter(
+    (f) =>
+      /\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+      !/\.(test|spec|d)\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+      !/\/types\//i.test(f.path) &&
+      (/\bclass\s+[A-Za-z_$]/.test(f.content) ||
+        /\bexport\s+(?:function|const|class|default)\b/.test(f.content)),
+  )
+
+  let effectiveHtml =
+    defaultGen.browserTest?.html || htmlFile || `<div id="${compId}"><h3>${comp.name}</h3></div>`
+  let effectiveCode = defaultGen.browserTest?.code || defaultGen.testScript
+  let effectiveSelectors = defaultGen.browserTest?.selectors || [
+    `#${compId}`,
+    'header',
+    'section',
+    'main',
+    'form',
+    'canvas',
+    'button',
+  ]
+
+  const hasDedicatedBrowserTest = Boolean(
+    defaultGen.browserTest?.code || (defaultGen.testScript && defaultGen.browserTest?.html),
+  )
+  if (!hasDedicatedBrowserTest && customImplFiles.length > 0) {
+    effectiveHtml = htmlFile
+      ? htmlFile.includes(`id="${compId}"`)
+        ? htmlFile
+        : `<div id="${compId}">${htmlFile}</div>`
+      : `<div id="${compId}"></div>`
+
+    const depFiles = allCompFiles
+      .filter(
+        (f) =>
+          /\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+          !/\.(test|spec|d)\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+          !/src\/main\.(ts|tsx)$/i.test(f.path) &&
+          !/(sw|service-worker|worker)\.(ts|js)$/i.test(f.path),
+      )
+      .sort((a, b) => {
+        const rank = (p: string) =>
+          /\/types\//i.test(p) ? 1 : /\/(services|adapters)\//i.test(p) ? 2 : 3
+        return rank(a.path) - rank(b.path)
+      })
+
+    const sanitizedDefs = depFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')
+    const classNames: string[] = []
+    for (const f of customImplFiles) {
+      const cleanF = sanitizeTsForBrowser(f.content)
+      const matches = cleanF.matchAll(/\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)
+      for (const m of matches) {
+        if (m[1] && !classNames.includes(m[1])) classNames.push(m[1])
+      }
+    }
+
+    const fallbackMountCode = sanitizeTsForBrowser(
+      defaultGen.browserTest?.code || defaultGen.testScript,
+    )
+    effectiveCode =
+      `${sanitizedDefs}\n\n` +
+      `const rootEl = document.getElementById('${compId}') || document.body;\n` +
+      `let mountedCustom = false;\n` +
+      classNames
+        .map(
+          (cls) => `try {
+  if (typeof ${cls} === 'function') {
+    let inst;
+    try { inst = new ${cls}(rootEl); } catch { inst = new ${cls}(); }
+    if (inst && typeof inst.mount === 'function') {
+      try { inst.mount(rootEl); } catch { try { inst.mount(); } catch {} }
+    }
+    else if (inst && typeof inst.render === 'function' && (!rootEl.innerHTML || rootEl.innerHTML.trim() === '')) {
+      const rendered = inst.render(rootEl);
+      if (typeof rendered === 'string' && (!rootEl.innerHTML || rootEl.innerHTML.trim() === '')) rootEl.innerHTML = rendered;
+    } else if (inst && typeof inst.init === 'function') { inst.init(rootEl); }
+    console.log('Componente ${cls} (${compId}) instanciado y montado -> OK');
+    mountedCustom = true;
+  }
+} catch (err) {
+  console.warn('Aviso montando ${cls}:', err);
+}`,
+        )
+        .join('\n') +
+      `\nif (!mountedCustom || !rootEl.innerHTML || rootEl.innerHTML.trim() === '') {\n` +
+      `  try {\n${fallbackMountCode}\n  } catch {}\n` +
+      `}\n` +
+      `({ success: true, componentId: '${compId}', classesVerified: ${JSON.stringify(classNames)} });`
+
+    effectiveSelectors = [
+      `#${compId}`,
+      'header',
+      'section',
+      'main',
+      'form',
+      'button',
+      'input',
+      'select',
+      'h1',
+      'h2',
+      'h3',
+    ]
+  }
+
+  return {
+    html: effectiveHtml,
+    css: (defaultGen.browserTest?.css ? defaultGen.browserTest.css + '\n' : '') + (cssFile || ''),
+    code: effectiveCode,
+    files: allCompFiles,
+    domSelector: defaultGen.browserTest?.domSelector || `#${compId}`,
+    selectors: effectiveSelectors,
+    captureScreenshot: true,
+    timeoutMs: 5000,
+  }
+}
+
+function composeJsSandboxScript(
+  compId: string,
+  comp: ComponentNode,
+  defaultGen: GeneratedComponentArtifacts,
+): string {
+  const customServiceFiles = (comp.files || []).filter(
+    (f) =>
+      /\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+      !/\.(test|spec|d)\.(ts|tsx|js|jsx)$/i.test(f.path) &&
+      !/\/types\//i.test(f.path) &&
+      (/\bclass\s+[A-Za-z_$]/.test(f.content) ||
+        /\bexport\s+(?:function|const|class)\s+[A-Za-z_$]/.test(f.content)),
+  )
+
+  if (customServiceFiles.length === 0) {
+    return defaultGen.testScript
+  }
+
+  const sanitizedClasses = customServiceFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')
+  const classNames: string[] = []
+  const functionNames: string[] = []
+  for (const f of customServiceFiles) {
+    const cleanF = sanitizeTsForBrowser(f.content)
+    for (const m of cleanF.matchAll(/\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+      if (m[1] && !classNames.includes(m[1])) classNames.push(m[1])
+    }
+    for (const m of f.content.matchAll(/\bexport\s+(?:async\s+)?(?:function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+      if (m[1] && !functionNames.includes(m[1]) && !classNames.includes(m[1])) {
+        functionNames.push(m[1])
+      }
+    }
+  }
+
+  if (classNames.length === 0 && functionNames.length === 0) {
+    return defaultGen.testScript
+  }
+
+  const classVerifications = classNames
+    .map(
+      (cls) => `if (typeof ${cls} === 'function') {
+  let instance;
+  try {
+    instance = new ${cls}();
+  } catch (e1) {
+    try {
+      instance = new ${cls}({});
+    } catch {
+      throw e1;
+    }
+  }
+  console.log('Instancia de ${cls} creada y contratos verificados -> OK');
+}`,
+    )
+    .join('\n')
+
+  const functionVerifications = functionNames
+    .map(
+      (fn) => `if (typeof ${fn} !== 'undefined') {
+  console.log('Símbolo exportado ${fn} verificado -> OK');
+}`,
+    )
+    .join('\n')
+
+  return (
+    `${sanitizedClasses}\n\n` +
+    `console.log('Iniciando verificación unitaria de ${comp.name} (${compId})...');\n` +
+    `${classVerifications}\n` +
+    `${functionVerifications}\n` +
+    `console.log('Aserciones unitarias de ${compId} completadas al 100% -> OK');\n` +
+    `({ verified: true, componentId: '${compId}', classes: ${JSON.stringify(classNames)}, functions: ${JSON.stringify(functionNames)} });`
+  )
+}
+
 /**
- * NODO 3.2: Pruebas Unitarias del Componente & Emisión de Evidencias Visuales
- * Ejecuta los tests unitarios en Sandbox JS o Browser Iframe Sandbox y emite el evento de avance.
+ * NODO 3.2: Pruebas Unitarias Adaptativas del Componente, Reconducción por Herramientas & Evidencias
+ * - Ejecuta pruebas en Sandbox JS o Browser Iframe Sandbox cuando es viable.
+ * - Si el sandbox no es viable (ej. código TypeScript modular, imports externos, TSX, colisión de módulos):
+ *   1) Si Tether MCP está activo -> reconduce automáticamente la validación por CLI real (`vitest`/`tsc`).
+ *   2) Si existe certeza de que Tether MCP NO está activo -> solicita asistencia HITL al usuario ofreciendo
+ *      conectar Tether MCP o ejecutar manualmente el comando y pegar la salida (tratada como herramienta equivalente a Tether).
+ * - Si falla por defecto real de código/contrato -> activa realimentación de autorecuperación en Fase 3 / Fase 5.
  */
 export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const compId = state.activeComponentId!
@@ -848,204 +1120,476 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
       `${comp.id} ${comp.name} ${comp.description}`,
     )
 
-  trace(
-    `[SDLCGraph] Ejecutando pruebas de ${compId} en ${isBrowserComp ? 'Browser Iframe Sandbox (con Evidencias Visuales)' : 'Sandbox JS'
-    }...`,
-  )
+  const defaultMethod: 'browser_iframe_sandbox' | 'js_sandbox' = isBrowserComp
+    ? 'browser_iframe_sandbox'
+    : 'js_sandbox'
+  const recommendedTestCmd = resolveComponentUnitTestCommand(compId, comp, state)
+
+  const authContext: McpAuthConnectContext = {
+    agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
+    agentName: 'LocalLoop (UnitTest_Engineer)',
+    workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+    sessionId: state.sessionId ? String(state.sessionId) : undefined,
+  }
+  const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({
+    authContext,
+    forceRefresh: state.assistedExecutionResponse?.mode === 'tether_connected',
+  }).catch(() => null)
+  const cliTool = findCliExecutionTool(mcpReport)
+  const hasTether = isTetherAvailable(mcpReport) && Boolean(cliTool)
+
+  const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+    sessionId: state.sessionId,
+    scope: `component_${compId}`,
+    artifactType: 'component_scaffold_contract',
+  }).catch(() => null)
+  const scaffoldContract =
+    storedScaffoldRec?.payload ??
+    buildComponentScaffoldContract({
+      component: comp,
+      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+      scaffold: state.projectScaffold,
+      frameworkConfig: state.frameworkConfig,
+      declaredDependencies: state.declaredDependencies,
+      chosenDesign: state.technicalDesigns?.[compId]?.[0],
+    })
+
+  const activeRepairLedger = createRepairAttemptLedger('unit_test', compId)
+  const collectedGuardrails: LearnedGuardrail[] = []
+  let verificationRoutingCtx: VerificationRoutingContext = {
+    defaultMethod,
+    defaultMethodViable: true,
+    tetherAvailable: hasTether,
+    tetherToolName: cliTool?.qualifiedName,
+    recommendedTestCommand: recommendedTestCmd,
+    assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
+    activeRoute: 'default_sandbox',
+  }
 
   let unitEvidence: any
-  let progressEvent: ProjectProgressEvent
+  let progressEvent!: ProjectProgressEvent
   let verifiedSummary = ''
 
-  if (isBrowserComp) {
-    const htmlFile =
-      comp.files?.find((f) => f.path.endsWith('.html'))?.content ||
-      defaultGen.files?.find((f) => f.path.endsWith('.html'))?.content
-    const cssFile =
-      comp.files?.find((f) => f.path.endsWith('.css'))?.content ||
-      defaultGen.files?.find((f) => f.path.endsWith('.css'))?.content
-
-    // Recopilar todos los archivos generados en todos los componentes para resolver imports y estilos cruzados
-    const allCompFiles: Array<{ path: string; content: string }> = []
-    for (const c of Object.values(state.componentsGraph)) {
-      if (c.files) {
-        for (const f of c.files) {
-          if (!allCompFiles.some((x) => x.path === f.path)) {
-            allCompFiles.push(f)
-          }
-        }
+  // Helper reutilizable para persistir archivos reparados por el LLM durante auto-reparación intra-nodo
+  const persistRepairedFiles = async (
+    repairedList: GeneratedComponentFile[],
+    reasonPrefix: string,
+  ): Promise<string[]> => {
+    const modifiedPaths: string[] = []
+    for (const rf of repairedList) {
+      try {
+        await executeFileSystemTool(
+          'fs_write_file',
+          {
+            path: rf.path,
+            content: rf.content,
+            reason: `${reasonPrefix} de ${comp.name} (${compId}): ${rf.path}`,
+          },
+          {
+            sessionId: state.sessionId || 0,
+            fsWriteMode: FsWriteMode.AUTO,
+            onProposalCreated: callbacks?.onProposalCreated,
+          },
+        )
+      } catch {
+        await writeWorkspaceFileDirect(rf.path, rf.content)
       }
+      if (!comp.files) comp.files = []
+      const existingF = comp.files.find((f) => f.path === rf.path)
+      if (existingF) existingF.content = rf.content
+      else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
+      if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
     }
-    if (defaultGen.files) {
-      for (const f of defaultGen.files) {
-        if (!allCompFiles.some((x) => x.path === f.path)) {
-          allCompFiles.push(f)
-        }
-      }
+    return modifiedPaths
+  }
+
+  // Helper reutilizable para ejecutar y auto-reparar vía Tether CLI como camino alternativo
+  const executeViaTetherCliRoute = async (unviabilityReason: string) => {
+    verificationRoutingCtx = {
+      defaultMethod,
+      defaultMethodViable: false,
+      unviabilityReason,
+      tetherAvailable: true,
+      tetherToolName: cliTool!.qualifiedName,
+      recommendedTestCommand: recommendedTestCmd,
+      assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
+      activeRoute: 'tether_cli',
     }
 
-    const customImplFiles = (comp.files || []).filter(
-      (f) =>
-        /\.(ts|js)$/i.test(f.path) &&
-        !/\.(test|spec|d)\.(ts|js)$/i.test(f.path) &&
-        !/\/types\//i.test(f.path) &&
-        /\bclass\s+[A-Za-z_$]/.test(f.content),
+    trace(
+      `[SDLCGraph] Reconduciendo validación unitaria de ${compId} hacia Tether CLI (${cliTool!.qualifiedName}): "${recommendedTestCmd}"`,
     )
 
-    let effectiveHtml =
-      defaultGen.browserTest?.html || htmlFile || `<div id="${compId}"><h3>${comp.name}</h3></div>`
-    let effectiveCode = defaultGen.browserTest?.code || defaultGen.testScript
-    let effectiveSelectors = defaultGen.browserTest?.selectors || [
-      `#${compId}`,
-      'header',
-      'section',
-      'main',
-      'form',
-      'canvas',
-      'button',
-    ]
+    let tetherPassed = false
+    let lastCliOutput = ''
+    let lastCliError: string | undefined
+    let initialCliError = ''
 
-    const hasDedicatedBrowserTest = Boolean(defaultGen.browserTest?.code || (defaultGen.testScript && defaultGen.browserTest?.html))
-    if (!hasDedicatedBrowserTest && customImplFiles.length > 0) {
-      effectiveHtml = htmlFile
-        ? htmlFile.includes(`id="${compId}"`)
-          ? htmlFile
-          : `<div id="${compId}">${htmlFile}</div>`
-        : `<div id="${compId}"></div>`
-
-      const depFiles = allCompFiles
-        .filter(
-          (f) =>
-            /\.(ts|js)$/i.test(f.path) &&
-            !/\.(test|spec|d)\.(ts|js)$/i.test(f.path) &&
-            !/src\/main\.(ts|tsx)$/i.test(f.path) &&
-            !/(sw|service-worker|worker)\.(ts|js)$/i.test(f.path),
-        )
-        .sort((a, b) => {
-          const rank = (p: string) =>
-            /\/types\//i.test(p) ? 1 : /\/(services|adapters)\//i.test(p) ? 2 : 3
-          return rank(a.path) - rank(b.path)
+    for (let attempt = 1; attempt <= 3 && !tetherPassed; attempt++) {
+      if (callbacks && state.sessionId) {
+        callbacks.onThinking?.({
+          sessionId: state.sessionId,
+          thought: `[Tether CLI — Verificación Unitaria ${compId}] Ejecutando "${recommendedTestCmd}" (intento ${attempt}/3)...`,
+          phase: 'executing_tools',
+          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+          activeTool: cliTool!.qualifiedName,
         })
-
-      const sanitizedDefs = depFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')
-      const classNames: string[] = []
-      for (const f of customImplFiles) {
-        const cleanF = sanitizeTsForBrowser(f.content)
-        const matches = cleanF.matchAll(/\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)
-        for (const m of matches) {
-          if (m[1] && !classNames.includes(m[1])) classNames.push(m[1])
-        }
       }
 
-      const fallbackMountCode = sanitizeTsForBrowser(defaultGen.browserTest?.code || defaultGen.testScript)
-      effectiveCode = `${sanitizedDefs}\n\n` +
-        `const rootEl = document.getElementById('${compId}') || document.body;\n` +
-        `let mountedCustom = false;\n` +
-        classNames
-          .map(
-            (cls) => `try {
-  if (typeof ${cls} === 'function') {
-    let inst;
-    try { inst = new ${cls}(rootEl); } catch { inst = new ${cls}(); }
-    if (inst && typeof inst.mount === 'function') {
-      try { inst.mount(rootEl); } catch { try { inst.mount(); } catch {} }
+      const cliRes = await executeCliViaMcp(recommendedTestCmd, authContext, cliTool!)
+      lastCliOutput = cliRes.output
+      const lldVal = await validateExecutionWithLld({
+        command: recommendedTestCmd,
+        output: cliRes.output,
+        exitCode: cliRes.exitCode,
+        expectedPurpose: `Prueba unitaria y verificación TypeScript del componente ${comp.name} (${compId})`,
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+      })
+
+      tetherPassed = cliRes.ok && lldVal.isValid
+      lastCliError = tetherPassed ? undefined : lldVal.reason
+
+      if (state.sessionId) {
+        await appendSessionMessage({
+          sessionId: state.sessionId,
+          role: 'tool',
+          toolName: cliTool!.qualifiedName,
+          content: `[Tether CLI — Fase 3 (${compId})] Comando: "${recommendedTestCmd}" (intento ${attempt}/3) | Código: ${cliRes.exitCode} | Dictamen LLD: ${tetherPassed ? 'PASS' : 'FAIL'}\nMotivo LLD: ${lldVal.reason}\n\n${cliRes.output.slice(0, 1500)}`,
+        }).catch(() => {})
+        callbacks?.onStepUpdate?.(state.sessionId)
+      }
+
+      if (tetherPassed) {
+        const routingLesson = await recordAndPersistLearnedGuardrail({
+          sessionId: state.sessionId,
+          scopeHint: 'verification_routing',
+          componentId: compId,
+          errorText: unviabilityReason,
+        })
+        if (routingLesson) collectedGuardrails.push(routingLesson)
+
+        if (attempt > 1 && initialCliError) {
+          const codeLesson = await recordAndPersistLearnedGuardrail({
+            sessionId: state.sessionId,
+            scopeHint: 'unit_test',
+            componentId: compId,
+            errorText: initialCliError,
+            repairedFiles: (comp.files || []).map((f) => f.path),
+          })
+          if (codeLesson) collectedGuardrails.push(codeLesson)
+        }
+        break
+      }
+
+      if (!initialCliError) {
+        initialCliError = `${lldVal.reason}\n${cliRes.output}`
+      }
+
+      if (attempt < 3) {
+        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
+          ...state,
+          activeSkill: 'Component_Implementer',
+        })
+        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+        const repairAssembled = assemblePhaseContext({
+          state,
+          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+          roleId: 'Component_Implementer',
+          rolePrologue: repairRoleCtx.rolePrologue,
+          roleAddendum: `Modo Auto-Reparación Unitaria con Tether CLI (intento ${attempt}/2): Corrige los errores de compilación TypeScript o aserciones unitarias en "${compId}" (${comp.name}).`,
+          validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
+          allowedToolNames: repairTools.map((t) => t.function.name),
+          componentId: compId,
+          engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
+          verificationRouting: verificationRoutingCtx,
+          ephemeralTaskPrompt: `La validación unitaria ejecutada con Tether CLI ("${recommendedTestCmd}") para ${comp.name} (${compId}) ha fallado:
+Dictamen LLD: ${lldVal.reason}
+Salida de terminal:
+\`\`\`
+${cliRes.output.slice(0, 3000)}
+\`\`\`
+Archivos actuales del componente:
+${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
+
+Emite el archivo o archivos corregidos completos usando fs_write_file o bloques path="...".`,
+          repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
+        })
+
+        const repairLlm = await streamLlmPhase({
+          sessionId: state.sessionId,
+          phaseName: `Fase 3: Auto-reparación Tether CLI de ${compId} (intento ${attempt})`,
+          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+          roleId: 'Component_Implementer',
+          assembledContext: repairAssembled,
+          systemPrompt: repairAssembled.systemPrompt,
+          userPrompt: repairAssembled.userPrompt,
+          tools: repairTools,
+          defaultFallback: () => ({ content: '', thought: 'Sin fallback de reparación.' }),
+        })
+
+        const modified = await persistRepairedFiles(
+          extractCodeFilesFromLlmTurn({
+            content: repairLlm.content,
+            toolCalls: repairLlm.toolCalls,
+            subagentDeliverables: repairLlm.subagentDeliverables,
+          }),
+          'Auto-reparación CLI',
+        )
+        recordRepairAttempt(activeRepairLedger, {
+          attempt,
+          errorText: `${lldVal.reason} | ${cliRes.output.slice(0, 280)}`,
+          filesModified: modified,
+          changeSummary:
+            modified.length > 0 ? `Actualizados ${modified.join(', ')}` : 'Sin archivos modificados',
+          resolved: false,
+        })
+        if (modified.length === 0) break
+      }
     }
-    else if (inst && typeof inst.render === 'function' && (!rootEl.innerHTML || rootEl.innerHTML.trim() === '')) {
-      const rendered = inst.render(rootEl);
-      if (typeof rendered === 'string' && (!rootEl.innerHTML || rootEl.innerHTML.trim() === '')) rootEl.innerHTML = rendered;
-    } else if (inst && typeof inst.init === 'function') { inst.init(rootEl); }
-    console.log('Componente ${cls} (${compId}) instanciado y montado -> OK');
-    mountedCustom = true;
+
+    unitEvidence = {
+      ejecutada: true,
+      exito: tetherPassed,
+      modo: 'tether_cli' as const,
+      logs: lastCliOutput ? lastCliOutput.split(/\r?\n/).slice(-40) : [],
+      returnValue: recommendedTestCmd,
+      error: lastCliError,
+      reporteAgente: tetherPassed
+        ? `Verificación unitaria reconducida y superada mediante Tether CLI (\`${recommendedTestCmd}\`).`
+        : `Fallo en verificación unitaria vía Tether CLI (\`${recommendedTestCmd}\`): ${lastCliError || 'Error'}.`,
+      resumen: tetherPassed
+        ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Tether CLI tras reconducción desde sandbox.`
+        : `Fallo en verificación unitaria de ${comp.name} (${compId}) mediante Tether CLI: ${lastCliError || 'Aserciones fallidas'}.`,
+    }
+
+    progressEvent = {
+      id: `EV-UNIT-${Date.now()}-${compId}`,
+      timestamp: new Date().toISOString(),
+      type: tetherPassed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
+      componentId: compId,
+      evidenceSummary: tetherPassed
+        ? `Componente ${compId} verificado mediante Tether CLI (${recommendedTestCmd}).`
+        : `Fallo en pruebas unitarias de ${compId} vía Tether CLI: ${lastCliError || 'Aserciones no superadas'}.`,
+    }
+    verifiedSummary = tetherPassed
+      ? `Verificado ${compId} mediante Tether CLI`
+      : `Fallo en pruebas de ${compId} vía Tether CLI (${lastCliError || 'Error'})`
   }
-} catch (err) {
-  console.warn('Aviso montando ${cls}:', err);
-}`,
-          )
-          .join('\n') +
-        `\nif (!mountedCustom || !rootEl.innerHTML || rootEl.innerHTML.trim() === '') {\n` +
-        `  try {\n${fallbackMountCode}\n  } catch {}\n` +
-        `}\n` +
-        `({ success: true, componentId: '${compId}', classesVerified: ${JSON.stringify(classNames)} });`
 
-      effectiveSelectors = [
-        `#${compId}`,
-        'header',
-        'section',
-        'main',
-        'form',
-        'button',
-        'input',
-        'select',
-        'h1',
-        'h2',
-        'h3',
-      ]
+  // Helper reutilizable para pausar limpiamente en HITL solicitando conexión de Tether o ejecución manual asistida
+  const triggerAssistedExecutionPause = async (
+    reason: string,
+    sandboxError?: string,
+  ): Promise<Partial<SDLCStateType>> => {
+    const compGraph = { ...state.componentsGraph }
+    compGraph[compId] = { ...compGraph[compId], status: 'UNIT_TESTING', files: comp.files }
+
+    const pendingRequest: AssistedExecutionRequest = {
+      requestId: `assist_${compId}_${Date.now().toString(36)}`,
+      componentId: compId,
+      phase: '3_COMPONENT_CONSTRUCTION',
+      command: recommendedTestCmd,
+      reason,
+      sandboxError,
+      expectedOutcome: `Ejecución exitosa (código 0) y validación sin errores de compilación ni tests fallidos para ${comp.name} (${compId}).`,
+      requestedAt: new Date().toISOString(),
     }
 
-    const browserOptions: BrowserSandboxOptions = {
-      html: effectiveHtml,
-      css: (defaultGen.browserTest?.css ? defaultGen.browserTest.css + '\n' : '') + (cssFile || ''),
-      code: effectiveCode,
-      files: allCompFiles,
-      domSelector: defaultGen.browserTest?.domSelector || `#${compId}`,
-      selectors: effectiveSelectors,
-      captureScreenshot: true,
-      timeoutMs: 5000,
+    const totalComps = Object.keys(compGraph).length
+    const verifiedComps = Object.values(compGraph).filter((c) => c.status === 'VERIFIED').length
+    const assistMarkdown = buildAssistedUnitExecutionPromptMarkdown({
+      compId,
+      compName: comp.name,
+      request: pendingRequest,
+      verifiedCount: verifiedComps,
+      totalCount: totalComps,
+    })
+
+    const assistMsg = {
+      role: 'assistant' as const,
+      content: assistMarkdown,
+      thought: `La prueba unitaria de ${compId} en ${defaultMethod} no es viable (${reason}) y Tether MCP está desconectado. Solicitando conexión de Tether o ejecución manual asistida HITL...`,
     }
 
-    const browserExecInitial = await executeBrowserSandbox(browserOptions)
-    let browserExec = browserExecInitial
+    const waitEvent: ProjectProgressEvent = {
+      id: `EV-UNIT-ASSIST-${Date.now()}-${compId}`,
+      timestamp: new Date().toISOString(),
+      type: 'UNIT_TEST_ASSISTED_WAIT',
+      componentId: compId,
+      evidenceSummary: `Esperando conexión de Tether MCP o ejecución manual asistida HITL para validar ${compId} ("${recommendedTestCmd}").`,
+    }
+
+    if (state.sessionId) {
+      await updateSessionMetrics(state.sessionId, {
+        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        status: SessionStatus.WAITING_APPROVAL,
+      }).catch(() => {})
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      assistMsg,
+      `Asistencia requerida para validar ${compId} (Tether MCP o Ejecución Manual HITL)`,
+      '3_COMPONENT_CONSTRUCTION',
+      undefined,
+      `Fase 3: Asistencia en Prueba Unitaria (${compId})`,
+    )
+
+    return {
+      componentsGraph: compGraph,
+      activeComponentId: compId,
+      activeSkill: 'UnitTest_Engineer',
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      pendingAssistedExecution: pendingRequest,
+      assistedExecutionResponse: null,
+      progressEvents: [...state.progressEvents, waitEvent],
+      messages: [...state.messages, assistMsg],
+    }
+  }
+
+  // =========================================================================
+  // RAMA 1: Procesamiento de respuesta de Ejecución Asistida HITL o Reconexión Tether
+  // =========================================================================
+  if (state.assistedExecutionResponse) {
+    const assistedRes = state.assistedExecutionResponse
+    if (assistedRes.mode === 'tether_connected' && hasTether && cliTool) {
+      await executeViaTetherCliRoute(
+        'Reanudación solicitada por el usuario tras conectar Tether MCP como método alternativo al sandbox del navegador.',
+      )
+    } else if (assistedRes.mode === 'manual_output') {
+      verificationRoutingCtx = {
+        defaultMethod,
+        defaultMethodViable: false,
+        unviabilityReason: 'Validación reconducida mediante herramienta de Ejecución Manual Asistida HITL.',
+        tetherAvailable: hasTether,
+        tetherToolName: cliTool?.qualifiedName,
+        recommendedTestCommand: assistedRes.command || recommendedTestCmd,
+        assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
+        activeRoute: 'assisted_hitl',
+      }
+
+      const effectiveCmd = assistedRes.command || recommendedTestCmd
+      const lldVal = await validateExecutionWithLld({
+        command: effectiveCmd,
+        output: assistedRes.output,
+        exitCode: assistedRes.exitCode,
+        expectedPurpose: `Prueba unitaria asistida por humano (HITL) para el componente ${comp.name} (${compId})`,
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+      })
+
+      const manualPassed = Boolean(assistedRes.confirmed && assistedRes.exitCode === 0 && lldVal.isValid)
+      const manualErr = manualPassed
+        ? undefined
+        : lldVal.reason || `El comando manual finalizó con código ${assistedRes.exitCode}`
+
+      if (manualPassed) {
+        const routingLesson = await recordAndPersistLearnedGuardrail({
+          sessionId: state.sessionId,
+          scopeHint: 'verification_routing',
+          componentId: compId,
+          errorText: `Validación TypeScript reconducida mediante ejecución asistida HITL ("${effectiveCmd}")`,
+        })
+        if (routingLesson) collectedGuardrails.push(routingLesson)
+      } else {
+        recordRepairAttempt(activeRepairLedger, {
+          attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+          errorText: `${manualErr} | ${assistedRes.output.slice(0, 280)}`,
+          filesModified: [],
+          changeSummary: `Salida manual HITL reportó fallo en "${effectiveCmd}"`,
+          resolved: false,
+        })
+      }
+
+      unitEvidence = {
+        ejecutada: true,
+        exito: manualPassed,
+        modo: 'assisted_hitl' as const,
+        logs: assistedRes.output ? assistedRes.output.split(/\r?\n/).slice(-50) : [],
+        returnValue: effectiveCmd,
+        error: manualErr,
+        reporteAgente: manualPassed
+          ? `Ejecución manual asistida (HITL) confirmada por el usuario y validada por LLD (\`${effectiveCmd}\`).`
+          : `La salida de la ejecución manual asistida (HITL) evidencia errores: ${manualErr}.`,
+        resumen: manualPassed
+          ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Ejecución Manual Asistida (HITL): "${effectiveCmd}".`
+          : `Fallo detectado en la salida de Ejecución Manual Asistida (HITL) para ${comp.name} (${compId}): ${manualErr}.`,
+      }
+
+      progressEvent = {
+        id: `EV-UNIT-${Date.now()}-${compId}`,
+        timestamp: new Date().toISOString(),
+        type: manualPassed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
+        componentId: compId,
+        evidenceSummary: manualPassed
+          ? `Componente ${compId} verificado mediante Ejecución Manual Asistida HITL (${effectiveCmd}).`
+          : `Errores reportados en Ejecución Manual Asistida HITL para ${compId}: ${manualErr}.`,
+      }
+      verifiedSummary = manualPassed
+        ? `Verificado ${compId} mediante Ejecución Manual Asistida (HITL)`
+        : `Fallo en Ejecución Manual Asistida de ${compId} (${manualErr})`
+    } else {
+      return await triggerAssistedExecutionPause(
+        'Se solicitó reanudar con Tether MCP, pero el servidor Tether sigue sin estar conectado o autorizado.',
+      )
+    }
+  } else if (isBrowserComp) {
+    // =========================================================================
+    // RAMA 2: Ejecución por defecto en Browser Iframe Sandbox (con reconducción adaptativa)
+    // =========================================================================
+    trace(`[SDLCGraph] Ejecutando pruebas de ${compId} en Browser Iframe Sandbox (con Evidencias Visuales)...`)
+    let browserOptions = composeBrowserSandboxPayload(compId, comp, state, defaultGen)
+    let browserExec = await executeBrowserSandbox(browserOptions)
     let passed = Boolean(browserExec.ok)
     let execError = browserExec.error
-    const browserRepairGuardrails: LearnedGuardrail[] = []
 
     if (!passed) {
-      trace(`[SDLCGraph] Fallo en Browser Sandbox para ${compId}. Intentando auto-reparación...`)
-      const repairLedger = createRepairAttemptLedger('unit_test', compId)
-      const initialErrorText = execError || 'Error de renderizado en Browser Sandbox'
-      const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
-        sessionId: state.sessionId,
-        scope: `component_${compId}`,
-        artifactType: 'component_scaffold_contract',
-      }).catch(() => null)
-      const scaffoldContract =
-        storedScaffoldRec?.payload ??
-        buildComponentScaffoldContract({
-          component: comp,
-          phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-          scaffold: state.projectScaffold,
-          frameworkConfig: state.frameworkConfig,
-          declaredDependencies: state.declaredDependencies,
-          chosenDesign: state.technicalDesigns?.[compId]?.[0],
-        })
-      const repairRoleCtx = RuntimeSkillLoader.resolveContext({
-        ...state,
-        activeSkill: 'Component_Implementer',
+      const viability = detectSandboxUnviability({
+        files: comp.files || [],
+        sandboxOk: false,
+        sandboxError: execError,
+        sandboxLogs: browserExec.logs,
+        runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
       })
-      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-      for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
-        if (callbacks && state.sessionId) {
-          callbacks.onThinking?.({
-            sessionId: state.sessionId,
-            thought: `Fallo visual detectado en ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Intentando auto-reparación...`,
-            phase: 'thinking',
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          })
+      if (viability.unviable) {
+        trace(`[SDLCGraph] Browser Sandbox no viable para ${compId}: ${viability.reason}`)
+        if (hasTether && cliTool) {
+          await executeViaTetherCliRoute(viability.reason)
+        } else {
+          return await triggerAssistedExecutionPause(viability.reason, execError)
         }
+      } else {
+        trace(`[SDLCGraph] Fallo en Browser Sandbox para ${compId}. Intentando auto-reparación...`)
+        const initialErrorText = execError || 'Error de renderizado en Browser Sandbox'
+        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
+          ...state,
+          activeSkill: 'Component_Implementer',
+        })
+        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-        try {
-          const repairAssembled = assemblePhaseContext({
-            state,
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            roleId: 'Component_Implementer',
-            rolePrologue: repairRoleCtx.rolePrologue,
-            roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
-            validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
-            allowedToolNames: repairTools.map((t) => t.function.name),
-            componentId: compId,
-            engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
-            ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en la verificación del navegador con el siguiente error:
+        for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
+          if (callbacks && state.sessionId) {
+            callbacks.onThinking?.({
+              sessionId: state.sessionId,
+              thought: `Fallo visual detectado en ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Intentando auto-reparación...`,
+              phase: 'thinking',
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            })
+          }
+
+          try {
+            const repairAssembled = assemblePhaseContext({
+              state,
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+              roleId: 'Component_Implementer',
+              rolePrologue: repairRoleCtx.rolePrologue,
+              roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+              validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
+              allowedToolNames: repairTools.map((t) => t.function.name),
+              componentId: compId,
+              engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
+              verificationRouting: verificationRoutingCtx,
+              ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en la verificación del navegador con el siguiente error:
 \`\`\`
 ${execError || 'Error de renderizado'}
 \`\`\`
@@ -1057,247 +1601,176 @@ Archivos actuales completos del componente:
 ${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
 Corrige el archivo o archivos necesarios.`,
-            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
-          })
-
-          const repairLlm = await streamLlmPhase({
-            sessionId: state.sessionId,
-            phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            roleId: 'Component_Implementer',
-            assembledContext: repairAssembled,
-            systemPrompt: repairAssembled.systemPrompt,
-            userPrompt: repairAssembled.userPrompt,
-            tools: repairTools,
-            defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-          })
-
-          const modifiedPaths: string[] = []
-          const repairedVisualFiles = extractCodeFilesFromLlmTurn({
-            content: repairLlm.content,
-            toolCalls: repairLlm.toolCalls,
-            subagentDeliverables: repairLlm.subagentDeliverables,
-          })
-          for (const rf of repairedVisualFiles) {
-            try {
-              await executeFileSystemTool(
-                'fs_write_file',
-                {
-                  path: rf.path,
-                  content: rf.content,
-                  reason: `Auto-reparación visual de ${comp.name} (${compId}): ${rf.path}`,
-                },
-                {
-                  sessionId: state.sessionId || 0,
-                  fsWriteMode: FsWriteMode.AUTO,
-                  onProposalCreated: callbacks?.onProposalCreated,
-                },
-              )
-            } catch {
-              await writeWorkspaceFileDirect(rf.path, rf.content)
-            }
-            if (!comp.files) comp.files = []
-            const existingF = comp.files.find((f) => f.path === rf.path)
-            if (existingF) existingF.content = rf.content
-            else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
-            if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
-          }
-
-          if (modifiedPaths.length === 0) {
-            break
-          }
-
-          const updatedHtml = comp.files?.find((f) => f.path.endsWith('.html'))?.content || browserOptions.html
-          const updatedCss = comp.files?.find((f) => f.path.endsWith('.css'))?.content
-          const reExec = await executeBrowserSandbox({
-            ...browserOptions,
-            html: updatedHtml,
-            css: (defaultGen.browserTest?.css ? defaultGen.browserTest.css + '\n' : '') + (updatedCss || ''),
-            files: comp.files || browserOptions.files,
-          })
-
-          recordRepairAttempt(repairLedger, {
-            attempt: repairAttempt,
-            errorText: reExec.ok ? initialErrorText : (reExec.error || execError || 'Error persistente'),
-            filesModified: modifiedPaths,
-            changeSummary: `Actualizados ${modifiedPaths.join(', ')} en Browser Sandbox`,
-            resolved: Boolean(reExec.ok),
-          })
-
-          if (reExec.ok) {
-            browserExec = reExec
-            passed = true
-            execError = undefined
-            trace(`[SDLCGraph] ✅ Auto-reparación visual exitosa para ${compId} en intento ${repairAttempt}.`)
-            const learned = await recordAndPersistLearnedGuardrail({
-              sessionId: state.sessionId,
-              scopeHint: 'unit_test',
-              componentId: compId,
-              errorText: initialErrorText,
-              repairedFiles: modifiedPaths,
+              repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
             })
-            if (learned) browserRepairGuardrails.push(learned)
+
+            const repairLlm = await streamLlmPhase({
+              sessionId: state.sessionId,
+              phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+              roleId: 'Component_Implementer',
+              assembledContext: repairAssembled,
+              systemPrompt: repairAssembled.systemPrompt,
+              userPrompt: repairAssembled.userPrompt,
+              tools: repairTools,
+              defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
+            })
+
+            const modifiedPaths = await persistRepairedFiles(
+              extractCodeFilesFromLlmTurn({
+                content: repairLlm.content,
+                toolCalls: repairLlm.toolCalls,
+                subagentDeliverables: repairLlm.subagentDeliverables,
+              }),
+              'Auto-reparación visual',
+            )
+
+            if (modifiedPaths.length === 0) {
+              break
+            }
+
+            // Reconstruir íntegramente el payload (incluyendo effectiveCode desde los .ts recién reparados)
+            browserOptions = composeBrowserSandboxPayload(compId, comp, state, defaultGen)
+            const reExec = await executeBrowserSandbox(browserOptions)
+
+            recordRepairAttempt(activeRepairLedger, {
+              attempt: repairAttempt,
+              errorText: reExec.ok ? initialErrorText : (reExec.error || execError || 'Error persistente'),
+              filesModified: modifiedPaths,
+              changeSummary: `Actualizados ${modifiedPaths.join(', ')} en Browser Sandbox`,
+              resolved: Boolean(reExec.ok),
+            })
+
+            if (reExec.ok) {
+              browserExec = reExec
+              passed = true
+              execError = undefined
+              trace(`[SDLCGraph] ✅ Auto-reparación visual exitosa para ${compId} en intento ${repairAttempt}.`)
+              const learned = await recordAndPersistLearnedGuardrail({
+                sessionId: state.sessionId,
+                scopeHint: 'unit_test',
+                componentId: compId,
+                errorText: initialErrorText,
+                repairedFiles: modifiedPaths,
+              })
+              if (learned) collectedGuardrails.push(learned)
+              break
+            } else {
+              browserExec = reExec
+              execError = reExec.error
+              const postRepairViability = detectSandboxUnviability({
+                files: comp.files || [],
+                sandboxOk: false,
+                sandboxError: execError,
+                sandboxLogs: reExec.logs,
+                runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
+              })
+              if (postRepairViability.unviable) {
+                if (hasTether && cliTool) {
+                  await executeViaTetherCliRoute(postRepairViability.reason)
+                  break
+                } else {
+                  return await triggerAssistedExecutionPause(postRepairViability.reason, execError)
+                }
+              }
+            }
+          } catch (err) {
+            trace(`[SDLCGraph] Error en auto-reparación visual de ${compId}: ${err}`)
             break
-          } else {
-            browserExec = reExec
-            execError = reExec.error
           }
-        } catch (err) {
-          trace(`[SDLCGraph] Error en auto-reparación visual de ${compId}: ${err}`)
-          break
         }
       }
     }
-    if (browserRepairGuardrails.length > 0) {
-      ;(state as any).__pendingUnitGuardrails = [
-        ...((state as any).__pendingUnitGuardrails || []),
-        ...browserRepairGuardrails,
-      ]
-    }
 
-    unitEvidence = {
-      ejecutada: true,
-      exito: passed,
-      modo: 'browser_iframe_sandbox' as const,
-      logs: browserExec.logs,
-      returnValue: browserExec.returnValue ?? '',
-      domSnapshot: browserExec.dom ? browserExec.dom.html.slice(0, 3000) : '',
-      screenshotDataUrl: browserExec.screenshotDataUrl,
-      error: execError,
-      reporteAgente: passed
-        ? `Prueba en Browser Iframe Sandbox superada (${browserExec.dom?.queriedElements?.length || 0} elementos inspeccionados).`
-        : `Fallo en Browser Iframe Sandbox: ${execError || 'Aserciones o renderizado fallido'}.`,
-      resumen: passed
-        ? `Componente visual ${comp.name} (${compId}) verificado con éxito en Browser Iframe Sandbox. Elementos visuales y DOM inspeccionados: ${(browserExec.dom?.queriedElements || []).map((e: any) => e.selector || e.tagName).join(', ') || 'OK'}.`
-        : `Fallo en la verificación visual de ${comp.name} (${compId}) en Browser Iframe Sandbox. Error: ${execError || 'Error de ejecución'}.`,
-    }
+    if (!unitEvidence) {
+      unitEvidence = {
+        ejecutada: true,
+        exito: passed,
+        modo: 'browser_iframe_sandbox' as const,
+        logs: browserExec.logs,
+        returnValue: browserExec.returnValue ?? '',
+        domSnapshot: browserExec.dom ? browserExec.dom.html.slice(0, 3000) : '',
+        screenshotDataUrl: browserExec.screenshotDataUrl,
+        error: execError,
+        reporteAgente: passed
+          ? `Prueba en Browser Iframe Sandbox superada (${browserExec.dom?.queriedElements?.length || 0} elementos inspeccionados).`
+          : `Fallo en Browser Iframe Sandbox: ${execError || 'Aserciones o renderizado fallido'}.`,
+        resumen: passed
+          ? `Componente visual ${comp.name} (${compId}) verificado con éxito en Browser Iframe Sandbox. Elementos visuales y DOM inspeccionados: ${(browserExec.dom?.queriedElements || []).map((e: any) => e.selector || e.tagName).join(', ') || 'OK'}.`
+          : `Fallo en la verificación visual de ${comp.name} (${compId}) en Browser Iframe Sandbox. Error: ${execError || 'Error de ejecución'}.`,
+      }
 
-    progressEvent = {
-      id: `EV-UNIT-${Date.now()}-${compId}`,
-      timestamp: new Date().toISOString(),
-      type: passed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
-      componentId: compId,
-      evidenceSummary: passed
-        ? `Componente visual ${compId} verificado en Browser Iframe Sandbox con evidencia visual (DOM y layout validados).`
-        : `Fallo en pruebas de Browser Iframe Sandbox para componente visual ${compId}: ${execError || 'Aserciones no superadas'}.`,
+      progressEvent = {
+        id: `EV-UNIT-${Date.now()}-${compId}`,
+        timestamp: new Date().toISOString(),
+        type: passed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
+        componentId: compId,
+        evidenceSummary: passed
+          ? `Componente visual ${compId} verificado en Browser Iframe Sandbox con evidencia visual (DOM y layout validados).`
+          : `Fallo en pruebas de Browser Iframe Sandbox para componente visual ${compId}: ${execError || 'Aserciones no superadas'}.`,
+      }
+      verifiedSummary = passed
+        ? `Verificado ${compId} en Browser Sandbox (Evidencia Visual Registrada)`
+        : `Fallo en pruebas de ${compId} en Browser Sandbox (${execError || 'Error'})`
     }
-    verifiedSummary = passed
-      ? `Verificado ${compId} en Browser Sandbox (Evidencia Visual Registrada)`
-      : `Fallo en pruebas de ${compId} en Browser Sandbox (${execError || 'Error'})`
   } else {
-    const customServiceFiles = (comp.files || []).filter(
-      (f) =>
-        /\.(ts|js)$/i.test(f.path) &&
-        !/\.(test|spec|d)\.(ts|js)$/i.test(f.path) &&
-        !/\/types\//i.test(f.path) &&
-        (/\bclass\s+[A-Za-z_$]/.test(f.content) ||
-          /\bexport\s+(?:function|const|class)\s+[A-Za-z_$]/.test(f.content)),
-    )
-
-    let scriptToRun = defaultGen.testScript
-    if (customServiceFiles.length > 0) {
-      const sanitizedClasses = customServiceFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')
-      const classNames: string[] = []
-      const functionNames: string[] = []
-      for (const f of customServiceFiles) {
-        const cleanF = sanitizeTsForBrowser(f.content)
-        for (const m of cleanF.matchAll(/\bclass\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
-          if (m[1] && !classNames.includes(m[1])) classNames.push(m[1])
-        }
-        for (const m of cleanF.matchAll(/\bexport\s+(?:function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
-          if (m[1] && !functionNames.includes(m[1]) && !classNames.includes(m[1])) functionNames.push(m[1])
-        }
-      }
-      if (classNames.length > 0 || functionNames.length > 0) {
-        const classVerifications = classNames
-          .map(
-            (cls) => `if (typeof ${cls} === 'function') {
-  let instance;
-  try {
-    instance = new ${cls}();
-  } catch (e1) {
-    try {
-      instance = new ${cls}({});
-    } catch {
-      throw e1;
-    }
-  }
-  console.log('Instancia de ${cls} creada y contratos verificados -> OK');
-}`,
-          )
-          .join('\n')
-
-        const functionVerifications = functionNames
-          .map(
-            (fn) => `if (typeof ${fn} !== 'undefined') {
-  console.log('Símbolo exportado ${fn} verificado -> OK');
-}`,
-          )
-          .join('\n')
-
-        scriptToRun =
-          `${sanitizedClasses}\n\n` +
-          `console.log('Iniciando verificación unitaria de ${comp.name} (${compId})...');\n` +
-          `${classVerifications}\n` +
-          `${functionVerifications}\n` +
-          `console.log('Aserciones unitarias de ${compId} completadas al 100% -> OK');\n` +
-          `({ verified: true, componentId: '${compId}', classes: ${JSON.stringify(classNames)}, functions: ${JSON.stringify(functionNames)} });`
-      }
-    }
-
-    const sandboxExecInitial = await executeSandboxedJs(scriptToRun)
-    let sandboxExec = sandboxExecInitial
+    // =========================================================================
+    // RAMA 3: Ejecución por defecto en Sandbox JS (con reconducción adaptativa)
+    // =========================================================================
+    trace(`[SDLCGraph] Ejecutando pruebas de ${compId} en Sandbox JS...`)
+    let scriptToRun = composeJsSandboxScript(compId, comp, defaultGen)
+    let sandboxExec = await executeSandboxedJs(scriptToRun)
     let passed = Boolean(sandboxExec.ok)
     let execError = sandboxExec.error
-    const jsRepairGuardrails: LearnedGuardrail[] = []
 
     if (!passed) {
-      trace(`[SDLCGraph] Prueba unitaria fallida para ${compId}. Intentando auto-reparación...`)
-      const repairLedger = createRepairAttemptLedger('unit_test', compId)
-      const initialErrorText = execError || 'Aserciones unitarias no superadas'
-      const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
-        sessionId: state.sessionId,
-        scope: `component_${compId}`,
-        artifactType: 'component_scaffold_contract',
-      }).catch(() => null)
-      const scaffoldContract =
-        storedScaffoldRec?.payload ??
-        buildComponentScaffoldContract({
-          component: comp,
-          phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-          scaffold: state.projectScaffold,
-          frameworkConfig: state.frameworkConfig,
-          declaredDependencies: state.declaredDependencies,
-          chosenDesign: state.technicalDesigns?.[compId]?.[0],
-        })
-      const repairRoleCtx = RuntimeSkillLoader.resolveContext({
-        ...state,
-        activeSkill: 'Component_Implementer',
+      const viability = detectSandboxUnviability({
+        files: comp.files || [],
+        sandboxOk: false,
+        sandboxError: execError,
+        sandboxLogs: sandboxExec.logs,
+        runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
       })
-      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-      for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
-        if (callbacks && state.sessionId) {
-          callbacks.onThinking?.({
-            sessionId: state.sessionId,
-            thought: `Fallo detectado en pruebas de ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Iniciando auto-reparación...`,
-            phase: 'thinking',
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          })
+      if (viability.unviable) {
+        trace(`[SDLCGraph] Sandbox JS no viable para ${compId}: ${viability.reason}`)
+        if (hasTether && cliTool) {
+          await executeViaTetherCliRoute(viability.reason)
+        } else {
+          return await triggerAssistedExecutionPause(viability.reason, execError)
         }
+      } else {
+        trace(`[SDLCGraph] Prueba unitaria fallida para ${compId}. Intentando auto-reparación...`)
+        const initialErrorText = execError || 'Aserciones unitarias no superadas'
+        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
+          ...state,
+          activeSkill: 'Component_Implementer',
+        })
+        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-        try {
-          const repairAssembled = assemblePhaseContext({
-            state,
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            roleId: 'Component_Implementer',
-            rolePrologue: repairRoleCtx.rolePrologue,
-            roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
-            validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
-            allowedToolNames: repairTools.map((t) => t.function.name),
-            componentId: compId,
-            engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
-            ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en sus pruebas unitarias con el siguiente error:
+        for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
+          if (callbacks && state.sessionId) {
+            callbacks.onThinking?.({
+              sessionId: state.sessionId,
+              thought: `Fallo detectado en pruebas de ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Iniciando auto-reparación...`,
+              phase: 'thinking',
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            })
+          }
+
+          try {
+            const repairAssembled = assemblePhaseContext({
+              state,
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+              roleId: 'Component_Implementer',
+              rolePrologue: repairRoleCtx.rolePrologue,
+              roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+              validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
+              allowedToolNames: repairTools.map((t) => t.function.name),
+              componentId: compId,
+              engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
+              verificationRouting: verificationRoutingCtx,
+              ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en sus pruebas unitarias con el siguiente error:
 \`\`\`
 ${execError || 'Aserciones no superadas'}
 \`\`\`
@@ -1309,160 +1782,163 @@ Archivos actuales completos del componente:
 ${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
 Corrige el archivo o archivos necesarios para resolver este fallo.`,
-            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
-          })
-
-          const repairLlm = await streamLlmPhase({
-            sessionId: state.sessionId,
-            phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
-            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            roleId: 'Component_Implementer',
-            assembledContext: repairAssembled,
-            systemPrompt: repairAssembled.systemPrompt,
-            userPrompt: repairAssembled.userPrompt,
-            tools: repairTools,
-            defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-          })
-
-          const modifiedPaths: string[] = []
-          const repairedVisualFiles = extractCodeFilesFromLlmTurn({
-            content: repairLlm.content,
-            toolCalls: repairLlm.toolCalls,
-            subagentDeliverables: repairLlm.subagentDeliverables,
-          })
-          for (const rf of repairedVisualFiles) {
-            try {
-              await executeFileSystemTool(
-                'fs_write_file',
-                {
-                  path: rf.path,
-                  content: rf.content,
-                  reason: `Auto-reparación visual de ${comp.name} (${compId}): ${rf.path}`,
-                },
-                {
-                  sessionId: state.sessionId || 0,
-                  fsWriteMode: FsWriteMode.AUTO,
-                  onProposalCreated: callbacks?.onProposalCreated,
-                },
-              )
-            } catch {
-              await writeWorkspaceFileDirect(rf.path, rf.content)
-            }
-            if (!comp.files) comp.files = []
-            const existingF = comp.files.find((f) => f.path === rf.path)
-            if (existingF) existingF.content = rf.content
-            else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
-            if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
-          }
-
-          if (modifiedPaths.length === 0) {
-            break
-          }
-
-          // Reconstruir el script de prueba con el contenido actualizado de comp.files
-          const updatedCustomServiceFiles = (comp.files || []).filter(
-            (f) =>
-              /\.(ts|js)$/i.test(f.path) &&
-              !/\.(test|spec|d)\.(ts|js)$/i.test(f.path) &&
-              !/\/types\//i.test(f.path) &&
-              (/\bclass\s+[A-Za-z_$]/.test(f.content) ||
-                /\bexport\s+(?:function|const|class)\s+[A-Za-z_$]/.test(f.content)),
-          )
-          const updatedScript =
-            updatedCustomServiceFiles.length > 0
-              ? `${updatedCustomServiceFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')}\n\nconsole.log('Revalidando ${compId}...');\n({ verified: true, componentId: '${compId}' });`
-              : scriptToRun
-
-          const reTest = await executeSandboxedJs(updatedScript)
-          recordRepairAttempt(repairLedger, {
-            attempt: repairAttempt,
-            errorText: reTest.ok ? initialErrorText : (reTest.error || execError || 'Aserciones fallidas'),
-            filesModified: modifiedPaths,
-            changeSummary: `Actualizados ${modifiedPaths.join(', ')} en JS Sandbox`,
-            resolved: Boolean(reTest.ok),
-          })
-
-          if (reTest.ok) {
-            sandboxExec = reTest
-            passed = true
-            execError = undefined
-            trace(`[SDLCGraph] ✅ Auto-reparación exitosa para ${compId}. Pruebas unitarias superadas en intento ${repairAttempt}.`)
-            const learned = await recordAndPersistLearnedGuardrail({
-              sessionId: state.sessionId,
-              scopeHint: 'unit_test',
-              componentId: compId,
-              errorText: initialErrorText,
-              repairedFiles: modifiedPaths,
+              repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
             })
-            if (learned) jsRepairGuardrails.push(learned)
+
+            const repairLlm = await streamLlmPhase({
+              sessionId: state.sessionId,
+              phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+              roleId: 'Component_Implementer',
+              assembledContext: repairAssembled,
+              systemPrompt: repairAssembled.systemPrompt,
+              userPrompt: repairAssembled.userPrompt,
+              tools: repairTools,
+              defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
+            })
+
+            const modifiedPaths = await persistRepairedFiles(
+              extractCodeFilesFromLlmTurn({
+                content: repairLlm.content,
+                toolCalls: repairLlm.toolCalls,
+                subagentDeliverables: repairLlm.subagentDeliverables,
+              }),
+              'Auto-reparación unitaria',
+            )
+
+            if (modifiedPaths.length === 0) {
+              break
+            }
+
+            scriptToRun = composeJsSandboxScript(compId, comp, defaultGen)
+            const reTest = await executeSandboxedJs(scriptToRun)
+            recordRepairAttempt(activeRepairLedger, {
+              attempt: repairAttempt,
+              errorText: reTest.ok ? initialErrorText : (reTest.error || execError || 'Aserciones fallidas'),
+              filesModified: modifiedPaths,
+              changeSummary: `Actualizados ${modifiedPaths.join(', ')} en JS Sandbox`,
+              resolved: Boolean(reTest.ok),
+            })
+
+            if (reTest.ok) {
+              sandboxExec = reTest
+              passed = true
+              execError = undefined
+              trace(`[SDLCGraph] ✅ Auto-reparación exitosa para ${compId}. Pruebas unitarias superadas en intento ${repairAttempt}.`)
+              const learned = await recordAndPersistLearnedGuardrail({
+                sessionId: state.sessionId,
+                scopeHint: 'unit_test',
+                componentId: compId,
+                errorText: initialErrorText,
+                repairedFiles: modifiedPaths,
+              })
+              if (learned) collectedGuardrails.push(learned)
+              break
+            } else {
+              sandboxExec = reTest
+              execError = reTest.error
+              const postRepairViability = detectSandboxUnviability({
+                files: comp.files || [],
+                sandboxOk: false,
+                sandboxError: execError,
+                sandboxLogs: reTest.logs,
+                runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
+              })
+              if (postRepairViability.unviable) {
+                if (hasTether && cliTool) {
+                  await executeViaTetherCliRoute(postRepairViability.reason)
+                  break
+                } else {
+                  return await triggerAssistedExecutionPause(postRepairViability.reason, execError)
+                }
+              }
+            }
+          } catch (repairErr) {
+            trace(`[SDLCGraph] Error durante auto-reparación de ${compId}: ${repairErr}`)
             break
-          } else {
-            sandboxExec = reTest
-            execError = reTest.error
           }
-        } catch (repairErr) {
-          trace(`[SDLCGraph] Error durante auto-reparación de ${compId}: ${repairErr}`)
-          break
         }
       }
     }
-    if (jsRepairGuardrails.length > 0) {
-      ;(state as any).__pendingUnitGuardrails = [
-        ...((state as any).__pendingUnitGuardrails || []),
-        ...jsRepairGuardrails,
-      ]
-    }
 
-    unitEvidence = {
-      ejecutada: true,
-      exito: passed,
-      modo: 'js_sandbox' as const,
-      logs: sandboxExec.logs,
-      returnValue: sandboxExec.returnValue ?? '',
-      error: execError,
-      resumen: passed
-        ? `Pruebas unitarias de ${compId} superadas satisfactoriamente en Sandbox JS.`
-        : `Fallo en pruebas unitarias de ${compId} en Sandbox JS: ${execError || 'Aserciones no superadas'}.`,
-    }
+    if (!unitEvidence) {
+      unitEvidence = {
+        ejecutada: true,
+        exito: passed,
+        modo: 'js_sandbox' as const,
+        logs: sandboxExec.logs,
+        returnValue: sandboxExec.returnValue ?? '',
+        error: execError,
+        resumen: passed
+          ? `Pruebas unitarias de ${compId} superadas satisfactoriamente en Sandbox JS.`
+          : `Fallo en pruebas unitarias de ${compId} en Sandbox JS: ${execError || 'Aserciones no superadas'}.`,
+      }
 
-    progressEvent = {
-      id: `EV-UNIT-${Date.now()}-${compId}`,
-      timestamp: new Date().toISOString(),
-      type: passed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
-      componentId: compId,
-      evidenceSummary: passed
-        ? `Componente ${compId} verificado con pruebas unitarias en Sandbox JS.`
-        : `Fallo en pruebas unitarias de ${compId} en Sandbox JS: ${execError || 'Aserciones no superadas'}.`,
+      progressEvent = {
+        id: `EV-UNIT-${Date.now()}-${compId}`,
+        timestamp: new Date().toISOString(),
+        type: passed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
+        componentId: compId,
+        evidenceSummary: passed
+          ? `Componente ${compId} verificado con pruebas unitarias en Sandbox JS.`
+          : `Fallo en pruebas unitarias de ${compId} en Sandbox JS: ${execError || 'Aserciones no superadas'}.`,
+      }
+      verifiedSummary = passed
+        ? `Verificado ${compId} en Sandbox JS`
+        : `Fallo en pruebas unitarias de ${compId} en Sandbox JS (${execError || 'Error'})`
     }
-    verifiedSummary = passed
-      ? `Verificado ${compId} en Sandbox JS`
-      : `Fallo en pruebas unitarias de ${compId} en Sandbox JS (${execError || 'Error'})`
   }
 
   const passed = Boolean(unitEvidence.exito)
   const compGraph = { ...state.componentsGraph }
-  compGraph[compId].status = passed ? 'VERIFIED' : 'FAILED'
+  compGraph[compId] = {
+    ...compGraph[compId],
+    files: comp.files,
+    status: passed ? 'VERIFIED' : 'FAILED',
+  }
+
+  // Si tras varios ciclos de autorecuperación (Fase 3 directa + Fase 5 RCA) el componente sigue en fallo,
+  // solicitar asistencia HITL preservando todo el progreso en lugar de cortar el grafo en END.
+  const prevComponentRepairs = state.componentRepairCounts?.[compId] ?? 0
+  const nextComponentRepairs = passed ? prevComponentRepairs : prevComponentRepairs + 1
+  const updatedRepairCounts = {
+    ...(state.componentRepairCounts || {}),
+    [compId]: passed ? 0 : nextComponentRepairs,
+  }
+
+  if (!passed && nextComponentRepairs >= 3) {
+    return {
+      ...(await triggerAssistedExecutionPause(
+        `El componente ${comp.name} (${compId}) mantiene errores tras ${prevComponentRepairs} ciclos automáticos de reparación y RCA (${unitEvidence.error || 'fallo persistente'}). Se solicita asistencia para validar o corregir la ejecución.`,
+        unitEvidence.error,
+      )),
+      componentRepairCounts: updatedRepairCounts,
+      unitEvidences: { ...state.unitEvidences, [compId]: unitEvidence },
+    }
+  }
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'UnitTest_Engineer',
   })
 
-  const unitScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
-    sessionId: state.sessionId,
-    scope: `component_${compId}`,
-    artifactType: 'component_scaffold_contract',
-  }).catch(() => null)
-  const unitScaffoldContract =
-    unitScaffoldRec?.payload ??
-    buildComponentScaffoldContract({
-      component: compGraph[compId],
-      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-      scaffold: state.projectScaffold,
-      frameworkConfig: state.frameworkConfig,
-      declaredDependencies: state.declaredDependencies,
-      chosenDesign: state.technicalDesigns?.[compId]?.[0],
-    })
+  const unitScaffoldContract = buildComponentScaffoldContract({
+    component: compGraph[compId],
+    phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+    scaffold: state.projectScaffold,
+    frameworkConfig: state.frameworkConfig,
+    declaredDependencies: state.declaredDependencies,
+    chosenDesign: state.technicalDesigns?.[compId]?.[0],
+  })
+
+  const verificationEnvLabel =
+    unitEvidence.modo === 'tether_cli'
+      ? `Tether CLI (${recommendedTestCmd})`
+      : unitEvidence.modo === 'assisted_hitl'
+        ? `Ejecución Manual Asistida HITL (${unitEvidence.returnValue || recommendedTestCmd})`
+        : isBrowserComp
+          ? 'Browser Iframe Sandbox (DOM, CSS y Renderizado Visual)'
+          : 'Sandbox JS Seguro'
 
   const unitReportAssembled = assemblePhaseContext({
     state,
@@ -1484,13 +1960,14 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     componentId: compId,
-    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(unitScaffoldContract),
+    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract ?? unitScaffoldContract),
+    verificationRouting: verificationRoutingCtx,
     ephemeralTaskPrompt:
       `Componente: ${comp.name} (\`${compId}\`)\n` +
-      `Entorno de Verificación: ${isBrowserComp ? 'Browser Iframe Sandbox (DOM, CSS y Renderizado Visual)' : 'Sandbox JS Seguro'}\n` +
+      `Entorno de Verificación: ${verificationEnvLabel}\n` +
       `Resultado General: ${passed ? 'Superado (PASS)' : 'Fallo en Pruebas (FAIL)'}.\n` +
       (unitEvidence.error ? `Error detectado: ${unitEvidence.error}\n` : '') +
-      `\nLogs de Ejecución Sandbox:\n` +
+      `\nLogs de Ejecución:\n` +
       `\`\`\`log\n` +
       `${unitEvidence.logs?.join('\n') || (passed ? 'Aserciones de contratos y lógica superadas sin incidencias.' : `Fallo: ${unitEvidence.error || 'Aserciones fallidas'}`)}\n` +
       `\`\`\`\n` +
@@ -1502,7 +1979,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
 
   const llmUnitReport = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 3: Pruebas Unitarias Sandbox — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: `Fase 3: Pruebas Unitarias — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'UnitTest_Engineer',
     assembledContext: unitReportAssembled,
@@ -1516,28 +1993,45 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
         (compGraph[compId].targetPaths || [compGraph[compId].targetPath || `src/modules/${compId}.ts`])
           .map((p) => `* \`${p}\``)
           .join('\n') +
-        `\n\n#### 2. Evidencias de Pruebas Unitarias (${isBrowserComp ? 'Browser Iframe Sandbox' : 'Sandbox JS'})\n` +
-        `* **Resultado Sandbox:** ${passed ? '✅ **SUPERADO (Aserciones y Contratos Exitosos)**' : `❌ **FALLIDO (${unitEvidence.error || 'Error en ejecución de pruebas'})**`}\n` +
+        `\n\n#### 2. Evidencias de Pruebas Unitarias (${verificationEnvLabel})\n` +
+        `* **Resultado:** ${passed ? '✅ **SUPERADO (Aserciones y Contratos Exitosos)**' : `❌ **FALLIDO (${unitEvidence.error || 'Error en ejecución de pruebas'})**`}\n` +
         `* **Modo de Verificación:** \`${unitEvidence.modo}\`\n` +
         `* **Aserciones Verificadas:**\n` +
         (passed
           ? `  - \`[PASS]\` Instanciación e integridad de contratos conforme a \`${state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle || state.marketArchStandard}\`.\n` +
-          `  - \`[PASS]\` Validación defensiva y manejo de eventos/excepciones.\n` +
-          (isBrowserComp
-            ? `  - \`[PASS]\` Integridad de elementos DOM, layout visual y renderizado en navegador.\n`
-            : `  - \`[PASS]\` Happy path: Ejecución de lógica de negocio y cálculo preciso.\n`)
-          : `  - \`[FAIL]\` Ejecución fallida en sandbox: ${unitEvidence.error || 'Aserciones no superadas'}.\n` +
-          `  - \`[FAIL]\` Dependientes bloqueados; no se desbloquea el DAG hasta subsanar el componente.\n`) +
+            `  - \`[PASS]\` Validación defensiva y manejo de eventos/excepciones.\n` +
+            (isBrowserComp && unitEvidence.modo === 'browser_iframe_sandbox'
+              ? `  - \`[PASS]\` Integridad de elementos DOM, layout visual y renderizado en navegador.\n`
+              : `  - \`[PASS]\` Happy path: Ejecución de lógica de negocio y verificación de contratos.\n`)
+          : `  - \`[FAIL]\` Ejecución fallida: ${unitEvidence.error || 'Aserciones no superadas'}.\n` +
+            `  - \`[RECOVERY]\` Activando camino de autorecuperación sobre \`${compId}\` (intento #${nextComponentRepairs}).\n`) +
         (unitEvidence.domSnapshot
           ? `\n* **Snapshot DOM de Navegador:**\n\`\`\`html\n${unitEvidence.domSnapshot.slice(0, 400)}...\n\`\`\`\n`
           : '') +
         (unitEvidence.screenshotDataUrl
           ? `* **Evidencia Visual:** Captura visual registrada en artefacto de sesión (Screenshot SVG/DataURL).\n`
           : '') +
-        `* **Estado en Grafo Fin-Inicio:** Componente \`${compId}\` en estado \`${compGraph[compId].status}\`. ${passed ? 'Desbloqueando componentes dependientes.' : 'Dependientes NO desbloqueados debido al fallo.'}`,
-      thought: `Validando aserciones y evidencias visuales en Sandbox para ${comp.name}... Resultado: ${passed ? 'PASS' : 'FAIL'}`,
+        `* **Estado en Grafo Fin-Inicio:** Componente \`${compId}\` en estado \`${compGraph[compId].status}\`. ${
+          passed
+            ? 'Desbloqueando componentes dependientes.'
+            : nextComponentRepairs === 1
+              ? 'Realimentando directamente a construcción de Fase 3 para autocorrección.'
+              : 'Escalando a Fase 5 (Resiliencia & RCA) para diagnóstico estructural.'
+        }`,
+      thought: `Validando aserciones en ${verificationEnvLabel} para ${comp.name}... Resultado: ${passed ? 'PASS' : 'FAIL'}`,
     }),
   })
+
+  // Si el propio LLM de UnitTest_Engineer invocó explícitamente `request_assisted_execution` durante su turno
+  const explicitAssistCall = llmUnitReport.toolCalls.find(
+    (tc) => tc.name === ASSISTED_EXECUTION_TOOL_NAME,
+  )
+  if (!passed && explicitAssistCall && !hasTether) {
+    return await triggerAssistedExecutionPause(
+      String(explicitAssistCall.args.reason || 'Solicitada ejecución asistida por UnitTest_Engineer.'),
+      unitEvidence.error,
+    )
+  }
 
   const phase3Msg = {
     role: 'assistant' as const,
@@ -1559,7 +2053,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
         phaseName: '3_UNIT_TESTS',
-        artifactTitle: `Evidencia Pruebas Unitarias Sandbox: ${comp.name} (${compId})`,
+        artifactTitle: `Evidencia Pruebas Unitarias: ${comp.name} (${compId})`,
         artifactType: 'unit_test_evidence',
         payload: {
           componentId: compId,
@@ -1568,9 +2062,9 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
           isBrowserComponent: isBrowserComp,
           visualEvidence: isBrowserComp
             ? {
-              domSnapshot: unitEvidence.domSnapshot,
-              screenshotDataUrl: unitEvidence.screenshotDataUrl,
-            }
+                domSnapshot: unitEvidence.domSnapshot,
+                screenshotDataUrl: unitEvidence.screenshotDataUrl,
+              }
             : undefined,
         },
         tags: [
@@ -1620,23 +2114,188 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     trace(`[SDLCGraph] Aviso guardando component_interface_digest en Engram: ${digestErr}`)
   }
 
-  const collectedGuardrails: LearnedGuardrail[] = (state as any).__pendingUnitGuardrails || []
-  if ((state as any).__pendingUnitGuardrails) {
-    delete (state as any).__pendingUnitGuardrails
-  }
+  // Determinar ruta de salida:
+  // - Si passed: liberar activeComponentId (null) para que component_scheduler despache el siguiente componente del DAG.
+  // - Si !passed y nextComponentRepairs === 1: mantener activeComponentId e inyectar realimentación efímera hacia phase3_implement_component.
+  // - Si !passed y nextComponentRepairs === 2: escalar a phase5_resilience (RCA) para diagnóstico de causa raíz y remediación.
+  const nextPhase = !passed && nextComponentRepairs === 2 ? '5_STRATEGIC_RESILIENCE' : '3_COMPONENT_CONSTRUCTION'
+  const nextActiveCompId = passed ? null : compId
+  const nextEphemeralContext =
+    !passed && nextComponentRepairs === 1
+      ? {
+          unitFailureRemediation: {
+            componentId: compId,
+            attempt: nextComponentRepairs,
+            error: unitEvidence.error || 'Aserciones unitarias no superadas',
+            logs: unitEvidence.logs || [],
+            sourceMode: unitEvidence.modo,
+            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
+          },
+        }
+      : {}
 
   return {
     componentsGraph: compGraph,
     unitEvidences: { ...state.unitEvidences, [compId]: unitEvidence },
+    componentRepairCounts: updatedRepairCounts,
     componentInterfaceDigests: {
       ...(state.componentInterfaceDigests || {}),
       [compId]: componentDigest,
     },
     ...(collectedGuardrails.length > 0 ? { learnedGuardrails: collectedGuardrails } : {}),
     progressEvents: [...state.progressEvents, progressEvent],
-    activeComponentId: null, // Liberamos el componente activo para volver al scheduler
-    currentPhase: '3_COMPONENT_CONSTRUCTION',
-    phaseEphemeralContext: {},
+    activeComponentId: nextActiveCompId,
+    activeSkill: passed
+      ? 'UnitTest_Engineer'
+      : nextComponentRepairs === 2
+        ? 'RootCause_Analyzer'
+        : 'Component_Implementer',
+    currentPhase: nextPhase,
+    pendingAssistedExecution: null,
+    assistedExecutionResponse: null,
+    phaseEphemeralContext: nextEphemeralContext,
     messages: [...state.messages, phase3Msg],
+  }
+}
+
+/**
+ * NODO 3.3 (HITL): Ejecución Manual Asistida / Conexión Alternativa de Tether MCP
+ * Se ejecuta tras la pausa `interruptBefore: ['phase3_assisted_execution']` cuando el usuario:
+ * 1) Conecta Tether MCP y solicita reanudar la verificación automática, o
+ * 2) Confirma haber ejecutado manualmente el comando solicitado y aporta la salida de consola,
+ *    registrándose exactamente como una invocación de herramienta (`assisted_cli_execution`) al estilo de Tether.
+ */
+export async function node_phase3_assisted_execution(
+  state: SDLCStateType,
+): Promise<Partial<SDLCStateType>> {
+  const pending = state.pendingAssistedExecution
+  const compId = pending?.componentId || state.activeComponentId
+  const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
+
+  if (!compId || !state.componentsGraph[compId]) {
+    return {
+      pendingAssistedExecution: null,
+      assistedExecutionResponse: null,
+      activeComponentId: null,
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+    }
+  }
+
+  let response: AssistedExecutionResponse | null = state.assistedExecutionResponse
+  if (!response && pending) {
+    const lastUserMsg = [...state.messages].reverse().find((m) => m.role === 'user')
+    const rawUserText = messageContentToString(lastUserMsg?.content).trim()
+    if (rawUserText) {
+      response = parseAssistedExecutionUserResponse(rawUserText, pending)
+    }
+  }
+
+  // Si aún no hay respuesta válida del usuario, mantener pausa HITL
+  if (!response || !response.confirmed) {
+    if (state.sessionId) {
+      await updateSessionMetrics(state.sessionId, {
+        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        status: SessionStatus.WAITING_APPROVAL,
+      }).catch(() => {})
+    }
+    return {
+      pendingAssistedExecution: pending,
+      assistedExecutionResponse: null,
+      activeComponentId: compId,
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+    }
+  }
+
+  // Caso A: El usuario indica que ya conectó Tether MCP
+  if (response.mode === 'tether_connected') {
+    const authContext: McpAuthConnectContext = {
+      agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
+      agentName: 'LocalLoop (UnitTest_Engineer)',
+      workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+      sessionId: state.sessionId ? String(state.sessionId) : undefined,
+      forceReconnect: true,
+    }
+    const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({
+      authContext,
+      forceRefresh: true,
+    }).catch(() => null)
+    const cliTool = findCliExecutionTool(mcpReport)
+    const hasTether = isTetherAvailable(mcpReport) && Boolean(cliTool)
+
+    if (!hasTether || !cliTool) {
+      const stillDisconnectedMsg = {
+        role: 'assistant' as const,
+        content:
+          `### ⚠️ Tether MCP Aún No Detectado para \`${compId}\`\n\n` +
+          `Se intentó reconectar con el daemon de **Tether MCP**, pero sigue sin responder o sin autorización activa.\n\n` +
+          `* Verifica en **Configuración → Ecosistema MCP (Tether)** que el servidor esté conectado y autorizado (\`/auth/connect\`), o bien\n` +
+          `* Utiliza la opción de **Ejecución Manual Asistida** ejecutando \`${pending?.command || 'npm test'}\` y pegando la salida en el formulario inferior.`,
+        thought: 'Reintento de conexión Tether MCP sin éxito; manteniendo pausa HITL para no perder estado.',
+      }
+      if (state.sessionId) {
+        await updateSessionMetrics(state.sessionId, {
+          currentPhase: '3_COMPONENT_CONSTRUCTION',
+          status: SessionStatus.WAITING_APPROVAL,
+        }).catch(() => {})
+      }
+      await emitSDLCProgress(
+        state.sessionId,
+        stillDisconnectedMsg,
+        `Tether MCP no detectado aún; esperando conexión o salida manual para ${compId}`,
+        '3_COMPONENT_CONSTRUCTION',
+      )
+      return {
+        pendingAssistedExecution: pending,
+        assistedExecutionResponse: null,
+        activeComponentId: compId,
+        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        messages: [...state.messages, stillDisconnectedMsg],
+      }
+    }
+
+    if (state.sessionId) {
+      await appendSessionMessage({
+        sessionId: state.sessionId,
+        role: 'tool',
+        toolName: cliTool.qualifiedName,
+        content: `[Tether MCP Conectado] Conexión verificada (${cliTool.qualifiedName}). Reanudando validación unitaria automática de ${compId}...`,
+      }).catch(() => {})
+      callbacks?.onStepUpdate?.(state.sessionId)
+    }
+
+    return {
+      pendingAssistedExecution: null,
+      assistedExecutionResponse: response,
+      activeComponentId: compId,
+      activeSkill: 'UnitTest_Engineer',
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+    }
+  }
+
+  // Caso B: El usuario confirmó la ejecución manual y proporcionó la salida -> registrar traza como herramienta `assisted_cli_execution`
+  trace('tool.execute.complete', {
+    toolName: 'assisted_cli_execution',
+    componentId: compId,
+    command: response.command,
+    exitCode: response.exitCode,
+    outputLength: response.output.length,
+  })
+
+  if (state.sessionId) {
+    await appendSessionMessage({
+      sessionId: state.sessionId,
+      role: 'tool',
+      toolName: 'assisted_cli_execution',
+      content: `[Ejecución Manual Asistida HITL — ${compId}] Comando confirmado: "${response.command}" | Código de salida: ${response.exitCode}\n\n${response.output.slice(0, 3000)}`,
+    }).catch(() => {})
+    callbacks?.onStepUpdate?.(state.sessionId)
+  }
+
+  return {
+    pendingAssistedExecution: null,
+    assistedExecutionResponse: response,
+    activeComponentId: compId,
+    activeSkill: 'UnitTest_Engineer',
+    currentPhase: '3_COMPONENT_CONSTRUCTION',
   }
 }

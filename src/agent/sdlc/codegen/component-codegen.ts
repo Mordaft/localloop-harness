@@ -10,6 +10,7 @@ export interface GeneratedComponentArtifacts {
   code: string
   testScript: string
   files: GeneratedComponentFile[]
+  fromPreset?: boolean
   isBrowserComponent?: boolean
   browserTest?: {
     html: string
@@ -53,7 +54,7 @@ export function generateComponentCode(
 ): GeneratedComponentArtifacts {
   if (customCodePresetProvider) {
     const preset = customCodePresetProvider(comp, options)
-    if (preset) return preset
+    if (preset) return { ...preset, fromPreset: true }
   }
 
   const cleanId = comp.id.replace(/[^a-zA-Z0-9]/g, '') || 'Component'

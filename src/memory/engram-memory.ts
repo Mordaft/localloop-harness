@@ -42,7 +42,7 @@ export interface ScopeFinding {
 export interface AtomicTestEvidence {
   ejecutada: boolean
   exito: boolean
-  modo: 'js_sandbox' | 'browser_iframe_sandbox'
+  modo: 'js_sandbox' | 'browser_iframe_sandbox' | 'tether_cli' | 'assisted_hitl'
   logs: string[]
   returnValue?: string
   domSnapshot?: string
@@ -1209,7 +1209,14 @@ export interface PersistedGuardrailPayload {
   id: string
   scope: 'global' | 'component'
   componentId?: string
-  category: 'COMPILATION' | 'DEPENDENCY_API' | 'SANDBOX_UI' | 'CONTRACT' | 'BUSINESS_RULE'
+  category:
+    | 'COMPILATION'
+    | 'DEPENDENCY_API'
+    | 'SANDBOX_UI'
+    | 'SANDBOX_LIMITATION'
+    | 'VERIFICATION_ROUTING'
+    | 'CONTRACT'
+    | 'BUSINESS_RULE'
   rule: string
   evidenceRef?: string
   createdAt: string

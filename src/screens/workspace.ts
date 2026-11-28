@@ -33,6 +33,10 @@ import {
 } from '../worker/agent-bridge'
 import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleTheme } from './shared'
 import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
+import {
+  formatManualExecutionSubmissionPrompt,
+  TETHER_CONNECTED_RETRY_MARKER,
+} from '../agent/sdlc'
 import { renderMermaidInDom } from '../mermaid'
 
 let isFileDrawerOpen = false
@@ -1103,6 +1107,7 @@ export function computeSdlcPhasesState(params: {
   const msgHasP3 =
     msgHasP4 ||
     assistantText.includes('### 🔨 Fase 3') ||
+    assistantText.includes('### 🛠️ Fase 3: Asistencia Requerida en Verificación Unitaria') ||
     assistantText.includes('### Informe de Verificación Unitaria') ||
     assistantText.includes('Fase 3: Construcción & Pruebas Unitarias')
 
@@ -1212,15 +1217,26 @@ export function computeSdlcPhasesState(params: {
           lastMsg.includes('Iteración con el Usuario (Fase 1') ||
           lastMsg.includes('Marco de Referencia del Desarrollo'))))
 
+  const isPhase3Waiting =
+    !running &&
+    !isPhase4Waiting &&
+    !isPhase1Waiting &&
+    sessionStatus === SessionStatus.WAITING_APPROVAL &&
+    (activePhase === 3 ||
+      lastMsg.includes('Asistencia Requerida en Verificación Unitaria') ||
+      lastMsg.includes('Tether MCP Aún No Detectado'))
+
   const isPhase0Waiting =
     !running &&
     !isPhase4Waiting &&
+    !isPhase3Waiting &&
     !isPhase1Waiting &&
     ((sessionStatus === SessionStatus.WAITING_APPROVAL && activePhase === 0) ||
       (turnsUsed === 0 && (lastMsg.includes('Fase 0') || messages.length <= 1)))
 
   if (isPhase0Waiting) activePhase = 0
   else if (isPhase1Waiting) activePhase = 1
+  else if (isPhase3Waiting) activePhase = 3
   else if (isPhase4Waiting) activePhase = 4
 
   const phases: SdlcPhaseItem[] = [
@@ -1247,6 +1263,8 @@ export function computeSdlcPhasesState(params: {
       if (i === 0 && isPhase0Waiting) {
         phases[i].status = 'waiting'
       } else if (i === 1 && isPhase1Waiting) {
+        phases[i].status = 'waiting'
+      } else if (i === 3 && isPhase3Waiting) {
         phases[i].status = 'waiting'
       } else if (i === 4 && isPhase4Waiting) {
         phases[i].status = 'waiting'
@@ -1702,9 +1720,35 @@ async function renderWorkspaceScreenImpl(
     (lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario') ||
       lastMessage.includes('Solicitud de Asistencia al Usuario'))
 
+  const isPhase3Waiting =
+    !running &&
+    !isPhase4Waiting &&
+    !isPhase1Waiting &&
+    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    (session.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
+      lastMessage.includes('Asistencia Requerida en Verificación Unitaria') ||
+      lastMessage.includes('Tether MCP Aún No Detectado'))
+
+  const latestPhase3AssistMsg =
+    [...messages]
+      .reverse()
+      .find(
+        (m) =>
+          m.role === 'assistant' &&
+          m.content.includes('Asistencia Requerida en Verificación Unitaria'),
+      )?.content ?? lastMessage
+  const phase3RequestedCmd =
+    latestPhase3AssistMsg.match(/\*\s*\*\*Comando Solicitado:\*\*\s*`([^`]+)`/i)?.[1]?.trim() ||
+    'npx tsc --noEmit'
+  const phase3RequestedCompId =
+    latestPhase3AssistMsg
+      .match(/\*\s*\*\*Componente en Verificación:\*\*\s*`([^`]+)`/i)?.[1]
+      ?.trim() || ''
+
   const isPhase0Waiting =
     !running &&
     !isPhase4Waiting &&
+    !isPhase3Waiting &&
     !isPhase1Waiting &&
     (session.currentPhase === '0_DISCOVERY_RIGOR' ||
       (!session.currentPhase &&
@@ -2226,6 +2270,106 @@ async function renderWorkspaceScreenImpl(
                       <button id="hitl-phase1-approve-btn" type="button" class="inline-flex items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition shadow-sm">
                         <span>&gt; Aprobar Propuesta Técnica e Iniciar Construcción</span>
                       </button>
+                    </div>
+                  </div>
+                `
+      : ''
+    }
+
+            <!-- WIDGET INTERACTIVO HITL FASE 3: EJECUCIÓN MANUAL ASISTIDA O CONEXIÓN TETHER MCP -->
+            ${isPhase3Waiting
+      ? `
+                  <div id="hitl-phase3-card" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
+                    <div class="flex items-start gap-3">
+                      <div class="text-amber-400 mt-0.5">
+                        ${heroIcon('command-line', 'h-5 w-5')}
+                      </div>
+                      <div class="space-y-1">
+                        <h3 class="font-display text-sm font-bold text-text-primary">
+                          Asistencia en Verificación Unitaria${phase3RequestedCompId ? ` — <code>${escapeHtml(phase3RequestedCompId)}</code>` : ''} (Fase 3 - HITL)
+                        </h3>
+                        <p class="text-xs text-text-muted">
+                          La prueba unitaria por el método por defecto en el <strong>Sandbox del Navegador</strong> no es viable para este código TypeScript/modular y se ha confirmado que <strong>Tether MCP no está activo</strong>. Conecta Tether como método alternativo o confirma la ejecución manual aportando su salida.
+                        </p>
+                      </div>
+                    </div>
+
+                    <!-- Opción 1: Conectar Tether MCP -->
+                    <div class="rounded-xl border border-border-default bg-bg-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div class="space-y-0.5">
+                        <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
+                          ${heroIcon('bolt', 'h-4 w-4 text-primary')}
+                          <span>Opción 1 — Conectar Tether MCP (Método Alternativo Automático)</span>
+                        </div>
+                        <p class="text-[11px] text-text-muted">
+                          Autoriza Tether en Configuración para ejecutar automáticamente este componente y los restantes del grafo.
+                        </p>
+                      </div>
+                      <div class="flex items-center gap-2 shrink-0">
+                        <a href="#/settings" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 text-xs font-semibold text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition">
+                          ${heroIcon('cog-6-tooth', 'h-3.5 w-3.5')}
+                          <span>Configurar Tether</span>
+                        </a>
+                        <button id="hitl-phase3-tether-btn" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/15 px-3.5 py-1.5 text-xs font-semibold text-primary hover:bg-primary/25 transition">
+                          <span>⚡ Reanudar con Tether MCP</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <!-- Opción 2: Ejecución Manual Asistida (Herramienta HITL) -->
+                    <div class="rounded-xl border border-amber-500/30 bg-bg-card p-4 space-y-3">
+                      <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
+                        ${heroIcon('wrench-screwdriver', 'h-4 w-4 text-amber-400')}
+                        <span>Opción 2 — Ejecución Manual Asistida (Herramienta HITL Equivalente a Tether)</span>
+                      </div>
+
+                      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div class="md:col-span-2 space-y-1">
+                          <label for="hitl-phase3-cmd-input" class="block text-[11px] font-semibold text-text-secondary">
+                            Comando solicitado para ejecutar en tu terminal local
+                          </label>
+                          <div class="flex items-center gap-1.5">
+                            <input id="hitl-phase3-cmd-input" type="text" value="${escapeHtml(phase3RequestedCmd)}" class="flex-1 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-primary" />
+                            <button id="hitl-phase3-copy-cmd-btn" type="button" class="rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-[11px] font-semibold text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition">
+                              Copiar
+                            </button>
+                          </div>
+                        </div>
+
+                        <div class="space-y-1">
+                          <label for="hitl-phase3-exitcode-select" class="block text-[11px] font-semibold text-text-secondary">
+                            Resultado del proceso
+                          </label>
+                          <select id="hitl-phase3-exitcode-select" class="w-full rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-xs text-text-primary outline-none focus:border-primary">
+                            <option value="0" selected>Código 0 (Ejecución sin fallo)</option>
+                            <option value="1">Código != 0 (Con errores / fallo)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div class="space-y-1">
+                        <label for="hitl-phase3-output-textarea" class="block text-[11px] font-semibold text-text-secondary">
+                          Salida obtenida en consola (stdout / stderr)
+                        </label>
+                        <textarea id="hitl-phase3-output-textarea" rows="5" placeholder="Pega aquí la salida completa de la ejecución en tu terminal (ej. resumen PASS de Vitest/tsc o traza del error para que el agente lo repare)..." class="w-full rounded-xl border border-border-default bg-bg-app p-3 font-mono text-xs text-text-primary outline-none focus:border-primary leading-relaxed"></textarea>
+                      </div>
+
+                      <label for="hitl-phase3-confirm-check" class="flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
+                        <input id="hitl-phase3-confirm-check" type="checkbox" checked class="rounded border-border-default text-primary focus:ring-primary" />
+                        <span>Confirmo haber ejecutado el comando solicitado en el workspace local y adjunto su salida real.</span>
+                      </label>
+
+                      <p id="hitl-phase3-error-msg" role="alert" class="hidden text-xs font-semibold text-red-400"></p>
+
+                      <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-border-default">
+                        <button id="hitl-phase3-reset-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
+                          ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                          <span>${i18n.common.restartFromScratch}</span>
+                        </button>
+                        <button id="hitl-phase3-submit-output-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
+                          <span>&gt; Confirmar Ejecución Manual y Enviar Salida</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 `
@@ -3002,7 +3146,76 @@ async function renderWorkspaceScreenImpl(
   root.querySelector<HTMLButtonElement>('#reset-session-from-scratch-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#btn-error-reset-from-scratch')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase1-reset-btn')?.addEventListener('click', handleResetFromScratch)
+  root.querySelector<HTMLButtonElement>('#hitl-phase3-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase4-reset-btn')?.addEventListener('click', handleResetFromScratch)
+
+  // Handlers HITL Fase 3: Conexión Tether alternativa o Ejecución Manual Asistida
+  root.querySelector<HTMLButtonElement>('#hitl-phase3-copy-cmd-btn')?.addEventListener('click', async (ev) => {
+    const cmdVal = root.querySelector<HTMLInputElement>('#hitl-phase3-cmd-input')?.value.trim() || ''
+    const btn = ev.currentTarget as HTMLButtonElement
+    if (cmdVal && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cmdVal).catch(() => {})
+      const orig = btn.textContent
+      btn.textContent = 'Copiado ✓'
+      setTimeout(() => {
+        btn.textContent = orig
+      }, 1400)
+    }
+  })
+
+  root.querySelector<HTMLButtonElement>('#hitl-phase3-tether-btn')?.addEventListener('click', async () => {
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(
+      sessionId,
+      `${TETHER_CONNECTED_RETRY_MARKER}\nHe conectado y autorizado Tether MCP como método alternativo. Reanuda la validación unitaria automática.`,
+    )
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  })
+
+  root.querySelector<HTMLButtonElement>('#hitl-phase3-submit-output-btn')?.addEventListener('click', async () => {
+    const confirmEl = root.querySelector<HTMLInputElement>('#hitl-phase3-confirm-check')
+    const cmdEl = root.querySelector<HTMLInputElement>('#hitl-phase3-cmd-input')
+    const exitEl = root.querySelector<HTMLSelectElement>('#hitl-phase3-exitcode-select')
+    const outEl = root.querySelector<HTMLTextAreaElement>('#hitl-phase3-output-textarea')
+    const errEl = root.querySelector<HTMLElement>('#hitl-phase3-error-msg')
+
+    const confirmed = Boolean(confirmEl?.checked)
+    const command = cmdEl?.value.trim() || phase3RequestedCmd
+    const exitCode = Number(exitEl?.value ?? '0')
+    const output = outEl?.value.trim() || ''
+
+    if (!confirmed) {
+      if (errEl) {
+        errEl.textContent = 'Debes confirmar que has ejecutado el comando solicitado antes de enviar el resultado.'
+        errEl.classList.remove('hidden')
+      }
+      return
+    }
+    if (!output) {
+      if (errEl) {
+        errEl.textContent = 'Pega la salida obtenida en tu terminal para que el agente pueda validarla con rigor.'
+        errEl.classList.remove('hidden')
+      }
+      outEl?.focus()
+      return
+    }
+    errEl?.classList.add('hidden')
+
+    const formattedSubmission = formatManualExecutionSubmissionPrompt({
+      command,
+      exitCode: Number.isFinite(exitCode) ? exitCode : 0,
+      output,
+      componentId: phase3RequestedCompId || undefined,
+    })
+
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(sessionId, formattedSubmission)
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  })
 
   // Submit interactivo HITL 1.5: FASE 1 (Marco de Referencia y Propuesta Técnica)
   root.querySelector<HTMLButtonElement>('#hitl-phase1-approve-btn')?.addEventListener('click', async () => {
@@ -3239,11 +3452,11 @@ async function renderWorkspaceScreenImpl(
   // Restaurar scroll o enfocar la propuesta más reciente y el bloque HITL sin saltar arriba
   const newScrollEl = root.querySelector<HTMLElement>('#chat-messages-scroll')
   if (newScrollEl) {
-    if (hadLiveBubble || wasNearBottom || isPhase1Waiting || isPhase4Waiting) {
+    if (hadLiveBubble || wasNearBottom || isPhase1Waiting || isPhase3Waiting || isPhase4Waiting) {
       // Mostrar el inicio de la última pastilla del agente si existe para que el usuario pueda revisarla antes de confirmar
       const assistantCards = newScrollEl.querySelectorAll<HTMLElement>('[data-message-role="assistant"]')
       const lastAssistantCard = assistantCards.length > 0 ? assistantCards[assistantCards.length - 1] : null
-      if (hadLiveBubble && lastAssistantCard && (isPhase1Waiting || isPhase4Waiting)) {
+      if (hadLiveBubble && lastAssistantCard && (isPhase1Waiting || isPhase3Waiting || isPhase4Waiting)) {
         const cardTop = Math.max(0, lastAssistantCard.offsetTop - 24)
         newScrollEl.scrollTop = cardTop
       } else {

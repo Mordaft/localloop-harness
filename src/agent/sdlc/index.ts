@@ -46,6 +46,19 @@ export {
   validateAndCleanWorkspaceImports,
   type CompilationVerificationResult,
 } from './verification/compilation-verifier'
+export {
+  ASSISTED_EXECUTION_TOOL_NAME,
+  TETHER_CONNECTED_RETRY_MARKER,
+  MANUAL_EXECUTION_SUBMIT_MARKER,
+  getAssistedExecutionToolSpec,
+  detectSandboxUnviability,
+  extractRuntimeExternalImports,
+  resolveComponentUnitTestCommand,
+  buildAssistedUnitExecutionPromptMarkdown,
+  formatManualExecutionSubmissionPrompt,
+  parseAssistedExecutionUserResponse,
+  type SandboxViabilityAssessment,
+} from './verification/assisted-execution'
 
 // Nodos del Grafo SDLC por Fase
 export {
@@ -69,6 +82,7 @@ export {
 export {
   node_phase3_implement_component,
   node_phase3_unit_tests,
+  node_phase3_assisted_execution,
 } from './nodes/phase3-construction'
 
 export {

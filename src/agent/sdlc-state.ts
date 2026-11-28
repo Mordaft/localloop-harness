@@ -20,6 +20,7 @@ export type {
   RepairAttemptEntry,
   RepairAttemptLedger,
   ScopedArtifactType,
+  VerificationRoutingContext,
 } from './context/types'
 
 export type SdlcPhase =
@@ -240,6 +241,7 @@ export interface ProjectProgressEvent {
   type:
     | 'UNIT_TEST_PASS'
     | 'UNIT_TEST_FAIL'
+    | 'UNIT_TEST_ASSISTED_WAIT'
     | 'E2E_AUDIT_PASS'
     | 'E2E_AUDIT_FAIL'
     | 'E2E_SIMULATION'
@@ -248,6 +250,27 @@ export interface ProjectProgressEvent {
     | 'COMPONENT_VERIFIED'
   componentId?: string
   evidenceSummary: string
+}
+
+export interface AssistedExecutionRequest {
+  requestId: string
+  componentId?: string
+  phase: SdlcPhase
+  command: string
+  reason: string
+  sandboxError?: string
+  expectedOutcome?: string
+  requestedAt: string
+}
+
+export interface AssistedExecutionResponse {
+  requestId?: string
+  mode: 'manual_output' | 'tether_connected'
+  confirmed: boolean
+  command: string
+  output: string
+  exitCode: number
+  respondedAt: string
 }
 
 export interface RcaDiagnosis {
@@ -370,6 +393,18 @@ export const SDLCState = Annotation.Root({
   unitEvidences: Annotation<Record<string, AtomicTestEvidence>>({
     reducer: (curr, next) => ({ ...curr, ...next }),
     default: () => ({}),
+  }),
+  componentRepairCounts: Annotation<Record<string, number>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  pendingAssistedExecution: Annotation<AssistedExecutionRequest | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  assistedExecutionResponse: Annotation<AssistedExecutionResponse | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
   }),
 
   // FASE 4: E2E y Aprobación Formal de Negocio (HITL)

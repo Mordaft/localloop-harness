@@ -12,6 +12,7 @@ import {
   node_phase2_gatekeeper,
   node_phase3_implement_component,
   node_phase3_unit_tests,
+  node_phase3_assisted_execution,
   node_phase4_e2e_runner,
   node_phase4_business_compile,
   node_phase4_business_decision,
@@ -37,11 +38,12 @@ const workflow = new StateGraph(SDLCState)
   // Despachador de Componentes (Fin-Inicio)
   .addNode('component_scheduler', node_component_scheduler)
 
-  // Nodos Fase 2 & 3: Diseño y Construcción por Componente
+  // Nodos Fase 2 & 3: Diseño, Construcción, Pruebas Unitarias y Ejecución Asistida HITL por Componente
   .addNode('phase2_technical_design', node_phase2_technical_design)
   .addNode('phase2_gatekeeper', node_phase2_gatekeeper)
   .addNode('phase3_implement_component', node_phase3_implement_component)
   .addNode('phase3_unit_tests', node_phase3_unit_tests)
+  .addNode('phase3_assisted_execution', node_phase3_assisted_execution)
 
   // Nodos Fase 4: Integración E2E y Auditoría de Negocio
   .addNode('phase4_e2e_runner', node_phase4_e2e_runner)
@@ -79,15 +81,46 @@ const workflow = new StateGraph(SDLCState)
     if (state.activeComponentId) {
       return 'phase2_technical_design'
     }
+    // Red de seguridad: si ningún componente está READY pero existe un componente en FAILED sin haber pasado por RCA,
+    // reconducir a phase5_resilience en vez de cortar silenciosamente en END.
+    const unresolvedFailed = Object.values(state.componentsGraph || {}).find(
+      (c) => c.status === 'FAILED' && (state.componentRepairCounts?.[c.id] ?? 0) < 2,
+    )
+    if (unresolvedFailed) {
+      return 'phase5_resilience'
+    }
     return END
   })
 
-  // Ciclo Fase 2 y 3 por componente
+  // Ciclo Fase 2 y 3 por componente con autorecuperación y ejecución asistida HITL
   .addEdge('phase2_technical_design', 'phase2_gatekeeper')
   .addEdge('phase2_gatekeeper', 'phase3_implement_component')
   .addEdge('phase3_implement_component', 'phase3_unit_tests')
-  // Tras las pruebas unitarias, el flujo vuelve al scheduler para evaluar el siguiente componente listo
-  .addEdge('phase3_unit_tests', 'component_scheduler')
+  .addConditionalEdges('phase3_unit_tests', (state) => {
+    if (state.pendingAssistedExecution) {
+      return 'phase3_assisted_execution'
+    }
+    if (state.currentPhase === '5_STRATEGIC_RESILIENCE') {
+      return 'phase5_resilience'
+    }
+    if (
+      state.activeComponentId &&
+      state.componentsGraph[state.activeComponentId]?.status === 'FAILED' &&
+      Boolean((state.phaseEphemeralContext as Record<string, unknown> | undefined)?.unitFailureRemediation)
+    ) {
+      return 'phase3_implement_component'
+    }
+    return 'component_scheduler'
+  })
+  .addConditionalEdges('phase3_assisted_execution', (state) => {
+    if (state.pendingAssistedExecution) {
+      return 'phase3_assisted_execution'
+    }
+    if (state.activeComponentId) {
+      return 'phase3_unit_tests'
+    }
+    return 'component_scheduler'
+  })
 
   // Flujo Fase 4 (E2E & HITL)
   .addEdge('phase4_e2e_runner', 'phase4_business_compile')
@@ -118,15 +151,25 @@ const workflow = new StateGraph(SDLCState)
   .addEdge('phase6_doc_projection', END)
 
 /**
- * Grafo compilado con los 3 puntos de interrupción Human-in-the-Loop (HITL):
+ * Grafo compilado con los 4 puntos de interrupción Human-in-the-Loop (HITL):
  * 1. Antes de procesar las respuestas de descubrimiento en Fase 0 (espera respuesta del usuario & MCP).
  * 2. Antes de confirmar el marco de referencia en Fase 1 (espera feedback del usuario sobre framework y estructura).
- * 3. Antes de evaluar la decisión de negocio tras la compilación de evidencias E2E en Fase 4.
+ * 3. Antes de procesar la ejecución asistida / reconexión Tether en Fase 3 cuando el sandbox no es viable.
+ * 4. Antes de evaluar la decisión de negocio tras la compilación de evidencias E2E en Fase 4.
  */
 export const compiledSDLCGraph = workflow.compile({
   checkpointer: getSharedIndexedDBSaver(),
-  interruptBefore: ['phase0_process_discovery', 'phase1_confirm_framework', 'phase4_business_decision'],
+  interruptBefore: [
+    'phase0_process_discovery',
+    'phase1_confirm_framework',
+    'phase3_assisted_execution',
+    'phase4_business_decision',
+  ],
 })
+compiledSDLCGraph.config = {
+  ...(compiledSDLCGraph.config || {}),
+  recursionLimit: 250,
+}
 
 // Re-exportaciones de compatibilidad pública
 export {

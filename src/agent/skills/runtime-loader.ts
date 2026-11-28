@@ -11,6 +11,7 @@ import type { StoredMcpServer } from '../../memory/app-db'
 import { getWebGuidanceToolSpecs } from '../../memory/web-guidance-manager'
 import { getBrowserSandboxToolSpec, getSandboxToolSpec } from '../../sandbox/code-runner'
 import { getEngramToolSpecs } from '../agent-graph'
+import { getAssistedExecutionToolSpec } from '../sdlc/verification/assisted-execution'
 import type { SDLCStateType } from '../sdlc-state'
 import { getSkillDefinition } from './skills-tree'
 import type { EngramContextFilter, SkillDefinition } from './types'
@@ -49,6 +50,9 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
 
   const browserSandbox = getBrowserSandboxToolSpec()
   map.set(browserSandbox.function.name, browserSandbox)
+
+  const assistedExec = getAssistedExecutionToolSpec()
+  map.set(assistedExec.function.name, assistedExec)
 
   // Herramientas de Modern Web Guidance (engram-ts + Lunr)
   for (const spec of getWebGuidanceToolSpecs()) {

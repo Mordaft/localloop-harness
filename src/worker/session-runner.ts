@@ -4,6 +4,7 @@ import {
   unregisterSessionCallbacks,
 } from '../agent/agent-graph'
 import { compiledSDLCGraph } from '../agent/sdlc-graph'
+import { parseAssistedExecutionUserResponse } from '../agent/sdlc'
 import type { Phase0ThreeStepData, SdlcPhase } from '../agent/sdlc-state'
 import { trace } from '../diagnostics'
 import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums'
@@ -176,10 +177,21 @@ export async function executeSessionTurn(
 
   try {
     if (session.skill === 'ProjectRigor_Interviewer' || session.skill === 'sdlc' || !session.skill || session.skill === 'skill_general') {
-      const threadConfig = { configurable: { thread_id: session.threadId } }
-      const currentGraphState = await compiledSDLCGraph.getState(threadConfig).catch(() => null)
+      const baseThreadConfig = { configurable: { thread_id: session.threadId } }
+      const currentGraphState = await compiledSDLCGraph.getState(baseThreadConfig).catch(() => null)
+      const knownCompCount = Math.max(
+        Object.keys((currentGraphState?.values as any)?.componentsGraph || {}).length,
+        phase0Data?.step3?.featureComponentMappings?.length || 0,
+        session.phase0Data?.step3?.featureComponentMappings?.length || 0,
+        12,
+      )
+      const threadConfig = {
+        ...baseThreadConfig,
+        recursionLimit: Math.max(250, knownCompCount * 20 + 60),
+      }
       const currentPhase: string | undefined =
         (currentGraphState?.values as any)?.currentPhase || session.currentPhase
+      const pendingAssistedExec = (currentGraphState?.values as any)?.pendingAssistedExecution
       const hasActiveCheckpoint = Boolean(
         currentGraphState &&
           ((Array.isArray(currentGraphState.next) && currentGraphState.next.length > 0) ||
@@ -195,7 +207,13 @@ export async function executeSessionTurn(
           messages: historyMessages,
         }
         const lowerPrompt = userPrompt.toLowerCase()
-        if (currentPhase === '4_E2E_BUSINESS_AUDIT') {
+        if (pendingAssistedExec && currentPhase === '3_COMPONENT_CONSTRUCTION') {
+          updatePayload.assistedExecutionResponse = parseAssistedExecutionUserResponse(
+            userPrompt.trim(),
+            pendingAssistedExec,
+          )
+          updatePayload.businessApproval = null
+        } else if (currentPhase === '4_E2E_BUSINESS_AUDIT') {
           const isExplicitReject =
             /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|rca|bug)\b/i.test(
               lowerPrompt,
@@ -290,6 +308,11 @@ export async function executeSessionTurn(
       } else if (finalState.currentPhase === '0_DISCOVERY_RIGOR' && !finalState.discoveryCompleted) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (finalState.currentPhase === '1_STRATEGY_AND_PLAN' && !finalState.phase1FrameworkAgreed) {
+        resolvedStatus = SessionStatus.WAITING_APPROVAL
+      } else if (
+        finalState.currentPhase === '3_COMPONENT_CONSTRUCTION' &&
+        Boolean(finalState.pendingAssistedExecution)
+      ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (finalState.currentPhase === '4_E2E_BUSINESS_AUDIT' && !finalState.businessApproval) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL

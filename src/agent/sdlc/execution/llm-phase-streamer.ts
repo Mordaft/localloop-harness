@@ -621,6 +621,15 @@ export async function streamLlmPhase(params: {
               domSelector: typeof tc.args.domSelector === 'string' ? tc.args.domSelector : undefined,
             })
             toolResultOutput = JSON.stringify(browserRes)
+          } else if (tc.name === 'request_assisted_execution') {
+            toolResultOutput = JSON.stringify({
+              status: 'assisted_execution_queued',
+              command: String(tc.args.command ?? ''),
+              reason: String(tc.args.reason ?? ''),
+              componentId: tc.args.componentId ? String(tc.args.componentId) : undefined,
+              message:
+                'Solicitud de ejecución asistida HITL / conexión Tether registrada para pausa controlada en el grafo.',
+            })
           } else if (tc.name === 'plan_and_delegate_tasks' || tc.name === 'delegate_subagent_scope') {
             const engram = getPersistentEngram()
             const rawTasks = Array.isArray(tc.args.tasks)

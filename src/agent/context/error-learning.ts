@@ -125,7 +125,7 @@ export function extractImplicatedFilePathsFromError(
  * para reutilizarse en todos los desarrollos (`localloop-global`).
  */
 export function distillLearnedGuardrail(params: {
-  scopeHint?: 'unit_test' | 'compilation' | 'e2e_remediation' | 'rca'
+  scopeHint?: 'unit_test' | 'compilation' | 'e2e_remediation' | 'rca' | 'verification_routing'
   componentId?: string
   errorText: string
   repairedFiles?: string[]
@@ -144,7 +144,12 @@ export function distillLearnedGuardrail(params: {
   let scope: LearnedGuardrail['scope'] = 'global'
   let rule = ''
 
-  if (params.rca) {
+  if (params.scopeHint === 'verification_routing') {
+    category = 'VERIFICATION_ROUTING'
+    scope = 'global'
+    const firstLine = rawErr.split(/\r?\n/).find((l) => l.trim().length > 8)?.trim() || rawErr
+    rule = `Reconducción de verificación unitaria activa: el sandbox de navegador/JS no es viable directamente (${firstLine.slice(0, 130)}); validar mediante herramienta CLI (Tether MCP o ejecución asistida HITL).`
+  } else if (params.rca) {
     if (params.rca.rootCauseCategory === 'BUSINESS_ASSUMPTION') {
       category = 'BUSINESS_RULE'
       scope = params.componentId ? 'component' : 'global'
@@ -218,7 +223,7 @@ export function distillLearnedGuardrail(params: {
  */
 export async function recordAndPersistLearnedGuardrail(params: {
   sessionId?: number
-  scopeHint?: 'unit_test' | 'compilation' | 'e2e_remediation' | 'rca'
+  scopeHint?: 'unit_test' | 'compilation' | 'e2e_remediation' | 'rca' | 'verification_routing'
   componentId?: string
   errorText: string
   repairedFiles?: string[]

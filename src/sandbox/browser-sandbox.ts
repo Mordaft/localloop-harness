@@ -480,8 +480,38 @@ export function sanitizeTsForBrowser(code: string): string {
   // 3. Strip type alias declarations
   out = out.replace(/^(?:export\s+)?type\s+[A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^>]*>)?\s*=[^;]+;/gm, '')
 
-  // 4. Strip export keywords
-  out = out.replace(/^export\s+default\s+/gm, '').replace(/^export\s+/gm, '')
+  // 4. Strip export keywords and abstract class modifiers
+  out = out
+    .replace(/^export\s+default\s+/gm, '')
+    .replace(/^export\s+abstract\s+class\b/gm, 'class')
+    .replace(/^export\s+/gm, '')
+    .replace(/^\s*abstract\s+class\b/gm, 'class')
+    .replace(/^\s*(?:public|private|protected)?\s*abstract\s+[A-Za-z_$][A-Za-z0-9_$]*\s*\([^;{]*\)\s*(?::\s*[^;]+)?;/gm, '')
+
+  // 4b. Transpile simple TypeScript `enum Name { A = 'a', B = 1, C }` into plain JS object
+  out = out.replace(
+    /^(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{([^}]*)\}/gm,
+    (_m, enumName, bodyRaw) => {
+      let autoVal = 0
+      const entries = String(bodyRaw)
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const eqIdx = part.indexOf('=')
+          if (eqIdx >= 0) {
+            const k = part.slice(0, eqIdx).trim()
+            const v = part.slice(eqIdx + 1).trim()
+            const numV = Number(v)
+            if (!Number.isNaN(numV)) autoVal = numV + 1
+            return `${JSON.stringify(k)}: ${v}`
+          }
+          const current = autoVal++
+          return `${JSON.stringify(part)}: ${current}`
+        })
+      return `const ${enumName} = { ${entries.join(', ')} };`
+    },
+  )
 
   // 5. Strip `implements ...` on class declarations
   out = out.replace(

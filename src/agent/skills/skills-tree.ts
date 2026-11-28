@@ -150,15 +150,24 @@ export const SKILL_TREE: SkillBranch[] = [
         id: 'UnitTest_Engineer',
         branch: 'branch_3_engineering',
         name: 'Ingeniero de Pruebas Unitarias',
-        title: 'Verificación Automatizada Unitaria en Sandbox',
-        description: 'Crea y ejecuta suites unitarias en Sandbox JS o Browser Iframe Sandbox. Emite evidencias de ejecución y capturas visuales de DOM.',
-        allowedTools: ['run_sandboxed_js', 'run_browser_sandbox', 'fs_read_file', 'search_web_guidance', 'read_web_guidance_doc', 'emit_unit_evidence'],
+        title: 'Verificación Automatizada Unitaria y Reconducción Adaptativa',
+        description:
+          'Ejecuta suites unitarias en Sandbox JS, Browser Iframe Sandbox o caminos alternativos (Tether CLI / Ejecución Manual Asistida HITL cuando el sandbox no es viable).',
+        allowedTools: [
+          'run_sandboxed_js',
+          'run_browser_sandbox',
+          'request_assisted_execution',
+          'fs_read_file',
+          'search_web_guidance',
+          'read_web_guidance_doc',
+          'emit_unit_evidence',
+        ],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
           tags: ['unit_tests', 'spec_contracts'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: UnitTest_Engineer] Eres el responsable de pruebas unitarias de ${state.activeComponentId}. Ejecuta los tests en Sandbox JS o en Browser Iframe Sandbox si el componente incluye DOM, HTML o Canvas. Valida cobertura, aserciones y evidencias visuales. Solo si tienen éxito emite la evidencia de PASS.`,
+          `[SKILL: UnitTest_Engineer] Eres el responsable de pruebas unitarias de ${state.activeComponentId}. Valida el componente en Sandbox JS o Browser Iframe Sandbox cuando sea viable; si el código TypeScript o sus dependencias hacen inviable el sandbox del navegador, reconduce la validación por herramientas CLI (Tether MCP si está activo o request_assisted_execution para solicitar conexión de Tether o ejecución manual asistida HITL). Solo si las pruebas tienen éxito emite evidencia de PASS.`,
       },
     ],
   },

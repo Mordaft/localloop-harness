@@ -18,6 +18,7 @@ import type {
   GlobalPhase0Anchor,
   GlobalPhase1DesignAnchor,
   LearnedGuardrail,
+  VerificationRoutingContext,
 } from './types'
 
 export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP]
@@ -25,7 +26,8 @@ export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOO
 2. Código Completo de Producción: Todo código fuente emitido debe ser completo, autocontenido y transpilable/ejecutable, sin stubs ni placeholders (\`// TODO\`, \`...\`), sin bloques Markdown anidados dentro del código y con exportaciones explícitas coherentes con sus dependencias.
 3. Persistencia en Workspace: Cuando debas escribir archivos, utiliza la herramienta \`fs_write_file\` (si está autorizada para tu rol) o bloques cercados anotados con \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
 4. Higiene de Runtime TypeScript/Navegador: En entornos TypeScript de navegador nunca importes tipos globales del DOM como \`import { HTMLElement } from 'dom'\` (\`HTMLElement\`, \`Document\`, \`Window\` ya son globales).
-5. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.`
+5. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.
+6. Verificación Adaptativa y Reconducción de Caminos: Distingue siempre entre un defecto real del código/contrato y una limitación estructural del sandbox del navegador/JS (ej. código TypeScript modular, imports de paquetes externos, TSX/decoradores o runtimes nativos). Cuando el sandbox por defecto no sea viable, reconduce la validación por caminos alternativos usando las herramientas provistas: ejecución CLI real vía Tether MCP si está activo o solicitud de ejecución asistida HITL (\`request_assisted_execution\`) donde el usuario conecta Tether o ejecuta el comando manualmente y entrega su salida con la misma semántica de herramienta que Tether.`
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0
@@ -563,6 +565,35 @@ export function formatE2eInterfaceAtlasMarkdown(params: {
     : tightest
 }
 
+/**
+ * Apartado especial de Ingeniería de Contexto:
+ * Construye el protocolo determinista de Reconducción de Verificación y Caminos Alternativos
+ * para desacoplar las limitaciones del sandbox de navegador/JS respecto a defectos reales del código.
+ */
+export function buildVerificationRoutingMarkdown(ctx?: VerificationRoutingContext | null): string {
+  if (!ctx) return ''
+  const lines = [
+    `[ESTRATEGIA DE INGENIERÍA DE CONTEXTO — RECONDUCCIÓN DE VERIFICACIÓN Y CAMINOS ALTERNATIVOS]`,
+    `- Método por defecto evaluado: \`${ctx.defaultMethod}\` -> ${
+      ctx.defaultMethodViable
+        ? 'VIABLE (entorno autocontenido compatible)'
+        : `NO VIABLE (${ctx.unviabilityReason || 'código TypeScript modular o dependencias incompatibles con el sandbox de navegador'})`
+    }`,
+    `- Estado de Tether MCP (Ejecución CLI en Anfitrión): ${
+      ctx.tetherAvailable
+        ? `ACTIVO (\`${ctx.tetherToolName || 'mcp_tether'}\`) — disponible como camino alternativo directo`
+        : 'NO ACTIVO (certeza de ausencia de daemon Tether conectado)'
+    }`,
+    `- Comando de verificación canónico del componente: \`${ctx.recommendedTestCommand}\``,
+    `- Ruta operativa seleccionada: \`${ctx.activeRoute}\``,
+    `Reglas de Reconducción por Herramientas:`,
+    `  1. Si el método por defecto en sandbox no es viable y Tether MCP está ACTIVO: reconducir inmediatamente la prueba unitaria ejecutando \`${ctx.recommendedTestCommand}\` mediante Tether MCP y validando la salida con rigor LLD.`,
+    `  2. Si el método por defecto en sandbox no es viable y existe certeza de que Tether MCP NO está activo: solicitar asistencia del usuario mediante \`${ctx.assistedHitlToolName}\` informando que la validación en sandbox no es viable y ofreciendo (a) conectar Tether MCP como método alternativo o (b) ejecutar manualmente \`${ctx.recommendedTestCommand}\` y entregar la salida en el ciclo HITL (tratada como herramienta equivalente a Tether).`,
+    `  3. Si el entorno de prueba es viable (o la salida de Tether / Ejecución Manual Asistida reporta un error real de tipos, compilación o aserciones): realimentar el bucle de construcción para reparar el código fuente sin cortar el grafo.`,
+  ]
+  return lines.join('\n')
+}
+
 export interface AssemblePhaseContextParams {
   state: Partial<SDLCStateType>
   sdlcPhase?: SdlcPhase
@@ -577,6 +608,8 @@ export interface AssemblePhaseContextParams {
   componentId?: string
   /** Bloque [U3] determinista recuperado de Engram (scaffolding por componente o Atlas E2E) */
   engramSliceMarkdown?: string
+  /** Apartado especial de Ingeniería de Contexto para reconducción de validación hacia caminos alternativos */
+  verificationRouting?: VerificationRoutingContext
   /** Bloque [U4] tarea efímera del nodo actual */
   ephemeralTaskPrompt: string
   /** Segmento opcional efímero de trayectoria de auto-reparación intra-bucle */
@@ -616,8 +649,9 @@ export function assemblePhaseContext(params: AssemblePhaseContextParams): Assemb
     componentId: params.componentId,
   })
 
-  // [U3] Slice determinista de Engram
-  const u3 = (params.engramSliceMarkdown || '').trim()
+  // [U3] Slice determinista de Engram + Apartado especial de Reconducción de Verificación
+  const routingMd = buildVerificationRoutingMarkdown(params.verificationRouting)
+  const u3 = [params.engramSliceMarkdown?.trim() || '', routingMd.trim()].filter(Boolean).join('\n\n')
 
   // [U4] Tarea efímera del turno + RepairAttemptLedger (si aplica)
   const taskParts = [

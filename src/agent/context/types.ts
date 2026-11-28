@@ -140,12 +140,30 @@ export interface LearnedGuardrail {
   /** 'global' persiste entre todos los desarrollos (localloop-global); 'component' es local a un componente */
   scope: 'global' | 'component'
   componentId?: string
-  category: 'COMPILATION' | 'DEPENDENCY_API' | 'SANDBOX_UI' | 'CONTRACT' | 'BUSINESS_RULE'
+  category:
+    | 'COMPILATION'
+    | 'DEPENDENCY_API'
+    | 'SANDBOX_UI'
+    | 'SANDBOX_LIMITATION'
+    | 'VERIFICATION_ROUTING'
+    | 'CONTRACT'
+    | 'BUSINESS_RULE'
   /** Regla accionable concisa (máx. 1-2 líneas) */
   rule: string
   /** Error o RCA que originó la lección */
   evidenceRef?: string
   createdAt: string
+}
+
+export interface VerificationRoutingContext {
+  defaultMethod: 'browser_iframe_sandbox' | 'js_sandbox'
+  defaultMethodViable: boolean
+  unviabilityReason?: string
+  tetherAvailable: boolean
+  tetherToolName?: string
+  recommendedTestCommand: string
+  assistedHitlToolName: string
+  activeRoute: 'default_sandbox' | 'tether_cli' | 'assisted_hitl'
 }
 
 export interface ContextTokenBreakdown {
