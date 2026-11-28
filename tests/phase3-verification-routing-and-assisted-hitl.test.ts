@@ -526,13 +526,24 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
 
     // Ahora simulamos que el usuario conecta Tether MCP y pulsa "Reanudar con Tether MCP"
     const tetherCalledCmds: string[] = []
+    const tetherCalledShells: string[] = []
     globalThis.fetch = (async (url: any, init: any) => {
       const urlStr = String(url)
       if (urlStr.includes('/auth/connect')) {
-        return new Response(JSON.stringify({ token: 'tok-test-tether', status: 'authorized' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        })
+        return new Response(
+          JSON.stringify({
+            token: 'tok-test-tether',
+            status: 'authorized',
+            environment: {
+              os: 'windows',
+              available_shells: ['powershell.exe', 'cmd.exe'],
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
       }
       if (urlStr.includes('7432')) {
         const body = JSON.parse(String(init?.body || '{}'))
@@ -550,9 +561,17 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
               result: {
                 tools: [
                   {
-                    name: 'execute_command',
+                    name: 'session_exec',
                     description: 'Execute CLI command in host terminal via Tether',
-                    inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+                    inputSchema: {
+                      type: 'object',
+                      properties: {
+                        session_id: { type: 'string' },
+                        shell: { type: 'string', enum: ['powershell.exe', 'cmd.exe'] },
+                        command: { type: 'string' },
+                      },
+                      required: ['session_id', 'shell', 'command'],
+                    },
                   },
                 ],
               },
@@ -561,13 +580,28 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
           )
         }
         if (body.method === 'tools/call') {
+          const callShell = String(body.params?.arguments?.shell || '')
+          if (!callShell) {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  isError: true,
+                  content: [{ type: 'text', text: 'missing required parameter "shell"' }],
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          tetherCalledShells.push(callShell)
           tetherCalledCmds.push(String(body.params?.arguments?.command || ''))
           return new Response(
             JSON.stringify({
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                content: [{ type: 'text', text: JSON.stringify({ exitCode: 0, stdout: '✓ tests/comp_ts_tether.test.ts (1 test) PASS' }) }],
+                content: [{ type: 'text', text: JSON.stringify({ session_id: 'sess-tether-1', shell: callShell, exit_code: 0, output: '✓ tests/comp_ts_tether.test.ts (1 test) PASS' }) }],
               },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -606,6 +640,10 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
       assert(
         tetherCalledCmds.some((cmd) => cmd.includes('vitest run tests/comp_ts_tether.test.ts')),
         `Tether debe haber ejecutado vitest sobre el componente (ejecutados: ${JSON.stringify(tetherCalledCmds)})`,
+      )
+      assert(
+        tetherCalledShells.every((sh) => sh === 'cmd.exe' || sh === 'powershell.exe') && tetherCalledShells.length > 0,
+        `Tether session_exec debe haber recibido siempre el parámetro obligatorio shell válido (recibidos: ${JSON.stringify(tetherCalledShells)})`,
       )
       assert.strictEqual(
         resumedWithTether.componentsGraph['comp_ts_tether']?.status,

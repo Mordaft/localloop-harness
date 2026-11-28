@@ -1,10 +1,19 @@
 import {
+  analyzeAndAssignMcpCapabilities,
+  buildRoleMcpPromptSupplementFromAssignment,
   callMcpTool,
+  clearMcpCapabilityCache,
   closeTetherSession,
+  executeCliViaMcp,
+  extractAvailableTetherShells,
+  getTetherEnvironment,
+  getTetherSessionForShell,
   readTetherSessionScreen,
+  resolveTetherShell,
   sendTetherSessionInput,
   sanitizeCommandForTether,
   sanitizePathForTetherSandbox,
+  setTetherEnvironment,
   type McpToolDefinition,
 } from '../src/mcp/mcp-client'
 
@@ -164,6 +173,7 @@ async function runTetherIntegrationTests(): Promise<void> {
     })
 
     assert(lastMcpCallBody.params.arguments.session_id === 'tether-sess-100', 'Debe auto-inyectar el session_id activo')
+    assert(lastMcpCallBody.params.arguments.shell === 'cmd.exe', 'Debe incluir obligatoriamente el parámetro shell en session_exec')
     assert(lastMcpCallBody.params.arguments.command === 'npm run build', 'Debe sanitizar el comando')
     assert(lastMcpCallBody.params.arguments.timeout_ms === 60000, 'Debe auto-establecer timeout_ms')
 
@@ -183,10 +193,368 @@ async function runTetherIntegrationTests(): Promise<void> {
 
     assert(lastMcpCallBody.params.arguments.text === 'dir /b\r\n', 'Debe renombrar input a text')
     assert(lastMcpCallBody.params.arguments.press_enter === true, 'Debe asignar press_enter')
+    assert(lastMcpCallBody.params.arguments.shell === undefined, 'session_input no debe inyectar shell')
 
     console.log('✓ Adaptación de herramientas de Tether en callMcpTool verificada.')
   } finally {
     globalThis.fetch = originalFetch
+    clearMcpCapabilityCache(true)
+  }
+
+  // [Test 4] Contrato obligatorio `shell` con enum dinámico de Mordaft/tether, reglas PS 5.x y aislamiento multi-shell
+  console.log('[Test 4] Verificando contrato obligatorio `shell`, enum dinámico, reglas PS 5.x y prevención de `shell mismatch`...')
+  {
+    const prevFetch = globalThis.fetch
+    const recordedCalls: Array<{ name: string; args: Record<string, unknown> }> = []
+
+    const winSessionOpenTool: McpToolDefinition = {
+      serverName: 'tether',
+      serverUrl: 'http://127.0.0.1:7432/mcp',
+      name: 'session_open',
+      qualifiedName: 'mcp_tether_session_open',
+      description:
+        '[MCP: tether] Open a new isolated PTY terminal tab in the agent\'s authorized workspace_root using a mandatory available CLI option and return its session_id.',
+      inputSchema: {
+        type: 'object',
+        required: ['shell'],
+        properties: {
+          shell: {
+            type: 'string',
+            enum: ['powershell.exe', 'cmd.exe', 'git-bash'],
+            description:
+              'Mandatory CLI/shell interpreter for the new PTY session. Must be one of the detected host CLI options [powershell.exe, cmd.exe, git-bash].',
+          },
+          name: { type: 'string' },
+        },
+      },
+    }
+
+    const winSessionExecTool: McpToolDefinition = {
+      serverName: 'tether',
+      serverUrl: 'http://127.0.0.1:7432/mcp',
+      name: 'session_exec',
+      qualifiedName: 'mcp_tether_session_exec',
+      description:
+        '[MCP: tether] Validate command via Command Guard AST, execute in the PTY session using the mandatory selected CLI option, and return clean ANSI-stripped output + exit code.',
+      inputSchema: {
+        type: 'object',
+        required: ['session_id', 'shell', 'command'],
+        properties: {
+          session_id: { type: 'string' },
+          shell: {
+            type: 'string',
+            enum: ['powershell.exe', 'cmd.exe', 'git-bash'],
+            description:
+              'Mandatory CLI/shell interpreter that matches the command syntax and target session.',
+          },
+          command: { type: 'string' },
+          timeout_ms: { type: 'number' },
+        },
+      },
+    }
+
+    try {
+      const report = await analyzeAndAssignMcpCapabilities({
+        preDiscoveredTools: [winSessionOpenTool, winSessionExecTool],
+        forceRefresh: true,
+      })
+
+      const avail = extractAvailableTetherShells(winSessionExecTool)
+      assert(
+        avail.join(',') === 'powershell.exe,cmd.exe,git-bash',
+        `Debe extraer el enum dinámico del host: ${avail.join(',')}`,
+      )
+
+      // Verificar reglas de selección de shell:
+      // 1) Comando con && en host Windows sin pwsh -> NUNCA debe elegir powershell.exe (bloqueado en guard.go de Tether)
+      const shellForChainedCmd = resolveTetherShell({
+        command: 'npm run build && npm test',
+        tool: winSessionExecTool,
+      })
+      assert(
+        shellForChainedCmd === 'cmd.exe',
+        `Para comando con && sin pwsh debe elegir cmd.exe en vez de powershell.exe: recibido "${shellForChainedCmd}"`,
+      )
+
+      // 2) Comando con cmdlets de PowerShell sin && -> elige powershell.exe
+      const shellForPsCmdlet = resolveTetherShell({
+        command: 'Get-ChildItem src; Select-String -Path src/main.ts -Pattern "export"',
+        tool: winSessionExecTool,
+      })
+      assert(
+        shellForPsCmdlet === 'powershell.exe',
+        `Para cmdlets PowerShell con ';' debe elegir powershell.exe: recibido "${shellForPsCmdlet}"`,
+      )
+
+      // 3) Normalización de alias del LLM ("powershell" -> "powershell.exe", "bash" -> "git-bash")
+      assert(
+        resolveTetherShell({ requestedShell: 'powershell', command: 'Get-Location', tool: winSessionExecTool }) ===
+          'powershell.exe',
+        'Debe normalizar alias "powershell" al valor exacto del enum "powershell.exe"',
+      )
+      assert(
+        resolveTetherShell({ requestedShell: 'bash', command: 'ls -la', tool: winSessionExecTool }) === 'git-bash',
+        'Debe normalizar alias "bash" a "git-bash" cuando este es el bash detectado en Windows',
+      )
+
+      // 4) Host Linux/macOS donde cmd.exe NO existe (`enum: ['zsh', 'bash', 'sh']`)
+      const unixExecTool: McpToolDefinition = {
+        ...winSessionExecTool,
+        serverUrl: 'http://127.0.0.1:7499/mcp',
+        inputSchema: {
+          type: 'object',
+          required: ['session_id', 'shell', 'command'],
+          properties: {
+            session_id: { type: 'string' },
+            shell: { type: 'string', enum: ['zsh', 'bash', 'sh'] },
+            command: { type: 'string' },
+          },
+        },
+      }
+      const unixShell = resolveTetherShell({
+        command: 'pnpm test',
+        tool: unixExecTool,
+      })
+      assert(
+        unixShell === 'bash',
+        `En host Unix debe seleccionar un shell POSIX disponible (bash) y nunca cmd.exe: recibido "${unixShell}"`,
+      )
+
+      // 5) Verificar que el suplemento de prompt para el LLM incluye el mandato explícito de `shell` y el enum detectado
+      const implSupplement = buildRoleMcpPromptSupplementFromAssignment(
+        report.roleAssignments['Component_Implementer'],
+      )
+      assert(
+        implSupplement.includes('PARÁMETRO OBLIGATORIO `shell` EN CADA EJECUCIÓN') &&
+          implSupplement.includes('`powershell.exe`, `cmd.exe`, `git-bash`'),
+        'El suplemento MCP del rol debe instruir sobre el parámetro obligatorio `shell` y listar el enum del host',
+      )
+
+      // 6) Simular servidor real Mordaft/tether que RECHAZA llamadas sin `shell` o con `shell mismatch`
+      const activeServerSessions = new Map<string, string>()
+      let seq = 0
+
+      globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+        const urlStr = String(url)
+        if (urlStr.includes('/auth/connect')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'strict-tether-token',
+              token_type: 'Bearer',
+              workspace_root: 'c:\\Users\\alvar\\git\\localloop',
+              environment: {
+                os: 'windows',
+                os_version: 'Microsoft Windows [Version 10.0.26100]',
+                arch: 'amd64',
+                default_shell: 'powershell.exe',
+                available_shells: ['powershell.exe', 'cmd.exe', 'git-bash'],
+                shells: [
+                  {
+                    name: 'powershell.exe',
+                    version: 'Windows PowerShell 5.1',
+                    syntax_hint: "use ';' to chain commands ('&&' and '||' are NOT supported in 5.x)",
+                  },
+                  {
+                    name: 'cmd.exe',
+                    version: 'Windows Command Prompt',
+                    syntax_hint: "use '&' or '&&' to chain",
+                  },
+                  {
+                    name: 'git-bash',
+                    version: 'GNU bash 5.2',
+                    syntax_hint: 'POSIX/Bash CLI',
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+
+        if (urlStr.includes('7432/mcp')) {
+          const body = JSON.parse(String(init?.body || '{}'))
+          if (body.method === 'tools/call') {
+            const name = String(body.params?.name || '')
+            const args = (body.params?.arguments || {}) as Record<string, unknown>
+            recordedCalls.push({ name, args: { ...args } })
+
+            const allowed = ['powershell.exe', 'cmd.exe', 'git-bash']
+            const sh = String(args.shell || '').trim()
+            if (!sh || !allowed.includes(sh)) {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: {
+                    isError: true,
+                    content: [
+                      {
+                        type: 'text',
+                        text: `missing required parameter "shell": you must explicitly choose one of the available CLI options [powershell.exe, cmd.exe, git-bash]`,
+                      },
+                    ],
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              )
+            }
+
+            if (name === 'session_open') {
+              seq++
+              const sid = `sess-${seq}`
+              activeServerSessions.set(sid, sh)
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          session_id: sid,
+                          shell: sh,
+                          shell_version: '1.0',
+                          state: 'IDLE',
+                        }),
+                      },
+                    ],
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              )
+            }
+
+            if (name === 'session_exec') {
+              let sid = String(args.session_id || '').trim()
+              if (sid && activeServerSessions.has(sid)) {
+                const sessShell = activeServerSessions.get(sid)!
+                if (sessShell !== sh) {
+                  return new Response(
+                    JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: body.id,
+                      result: {
+                        isError: true,
+                        content: [
+                          {
+                            type: 'text',
+                            text: `shell mismatch: session "${sid}" runs "${sessShell}", but shell "${sh}" was specified`,
+                          },
+                        ],
+                      },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } },
+                  )
+                }
+              } else {
+                // Auto-open o reutilización por shell en Tether (resolveOrOpenSessionForShell)
+                const existingForShell = Array.from(activeServerSessions.entries()).find(([, s]) => s === sh)?.[0]
+                if (existingForShell) {
+                  sid = existingForShell
+                } else {
+                  seq++
+                  sid = `sess-${seq}`
+                  activeServerSessions.set(sid, sh)
+                }
+              }
+
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: body.id,
+                  result: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: JSON.stringify({
+                          session_id: sid,
+                          shell: sh,
+                          output: `OK_ON_${sh}`,
+                          exit_code: 0,
+                          state: 'IDLE',
+                        }),
+                      },
+                    ],
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+              )
+            }
+          }
+        }
+        return new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+      }) as typeof fetch
+
+      // 6a. Ejecución programática con executeCliViaMcp -> debe abrir sesión con `shell: "cmd.exe"` y ejecutar `session_exec` con `shell: "cmd.exe"`
+      const exec1 = await executeCliViaMcp(
+        'npx vitest run tests/c7.test.ts',
+        { workspace: 'c:/Users/alvar/git/localloop' },
+        winSessionExecTool,
+      )
+      assert(exec1.ok && exec1.output.includes('OK_ON_cmd.exe'), `Ejecución en cmd.exe debe ser exitosa: ${exec1.output}`)
+      assert(
+        recordedCalls.some((c) => c.name === 'session_open' && c.args.shell === 'cmd.exe'),
+        'Debe haber abierto sesión pasando shell="cmd.exe"',
+      )
+      assert(
+        recordedCalls.some(
+          (c) => c.name === 'session_exec' && c.args.shell === 'cmd.exe' && c.args.session_id === 'sess-1',
+        ),
+        'Debe haber ejecutado session_exec pasando shell="cmd.exe" y session_id="sess-1"',
+      )
+
+      // 6b. El LLM invoca directamente `session_exec` pidiendo `shell: "git-bash"` e incluso pasando por error `session_id: "sess-1"` (que era cmd.exe):
+      // callMcpTool debe evitar `shell mismatch` redirigiendo a una sesión propia de `git-bash` (`sess-2`) y registrándola en caché!
+      const rawBashOut = await callMcpTool(
+        winSessionExecTool,
+        {
+          session_id: 'sess-1',
+          shell: 'git-bash',
+          command: 'ls -la src',
+        },
+        { workspace: 'c:/Users/alvar/git/localloop' },
+      )
+      assert(
+        rawBashOut.includes('OK_ON_git-bash') && !rawBashOut.includes('shell mismatch'),
+        `No debe producirse shell mismatch al cambiar a git-bash: ${rawBashOut}`,
+      )
+      assert(
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'cmd.exe') === 'sess-1',
+        'Debe mantener sess-1 asociada a cmd.exe',
+      )
+      assert(
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'git-bash') === 'sess-2',
+        'Debe asociar sess-2 a git-bash tras la ejecución',
+      )
+
+      // 6c. Verificar que /auth/connect pobló tetherEnvironmentCache con las shells y versiones del host
+      const cachedEnv = getTetherEnvironment('http://127.0.0.1:7432/mcp')
+      assert(
+        Boolean(cachedEnv && cachedEnv.available_shells.includes('git-bash')),
+        'Debe haber cacheado los metadatos de environment devueltos por /auth/connect',
+      )
+
+      setTetherEnvironment('http://127.0.0.1:7432/mcp', {
+        os: 'windows',
+        available_shells: ['pwsh', 'cmd.exe'],
+      })
+      assert(
+        getTetherEnvironment('http://127.0.0.1:7432/mcp')?.available_shells.includes('pwsh') === true,
+        'setTetherEnvironment debe actualizar las shells disponibles del servidor',
+      )
+
+      await closeTetherSession('http://127.0.0.1:7432/mcp', 'sess-1')
+      assert(
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'cmd.exe', true) === undefined,
+        'closeTetherSession debe limpiar el mapeo por shell de la sesión cerrada',
+      )
+
+      console.log('✓ Contrato obligatorio `shell`, enum dinámico, reglas PS 5.x y aislamiento multi-shell verificados con éxito.')
+    } finally {
+      globalThis.fetch = prevFetch
+      clearMcpCapabilityCache(true)
+    }
   }
 
   console.log('\n=== ¡Todas las Pruebas de Integración y Saneamiento de Tether MCP pasaron exitosamente! ===')

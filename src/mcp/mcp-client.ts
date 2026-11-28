@@ -60,11 +60,31 @@ export interface McpAuthConnectContext {
   agentName?: string
   workspace?: string
   sessionId?: string
+  /** Intérprete CLI preferido para ejecuciones Tether (ej. 'cmd.exe', 'pwsh', 'powershell.exe', 'git-bash', 'bash', 'zsh', 'sh'). */
+  shell?: string
   waitForApproval?: boolean
   approvalTimeoutMs?: number
   pollIntervalMs?: number
   forceReconnect?: boolean
   onAuthStatus?: (message: string, status: 'pending_approval' | 'authorized' | 'failed') => void
+}
+
+export interface TetherShellInfo {
+  name: string
+  version?: string
+  path?: string
+  args?: string[]
+  syntax_hint?: string
+}
+
+export interface TetherEnvironmentInfo {
+  os?: string
+  os_version?: string
+  arch?: string
+  default_shell?: string
+  available_shells: string[]
+  shells?: TetherShellInfo[]
+  instructions?: string
 }
 
 interface ResolvedMcpEndpoint {
@@ -78,6 +98,9 @@ const resolvedEndpointCache = new Map<string, ResolvedMcpEndpoint>()
 const serverAuthTokenCache = new Map<string, string>()
 const inFlightAuthPromises = new Map<string, Promise<string | null>>()
 const tetherTokenWorkspaceCache = new Map<string, string>()
+const tetherEnvironmentCache = new Map<string, TetherEnvironmentInfo>()
+const tetherSessionsByOriginAndShell = new Map<string, string>()
+const tetherSessionShellById = new Map<string, string>()
 
 let cachedCapabilityReport: McpCapabilityAssignmentReport | null = null
 let cachedCapabilityTimestamp = 0
@@ -226,6 +249,8 @@ export const KNOWN_CLI_ERROR_PATTERNS: Array<{ pattern: RegExp; description: str
   { pattern: /\b(?:session_id|sessionId|session\s*id)\s+(?:is\s+required|not\s+found|required|invalid)\b/i, description: 'Error de sesión en MCP/Tether (session_id ausente o inválido)' },
   { pattern: /"(?:isError|error)"\s*:\s*true\b/i, description: 'Error explícito en respuesta JSON MCP (isError: true)' },
   { pattern: /\b(?:missing\s+required\s+(?:argument|parameter)|required\s+parameter\s+missing)\b/i, description: 'Parámetro obligatorio faltante en llamada MCP' },
+  { pattern: /\binvalid\s+shell\b|\bshell\s+mismatch:/i, description: 'Intérprete CLI (shell) inválido o incompatible con la sesión activa en Tether' },
+  { pattern: /\bdoes\s+not\s+support\s+["']?(?:&&|\|\|)["']?\s+statement\s+chaining\b/i, description: 'Incompatibilidad sintáctica de operadores && / || en Windows PowerShell 5.x' },
 ]
 
 /**
@@ -778,7 +803,7 @@ export async function authenticateMcpServer(
       }
     } else {
       // Si el workspace cambió en Tether, invalidar la sesión PTY y el token previo
-      tetherActiveSessionCache.delete(originKey)
+      clearTetherSessionsForOrigin(originKey)
       serverAuthTokenCache.delete(originKey)
     }
   }
@@ -883,6 +908,7 @@ export async function authenticateMcpServer(
             if (root) {
               tetherTokenWorkspaceCache.set(originKey, String(root).replace(/\\/g, '/'))
             }
+            ingestTetherEnvironmentFromPayload(server.url, parsed)
           }
           break
         }
@@ -1345,6 +1371,9 @@ async function invokeMcpServerRpc(
         }
 
         if (initRes.ok && (initRes.sessionId || initRes.payload?.result)) {
+          if (isTetherServer(server) && initRes.payload?.result) {
+            ingestTetherInitializeInstructions(serverUrl, initRes.payload.result)
+          }
           const sessionId = initRes.sessionId
           try {
             const notifHeaders: Record<string, string> = {
@@ -1502,14 +1531,18 @@ export async function discoverMcpServerTools(
 
     const rawTools = data.result.tools
     const safePrefix = server.name.replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase()
-    const discovered = rawTools.map((t) => ({
-      serverName: server.name,
-      serverUrl: server.url,
-      name: t.name,
-      qualifiedName: `mcp_${safePrefix}_${t.name}`,
-      description: `[MCP: ${server.name}] ${t.description ?? t.name}`,
-      inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-    }))
+    const discovered = rawTools.map((t) => {
+      const def: McpToolDefinition = {
+        serverName: server.name,
+        serverUrl: server.url,
+        name: t.name,
+        qualifiedName: `mcp_${safePrefix}_${t.name}`,
+        description: `[MCP: ${server.name}] ${t.description ?? t.name}`,
+        inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+      }
+      ingestTetherToolSchemaShells(def)
+      return def
+    })
 
     trace('mcp.discover.success', {
       server: server.name,
@@ -1598,53 +1631,122 @@ export async function callMcpTool(
         : undefined
 
     if (isTetherTool) {
+      const schemaProps = (tool.inputSchema?.properties as Record<string, unknown>) || {}
+      const schemaRequired = Array.isArray(tool.inputSchema?.required)
+        ? (tool.inputSchema.required as string[])
+        : []
+      const isSessionExec = /\b(session_exec)\b/i.test(tool.name)
+      const isSessionMember = /\b(session_exec|session_input|session_screen|session_close)\b/i.test(tool.name)
+      const isControlNoShell = /\b(session_input|session_screen|session_close|close_session)\b/i.test(tool.name)
+      const toolAcceptsShell =
+        !isControlNoShell &&
+        (isSessionOpen ||
+          isSessionExec ||
+          'shell' in schemaProps ||
+          schemaRequired.includes('shell') ||
+          typeof sanitizedArgs.shell === 'string')
+
       if (isSessionOpen) {
         // En Tether, el workspace_root queda fijado exclusivamente en /auth/connect.
-        // session_open no acepta argumentos de carpetas (workspace/cwd/directory) en su esquema.
+        // session_open no acepta argumentos de carpetas (workspace/cwd/directory) en su esquema,
+        // pero EXIGE obligatoriamente el parámetro `shell` de entre las opciones disponibles en el host.
         for (const k of ['workspace', 'cwd', 'directory', 'path', 'workingDirectory', 'workdir']) {
           delete sanitizedArgs[k]
         }
         if (!sanitizedArgs.name) {
           sanitizedArgs.name = authContext?.agentName || authContext?.agentId || 'LocalLoop Terminal'
         }
-        if (!sanitizedArgs.shell) {
-          sanitizedArgs.shell = 'cmd.exe'
-        }
-      } else if (/\b(session_exec|session_input|session_screen|session_close)\b/i.test(tool.name)) {
-        // En herramientas de sesión de Tether, eliminar argumentos de carpetas para evitar violación del Command Guard
+        sanitizedArgs.shell = resolveTetherShell({
+          requestedShell:
+            typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : authContext?.shell,
+          tool,
+          serverUrl: tool.serverUrl,
+        })
+      } else if (isSessionMember || toolAcceptsShell) {
+        // En herramientas de sesión/ejecución de Tether, eliminar argumentos de carpetas para evitar violación del Command Guard
         for (const k of ['workspace', 'cwd', 'directory', 'path', 'workingDirectory', 'workdir']) {
           delete sanitizedArgs[k]
         }
 
-        // Auto-inyectar session_id activo si no se especificó
-        if (!sanitizedArgs.session_id) {
-          const sid = getTetherActiveSessionId(tool.serverUrl)
-          if (sid) sanitizedArgs.session_id = sid
-        }
-
-        if (tool.name === 'session_exec' && typeof sanitizedArgs.command === 'string') {
+        if ((isSessionExec || 'command' in schemaProps) && typeof sanitizedArgs.command === 'string') {
           sanitizedArgs.command = sanitizeCommandForTether(
             sanitizedArgs.command,
             authContext?.workspace || serverAbsWorkspace,
           )
-          if (!sanitizedArgs.timeout_ms) {
+        }
+        if ('cmd' in schemaProps && typeof sanitizedArgs.cmd === 'string') {
+          sanitizedArgs.cmd = sanitizeCommandForTether(
+            sanitizedArgs.cmd,
+            authContext?.workspace || serverAbsWorkspace,
+          )
+        }
+
+        const effectiveCmdText =
+          typeof sanitizedArgs.command === 'string'
+            ? sanitizedArgs.command
+            : typeof sanitizedArgs.cmd === 'string'
+              ? sanitizedArgs.cmd
+              : undefined
+
+        const explicitSessionId =
+          typeof sanitizedArgs.session_id === 'string' && sanitizedArgs.session_id.trim()
+            ? sanitizedArgs.session_id.trim()
+            : undefined
+        const knownSessionShell = explicitSessionId
+          ? getTetherSessionShell(tool.serverUrl, explicitSessionId)
+          : getTetherSessionShell(tool.serverUrl, getTetherActiveSessionId(tool.serverUrl))
+
+        let resolvedExecShell: string | undefined
+        if (toolAcceptsShell) {
+          resolvedExecShell = resolveTetherShell({
+            requestedShell:
+              typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : authContext?.shell,
+            command: effectiveCmdText,
+            tool,
+            serverUrl: tool.serverUrl,
+            preferredSessionShell: knownSessionShell,
+          })
+          sanitizedArgs.shell = resolvedExecShell
+        }
+
+        if (isSessionMember) {
+          if (resolvedExecShell) {
+            // Evitar error `shell mismatch` en Tether: si la sesión explícita o cacheada corre un shell distinto,
+            // redirigir a la sesión activa de `resolvedExecShell` o dejar cadena vacía para auto-apertura transparente en Tether.
+            if (explicitSessionId) {
+              const explicitShell = getTetherSessionShell(tool.serverUrl, explicitSessionId)
+              if (explicitShell && explicitShell.toLowerCase() !== resolvedExecShell.toLowerCase()) {
+                sanitizedArgs.session_id = getTetherSessionForShell(tool.serverUrl, resolvedExecShell) ?? ''
+              }
+            } else {
+              const matchingSid = getTetherSessionForShell(tool.serverUrl, resolvedExecShell)
+              if (matchingSid !== undefined) {
+                sanitizedArgs.session_id = matchingSid
+              }
+            }
+          } else if (!sanitizedArgs.session_id) {
+            const sid = getTetherActiveSessionId(tool.serverUrl)
+            if (sid) sanitizedArgs.session_id = sid
+          }
+
+          if (isSessionExec && typeof sanitizedArgs.command === 'string' && !sanitizedArgs.timeout_ms) {
             sanitizedArgs.timeout_ms = 60000
           }
-        }
 
-        if (tool.name === 'session_input') {
-          if ('input' in sanitizedArgs && !('text' in sanitizedArgs)) {
-            sanitizedArgs.text = sanitizedArgs.input
-            delete sanitizedArgs.input
+          if (tool.name === 'session_input') {
+            if ('input' in sanitizedArgs && !('text' in sanitizedArgs)) {
+              sanitizedArgs.text = sanitizedArgs.input
+              delete sanitizedArgs.input
+            }
+            if (!('press_enter' in sanitizedArgs)) {
+              sanitizedArgs.press_enter = true
+            }
           }
-          if (!('press_enter' in sanitizedArgs)) {
-            sanitizedArgs.press_enter = true
-          }
-        }
 
-        if (tool.name === 'session_screen') {
-          if (!sanitizedArgs.lines) {
-            sanitizedArgs.lines = 50
+          if (tool.name === 'session_screen') {
+            if (!sanitizedArgs.lines) {
+              sanitizedArgs.lines = 50
+            }
           }
         }
       }
@@ -1673,7 +1775,7 @@ export async function callMcpTool(
       authContext,
     )
 
-    const payloadStr = JSON.stringify(payload ?? '')
+    let payloadStr = JSON.stringify(payload ?? '')
     if (
       !isSessionOpen &&
       (payloadStr.includes('The directory name is invalid') ||
@@ -1694,6 +1796,69 @@ export async function callMcpTool(
       )
       if (retryPayload && !retryPayload.error) {
         payload = retryPayload
+        payloadStr = JSON.stringify(payload ?? '')
+      }
+    }
+
+    // Auto-remediación inmediata si Tether rechaza por `shell` ausente/inválido o por `shell mismatch`
+    if (
+      isTetherTool &&
+      (payloadStr.includes('missing required parameter') ||
+        payloadStr.includes('invalid shell') ||
+        payloadStr.includes('shell mismatch:') ||
+        payloadStr.includes('does not support'))
+    ) {
+      const discoveredFromError = parseAvailableShellsFromErrorText(payloadStr)
+      if (discoveredFromError.length > 0) {
+        ingestTetherAvailableShells(tool.serverUrl, discoveredFromError)
+      }
+
+      const mismatchMatch = /session\s+\\?"([^"\\]+)\\?"\s+runs\s+\\?"([^"\\]+)\\?"/i.exec(payloadStr)
+      if (mismatchMatch?.[1] && mismatchMatch?.[2]) {
+        recordTetherSessionBinding(tool.serverUrl, mismatchMatch[1], mismatchMatch[2])
+      }
+
+      const cmdForRetry =
+        typeof sanitizedArgs.command === 'string'
+          ? sanitizedArgs.command
+          : typeof sanitizedArgs.cmd === 'string'
+            ? sanitizedArgs.cmd
+            : undefined
+
+      const isPs5ChainingErr = payloadStr.includes('does not support') && /powershell\.exe/i.test(payloadStr)
+      const retryShell = resolveTetherShell({
+        requestedShell:
+          isPs5ChainingErr || payloadStr.includes('invalid shell')
+            ? undefined
+            : typeof sanitizedArgs.shell === 'string'
+              ? sanitizedArgs.shell
+              : undefined,
+        command: cmdForRetry,
+        tool,
+        serverUrl: tool.serverUrl,
+        excludeShells: isPs5ChainingErr ? ['powershell.exe', 'powershell'] : undefined,
+      })
+
+      const retryArgs: Record<string, unknown> = { ...sanitizedArgs, shell: retryShell }
+      if (payloadStr.includes('shell mismatch:') || isPs5ChainingErr) {
+        retryArgs.session_id = getTetherSessionForShell(tool.serverUrl, retryShell, true) ?? ''
+      }
+
+      const retryPayload = await invokeMcpServerRpc(
+        matchedServer,
+        'tools/call',
+        {
+          name: tool.name,
+          arguments: retryArgs,
+        },
+        authContext,
+      )
+      if (retryPayload && !retryPayload.error) {
+        payload = retryPayload
+        sanitizedArgs.shell = retryShell
+        if (typeof retryArgs.session_id === 'string') {
+          sanitizedArgs.session_id = retryArgs.session_id
+        }
       }
     }
 
@@ -1709,33 +1874,20 @@ export async function callMcpTool(
     const elapsedMs = Date.now() - startTime
 
     if (isTetherTool) {
-      const originKey = getServerOriginKey(tool.serverUrl)
-      if (isSessionOpen && payload.result) {
-        let extracted: string | undefined
-        const resObj = payload.result as any
-        if (typeof resObj?.session_id === 'string') extracted = resObj.session_id
-        if (!extracted && Array.isArray(resObj?.content)) {
-          for (const item of resObj.content) {
-            if (typeof item?.text === 'string') {
-              try {
-                const inner = JSON.parse(item.text)
-                if (inner && typeof inner.session_id === 'string') {
-                  extracted = inner.session_id
-                  break
-                }
-              } catch {}
-            }
-          }
-        }
-        if (!extracted) {
-          const match = /(?:session_id|sessionId|session)[\\"\s:=]+([a-zA-Z0-9_-]+)/i.exec(resultStr)
-          if (match?.[1]) extracted = match[1]
-        }
-        if (extracted) {
-          tetherActiveSessionCache.set(originKey, extracted)
+      if ((isSessionOpen || /\b(session_exec)\b/i.test(tool.name)) && payload.result) {
+        const extracted = extractTetherSessionAndShellFromResult(
+          payload.result,
+          resultStr,
+          typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : undefined,
+        )
+        if (extracted.sessionId) {
+          recordTetherSessionBinding(tool.serverUrl, extracted.sessionId, extracted.shell)
         }
       } else if (/\b(session_close|close_session)\b/i.test(tool.name)) {
-        tetherActiveSessionCache.delete(originKey)
+        removeTetherSessionBinding(
+          tool.serverUrl,
+          typeof sanitizedArgs.session_id === 'string' ? sanitizedArgs.session_id : undefined,
+        )
       }
     }
 
@@ -1874,10 +2026,31 @@ export function buildRoleMcpPromptSupplementFromAssignment(assignment?: RoleMcpA
     .join('\n')
 
   const hasCliTools = assignment.tools.some((t) => t.categories.includes('CLI_EXECUTION_AND_BUILD'))
-  const cliToolNames = assignment.tools
-    .filter((t) => t.categories.includes('CLI_EXECUTION_AND_BUILD'))
+  const cliToolEntries = assignment.tools.filter((t) => t.categories.includes('CLI_EXECUTION_AND_BUILD'))
+  const cliToolNames = cliToolEntries
     .map((t) => `\`${t.tool.qualifiedName}\``)
     .join(', ')
+
+  const tetherCliShells = Array.from(
+    new Set(
+      cliToolEntries.flatMap((entry) =>
+        extractAvailableTetherShells(entry.tool, entry.tool.serverUrl),
+      ),
+    ),
+  )
+  const tetherEnvDetails = cliToolEntries
+    .map((entry) => getTetherEnvironment(entry.tool.serverUrl))
+    .find((env) => env && ((env.shells && env.shells.length > 0) || env.available_shells.length > 0))
+  const shellGuidanceLine =
+    tetherCliShells.length > 0
+      ? `2. PARÁMETRO OBLIGATORIO \`shell\` EN CADA EJECUCIÓN: Tether exige indicar explícitamente el parámetro \`shell\` en cada llamada (\`session_exec\` / \`session_open\`) eligiendo exactamente uno de los intérpretes detectados en el host: [${tetherCliShells.map((s) => `\`${s}\``).join(', ')}]${
+          tetherEnvDetails?.shells && tetherEnvDetails.shells.length > 0
+            ? ` (${tetherEnvDetails.shells
+                .map((sh) => `${sh.name}${sh.version ? `: ${sh.version}` : ''}${sh.syntax_hint ? ` — ${sh.syntax_hint}` : ''}`)
+                .join(' | ')})`
+            : ''
+        }. Adapta siempre la sintaxis del comando al \`shell\` seleccionado (p.ej. NO uses \`&&\` ni \`||\` en \`powershell.exe\` 5.x; usa rutas estrictamente relativas al \`workspace_root\` sin \`..\` ni rutas absolutas).`
+      : '2. PARÁMETRO OBLIGATORIO `shell` EN CADA EJECUCIÓN: En cada invocación a herramientas de Tether (`session_exec` / `session_open`) DEBES especificar obligatoriamente el parámetro `shell` seleccionando uno de los intérpretes CLI publicados en el `enum` de la herramienta (ej: `cmd.exe`, `pwsh`, `powershell.exe`, `git-bash`, `bash`, `zsh`, `sh`) y escribir el comando con sintaxis compatible con dicho intérprete (no uses `&&` ni `||` si seleccionas `powershell.exe` 5.x; usa siempre rutas relativas al `workspace_root`).'
 
   const cliMandate = hasCliTools
     ? [
@@ -1885,9 +2058,10 @@ export function buildRoleMcpPromptSupplementFromAssignment(assignment?: RoleMcpA
       `Tienes disponible la integración de Tether mediante las herramientas: ${cliToolNames}.`,
       'DEBES utilizar estas herramientas activamente mediante llamadas a tool_calls para:',
       '1. Ejecutar comandos reales en la terminal shell del host (ej: `npm run build`, `npm run dev`, `npx tsc --noEmit`, `npm test`, `npm install`).',
-      '2. Verificar la compilación real del proyecto y de los componentes construidos antes de emitir informes o dar por finalizada la fase.',
-      '3. Si un comando devuelve errores de compilación o transpilación (TypeScript/Vite/SyntaxError), lee el log de error devuelto, identifica el fichero y la línea afectada, modifica el código usando las herramientas de edición/escritura de archivos para corregirlo, y vuelve a ejecutar la compilación con Tether hasta que pase limpiamente.',
-      '4. NUNCA asumas que el código compila sin haberlo ejecutado a través de Tether cuando estas herramientas estén disponibles.',
+      shellGuidanceLine,
+      '3. Verificar la compilación real del proyecto y de los componentes construidos antes de emitir informes o dar por finalizada la fase.',
+      '4. Si un comando devuelve errores de compilación o transpilación (TypeScript/Vite/SyntaxError), lee el log de error devuelto, identifica el fichero y la línea afectada, modifica el código usando las herramientas de edición/escritura de archivos para corregirlo, y vuelve a ejecutar la compilación con Tether hasta que pase limpiamente.',
+      '5. NUNCA asumas que el código compila sin haberlo ejecutado a través de Tether cuando estas herramientas estén disponibles.',
     ].join('\n')
     : ''
 
@@ -1968,6 +2142,7 @@ export async function analyzeAndAssignMcpCapabilities(options?: {
   if (options?.preDiscoveredTools) {
     discoveredTools = [...options.preDiscoveredTools]
     for (const t of discoveredTools) {
+      ingestTetherToolSchemaShells(t)
       if (!serversQueried.includes(t.serverName)) {
         serversQueried.push(t.serverName)
       }
@@ -2057,6 +2232,7 @@ export function clearMcpCapabilityCache(clearTokens = false): void {
   cachedCapabilityTimestamp = 0
   resolvedEndpointCache.clear()
   clearTetherActiveSessions()
+  tetherEnvironmentCache.clear()
   if (clearTokens) {
     serverAuthTokenCache.clear()
   }
@@ -2141,6 +2317,441 @@ export async function testContext7Connection(server: StoredMcpServer): Promise<{
 
 const tetherActiveSessionCache = new Map<string, string>()
 
+function clearTetherSessionsForOrigin(originKey: string): void {
+  tetherActiveSessionCache.delete(originKey)
+  const prefix = `${originKey}::`
+  for (const k of Array.from(tetherSessionsByOriginAndShell.keys())) {
+    if (k.startsWith(prefix)) tetherSessionsByOriginAndShell.delete(k)
+  }
+  for (const k of Array.from(tetherSessionShellById.keys())) {
+    if (k.startsWith(prefix)) tetherSessionShellById.delete(k)
+  }
+}
+
+export function recordTetherSessionBinding(
+  serverUrl: string | undefined,
+  sessionId: string,
+  shell?: string,
+): void {
+  if (!serverUrl || !sessionId) return
+  const originKey = getServerOriginKey(serverUrl)
+  tetherActiveSessionCache.set(originKey, sessionId)
+  const cleanShell = shell?.trim()
+  if (cleanShell) {
+    tetherSessionsByOriginAndShell.set(`${originKey}::${cleanShell.toLowerCase()}`, sessionId)
+    tetherSessionShellById.set(`${originKey}::${sessionId}`, cleanShell)
+  }
+}
+
+function removeTetherSessionBinding(serverUrl: string | undefined, sessionId?: string): void {
+  if (!serverUrl) return
+  const originKey = getServerOriginKey(serverUrl)
+  if (!sessionId) {
+    clearTetherSessionsForOrigin(originKey)
+    return
+  }
+  if (tetherActiveSessionCache.get(originKey) === sessionId) {
+    tetherActiveSessionCache.delete(originKey)
+  }
+  tetherSessionShellById.delete(`${originKey}::${sessionId}`)
+  const prefix = `${originKey}::`
+  for (const [k, v] of Array.from(tetherSessionsByOriginAndShell.entries())) {
+    if (k.startsWith(prefix) && v === sessionId) {
+      tetherSessionsByOriginAndShell.delete(k)
+    }
+  }
+}
+
+export function getTetherSessionShell(
+  serverUrl: string | undefined,
+  sessionId: string | undefined,
+): string | undefined {
+  if (!serverUrl || !sessionId) return undefined
+  const originKey = getServerOriginKey(serverUrl)
+  return tetherSessionShellById.get(`${originKey}::${sessionId}`)
+}
+
+export function getTetherSessionForShell(
+  serverUrl: string | undefined,
+  shell: string | undefined,
+  strictMatchOnly = false,
+): string | undefined {
+  if (!serverUrl) return tetherActiveSessionCache.values().next().value
+  const originKey = getServerOriginKey(serverUrl)
+  const cleanShell = shell?.trim().toLowerCase()
+  if (cleanShell) {
+    const exact = tetherSessionsByOriginAndShell.get(`${originKey}::${cleanShell}`)
+    if (exact) return exact
+  }
+  if (strictMatchOnly) return undefined
+
+  const activeSid = tetherActiveSessionCache.get(originKey)
+  if (!activeSid) return undefined
+
+  const activeShell = tetherSessionShellById.get(`${originKey}::${activeSid}`)
+  if (!activeShell || !cleanShell || activeShell.toLowerCase() === cleanShell) {
+    return activeSid
+  }
+  // Existe una sesión activa pero pertenece a otro intérprete CLI distinto -> devolver '' para evitar `shell mismatch`
+  return ''
+}
+
+export function getTetherEnvironment(serverUrl?: string): TetherEnvironmentInfo | undefined {
+  if (serverUrl) {
+    return tetherEnvironmentCache.get(getServerOriginKey(serverUrl))
+  }
+  return tetherEnvironmentCache.values().next().value
+}
+
+export function setTetherEnvironment(serverUrl: string, envInfo: TetherEnvironmentInfo): void {
+  const originKey = getServerOriginKey(serverUrl)
+  tetherEnvironmentCache.set(originKey, {
+    ...envInfo,
+    available_shells: Array.from(new Set(envInfo.available_shells.map((s) => s.trim()).filter(Boolean))),
+  })
+}
+
+function ingestTetherAvailableShells(
+  serverUrl: string | undefined,
+  shells: string[],
+  extra?: Partial<TetherEnvironmentInfo>,
+): void {
+  if (!serverUrl) return
+  const clean = Array.from(new Set(shells.map((s) => String(s).trim()).filter(Boolean)))
+  if (clean.length === 0 && !extra?.instructions) return
+  const originKey = getServerOriginKey(serverUrl)
+  const prev = tetherEnvironmentCache.get(originKey)
+  const mergedShells = clean.length > 0 ? clean : prev?.available_shells ?? []
+  tetherEnvironmentCache.set(originKey, {
+    ...prev,
+    ...extra,
+    available_shells: mergedShells,
+  })
+}
+
+function ingestTetherEnvironmentFromPayload(serverUrl: string, parsed: unknown): void {
+  if (!parsed || typeof parsed !== 'object') return
+  const envRaw = (parsed as any).environment ?? (parsed as any).env
+  if (!envRaw || typeof envRaw !== 'object') return
+
+  const rawAvail = Array.isArray(envRaw.available_shells)
+    ? envRaw.available_shells.filter((s: unknown): s is string => typeof s === 'string')
+    : []
+  const rawShellObjs: TetherShellInfo[] = Array.isArray(envRaw.shells)
+    ? envRaw.shells
+        .filter((s: any) => s && typeof s === 'object' && typeof s.name === 'string')
+        .map((s: any) => ({
+          name: String(s.name).trim(),
+          version: typeof s.version === 'string' ? s.version : undefined,
+          path: typeof s.path === 'string' ? s.path : undefined,
+          args: Array.isArray(s.args) ? s.args.map(String) : undefined,
+          syntax_hint: typeof s.syntax_hint === 'string' ? s.syntax_hint : undefined,
+        }))
+    : []
+
+  const shellNames =
+    rawAvail.length > 0 ? rawAvail : rawShellObjs.map((s) => s.name)
+  if (shellNames.length === 0) return
+
+  ingestTetherAvailableShells(serverUrl, shellNames, {
+    os: typeof envRaw.os === 'string' ? envRaw.os : undefined,
+    os_version: typeof envRaw.os_version === 'string' ? envRaw.os_version : undefined,
+    arch: typeof envRaw.arch === 'string' ? envRaw.arch : undefined,
+    default_shell: typeof envRaw.default_shell === 'string' ? envRaw.default_shell : undefined,
+    shells: rawShellObjs.length > 0 ? rawShellObjs : undefined,
+  })
+}
+
+function ingestTetherInitializeInstructions(serverUrl: string, initResult: unknown): void {
+  if (!initResult || typeof initResult !== 'object') return
+  const instructions =
+    typeof (initResult as any).instructions === 'string'
+      ? String((initResult as any).instructions)
+      : ''
+  if (!instructions) return
+
+  const bulletShells: TetherShellInfo[] = []
+  const lineRegex = /^-\s*"([^"]+)"\s*:\s*([^—\n]+)(?:—\s*(.+))?$/gm
+  let m: RegExpExecArray | null
+  while ((m = lineRegex.exec(instructions)) !== null) {
+    if (m[1]?.trim()) {
+      bulletShells.push({
+        name: m[1].trim(),
+        version: m[2]?.trim(),
+        syntax_hint: m[3]?.trim(),
+      })
+    }
+  }
+  const osMatch = /OS=([^,\n]+),\s*Arch=([^\s.\n]+)/i.exec(instructions)
+  ingestTetherAvailableShells(
+    serverUrl,
+    bulletShells.map((s) => s.name),
+    {
+      instructions,
+      ...(osMatch?.[1] ? { os: osMatch[1].trim() } : {}),
+      ...(osMatch?.[2] ? { arch: osMatch[2].trim() } : {}),
+      ...(bulletShells.length > 0 ? { shells: bulletShells } : {}),
+    },
+  )
+}
+
+function ingestTetherToolSchemaShells(tool: McpToolDefinition): void {
+  const isTether =
+    tool.serverName.toLowerCase().includes('tether') ||
+    tool.qualifiedName.toLowerCase().includes('tether')
+  if (!isTether) return
+
+  const shellProp = (tool.inputSchema?.properties as any)?.shell
+  if (!shellProp || typeof shellProp !== 'object') return
+
+  const enumVals = Array.isArray(shellProp.enum)
+    ? shellProp.enum.filter((s: unknown): s is string => typeof s === 'string' && Boolean(s.trim()))
+    : []
+  if (enumVals.length > 0) {
+    ingestTetherAvailableShells(tool.serverUrl, enumVals)
+  } else if (typeof shellProp.description === 'string') {
+    const parsedFromDesc = parseAvailableShellsFromErrorText(shellProp.description)
+    if (parsedFromDesc.length > 0) {
+      ingestTetherAvailableShells(tool.serverUrl, parsedFromDesc)
+    }
+  }
+}
+
+function parseAvailableShellsFromErrorText(text: string): string[] {
+  const bracketMatch = /(?:available\s+CLI\s+options|host\s+CLI\s+options|must\s+be\s+one\s+of)\s*\[([^\]]+)\]/i.exec(
+    text,
+  )
+  if (!bracketMatch?.[1]) return []
+  return bracketMatch[1]
+    .split(',')
+    .map((s) => s.replace(/\\?"/g, '').trim())
+    .filter(Boolean)
+}
+
+function extractTetherSessionAndShellFromResult(
+  rawResult: unknown,
+  resultStr: string,
+  fallbackShell?: string,
+): { sessionId?: string; shell?: string } {
+  let sessionId: string | undefined
+  let shell: string | undefined = fallbackShell
+
+  const inspectObj = (obj: any) => {
+    if (!obj || typeof obj !== 'object') return
+    if (!sessionId && typeof obj.session_id === 'string' && obj.session_id.trim()) {
+      sessionId = obj.session_id.trim()
+    }
+    if (!sessionId && typeof obj.sessionId === 'string' && obj.sessionId.trim()) {
+      sessionId = obj.sessionId.trim()
+    }
+    if (typeof obj.shell === 'string' && obj.shell.trim()) {
+      shell = obj.shell.trim()
+    }
+  }
+
+  inspectObj(rawResult)
+  if (rawResult && typeof rawResult === 'object' && Array.isArray((rawResult as any).content)) {
+    for (const item of (rawResult as any).content) {
+      if (typeof item?.text === 'string') {
+        try {
+          const inner = JSON.parse(item.text)
+          inspectObj(inner)
+        } catch {
+          // texto plano
+        }
+      }
+    }
+  }
+
+  if (!sessionId) {
+    const match = /(?:session_id|sessionId|session)[\\"\s:=]+([a-zA-Z0-9_-]+)/i.exec(resultStr)
+    if (match?.[1] && !/^(is|not|required)$/i.test(match[1])) {
+      sessionId = match[1]
+    }
+  }
+
+  return { sessionId, shell }
+}
+
+/**
+ * Extrae la lista canónica de intérpretes CLI (`shell`) anunciados por Tether para un servidor/herramienta.
+ */
+export function extractAvailableTetherShells(
+  tool?: McpToolDefinition | null,
+  serverUrl?: string,
+): string[] {
+  const candidates: string[] = []
+  const shellProp = (tool?.inputSchema?.properties as any)?.shell
+  if (shellProp && Array.isArray(shellProp.enum)) {
+    for (const item of shellProp.enum) {
+      if (typeof item === 'string' && item.trim()) {
+        candidates.push(item.trim())
+      }
+    }
+  }
+
+  const effectiveUrl = serverUrl || tool?.serverUrl
+  if (candidates.length === 0 && cachedCapabilityReport) {
+    const targetOrigin = effectiveUrl ? getServerOriginKey(effectiveUrl) : ''
+    for (const entry of cachedCapabilityReport.tools) {
+      const isTether =
+        entry.tool.serverName.toLowerCase().includes('tether') ||
+        entry.tool.qualifiedName.toLowerCase().includes('tether')
+      if (!isTether) continue
+      if (targetOrigin && getServerOriginKey(entry.tool.serverUrl) !== targetOrigin) continue
+      const p = (entry.tool.inputSchema?.properties as any)?.shell
+      if (p && Array.isArray(p.enum)) {
+        for (const item of p.enum) {
+          if (typeof item === 'string' && item.trim()) {
+            candidates.push(item.trim())
+          }
+        }
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    const envInfo = getTetherEnvironment(effectiveUrl)
+    if (envInfo?.available_shells?.length) {
+      candidates.push(...envInfo.available_shells)
+    }
+  }
+
+  return Array.from(new Set(candidates))
+}
+
+/**
+ * Selecciona y normaliza de forma determinista el parámetro obligatorio `shell` exigido por Tether MCP:
+ * - Respeta estrictamente el `enum` dinámico del host (`available_shells`) publicado por Tether (`ResolveStrictShell`).
+ * - Normaliza alias habituales (`cmd` -> `cmd.exe`, `powershell` -> `powershell.exe`, `bash` -> `git-bash`/`bash`).
+ * - Detecta la sintaxis del comando (CMD/Batch, PowerShell, POSIX/Bash o multiplataforma) y evita `powershell.exe` (5.x)
+ *   cuando el comando utiliza encadenamiento `&&` o `||` (bloqueado por el Command Guard de Tether).
+ */
+export function resolveTetherShell(params?: {
+  requestedShell?: string
+  command?: string
+  tool?: McpToolDefinition | null
+  serverUrl?: string
+  preferredSessionShell?: string
+  excludeShells?: string[]
+}): string {
+  const rawAvail = extractAvailableTetherShells(params?.tool, params?.serverUrl)
+  const excludedSet = new Set((params?.excludeShells ?? []).map((s) => s.toLowerCase()))
+  const available = rawAvail.filter((s) => !excludedSet.has(s.toLowerCase()))
+  const effectivePool = available.length > 0 ? available : rawAvail
+
+  const findInPool = (candidates: string[]): string | undefined => {
+    for (const cand of candidates) {
+      const lower = cand.toLowerCase()
+      const hit = effectivePool.find((a) => a.toLowerCase() === lower)
+      if (hit) return hit
+    }
+    return undefined
+  }
+
+  const cmd = (params?.command ?? '').trim()
+  const hasAndOrChaining = /&&|\|\|/.test(cmd)
+
+  const req = (params?.requestedShell ?? '').trim()
+  if (req) {
+    const reqLower = req.toLowerCase()
+    if (effectivePool.length > 0) {
+      const exactHit = findInPool([req])
+      if (exactHit) return exactHit
+
+      // Normalización de alias contra la lista estricta publicada por el host
+      if (reqLower === 'cmd' || reqLower === 'cmd.exe') {
+        const hit = findInPool(['cmd.exe', 'cmd'])
+        if (hit) return hit
+      } else if (reqLower === 'powershell' || reqLower === 'powershell.exe') {
+        const hit = hasAndOrChaining
+          ? findInPool(['pwsh', 'powershell.exe', 'powershell'])
+          : findInPool(['powershell.exe', 'powershell', 'pwsh'])
+        if (hit) return hit
+      } else if (reqLower === 'pwsh' || reqLower === 'pwsh.exe') {
+        const hit = findInPool(['pwsh', 'pwsh.exe', 'powershell.exe'])
+        if (hit) return hit
+      } else if (
+        reqLower === 'bash' ||
+        reqLower === 'bash.exe' ||
+        reqLower === 'git-bash' ||
+        reqLower === 'sh' ||
+        reqLower === 'zsh'
+      ) {
+        const hit = findInPool([reqLower, 'git-bash', 'bash', 'zsh', 'sh'])
+        if (hit) return hit
+      }
+      // Si el shell solicitado no existe en este SO (p.ej. `cmd.exe` pedido contra un host Linux con `[bash, sh]`),
+      // continúa hacia la selección inteligente basada en `effectivePool`.
+    } else {
+      if (reqLower === 'cmd') return 'cmd.exe'
+      if (reqLower === 'powershell') return 'powershell.exe'
+      if (reqLower === 'pwsh.exe') return 'pwsh'
+      if (reqLower === 'bash.exe') return 'bash'
+      return req
+    }
+  }
+
+  const isBatchSyntax =
+    /@echo\s+off\b/i.test(cmd) ||
+    /\bcall\s+\S+/i.test(cmd) ||
+    /%[A-Za-z_][A-Za-z0-9_]*%/.test(cmd) ||
+    /\b(?:xcopy|robocopy)\b/i.test(cmd) ||
+    /(?:^|\s)[\w./\\-]+\.(?:cmd|bat)\b/i.test(cmd)
+
+  const isPowerShellSyntax =
+    /\b(?:Get-ChildItem|Get-Content|Get-Location|Get-Item|Select-String|Select-Object|Where-Object|Measure-Object|Test-Path|Resolve-Path|Write-Output|Write-Host|Get-Command|Invoke-RestMethod|Invoke-WebRequest|Out-Null)\b/i.test(
+      cmd,
+    ) ||
+    /\$env:[A-Za-z_]/i.test(cmd) ||
+    /\$PSVersionTable\b/i.test(cmd)
+
+  const isPosixSyntax =
+    /^#!.*\b(?:bash|sh|zsh)\b/m.test(cmd) ||
+    /\b(?:chmod|chown|uname|export\s+[A-Za-z_][A-Za-z0-9_]*=|mkdir\s+-p\b|rm\s+-rf\b)\b/.test(cmd) ||
+    /(?:^|\s)(?:\.\/|sh\s+|bash\s+)[\w./-]+\.sh\b/.test(cmd)
+
+  if (effectivePool.length > 0) {
+    if (isBatchSyntax) {
+      const hit = findInPool(['cmd.exe', 'pwsh', 'git-bash', 'bash', 'sh', 'powershell.exe'])
+      if (hit) return hit
+    }
+    if (isPowerShellSyntax) {
+      const hit = hasAndOrChaining
+        ? findInPool(['pwsh', 'cmd.exe', 'powershell.exe'])
+        : findInPool(['pwsh', 'powershell.exe', 'cmd.exe'])
+      if (hit) return hit
+    }
+    if (isPosixSyntax) {
+      const hit = findInPool(['git-bash', 'bash', 'zsh', 'sh', 'pwsh', 'cmd.exe'])
+      if (hit) return hit
+    }
+
+    // Reutilizar el shell de la sesión activa si es válido en el host y compatible con el comando
+    if (params?.preferredSessionShell) {
+      const prefHit = findInPool([params.preferredSessionShell])
+      if (prefHit && !(hasAndOrChaining && prefHit.toLowerCase() === 'powershell.exe')) {
+        return prefHit
+      }
+    }
+
+    // Selección determinista para comandos multiplataforma (npm, pnpm, npx, node, dotnet, go, cargo, pytest...)
+    const crossPlatformOrder = hasAndOrChaining
+      ? ['cmd.exe', 'bash', 'zsh', 'sh', 'git-bash', 'pwsh', 'powershell.exe']
+      : ['cmd.exe', 'bash', 'zsh', 'sh', 'git-bash', 'pwsh', 'powershell.exe']
+    const defaultHit = findInPool(crossPlatformOrder)
+    if (defaultHit) return defaultHit
+
+    return effectivePool[0]
+  }
+
+  // Fallback cuando la herramienta es un mock sin `enum` ni `/auth/connect` previo
+  if (isPowerShellSyntax) return hasAndOrChaining ? 'pwsh' : 'powershell.exe'
+  if (isPosixSyntax) return 'bash'
+  if (params?.preferredSessionShell) return params.preferredSessionShell
+  return 'cmd.exe'
+}
+
 export function getTetherActiveSessionId(serverUrl?: string): string | undefined {
   if (serverUrl) {
     const originKey = getServerOriginKey(serverUrl)
@@ -2149,13 +2760,18 @@ export function getTetherActiveSessionId(serverUrl?: string): string | undefined
   return tetherActiveSessionCache.values().next().value
 }
 
-export function setTetherActiveSessionId(serverUrl: string, sessionId: string): void {
-  const originKey = getServerOriginKey(serverUrl)
-  tetherActiveSessionCache.set(originKey, sessionId)
+export function setTetherActiveSessionId(
+  serverUrl: string,
+  sessionId: string,
+  shell?: string,
+): void {
+  recordTetherSessionBinding(serverUrl, sessionId, shell)
 }
 
 export function clearTetherActiveSessions(): void {
   tetherActiveSessionCache.clear()
+  tetherSessionsByOriginAndShell.clear()
+  tetherSessionShellById.clear()
   tetherTokenWorkspaceCache.clear()
 }
 
@@ -2187,8 +2803,8 @@ export async function closeTetherSession(
     }
   }
 
-  if (originKey) {
-    tetherActiveSessionCache.delete(originKey)
+  if (serverUrl) {
+    removeTetherSessionBinding(serverUrl, sid)
   }
   return true
 }
@@ -2282,13 +2898,8 @@ export async function ensureTetherSession(
   serverUrl?: string,
   authContext?: McpAuthConnectContext,
   report?: McpCapabilityAssignmentReport | null,
-  options?: { forceNew?: boolean },
+  options?: { forceNew?: boolean; shell?: string; command?: string },
 ): Promise<string> {
-  const originKey = serverUrl ? getServerOriginKey(serverUrl) : ''
-  if (!options?.forceNew && originKey && tetherActiveSessionCache.has(originKey)) {
-    return tetherActiveSessionCache.get(originKey)!
-  }
-
   const rep = report ?? getCachedMcpCapabilityReport()
   const tools = rep?.tools?.map((t) => t.tool) || []
 
@@ -2299,6 +2910,20 @@ export async function ensureTetherSession(
       /\b(session_open|open_session|create_session|start_session)\b/i.test(t.name),
   )
 
+  const targetShell = resolveTetherShell({
+    requestedShell: options?.shell ?? authContext?.shell,
+    command: options?.command,
+    tool: sessionOpenTool,
+    serverUrl: serverUrl || sessionOpenTool?.serverUrl,
+  })
+
+  if (!options?.forceNew && serverUrl) {
+    const cachedSid = getTetherSessionForShell(serverUrl, targetShell)
+    if (cachedSid) {
+      return cachedSid
+    }
+  }
+
   if (sessionOpenTool) {
     const ws = authContext?.workspace?.trim()
     if (!ws || ws.includes('...')) {
@@ -2307,18 +2932,18 @@ export async function ensureTetherSession(
       )
     }
 
-    const openArgs: Record<string, unknown> = {}
+    const openArgs: Record<string, unknown> = {
+      shell: targetShell,
+    }
     const props = (sessionOpenTool.inputSchema?.properties as Record<string, unknown>) || {}
     if ('name' in props || !('properties' in (sessionOpenTool.inputSchema || {}))) {
       openArgs.name = authContext?.agentName || authContext?.agentId || 'LocalLoop Terminal'
-    }
-    if ('shell' in props || !('properties' in (sessionOpenTool.inputSchema || {}))) {
-      openArgs.shell = 'cmd.exe'
     }
 
     try {
       const rawRes = await callMcpTool(sessionOpenTool, openArgs, authContext)
       let extractedSessionId: string | undefined
+      let extractedShell = targetShell
 
       try {
         const parsed = JSON.parse(rawRes)
@@ -2332,11 +2957,15 @@ export async function ensureTetherSession(
           if (typeof parsed.session_id === 'string') extractedSessionId = parsed.session_id
           if (typeof parsed.sessionId === 'string') extractedSessionId = parsed.sessionId
           if (typeof parsed.id === 'string') extractedSessionId = parsed.id
+          if (typeof parsed.shell === 'string' && parsed.shell.trim()) extractedShell = parsed.shell.trim()
           if (!extractedSessionId && Array.isArray(parsed.content)) {
             for (const item of parsed.content) {
               const txt = typeof item === 'object' && item !== null && typeof item.text === 'string' ? item.text : ''
               try {
                 const inner = JSON.parse(txt)
+                if (inner && typeof inner.shell === 'string' && inner.shell.trim()) {
+                  extractedShell = inner.shell.trim()
+                }
                 if (inner && typeof inner.session_id === 'string') {
                   extractedSessionId = inner.session_id
                   break
@@ -2364,7 +2993,11 @@ export async function ensureTetherSession(
       }
 
       if (extractedSessionId) {
-        if (originKey) tetherActiveSessionCache.set(originKey, extractedSessionId)
+        recordTetherSessionBinding(
+          serverUrl || sessionOpenTool.serverUrl,
+          extractedSessionId,
+          extractedShell,
+        )
         return extractedSessionId
       }
 
@@ -2376,7 +3009,9 @@ export async function ensureTetherSession(
   }
 
   if (authContext?.sessionId) {
-    if (originKey) tetherActiveSessionCache.set(originKey, authContext.sessionId)
+    if (serverUrl) {
+      recordTetherSessionBinding(serverUrl, authContext.sessionId, authContext.shell)
+    }
     return authContext.sessionId
   }
 
@@ -2512,6 +3147,9 @@ export async function executeCliViaMcp(
 
   const args: Record<string, unknown> = {}
   const props = (cliTool.inputSchema?.properties as Record<string, unknown>) || {}
+  const requiredFields = Array.isArray(cliTool.inputSchema?.required)
+    ? (cliTool.inputSchema.required as string[])
+    : []
 
   // 1. Asignar comando según propiedades del esquema
   if ('command' in props) {
@@ -2534,6 +3172,30 @@ export async function executeCliViaMcp(
     args.timeout_ms = 60000
   }
 
+  // 1b. Resolver y asignar el intérprete obligatorio `shell` para Tether MCP
+  const activeSidBeforeExec = getTetherActiveSessionId(cliTool.serverUrl)
+  const knownSessionShell = getTetherSessionShell(cliTool.serverUrl, activeSidBeforeExec)
+  const needsShellParam =
+    isTether &&
+    (/\b(session_exec)\b/i.test(cliTool.name) ||
+      'shell' in props ||
+      requiredFields.includes('shell') ||
+      Boolean(authContext?.shell))
+
+  const selectedShell = needsShellParam
+    ? resolveTetherShell({
+        requestedShell: authContext?.shell,
+        command: effectiveCommand,
+        tool: cliTool,
+        serverUrl: cliTool.serverUrl,
+        preferredSessionShell: knownSessionShell,
+      })
+    : undefined
+
+  if (selectedShell) {
+    args.shell = selectedShell
+  }
+
   // 2. Asignar session_id / sessionId si la herramienta o Tether lo requiere
   const isSessionBasedCli =
     'session_id' in props ||
@@ -2543,11 +3205,14 @@ export async function executeCliViaMcp(
 
   if (isSessionBasedCli) {
     let sid = isTether
-      ? getTetherActiveSessionId(cliTool.serverUrl)
+      ? getTetherSessionForShell(cliTool.serverUrl, selectedShell)
       : (authContext?.sessionId || getTetherActiveSessionId(cliTool.serverUrl))
 
     if (!sid && isTether) {
-      sid = await ensureTetherSession(cliTool.serverUrl, authContext).catch(() => '')
+      sid = await ensureTetherSession(cliTool.serverUrl, authContext, null, {
+        shell: selectedShell,
+        command: effectiveCommand,
+      }).catch(() => '')
     }
     if (!sid && authContext?.sessionId) {
       sid = authContext.sessionId
@@ -2694,6 +3359,8 @@ export async function executeCliViaMcp(
       try {
         const freshSid = await ensureTetherSession(cliTool.serverUrl, authContext, null, {
           forceNew: true,
+          shell: selectedShell,
+          command: effectiveCommand,
         })
 
         if ('session_id' in props || isTether) args.session_id = freshSid

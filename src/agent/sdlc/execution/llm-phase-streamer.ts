@@ -876,9 +876,16 @@ export async function streamLlmPhase(params: {
           allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file')
         ) {
           hasIterativeQueryTool = true
+          const shellEnum = Array.isArray((cliTool.inputSchema?.properties as any)?.shell?.enum)
+            ? ((cliTool.inputSchema?.properties as any).shell.enum as string[])
+            : []
+          const shellNotice =
+            shellEnum.length > 0
+              ? ` Recuerda indicar obligatoriamente el parámetro \`shell\` con una de las opciones detectadas en el host (${shellEnum.map((s) => `\`${s}\``).join(', ')}) adaptando la sintaxis del comando al intérprete elegido.`
+              : ` Si la herramienta requiere el parámetro \`shell\`, indícalo explícitamente según el esquema publicado.`
           conversationMessages.push({
             role: 'user',
-            content: `Se han guardado los archivos. Tienes disponible la herramienta de Tether "${cliTool.qualifiedName}". Puedes invocarla mediante tool_calls para ejecutar la compilación o validación real (ej: \`npx tsc --noEmit\` o \`npm run build\`) y verificar que no existen errores antes de finalizar.`,
+            content: `Se han guardado los archivos. Tienes disponible la herramienta de Tether "${cliTool.qualifiedName}". Puedes invocarla mediante tool_calls para ejecutar la compilación o validación real (ej: \`npx tsc --noEmit\` o \`npm run build\`) y verificar que no existen errores antes de finalizar.${shellNotice}`,
           })
           continue
         }
