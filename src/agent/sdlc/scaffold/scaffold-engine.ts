@@ -1,5 +1,7 @@
 import type {
   ComponentNode,
+  LearnedGuardrail,
+  SDLCStateType,
   UniversalProjectScaffold,
   ScaffoldValidationResult,
 } from '../../sdlc-state'
@@ -11,7 +13,6 @@ import {
   executeCliViaMcp,
   findCliExecutionTool,
   isTetherAvailable,
-  isContext7Available,
   type McpAuthConnectContext,
 } from '../../../mcp/mcp-client'
 import {
@@ -21,24 +22,23 @@ import {
 import { getSessionCallbacks } from '../../agent-graph'
 import { appendSessionMessage } from '../../../memory/app-db'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
-import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { getSandboxToolSpec } from '../../../sandbox/code-runner'
+import { assemblePhaseContext } from '../../context/context-assembler'
 import {
-  inferUniversalScaffoldFromContext,
-  extractScaffoldProposalFromText,
+  createRepairAttemptLedger,
+  formatRepairAttemptLedgerMarkdown,
+  recordAndPersistLearnedGuardrail,
+  recordRepairAttempt,
+} from '../../context/error-learning'
+import {
   extractComponentsFromText,
-  resolveScaffoldProposal,
-  type InferScaffoldContextParams,
-  type ResolveScaffoldParams,
-} from './scaffold-inference'
+  extractExplicitScaffoldToolPayloadFromText,
+} from './dag-parser'
 
 export {
-  inferUniversalScaffoldFromContext,
-  extractScaffoldProposalFromText,
   extractComponentsFromText,
-  resolveScaffoldProposal,
-  type InferScaffoldContextParams,
-  type ResolveScaffoldParams,
+  extractExplicitScaffoldToolPayloadFromText,
 }
 
 export class ScaffoldViabilityError extends Error {
@@ -87,10 +87,13 @@ export interface BuildScaffoldParams {
   workspacePath?: string
   maxIterations?: number
   skipMaterialize?: boolean
-  inferFromContext?: boolean
   validationCommand?: string
   authContext?: McpAuthConnectContext
   componentsGraph?: Record<string, ComponentNode>
+  /** Estado SDLC para preservar prefijo global cache-first durante la auto-reparación LLD */
+  sdlcState?: Partial<SDLCStateType>
+  /** Callback opcional para propagar lecciones aprendidas destiladas durante auto-reparación de scaffolding */
+  onLearnedGuardrail?: (guardrail: LearnedGuardrail) => void
   onProgress?: (info: {
     iteration: number
     maxIterations: number
@@ -117,63 +120,27 @@ export interface BuildScaffoldParams {
   onProposalCreated?: (id: number, path: string) => void
 }
 
-function inferDefaultManifestPath(runtime?: string): string {
-  const norm = String(runtime || '').toLowerCase().trim()
-  if (norm.includes('python')) return 'pyproject.toml'
-  if (norm.includes('go')) return 'go.mod'
-  if (norm.includes('rust')) return 'Cargo.toml'
-  if (norm.includes('csharp') || norm.includes('dotnet') || norm.includes('.net')) return 'App.csproj'
-  if (norm.includes('godot')) return 'project.godot'
-  return 'package.json'
-}
-
 function sanitizeScaffoldFile(
   file: any,
-  defaultPath: string,
   defaultPurpose: string,
-  appName = 'localloop-app',
-): { path: string; content: string; purpose: string } {
-  let cleanPath = typeof file?.path === 'string' ? file.path.trim().replace(/\\/g, '/').replace(/^\/+/, '') : ''
+): { path: string; content: string; purpose: string } | null {
+  const cleanPath =
+    typeof file?.path === 'string'
+      ? file.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+      : ''
   if (!cleanPath || cleanPath === '-1' || cleanPath === 'undefined' || cleanPath === 'null') {
-    cleanPath = defaultPath
+    return null
   }
 
-  let cleanContent = file?.content
-  if (typeof cleanContent === 'object' && cleanContent !== null) {
-    const obj = { ...cleanContent }
-    if (obj.name === -1 || !obj.name || obj.name === '-1') {
-      obj.name = appName.toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'app'
-    }
-    if (obj.version === 0.1 || obj.version === -1 || typeof obj.version === 'number') {
-      obj.version = typeof obj.version === 'number' ? `${obj.version}.0` : '0.1.0'
-    }
-    if (obj.type === -1 || obj.type === '-1') {
-      obj.type = 'module'
-    }
-    cleanContent = JSON.stringify(obj, null, 2)
-  } else if (typeof cleanContent === 'string') {
-    cleanContent = cleanContent.trim()
-  } else {
-    cleanContent = ''
+  let cleanContent = ''
+  if (typeof file?.content === 'object' && file.content !== null) {
+    cleanContent = JSON.stringify(file.content, null, 2)
+  } else if (typeof file?.content === 'string') {
+    cleanContent = file.content.trim()
   }
 
   if (!cleanContent || cleanContent === '[object Object]' || cleanContent === '-1') {
-    if (cleanPath.endsWith('.json')) {
-      cleanContent = JSON.stringify(
-        {
-          name: appName.toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'app',
-          version: '0.1.0',
-          type: 'module',
-          scripts: { test: 'vitest run' },
-          dependencies: {},
-          devDependencies: {},
-        },
-        null,
-        2,
-      )
-    } else {
-      cleanContent = `// ${cleanPath}\n`
-    }
+    return null
   }
 
   let cleanPurpose = typeof file?.purpose === 'string' ? file.purpose.trim() : ''
@@ -189,56 +156,44 @@ function sanitizeScaffoldFile(
 }
 
 /**
- * Ensambla la estructura canónica de UniversalProjectScaffold a partir de la propuesta.
+ * Ensambla y valida estrictamente la estructura canónica de UniversalProjectScaffold
+ * a partir de la propuesta emitida por el LLD, sin inventar ni condicionar tecnologías,
+ * manifiestos, dependencias ni runners desde código.
  */
 export function assembleScaffoldDefinition(
   proposal: Partial<UniversalProjectScaffold>,
   params: BuildScaffoldParams,
 ): UniversalProjectScaffold {
-  const manifests = proposal.manifestFiles || []
-  const componentDirectory = proposal.componentDirectory || 'src/components'
-  const serviceDirectory = proposal.serviceDirectory || 'src/services'
-  const testDirectory = proposal.testDirectory || 'tests'
+  const runtime = typeof proposal.runtime === 'string' ? proposal.runtime.trim() : ''
+  const archetype = typeof proposal.archetype === 'string' ? proposal.archetype.trim() : ''
 
-  const defaultManifest = inferDefaultManifestPath(proposal.runtime)
-  const appName = params.initiativeTitle || 'localloop-app'
-
-  const sanitizedManifests = manifests
-    .map((m, idx) =>
-      sanitizeScaffoldFile(
-        m,
-        idx === 0 ? defaultManifest : `manifest-${idx}.json`,
-        'Manifiesto del proyecto',
-        appName,
-      ),
+  if (!runtime || !archetype) {
+    throw new ScaffoldViabilityError(
+      `La propuesta de scaffolding del LLD está incompleta: debe declarar explícitamente "runtime" y "archetype" (recibido runtime="${runtime || 'vacío'}", archetype="${archetype || 'vacío'}").`,
     )
-    .filter((m) => Boolean(m.path))
+  }
+
+  const sanitizedManifests = (proposal.manifestFiles || [])
+    .map((m) => sanitizeScaffoldFile(m, 'Manifiesto del proyecto'))
+    .filter((m): m is { path: string; content: string; purpose: string } => m !== null)
 
   if (sanitizedManifests.length === 0) {
-    sanitizedManifests.push(
-      sanitizeScaffoldFile(
-        { path: defaultManifest, content: '', purpose: 'Manifiesto principal del proyecto' },
-        defaultManifest,
-        'Manifiesto principal del proyecto',
-        appName,
-      ),
+    throw new ScaffoldViabilityError(
+      `La propuesta de scaffolding del LLD para "${runtime}/${archetype}" debe definir al menos un manifiesto válido con "path" y "content" en manifestFiles.`,
     )
   }
 
   const sanitizedConfigs = (proposal.configFiles || [])
-    .map((c, idx) => sanitizeScaffoldFile(c, `config-${idx}.json`, 'Configuración del entorno', appName))
-    .filter((c) => Boolean(c.path))
+    .map((c) => sanitizeScaffoldFile(c, 'Configuración del entorno'))
+    .filter((c): c is { path: string; content: string; purpose: string } => c !== null)
 
   const sanitizedSkeletons = (proposal.skeletonFiles || [])
-    .map((s) =>
-      sanitizeScaffoldFile(
-        s,
-        `src/main${proposal.fileExtension ? `.${proposal.fileExtension}` : '.ts'}`,
-        'Punto de entrada inicial',
-        appName,
-      ),
-    )
-    .filter((s) => Boolean(s.path))
+    .map((s) => sanitizeScaffoldFile(s, 'Punto de entrada inicial'))
+    .filter((s): s is { path: string; content: string; purpose: string } => s !== null)
+
+  const componentDirectory = proposal.componentDirectory?.trim() || 'src/components'
+  const serviceDirectory = proposal.serviceDirectory?.trim() || componentDirectory
+  const testDirectory = proposal.testDirectory?.trim() || 'tests'
 
   const rawLifecycle = (proposal.lifecycle || {}) as Record<string, unknown>
   const cleanCmd = (cmd: unknown, fallback: string) => {
@@ -252,19 +207,19 @@ export function assembleScaffoldDefinition(
     startCmd: cleanCmd(rawLifecycle.startCmd, '@echo off\necho Start completado\nexit /b 0'),
     startSh: cleanCmd(rawLifecycle.startSh, '#!/usr/bin/env bash\necho "Start completado"\nexit 0'),
     testCmd: cleanCmd(rawLifecycle.testCmd, 'test'),
-    testSh: cleanCmd(rawLifecycle.testSh, 'test'),
+    testSh: cleanCmd(rawLifecycle.testSh, cleanCmd(rawLifecycle.testCmd, 'test')),
   }
 
   return {
-    runtime: proposal.runtime!,
-    archetype: proposal.archetype!,
-    frameworkTitle: proposal.frameworkTitle || `${proposal.runtime} (${proposal.archetype})`,
+    runtime,
+    archetype,
+    frameworkTitle: proposal.frameworkTitle?.trim() || `${runtime} (${archetype})`,
     hasUI: typeof proposal.hasUI === 'boolean' ? proposal.hasUI : false,
-    packageManager: proposal.packageManager,
+    packageManager: proposal.packageManager?.trim() || undefined,
     componentDirectory,
     serviceDirectory,
     testDirectory,
-    fileExtension: proposal.fileExtension || '',
+    fileExtension: proposal.fileExtension?.trim() || '',
     manifestFiles: sanitizedManifests,
     configFiles: sanitizedConfigs,
     skeletonFiles: sanitizedSkeletons,
@@ -441,6 +396,9 @@ async function runIterativeScaffoldValidation(
   let lastOutput = ''
   let lastExitCode = 0
   let isClean = false
+  let initialFailureError = ''
+  const repairLedger = createRepairAttemptLedger('compilation')
+  const modifiedFilesAllAttempts: string[] = []
   let validationCommand = resolveValidationCommand(currentScaffold, params.validationCommand)
 
   while (attempt < maxIterations) {
@@ -526,6 +484,20 @@ async function runIterativeScaffoldValidation(
 
     if (isValidationSuccessful) {
       isClean = true
+      if (attempt > 1 && initialFailureError) {
+        if (repairLedger.attempts.length > 0) {
+          repairLedger.attempts[repairLedger.attempts.length - 1].outcome = 'RESOLVED'
+        }
+        const learned = await recordAndPersistLearnedGuardrail({
+          sessionId: params.sessionId,
+          scopeHint: 'compilation',
+          errorText: initialFailureError,
+          repairedFiles: modifiedFilesAllAttempts,
+        })
+        if (learned) {
+          params.onLearnedGuardrail?.(learned)
+        }
+      }
       if (callbacks && params.sessionId) {
         callbacks.onThinking?.({
           sessionId: params.sessionId,
@@ -572,8 +544,13 @@ async function runIterativeScaffoldValidation(
         )
       }
 
+      if (!initialFailureError) {
+        initialFailureError = `${lldValidation.reason}\n${lastOutput}`
+      }
+
       trace(`[Scaffold LLD] Fallo en validación (intento ${attempt}/${maxIterations}): ${lldValidation.reason}. Reajustando archivos con LLD...`)
       let repaired = false
+      const modifiedThisAttempt: string[] = []
 
       if (params.repairScaffold) {
         const customRepair = await params.repairScaffold({
@@ -583,6 +560,8 @@ async function runIterativeScaffoldValidation(
         })
         if (customRepair) {
           currentScaffold = assembleScaffoldDefinition({ ...currentScaffold, ...customRepair }, params)
+          for (const m of customRepair.manifestFiles || []) modifiedThisAttempt.push(m.path)
+          for (const c of customRepair.configFiles || []) modifiedThisAttempt.push(c.path)
           repaired = true
         }
       }
@@ -594,31 +573,101 @@ async function runIterativeScaffoldValidation(
             agentName: 'LocalLoop (Scaffold_Repair_LLD)',
             workspace: params.workspacePath || (params as any)?.workspace || '',
           }
-          const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({ authContext }).catch(() => null)
-          const hasContext7 = isContext7Available(mcpReport)
-          const context7Hint = hasContext7
-            ? '\n📚 Context7 está disponible. Si el fallo se relaciona con dependencias, librerías obsoletas o cambios de sintaxis en frameworks (Vite, TypeScript, Tailwind, etc.), DEBES usar las herramientas Context7 (mcp_context7_*) para verificar las versiones y APIs oficiales vigentes.'
-            : ''
+          await RuntimeSkillLoader.syncMcpCapabilities({ authContext }).catch(() => null)
+          const plannerSkillCtx = RuntimeSkillLoader.resolveContext({
+            ...(params.sdlcState || {}),
+            activeSkill: 'GovernanceProject_Planner',
+          } as SDLCStateType)
+
+          const proposeSpec = getAllMasterToolSpecs().get('propose_project_scaffold')
+          const repairTools = [
+            ...getFileSystemToolSpecs(),
+            getSandboxToolSpec(),
+            ...(proposeSpec ? [proposeSpec] : []),
+          ]
+
+          const currentFilesDump = [
+            ...currentScaffold.manifestFiles.map((f) => `--- "${f.path}" (manifest) ---\n${f.content}`),
+            ...currentScaffold.configFiles.map((f) => `--- "${f.path}" (config) ---\n${f.content}`),
+            ...currentScaffold.skeletonFiles.map((f) => `--- "${f.path}" (skeleton) ---\n${f.content}`),
+            `--- "setup.cmd" ---\n${currentScaffold.lifecycle.setupCmd}`,
+            `--- "setup.sh" ---\n${currentScaffold.lifecycle.setupSh}`,
+          ].join('\n\n')
+
+          const repairAssembled = assemblePhaseContext({
+            state: params.sdlcState || {},
+            sdlcPhase: '1_STRATEGY_AND_PLAN',
+            roleId: 'GovernanceProject_Planner',
+            rolePrologue: plannerSkillCtx.rolePrologue,
+            roleAddendum: `Auto-Reparación Iterativa de Scaffolding por LLD (intento ${attempt}/${maxIterations}):
+Corrige los archivos de configuración, manifiestos o scripts de ciclo de vida del scaffolding para que el comando de validación tenga éxito.
+Usa "propose_project_scaffold" para entregar el scaffolding actualizado completo o "fs_write_file" / bloques cercados \`\`\`<lang> path="ruta"\`\`\` para corregir archivos específicos.`,
+            validatedMcpSupplement: plannerSkillCtx.mcpPromptSupplement,
+            allowedToolNames: repairTools.map((t) => t.function.name),
+            ephemeralTaskPrompt: `Fallo de validación en scaffolding (${currentScaffold.frameworkTitle}, runtime: ${currentScaffold.runtime}) al ejecutar: "${validationCommand}"
+Dictamen del LLD: ${lldValidation.reason}
+${lldValidation.detectedErrors ? `Señales detectadas: ${lldValidation.detectedErrors.join(' | ')}\n` : ''}Salida del comando:
+\`\`\`
+${lastOutput.slice(0, 3000)}
+\`\`\`
+
+Archivos actuales del scaffolding:
+${currentFilesDump}
+
+Corrige los archivos necesarios para que el comando de validación finalice con éxito.`,
+            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
+          })
 
           const repairLlm = await streamLlmPhase({
             sessionId: params.sessionId,
             phaseName: `Fase 1: Auto-reparación de Scaffolding por LLD (intento ${attempt})`,
             sdlcPhase: '1_STRATEGY_AND_PLAN',
             roleId: 'GovernanceProject_Planner',
-            systemPrompt: `Eres el Diseñador Técnico de Bajo Nivel (LLD) y Arquitecto de LocalLoop. Tu misión es corregir los archivos de configuración, manifiestos o scripts de ciclo de vida del scaffolding para que el comando de validación tenga éxito.${context7Hint}`,
-            userPrompt: `Fallo de validación en scaffolding al ejecutar: "${validationCommand}"\nDictamen del LLD: ${lldValidation.reason}\n${lldValidation.detectedErrors ? `Señales detectadas: ${lldValidation.detectedErrors.join(' | ')}\n` : ''}Salida del comando:\n\`\`\`\n${lastOutput.slice(0, 2500)}\n\`\`\`\nCorrige los archivos necesarios con fs_write_file o propose_project_scaffold.${context7Hint}`,
-            tools: [...getFileSystemToolSpecs(), getSandboxToolSpec()],
+            assembledContext: repairAssembled,
+            systemPrompt: repairAssembled.systemPrompt,
+            userPrompt: repairAssembled.userPrompt,
+            tools: repairTools,
             defaultFallback: () => ({ content: '', thought: 'No se pudo generar auto-reparación en fallback.' }),
           })
+
+          const applyFilePatch = (rawPath: string, rawContent: string) => {
+            const p = rawPath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+            if (!p || p === '-1' || !rawContent.trim()) return
+            const existingM = currentScaffold.manifestFiles.find((m) => m.path === p)
+            if (existingM) {
+              existingM.content = rawContent
+            } else {
+              const existingCfg = currentScaffold.configFiles.find((x) => x.path === p)
+              if (existingCfg) {
+                existingCfg.content = rawContent
+              } else {
+                const existingSkel = currentScaffold.skeletonFiles.find((s) => s.path === p)
+                if (existingSkel) {
+                  existingSkel.content = rawContent
+                } else if (p === 'setup.cmd') {
+                  currentScaffold.lifecycle.setupCmd = rawContent
+                } else if (p === 'setup.sh') {
+                  currentScaffold.lifecycle.setupSh = rawContent
+                } else if (p === 'start.cmd') {
+                  currentScaffold.lifecycle.startCmd = rawContent
+                } else if (p === 'start.sh') {
+                  currentScaffold.lifecycle.startSh = rawContent
+                } else {
+                  currentScaffold.configFiles.push({ path: p, content: rawContent, purpose: 'Archivo corregido por LLD' })
+                }
+              }
+            }
+            if (!modifiedThisAttempt.includes(p)) modifiedThisAttempt.push(p)
+            repaired = true
+          }
 
           for (const tc of repairLlm.toolCalls) {
             if (tc.name === 'propose_project_scaffold' && tc.args && typeof tc.args === 'object') {
               currentScaffold = assembleScaffoldDefinition({ ...currentScaffold, ...(tc.args as any) }, params)
+              modifiedThisAttempt.push('propose_project_scaffold')
               repaired = true
             } else if (tc.name === 'fs_write_file' && tc.args && typeof tc.args === 'object') {
               const rawP = (tc.args as any).path ?? (tc.args as any).filePath
-              const p = typeof rawP === 'string' ? rawP.trim().replace(/\\/g, '/').replace(/^\/+/, '') : ''
-              if (!p || p === '-1') continue
               const rawC = (tc.args as any).content
               const c =
                 typeof rawC === 'string'
@@ -626,21 +675,45 @@ async function runIterativeScaffoldValidation(
                   : typeof rawC === 'object' && rawC !== null
                     ? JSON.stringify(rawC, null, 2)
                     : String(rawC ?? '')
-              const existingM = currentScaffold.manifestFiles.find((m) => m.path === p)
-              if (existingM) existingM.content = c
-              const existingCfg = currentScaffold.configFiles.find((x) => x.path === p)
-              if (existingCfg) existingCfg.content = c
-              const existingSkel = currentScaffold.skeletonFiles.find((s) => s.path === p)
-              if (existingSkel) existingSkel.content = c
-              if (p === 'setup.cmd') currentScaffold.lifecycle.setupCmd = c
-              if (p === 'setup.sh') currentScaffold.lifecycle.setupSh = c
+              if (typeof rawP === 'string') applyFilePatch(rawP, c)
+            }
+          }
+
+          if (!repaired && repairLlm.content) {
+            const explicitPayload = extractExplicitScaffoldToolPayloadFromText(repairLlm.content)
+            if (explicitPayload) {
+              currentScaffold = assembleScaffoldDefinition({ ...currentScaffold, ...explicitPayload }, params)
+              modifiedThisAttempt.push('propose_project_scaffold')
               repaired = true
+            } else {
+              const blockRegex =
+                /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
+              let bm: RegExpExecArray | null
+              while ((bm = blockRegex.exec(repairLlm.content)) !== null) {
+                const fp = bm[1] || bm[2] || bm[3] || ''
+                const fc = bm[4]?.trim() || ''
+                if (fp && fc) applyFilePatch(fp, fc)
+              }
             }
           }
         } catch (err) {
           trace(`[Scaffold LLD] Error en auto-reparación de scaffolding: ${err}`)
         }
       }
+
+      for (const mp of modifiedThisAttempt) {
+        if (!modifiedFilesAllAttempts.includes(mp)) modifiedFilesAllAttempts.push(mp)
+      }
+      recordRepairAttempt(repairLedger, {
+        attempt,
+        errorText: `${lldValidation.reason} | ${lastOutput.slice(0, 350)}`,
+        filesModified: modifiedThisAttempt,
+        changeSummary:
+          modifiedThisAttempt.length > 0
+            ? `Ajustados ${modifiedThisAttempt.join(', ')}`
+            : 'Sin cambios emitidos por el LLD',
+        resolved: false,
+      })
     }
   }
 
@@ -695,16 +768,15 @@ export function buildUniversalScaffold(
     initiativeTitle: params.initiativeTitle,
     sessionId: params.sessionId,
     hasProposedScaffold: Boolean(params.proposedScaffold),
-    inferFromContext: Boolean(params.inferFromContext),
     skipMaterialize: Boolean(params.skipMaterialize),
     hasCustomPreset: Boolean(customScaffoldPresetProvider),
     componentsCount: params.componentsGraph ? Object.keys(params.componentsGraph).length : 0,
   })
 
   let proposal = params.proposedScaffold
-  let resolutionSource: 'provided' | 'preset' | 'inferred' = 'provided'
+  let resolutionSource: 'lld_proposal' | 'test_preset' = 'lld_proposal'
 
-  // Consulta de fixture de prueba registrada (solo para suites de test deterministas sin LLM en vivo)
+  // Consulta de fixture de prueba registrada (exclusivamente para suites de test deterministas sin LLM en vivo)
   if (!proposal && customScaffoldPresetProvider) {
     const preset = customScaffoldPresetProvider({
       initiativeTitle: params.initiativeTitle,
@@ -713,7 +785,7 @@ export function buildUniversalScaffold(
     })
     if (preset) {
       proposal = preset
-      resolutionSource = 'preset'
+      resolutionSource = 'test_preset'
       trace('scaffold.build.preset_resolved', {
         initiativeTitle: params.initiativeTitle,
         sessionId: params.sessionId,
@@ -724,29 +796,9 @@ export function buildUniversalScaffold(
     }
   }
 
-  // Inferencia contextual universal si está permitida y no hay propuesta ni preset
-  if (!proposal && params.inferFromContext) {
-    proposal = inferUniversalScaffoldFromContext({
-      initiativeTitle: params.initiativeTitle,
-      userText: params.userText,
-      contextInitiative: params.contextInitiative,
-      declaredDependencies: params.declaredDependencies,
-      declaredDevDependencies: params.declaredDevDependencies,
-      componentsGraph: params.componentsGraph,
-    })
-    resolutionSource = 'inferred'
-    trace('scaffold.build.inferred', {
-      initiativeTitle: params.initiativeTitle,
-      sessionId: params.sessionId,
-      runtime: proposal?.runtime,
-      archetype: proposal?.archetype,
-      frameworkTitle: proposal?.frameworkTitle,
-    })
-  }
-
   if (!proposal) {
     const errorMsg =
-      'El Arquitecto de Solución Técnica (LLM) no ha detallado la propuesta formal de arquitectura y scaffolding del proyecto. La viabilidad del proyecto queda invalidada.'
+      'El Arquitecto de Solución Técnica (LLD) no ha detallado la propuesta formal de arquitectura y scaffolding del proyecto (`propose_project_scaffold`). La viabilidad del proyecto queda invalidada.'
     trace('scaffold.build.error', {
       error: errorMsg,
       reason: 'missing_proposal',
@@ -757,26 +809,20 @@ export function buildUniversalScaffold(
     throw new ScaffoldViabilityError(errorMsg)
   }
 
-  // Asegurar valores por defecto robustos si el modelo omitió runtime, archetype o manifiestos
-  if (!proposal.runtime) {
-    proposal.runtime = 'node'
+  let cleanScaffold: UniversalProjectScaffold
+  try {
+    cleanScaffold = assembleScaffoldDefinition(proposal, params)
+  } catch (assembleErr) {
+    const errorMsg = assembleErr instanceof Error ? assembleErr.message : String(assembleErr)
+    trace('scaffold.build.error', {
+      error: errorMsg,
+      reason: 'invalid_proposal',
+      initiativeTitle: params.initiativeTitle,
+      sessionId: params.sessionId,
+      elapsedMs: Date.now() - startMs,
+    })
+    throw assembleErr
   }
-  if (!proposal.archetype) {
-    proposal.archetype = 'WEB_APP'
-  }
-  const manifests = proposal.manifestFiles || []
-  if (manifests.length === 0) {
-    const defaultManifest = inferDefaultManifestPath(proposal.runtime)
-    proposal.manifestFiles = [
-      {
-        path: defaultManifest,
-        content: '',
-        purpose: 'Manifiesto principal del proyecto',
-      },
-    ]
-  }
-
-  const cleanScaffold = assembleScaffoldDefinition(proposal, params)
 
   trace('scaffold.build.assembled', {
     resolutionSource,

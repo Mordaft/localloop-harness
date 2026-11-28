@@ -217,12 +217,12 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
   console.log('✓ Resolución de comandos verificada.')
 
   // -------------------------------------------------------------------------
-  // Test 6: Robustez ante entradas malformadas del LLM (ej. path: -1, content como objeto)
+  // Test 6: Rechazo estricto ante manifest con path inválido (-1) y serialización limpia de content objeto
   // -------------------------------------------------------------------------
-  console.log('[Test 6] Verificando robustez ante path: -1 y content como objeto...')
+  console.log('[Test 6] Verificando rechazo ante path: -1 y serialización de content objeto sin inventar stacks...')
   clearVirtualFiles()
 
-  const malformedProposal: any = {
+  const invalidPathProposal: any = {
     runtime: 'node',
     archetype: 'API_SERVICE',
     hasUI: false,
@@ -231,11 +231,51 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
       {
         path: -1,
         content: {
-          name: -1,
-          version: 0.1,
-          type: -1,
-          scripts: { test: 'vitest run' },
-          dependencies: { fastify: '^4.0.0' },
+          name: 'api-service',
+          version: '0.1.0',
+        },
+        purpose: -1,
+      },
+    ],
+  }
+
+  let rejectedInvalidPath = false
+  try {
+    await buildUniversalScaffold({
+      proposedScaffold: invalidPathProposal,
+      initiativeTitle: 'LocalLoop App',
+      executeCommand: async () => ({ ok: true, output: 'ok', exitCode: 0 }),
+    })
+  } catch (err) {
+    if (err instanceof ScaffoldViabilityError) {
+      rejectedInvalidPath = true
+    }
+  }
+  assert.strictEqual(
+    rejectedInvalidPath,
+    true,
+    'Debe rechazar con ScaffoldViabilityError un manifest con path inválido (-1) sin fabricar package.json',
+  )
+  assert.strictEqual(
+    getVirtualFile('package.json'),
+    undefined,
+    'No debe haber materializado ningún package.json inventado',
+  )
+
+  const objectContentProposal: any = {
+    runtime: 'deno',
+    archetype: 'API_SERVICE',
+    hasUI: false,
+    frameworkTitle: 'Deno HTTP Service',
+    manifestFiles: [
+      {
+        path: 'deno.json',
+        content: {
+          name: 'localloop-deno-service',
+          tasks: {
+            dev: 'deno run --allow-net main.ts',
+            test: 'deno test',
+          },
         },
         purpose: -1,
       },
@@ -243,36 +283,35 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
     configFiles: [
       {
         path: -1,
-        content: { compilerOptions: { target: 'es2022' } },
+        content: { ignored: true },
         purpose: -1,
       },
     ],
     lifecycle: {
-      setupCmd: -1,
-      setupSh: -1,
-      startCmd: -1,
-      startSh: -1,
-      testCmd: -1,
-      testSh: -1,
+      setupCmd: '@echo off\ndeno cache main.ts',
+      setupSh: '#!/usr/bin/env bash\ndeno cache main.ts',
+      startCmd: '@echo off\ndeno task dev',
+      startSh: '#!/usr/bin/env bash\ndeno task dev',
+      testCmd: 'deno task test',
+      testSh: 'deno task test',
     },
   }
 
   const scaffold6 = await buildUniversalScaffold({
-    proposedScaffold: malformedProposal,
+    proposedScaffold: objectContentProposal,
     initiativeTitle: 'LocalLoop App',
-    executeCommand: async (cmd) => {
-      // Verificar que los ficheros se materializaron con nombres y contenidos saneados sin crashear
-      const pkgJson = getVirtualFile('package.json')
-      assert.ok(pkgJson, 'Debe haber normalizado el manifest a package.json')
-      assert.ok(typeof pkgJson === 'string', 'package.json debe ser un string')
-      const parsed = JSON.parse(pkgJson)
-      assert.strictEqual(parsed.name, 'localloop-app', 'El nombre debe ser reemplazado desde -1')
-      assert.strictEqual(parsed.version, '0.1.0', 'La versión 0.1 debe formatearse a 0.1.0')
-      assert.strictEqual(parsed.type, 'module', 'type: -1 debe reemplazarse por module')
+    executeCommand: async () => {
+      const denoJson = getVirtualFile('deno.json')
+      assert.ok(denoJson, 'Debe haber materializado deno.json respetando el path declarado por el LLD')
+      assert.strictEqual(typeof denoJson, 'string', 'deno.json debe haberse serializado a string JSON')
+      const parsed = JSON.parse(denoJson!)
+      assert.strictEqual(parsed.name, 'localloop-deno-service')
+      assert.strictEqual(parsed.tasks?.test, 'deno test')
+      assert.strictEqual(getVirtualFile('package.json'), undefined, 'No debe fabricar package.json en stack Deno')
 
       return {
         ok: true,
-        output: 'Scaffold con datos saneados validado correctamente',
+        output: 'Scaffold Deno con content objeto serializado validado correctamente',
         exitCode: 0,
       }
     },
@@ -280,7 +319,8 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
 
   assert.strictEqual(scaffold6.validationResult?.ok, true)
   assert.strictEqual(scaffold6.validationResult?.attempts, 1)
-  console.log('✓ Saneamiento y validación de proposal con path: -1 y content objeto verificados.')
+  assert.strictEqual(scaffold6.configFiles.length, 0, 'Entradas de configFiles con path: -1 deben descartarse sin inventar rutas')
+  console.log('✓ Rechazo de path: -1 y serialización de content objeto verificados sin condicionamiento tecnológico.')
 
   // -------------------------------------------------------------------------
   // Test 7: Manejo de extensiones bloqueadas por Chromium File System Access API (.cmd, .sh)

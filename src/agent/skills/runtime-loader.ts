@@ -257,6 +257,10 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
             type: 'string',
             description: 'Nombre descriptivo del marco o stack (ej. "Godot 4 + C# (.NET 8)", "GoLang + Redis", "React + TypeScript").',
           },
+          packageManager: {
+            type: 'string',
+            description: 'Gestor de paquetes elegido por el LLD cuando aplica (ej. "pnpm", "npm", "uv", "poetry", "cargo", "dotnet", "go").',
+          },
           componentDirectory: {
             type: 'string',
             description: 'Directorio canónico donde se alojarán los componentes del código fuente (ej. "scripts", "src/components", "internal/service").',
@@ -327,7 +331,8 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
               setupSh: { type: 'string', description: 'Comando o script bash para inicializar dependencias en Unix.' },
               startCmd: { type: 'string', description: 'Comando o script batch para arrancar la aplicación en Windows.' },
               startSh: { type: 'string', description: 'Comando o script bash para arrancar la aplicación en Unix.' },
-              testCmd: { type: 'string', description: 'Comando para ejecutar pruebas.' },
+              testCmd: { type: 'string', description: 'Comando para ejecutar pruebas en Windows.' },
+              testSh: { type: 'string', description: 'Comando para ejecutar pruebas en Unix.' },
             },
             description: 'Scripts de ciclo de vida del proyecto.',
           },
