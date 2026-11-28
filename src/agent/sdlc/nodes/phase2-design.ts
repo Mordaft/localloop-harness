@@ -1,8 +1,19 @@
 import { trace } from '../../../diagnostics'
-import { saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  getLatestScopedEngramArtifact,
+  saveSdlcPhaseArtifact,
+  upsertScopedEngramArtifact,
+} from '../../../memory/engram-memory'
 import { hasLoadedWebGuidanceDocs } from '../../../memory/web-guidance-manager'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  assemblePhaseContext,
+  buildComponentScaffoldContract,
+  formatComponentScaffoldContractMarkdown,
+} from '../../context/context-assembler'
 import type {
+  ComponentInterfaceDigest,
+  ComponentScaffoldContract,
   GatekeeperDecision,
   SDLCStateType,
   TechnicalDebtRecord,
@@ -41,13 +52,60 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       ...state,
       activeSkill: 'ComponentTechnical_Designer',
     })
+
+    const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+      sessionId: state.sessionId,
+      scope: `component_${compId}`,
+      artifactType: 'component_scaffold_contract',
+    }).catch(() => null)
+    const scaffoldContract =
+      storedScaffoldRec?.payload ??
+      buildComponentScaffoldContract({
+        component: comp,
+        phaseOrigin: '1_STRATEGY_AND_PLAN',
+        scaffold: state.projectScaffold,
+        frameworkConfig: state.frameworkConfig,
+        declaredDependencies: state.declaredDependencies,
+        chosenDesign: proposals[0],
+      })
+
+    const depDigests: ComponentInterfaceDigest[] = []
+    for (const depId of comp.dependsOn || []) {
+      const fromState = state.componentInterfaceDigests?.[depId]
+      if (fromState) {
+        depDigests.push(fromState)
+      } else {
+        const fromEngram = await getLatestScopedEngramArtifact<ComponentInterfaceDigest>({
+          sessionId: state.sessionId,
+          scope: `component_${depId}`,
+          artifactType: 'component_interface_digest',
+        }).catch(() => null)
+        if (fromEngram?.payload) depDigests.push(fromEngram.payload)
+      }
+    }
+
+    const phase2DesignAssembled = assemblePhaseContext({
+      state,
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
+      rolePrologue: resolvedSkill.rolePrologue,
+      roleAddendum: `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos TypeScript SIN hacer preguntas al usuario ni pedir confirmación.`,
+      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+      allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+      componentId: compId,
+      engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+      ephemeralTaskPrompt: `Componente objetivo: ${comp.name} (\`${compId}\`)\nDescripción: ${comp.description}\nDefine el diseño técnico definitivo y sus contratos TypeScript consultando search_web_guidance y read_web_guidance_doc si aplica.`,
+    })
+
     const llmDesign = await streamLlmPhase({
       sessionId: state.sessionId,
       phaseName: `Fase 2.1: Diseño Técnico — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
       images: isUiComp && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
-      systemPrompt: `${resolvedSkill.systemPrompt}\n\nIMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos TypeScript SIN hacer preguntas al usuario ni pedir confirmación.`,
-      userPrompt: `Componente: ${comp.name} (${compId})\nDescripción: ${comp.description}\nEstándar: ${state.marketArchStandard}${designDoc ? `\nDiseño Gráfico Conceptual o Sistema de Diseño (Contexto Base): ${designDoc.name} (${designDoc.mimeType})${designDoc.description ? ` - ${designDoc.description}` : ''}` : ''}\nDefine el diseño técnico definitivo y sus contratos TypeScript consultando search_web_guidance y read_web_guidance_doc si aplica.`,
+      assembledContext: phase2DesignAssembled,
+      systemPrompt: phase2DesignAssembled.systemPrompt,
+      userPrompt: phase2DesignAssembled.userPrompt,
       tools: resolvedSkill.tools,
       maxToolIterations: 3,
       defaultFallback: () => ({
@@ -148,19 +206,44 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     activeSkill: 'EnterpriseArch_Gatekeeper',
   })
 
+  const refinedScaffoldContract = buildComponentScaffoldContract({
+    component: comp,
+    phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+    scaffold: state.projectScaffold,
+    frameworkConfig: state.frameworkConfig,
+    declaredDependencies: state.declaredDependencies,
+    chosenDesign: chosenProposal,
+    gatekeeperDecision: decision,
+    debtRecord,
+  })
+
+  const gatekeeperAssembled = assemblePhaseContext({
+    state,
+    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+    roleId: 'EnterpriseArch_Gatekeeper',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `IMPORTANTE: Esta es una validación técnica interna del flujo de construcción; NO plantees preguntas abiertas al usuario ni solicites una respuesta humana adicional en esta fase.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    componentId: compId,
+    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(refinedScaffoldContract),
+    ephemeralTaskPrompt: `Componente a auditar: ${comp.name} (\`${compId}\`)
+Propuesta Técnica Seleccionada: ${chosenProposal.approachName}
+Descripción: ${chosenProposal.description}
+Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED'}
+¿Es componente transicional de convivencia?: ${isTransition ? 'SÍ (Generar Deuda Técnica)' : 'NO'}
+
+Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en Markdown conciso, sin solicitar intervención del usuario.`,
+  })
+
   const llmGatekeeper = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: `Fase 2: Dictamen Gatekeeper — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Gatekeeper de Arquitectura Empresarial de LocalLoop. Tu función es auditar el diseño técnico del componente frente a los estándares de arquitectura (${state.marketArchStandard}) en base al alcance ya aprobado por el usuario en Fase 1.\nIMPORTANTE: Esta es una validación técnica interna del flujo de construcción; NO plantees preguntas abiertas al usuario ni solicites una respuesta humana adicional en esta fase.`,
-    userPrompt: `Componente: ${comp.name} (\`${compId}\`)
-Propuesta Técnica: ${chosenProposal.approachName}
-Descripción: ${chosenProposal.description}
-Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED'}
-Estándar: ${state.marketArchStandard}
-¿Es componente transicional de convivencia?: ${isTransition ? 'SÍ (Generar Deuda Técnica)' : 'NO'}
-
-Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en Markdown conciso, sin solicitar intervención del usuario.`,
+    roleId: 'EnterpriseArch_Gatekeeper',
+    assembledContext: gatekeeperAssembled,
+    systemPrompt: gatekeeperAssembled.systemPrompt,
+    userPrompt: gatekeeperAssembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: () => ({
       content:
@@ -216,12 +299,27 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     }
   }
 
+  // Persistir en Engram el contrato de scaffolding consolidado del componente (solo enfoque elegido, purgando descartados)
+  try {
+    await upsertScopedEngramArtifact({
+      sessionId: state.sessionId,
+      scope: `component_${compId}`,
+      artifactType: 'component_scaffold_contract',
+      title: `Scaffolding y Contratos Aprobados (Fase 2): ${comp.name} (${compId})`,
+      payload: refinedScaffoldContract,
+      tags: [`comp:${compId}`, 'scaffold_constraints', 'approved_design', 'phase:2_TECHNICAL_DESIGN_GATE'],
+    })
+  } catch (engramErr) {
+    trace(`[SDLCGraph] Aviso actualizando component_scaffold_contract en Engram: ${engramErr}`)
+  }
+
   return {
     componentsGraph: compGraph,
     gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: decision },
     technicalDebtList: debtRecord ? [...state.technicalDebtList, debtRecord] : state.technicalDebtList,
     activeSkill: 'Component_Implementer',
     currentPhase: '3_COMPONENT_CONSTRUCTION',
+    phaseEphemeralContext: {},
     messages: [...state.messages, gatekeeperMsg],
   }
 }

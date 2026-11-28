@@ -7,11 +7,26 @@ import {
   executeSandboxedJs,
   sanitizeTsForBrowser,
 } from '../../../sandbox/code-runner'
-import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  getPersistentEngram,
+  listLatestScopedEngramArtifacts,
+  saveSdlcPhaseArtifact,
+} from '../../../memory/engram-memory'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { FsWriteMode, SessionStatus } from '../../../enums'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
-import type { ProjectFrameworkConfig, ProjectProgressEvent, SDLCStateType, TechnicalDebtRecord } from '../../sdlc-state'
+import {
+  assemblePhaseContext,
+  formatE2eInterfaceAtlasMarkdown,
+} from '../../context/context-assembler'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import type {
+  ComponentInterfaceDigest,
+  ProjectFrameworkConfig,
+  ProjectProgressEvent,
+  SDLCStateType,
+  TechnicalDebtRecord,
+} from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
@@ -274,20 +289,63 @@ export async function node_phase4_e2e_runner(state: SDLCStateType): Promise<Part
     activeSkill: 'E2EAutomation_Runner',
   })
 
+  // Convergencia de flujos hijos: ensamblar el Atlas Comprimido de Interfaces de TODOS los componentes
+  const allDigests: Record<string, ComponentInterfaceDigest> = {
+    ...(state.componentInterfaceDigests || {}),
+  }
+  const storedDigests = await listLatestScopedEngramArtifacts<ComponentInterfaceDigest>({
+    sessionId: state.sessionId,
+    artifactType: 'component_interface_digest',
+  }).catch(() => [])
+  for (const rec of storedDigests) {
+    if (rec.payload?.componentId && !allDigests[rec.payload.componentId]) {
+      allDigests[rec.payload.componentId] = rec.payload
+    }
+  }
+  for (const comp of Object.values(state.componentsGraph || {})) {
+    if (!allDigests[comp.id]) {
+      allDigests[comp.id] = extractComponentInterfaceDigest({
+        component: comp,
+        unitEvidence: state.unitEvidences?.[comp.id],
+        approvedDesign: state.technicalDesigns?.[comp.id]?.[0],
+      })
+    }
+  }
+
+  const e2eAtlasMarkdown = formatE2eInterfaceAtlasMarkdown({
+    digests: allDigests,
+    dagOrder: Object.keys(state.componentsGraph || {}),
+    maxTokenBudget: 3600,
+  })
+
+  const e2eAssembled = assemblePhaseContext({
+    state,
+    sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+    roleId: 'E2EAutomation_Runner',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: isSimulation
+      ? 'IMPORTANTE: Dado que solo se pudo ejecutar una simulación sin comprobación observable directa en vivo, debes registrarla explícitamente como SIMULACIÓN y NO como integración superada.'
+      : 'Confirma las comprobaciones observables obtenidas en el sandbox contra los criterios de aceptación de negocio (BDD) y las interfaces reales del Atlas.',
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    engramSliceMarkdown: e2eAtlasMarkdown,
+    ephemeralTaskPrompt: `Flujo E2E: ${state.useCases.map((u) => u.title).join(' ➔ ')}
+Estado de Ejecución: ${isSimulation ? 'SIMULACIÓN REGISTRADA (No computada como integración superada)' : '100% Aserciones E2E Superadas con comprobaciones observables'}
+Comprobación de Criterios BDD:
+${acceptanceCriteriaChecks.map((c) => `- ${c.useCaseId} (${c.title}): ${c.isSimulation ? '[SIMULACIÓN]' : c.observed ? '[PASS]' : '[FAIL]'} ${c.evidence} | Criterio: ${c.criterion}`).join('\n')}
+Logs de Sandbox: ${sandboxExec.logs.slice(-15).join(' | ')}
+
+Genera el informe formal de integración E2E en Markdown validando la cobertura de las interfaces del Atlas frente a los casos de uso y criterios de cumplimiento.`,
+  })
+
   const llmE2e = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: `Fase 4: Integración E2E en Sandbox — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '4_E2E_BUSINESS_AUDIT',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Ingeniero de Automatización E2E de LocalLoop. Tu función es auditar la integración completa de los componentes en Sandbox.\n${
-      isSimulation
-        ? 'IMPORTANTE: Dado que solo se pudo ejecutar una simulación sin comprobación observable directa en vivo, debes registrarla explícitamente como SIMULACIÓN y NO como integración superada.'
-        : 'Confirma las comprobaciones observables obtenidas en el sandbox contra los criterios de aceptación de negocio.'
-    }\nSi dispones de herramientas de ejecución CLI de Tether (ej. mcp_tether_*), DEBES utilizarlas activamente para ejecutar comandos de verificación de arranque o pruebas integrales del sistema en el host antes de redactar el informe final.`,
-    userPrompt: `Flujo E2E: ${state.useCases.map((u) => u.title).join(' ➔ ')}
-Componentes verificados: ${Object.keys(state.componentsGraph).join(', ')}
-Estado: ${isSimulation ? 'SIMULACIÓN REGISTRADA (No computada como integración superada)' : '100% Aserciones E2E Superadas con comprobaciones observables'}
-Logs: ${sandboxExec.logs.join(' | ')}
-Genera el informe de integración E2E en Markdown. Si dispones de herramientas de Tether (CLI), úsalas prioritariamente para validar la compilación y el arranque de la aplicación.`,
+    roleId: 'E2EAutomation_Runner',
+    assembledContext: e2eAssembled,
+    systemPrompt: e2eAssembled.systemPrompt,
+    userPrompt: e2eAssembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackE2e,
   })
@@ -342,8 +400,10 @@ Genera el informe de integración E2E en Markdown. Si dispones de herramientas d
 
   return {
     e2eEvidences: e2eReport,
+    componentInterfaceDigests: allDigests,
     activeSkill: 'BusinessOutcome_Auditor',
     currentPhase: '4_E2E_BUSINESS_AUDIT',
+    phaseEphemeralContext: {},
     progressEvents: [...state.progressEvents, ...progressEventsToAdd],
     messages: [...state.messages, e2eMsg],
   }
@@ -677,6 +737,13 @@ if (typeof document !== 'undefined') {
     return {
       currentPhase: '5_STRATEGIC_RESILIENCE',
       technicalDebtList: state.technicalDebtList,
+      ...(compilationCheck.learnedGuardrails?.length
+        ? { learnedGuardrails: compilationCheck.learnedGuardrails }
+        : {}),
+      ...(compilationCheck.updatedDigests
+        ? { componentInterfaceDigests: compilationCheck.updatedDigests }
+        : {}),
+      phaseEphemeralContext: {},
       messages: [...state.messages, failureMsg],
     }
   }
@@ -751,14 +818,26 @@ if (typeof document !== 'undefined') {
     activeSkill: 'BusinessOutcome_Auditor',
   })
 
-  const llmAudit = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: `Fase 4: Auditoría de Negocio (HITL) — [Skill: ${resolvedSkill.skill.name}]`,
+  const mergedAuditDigests: Record<string, ComponentInterfaceDigest> = {
+    ...(state.componentInterfaceDigests || {}),
+    ...(compilationCheck.updatedDigests || {}),
+  }
+  const auditAtlasMarkdown = formatE2eInterfaceAtlasMarkdown({
+    digests: mergedAuditDigests,
+    dagOrder: Object.keys(state.componentsGraph || {}),
+    maxTokenBudget: 2400,
+  })
+
+  const auditAssembled = assemblePhaseContext({
+    state,
     sdlcPhase: '4_E2E_BUSINESS_AUDIT',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Auditor de Resultados de Negocio de LocalLoop. Redacta el informe ejecutivo para el stakeholder de negocio solicitando su aprobación formal (HITL).\nImportante: Incluye obligatoriamente el encabezado "### ⚖️ Fase 4: Solicitud de Aprobación Formal de Negocio (HITL)" al inicio.`,
-    userPrompt: `Casos de Uso: ${state.useCases.map((u) => u.title).join(', ')}
-Componentes construidos: ${Object.keys(state.componentsGraph).join(', ')}
-Suites unitarias: ${Object.keys(state.unitEvidences).length}
+    roleId: 'BusinessOutcome_Auditor',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `Redacta el informe ejecutivo para el stakeholder de negocio solicitando su aprobación formal (HITL).\nImportante: Incluye obligatoriamente el encabezado "### ⚖️ Fase 4: Solicitud de Aprobación Formal de Negocio (HITL)" al inicio.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    engramSliceMarkdown: auditAtlasMarkdown,
+    ephemeralTaskPrompt: `Suites unitarias: ${Object.keys(state.unitEvidences).length} (${Object.values(state.unitEvidences).filter((u) => u.exito).length} aprobadas)
 Verificación de compilación (Tether CLI): ${
   compilationCheck.usedTether
     ? (compilationCheck.ok ? `EXITOSA (${compilationCheck.command})` : `FALLIDA tras ${compilationCheck.attempts} intentos`)
@@ -768,6 +847,16 @@ Deuda técnica: ${debts.map((d) => `${d.id} (${d.riskLevel})`).join(', ') || '0 
 Scripts de arranque generados en la raíz: start.cmd y start.sh
 Resultados y evidencias LocalLoop generados en: .localloop/e2e-report.html y .localloop/index.html
 Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cómo el usuario debe usar start.cmd o start.sh para probar la aplicación.`,
+  })
+
+  const llmAudit = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 4: Auditoría de Negocio (HITL) — [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+    roleId: 'BusinessOutcome_Auditor',
+    assembledContext: auditAssembled,
+    systemPrompt: auditAssembled.systemPrompt,
+    userPrompt: auditAssembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackAudit,
   })
@@ -816,6 +905,13 @@ Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cóm
   return {
     currentPhase: '4_E2E_BUSINESS_AUDIT',
     frameworkConfig: updatedFrameworkConfig,
+    ...(compilationCheck.learnedGuardrails?.length
+      ? { learnedGuardrails: compilationCheck.learnedGuardrails }
+      : {}),
+    ...(compilationCheck.updatedDigests
+      ? { componentInterfaceDigests: compilationCheck.updatedDigests }
+      : {}),
+    phaseEphemeralContext: {},
     messages: [...state.messages, approvalRequestMessage],
   }
 }

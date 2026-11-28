@@ -13,6 +13,12 @@ export interface LlmConfig {
   systemPrompt: string
   renderThinking: boolean
   supportsVision?: boolean
+  /**
+   * Mantiene un catálogo de herramientas estable (nativas + MCP validadas) entre fases
+   * para maximizar el Prefix Caching en motores donde `<tools>` precede al mensaje `system`
+   * (ej. Qwen3.8-Flash-Next), aplicando el aislamiento de rol en runtime.
+   */
+  stableToolCatalog?: boolean
 }
 
 const STORAGE_KEY = 'localloop-llm-config'
@@ -38,6 +44,7 @@ export const defaultLlmConfig: LlmConfig = {
   systemPrompt: defaultSystemPrompt,
   renderThinking: false,
   supportsVision: false,
+  stableToolCatalog: false,
 }
 
 export const VISION_MODEL_PATTERN =
@@ -122,6 +129,7 @@ export function getLlmConfig(): LlmConfig {
     }
     parsed.renderThinking = typeof parsed.renderThinking === 'boolean' ? parsed.renderThinking : false
     parsed.supportsVision = typeof parsed.supportsVision === 'boolean' ? parsed.supportsVision : undefined
+    parsed.stableToolCatalog = typeof parsed.stableToolCatalog === 'boolean' ? parsed.stableToolCatalog : false
     return parsed
   } catch {
     return { ...defaultLlmConfig }
@@ -153,6 +161,7 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
     systemPrompt: config.systemPrompt?.trim() ? config.systemPrompt.trim() : defaultSystemPrompt,
     renderThinking: Boolean(config.renderThinking),
     supportsVision: typeof config.supportsVision === 'boolean' ? config.supportsVision : undefined,
+    stableToolCatalog: Boolean(config.stableToolCatalog),
   }
   workerConfigOverride = normalized
   if (typeof localStorage !== 'undefined') {

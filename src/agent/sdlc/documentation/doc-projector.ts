@@ -6,6 +6,10 @@ import { FsWriteMode } from '../../../enums'
 import { generateMermaidDag } from '../../../mermaid'
 import { saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  assemblePhaseContext,
+  formatE2eInterfaceAtlasMarkdown,
+} from '../../context/context-assembler'
 import type { SDLCStateType } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
@@ -235,9 +239,19 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
         (state.rcaDiagnosis.newBacklogItem
           ? `- **Nuevo Ítem de Backlog:** \`${state.rcaDiagnosis.newBacklogItem.title}\` (${state.rcaDiagnosis.newBacklogItem.id})\n`
           : '')
-      : `## Estado del Ciclo:\nNo se requirió activación reactiva de RCA; el ciclo avanzó con aprobación formal.\n`)
+      : `## Estado del Ciclo:\nNo se requirió activación reactiva de RCA; el ciclo avanzó con aprobación formal.\n`) +
+    (state.learnedGuardrails && state.learnedGuardrails.length > 0
+      ? `\n## Lecciones Aprendidas Registradas en esta Sesión:\n` +
+        state.learnedGuardrails.map((g) => `- **[${g.category} | ${g.scope.toUpperCase()}]**: ${g.rule}`).join('\n') +
+        '\n'
+      : '')
 
   // 6. Fase 6: Landscape y Manual de Procesos
+  const verifiedAtlasMd = formatE2eInterfaceAtlasMarkdown({
+    digests: state.componentInterfaceDigests || {},
+    dagOrder: Object.keys(state.componentsGraph || {}),
+    maxTokenBudget: 3000,
+  })
   const landscapeDoc =
     `# Landscape de Arquitectura de Componentes Actualizado\n\n` +
     `Generado automáticamente el ${nowIso}\n\n` +
@@ -252,7 +266,8 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
             c.dependsOn.join(', ') || 'Ninguno (Raíz)'
           })\n`,
       )
-      .join('')
+      .join('') +
+    (verifiedAtlasMd ? `\n## Catálogo Comprimido de Interfaces Verificadas:\n${verifiedAtlasMd}\n` : '')
 
   const processManualDoc =
     `# Manual de Procesos y Evidencias de Verificación SDLC\n\n` +
@@ -391,17 +406,31 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
     ...state,
     activeSkill: 'SystemDocumentation_Synchronizer',
   })
+  const docTools = resolvedSkill.tools.length > 0 ? resolvedSkill.tools : getFileSystemToolSpecs()
+
+  const docAssembled = assemblePhaseContext({
+    state,
+    sdlcPhase: '6_DOCUMENTATION_PROJECTION',
+    roleId: 'SystemDocumentation_Synchronizer',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `Redacta el resumen final del ciclo de desarrollo completado. Todos los documentos han sido generados en "doc/" (con subcarpetas por fase) y en la raíz.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: docTools.map((t) => t.function.name),
+    engramSliceMarkdown: verifiedAtlasMd,
+    ephemeralTaskPrompt: `Componentes verificados: ${Object.keys(state.componentsGraph).join(', ')}
+Documentación generada en doc/ y LANDSCAPE.md / MANUAL_DE_PROCESOS.md.
+Genera el mensaje de felicitación y resumen final de entrega en Markdown.`,
+  })
 
   const llmCompletion = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: `Fase 5 & 6: Cierre y Proyección Documental — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '6_DOCUMENTATION_PROJECTION',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Sincronizador de Documentación de LocalLoop. Redacta el resumen final del ciclo de desarrollo completado.
-Todos los documentos han sido generados en "doc/" (con subcarpetas por fase) y en la raíz.`,
-    userPrompt: `Componentes verificados: ${Object.keys(state.componentsGraph).join(', ')}
-Documentación generada en doc/ y LANDSCAPE.md / MANUAL_DE_PROCESOS.md.
-Genera el mensaje de felicitación y resumen final de entrega en Markdown.`,
-    tools: resolvedSkill.tools.length > 0 ? resolvedSkill.tools : getFileSystemToolSpecs(),
+    roleId: 'SystemDocumentation_Synchronizer',
+    assembledContext: docAssembled,
+    systemPrompt: docAssembled.systemPrompt,
+    userPrompt: docAssembled.userPrompt,
+    tools: docTools,
     defaultFallback: fallbackCompletion,
   })
 

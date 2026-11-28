@@ -12,11 +12,30 @@ import {
   sanitizeTsForBrowser,
   type BrowserSandboxOptions,
 } from '../../../sandbox/code-runner'
-import { saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  getLatestScopedEngramArtifact,
+  saveSdlcPhaseArtifact,
+  upsertScopedEngramArtifact,
+} from '../../../memory/engram-memory'
 import { FsWriteMode } from '../../../enums'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  assemblePhaseContext,
+  buildComponentScaffoldContract,
+  formatComponentScaffoldContractMarkdown,
+} from '../../context/context-assembler'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import {
+  createRepairAttemptLedger,
+  formatRepairAttemptLedgerMarkdown,
+  recordAndPersistLearnedGuardrail,
+  recordRepairAttempt,
+} from '../../context/error-learning'
 import type {
+  ComponentInterfaceDigest,
+  ComponentScaffoldContract,
   GeneratedComponentFile,
+  LearnedGuardrail,
   ProjectProgressEvent,
   SDLCStateType,
 } from '../../sdlc-state'
@@ -69,119 +88,114 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     state.projectScaffold?.frameworkTitle ||
     state.marketArchStandard ||
     'Marco técnico acordado en la fase de diseño'
-  const runtime = state.frameworkConfig?.runtime || state.projectScaffold?.runtime || 'agnóstico'
-  const archetype = state.frameworkConfig?.archetype || state.projectScaffold?.archetype || 'modular'
   const hasUI = state.frameworkConfig?.hasUI ?? state.projectScaffold?.hasUI ?? false
-  const chosenDesign = state.technicalDesigns?.[compId]?.[0]
-  const buildCmd = state.frameworkConfig?.buildCommand
-  const testCmd = state.frameworkConfig?.testCommand
-  const validationCmdHint = buildCmd || testCmd || 'las herramientas de compilación o testing del proyecto'
   const isTypeScriptStack = Boolean(
     frameworkName.toLowerCase().includes('typescript') ||
-    state.projectScaffold?.fileExtension === '.ts' ||
-    state.projectScaffold?.fileExtension === '.tsx' ||
-    (comp.files && comp.files.some((f) => /\.(ts|tsx)$/.test(f.path))) ||
-    (comp.targetPath && /\.(ts|tsx)$/.test(comp.targetPath))
+      state.projectScaffold?.fileExtension === '.ts' ||
+      state.projectScaffold?.fileExtension === '.tsx' ||
+      state.projectScaffold?.fileExtension === 'ts' ||
+      state.projectScaffold?.fileExtension === 'tsx' ||
+      (comp.files && comp.files.some((f) => /\.(ts|tsx)$/.test(f.path))) ||
+      (comp.targetPath && /\.(ts|tsx)$/.test(comp.targetPath)),
   )
-
-  const depContextLines = (comp.dependsOn || [])
-    .map((depId) => {
-      const depComp = state.componentsGraph[depId]
-      if (!depComp) return ''
-      const depContracts = (state.technicalDesigns?.[depId]?.[0]?.contracts || []).map((c) => c.name).join(', ')
-      const depFilesList = (depComp.targetPaths || [depComp.targetPath || `src/components/${depId}.ts`]).join(', ')
-      const exportedSymbols = (depComp.files || [])
-        .flatMap((f) => {
-          const matches = Array.from(
-            f.content.matchAll(/\bexport\s+(?:class|interface|type|function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g),
-          )
-          return matches.map((m) => `${m[1]} (en \`${f.path}\`)`)
-        })
-        .slice(0, 12)
-        .join(', ')
-      return `- Dependencia \`${depId}\` (${depComp.name}): archivos [${depFilesList}]${depContracts ? ` | Contratos: ${depContracts}` : ''}${exportedSymbols ? ` | Exports reales: ${exportedSymbols}` : ''}`
-    })
-    .filter(Boolean)
-    .join('\n')
-
-  const needsContextLines = (state.phase0Data?.step1?.needsList || [])
-    .map((n) => `- **${n.id}**: ${n.description}${n.expectedImpact ? ` *(Impacto esperado: ${n.expectedImpact})*` : ''}`)
-    .join('\n')
-  const useCasesContextLines = (state.useCases || [])
-    .map((u) => `- **${u.id} (${u.title})**: Actor: ${u.actor} | Resultado esperado: ${u.expectedBusinessOutcome}`)
-    .join('\n')
+  const chosenDesign = state.technicalDesigns?.[compId]?.[0]
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
-  const businessContextBlock = [
-    state.phase0Data?.step1?.featureTitle ? `Iniciativa de Negocio: ${state.phase0Data.step1.featureTitle}` : '',
-    state.phase0Data?.step1?.rawBusinessLanguageText
-      ? `Narrativa de Negocio: ${state.phase0Data.step1.rawBusinessLanguageText}`
-      : '',
-    designDoc
-      ? `Diseño Gráfico Conceptual o Sistema de Diseño (Contexto Base):\n- Documento: ${designDoc.name} (${designDoc.mimeType})${designDoc.description ? `\n- Detalle del diseño: ${designDoc.description}` : ''}\n- El diseño visual y la narrativa de negocio forman el contexto base indispensable para la implementación.`
-      : '',
-    needsContextLines ? `Necesidades de Negocio que la solución debe cubrir:\n${needsContextLines}` : '',
-    state.phase0Data?.step2?.desiredSituation?.description
-      ? `Arquitectura To-Be: ${state.phase0Data.step2.desiredSituation.description}`
-      : '',
-    useCasesContextLines ? `Casos de Uso:\n${useCasesContextLines}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n')
+
+  // Recuperar slice determinista de scaffolding/contratos del componente desde Engram
+  const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+    sessionId: state.sessionId,
+    scope: `component_${compId}`,
+    artifactType: 'component_scaffold_contract',
+  }).catch(() => null)
+  const scaffoldContract =
+    storedScaffoldRec?.payload ??
+    buildComponentScaffoldContract({
+      component: comp,
+      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+      scaffold: state.projectScaffold,
+      frameworkConfig: state.frameworkConfig,
+      declaredDependencies: state.declaredDependencies,
+      chosenDesign,
+      gatekeeperDecision: state.gatekeeperDecisions?.[compId],
+    })
+
+  // Recuperar únicamente digests comprimidos (firmas reales) de las dependencias directas Fin-Inicio
+  const depDigests: ComponentInterfaceDigest[] = []
+  for (const depId of comp.dependsOn || []) {
+    const depFromState = state.componentInterfaceDigests?.[depId]
+    if (depFromState) {
+      depDigests.push(depFromState)
+      continue
+    }
+    const depFromEngram = await getLatestScopedEngramArtifact<ComponentInterfaceDigest>({
+      sessionId: state.sessionId,
+      scope: `component_${depId}`,
+      artifactType: 'component_interface_digest',
+    }).catch(() => null)
+    if (depFromEngram?.payload) {
+      depDigests.push(depFromEngram.payload)
+      continue
+    }
+    const depComp = state.componentsGraph[depId]
+    if (depComp) {
+      depDigests.push(
+        extractComponentInterfaceDigest({
+          component: depComp,
+          unitEvidence: state.unitEvidences?.[depId],
+          approvedDesign: state.technicalDesigns?.[depId]?.[0],
+        }),
+      )
+    }
+  }
 
   const isUiComponent = hasUI || comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
-  const llmCode = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+  const implTools =
+    resolvedSkill.tools.length > 0
+      ? resolvedSkill.tools
+      : [...getFileSystemToolSpecs(), getBrowserSandboxToolSpec(), getSandboxToolSpec()]
+
+  const phase3ImplAssembled = assemblePhaseContext({
+    state,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-    maxToolIterations: 5,
-    images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Desarrollador de Software de LocalLoop dentro del bucle iterativo de construcción tras la aprobación de la Propuesta de Solución Técnica.
-Tu misión es implementar el componente "${comp.name}" (\`${compId}\`) materializando fielmente las decisiones tecnológicas y arquitectónicas pactadas en la fase de diseño técnico y planificación.
-
-Marco y arquitectura aprobados:
-- Marco Tecnológico: ${frameworkName} (Runtime: ${runtime}, Arquetipo: ${archetype})
-- Estándar Arquitectónico: ${state.marketArchStandard || 'Clean Architecture / Modular'}
-${chosenDesign ? `- Enfoque de Diseño Técnico Seleccionado: ${chosenDesign.approachName}\n- Descripción del Diseño: ${chosenDesign.description}` : ''}
-
-Puedes abordar el componente de tres formas según su complejidad:
-1. **Construcción Directa**: Consultar search_web_guidance / read_web_guidance_doc si aplica (máximo 1 consulta) y escribir directamente los archivos completos y funcionales con "fs_write_file" o mediante bloques de código anotados con \`\`\`<lenguaje> path="ruta/archivo.ext".
-2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo las subtareas y su prueba de aceptación ("acceptanceTest") para delegar la construcción verificada en sub-agentes antes de consolidar los archivos del componente.
-3. **Validación Temprana mediante Tether CLI**: Si dispones de herramientas de ejecución de terminal / Tether (como mcp_tether_run_cli o mcp_tether_execute_command), puedes ejecutar comandos en la terminal del proyecto (por ejemplo \`${validationCmdHint}\`) para validar la sintaxis, tipos, compilación y pruebas antes de dar por finalizada la construcción.
-4. **Consulta de Documentación Oficial con Context7**: Si dispones de herramientas Context7 (mcp_context7_*), DEBES utilizarlas siempre que uses librerías externas o frameworks para consultar la documentación oficial viva y evitar APIs deprecadas o dependencias obsoletas.
-
-REGLAS ESTRICTAS DE CONSTRUCCIÓN Y CALIDAD:
-- Fidelidad al Diseño Técnico: Implementa con exactitud los contratos de interfaces, firmas, tipos y responsabilidades aprobados para este componente en la fase de diseño técnico. No introduzcas frameworks, librerías ni supuestos arquitectónicos ajenos a lo acordado.
-- Completitud para Producción: Todo archivo debe contener código completo, autocontenido y funcional para producción, sin placeholders (\`// TODO\`, \`...\`), sin bloques Markdown anidados dentro del código y con exportaciones explícitas coherentes con las dependencias del proyecto.
-- Estructura del Proyecto: Sitúa todos los archivos respetando estrictamente la estructura de directorios y convenciones del marco acordado.
-${hasUI ? `- Componentes de Interfaz / UI: Implementa el renderizado, interactividad y ciclo de vida respetando los contratos aprobados y las convenciones del marco acordado (${frameworkName}).` : '- Componentes de Lógica / Backend / Servicios: Implementa los contratos de servicio, métodos y modelos de datos acordados en la solución técnica.'}
-${isTypeScriptStack ? '- Entorno TypeScript en Navegador: Si se utiliza TypeScript en el navegador, no importes tipos globales del DOM como `import { HTMLElement } from \'dom\'` (`HTMLElement` ya es global en el runtime).' : ''}`,
-    userPrompt: `Marco Tecnológico Acordado: ${frameworkName}
-Estructura de Directorios del Proyecto:
-${state.frameworkConfig?.projectStructureSummary || (state.projectScaffold ? `- Componentes: \`${state.projectScaffold.componentDirectory}/\`\n- Servicios: \`${state.projectScaffold.serviceDirectory}/\`\n- Tests: \`${state.projectScaffold.testDirectory}/\`` : '- src/components/')}
-IMPORTANTE: Sitúa los archivos generados respetando estrictamente esta estructura de directorios y marco técnico.
-
-${businessContextBlock ? `Contexto de Negocio y Requisitos del Proyecto:\n${businessContextBlock}\n\n` : ''}${
-  state.rcaDiagnosis
-    ? `🚨 SOLICITUD DE REMEDIACIÓN Y CORRECCIÓN DE DEFECTO (RCA):
+    roleId: 'Component_Implementer',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`):
+1. **Construcción Directa**: Consultar search_web_guidance / read_web_guidance_doc si aplica (máximo 1 consulta) y escribir directamente los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
+2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
+${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando los contratos aprobados y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, métodos y modelos de datos acordados.'}`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: implTools.map((t) => t.function.name),
+    componentId: compId,
+    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+    ephemeralTaskPrompt: `${
+      state.rcaDiagnosis
+        ? `🚨 SOLICITUD DE REMEDIACIÓN Y CORRECCIÓN DE DEFECTO (RCA):
 - Fallo detectado: ${state.rcaDiagnosis.failureSummary}
 - Detalle / Causa raíz: ${state.rcaDiagnosis.detail}
 - Acción requerida: ${state.rcaDiagnosis.remedyRecommendation}
 - Criterios de aceptación de la corrección: ${state.rcaDiagnosis.newBacklogItem?.acceptanceCriteria || 'Superar pruebas unitarias y compilación'}
 Debes corregir de forma completa los errores en los archivos correspondientes.\n\n`
-    : ''
-}Implementa el componente: ${comp.name} (\`${compId}\`)
+        : ''
+    }Implementa el componente: ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
-${depContextLines ? `Dependencias ya construidas en el workspace:\n${depContextLines}\n` : ''}Contratos Aprobados en la Solución Técnica:
-${(state.technicalDesigns?.[compId]?.[0]?.contracts || []).map((c) => c.schema).join('\n\n')}
 
 Archivos sugeridos para esta funcionalidad:
 ${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
 
-Guarda los archivos completos y transpilables/interpretables en el workspace (directamente o tras descomponer en subtareas). Si dispones de herramientas Tether (CLI), úsalas prioritariamente para validar la compilación y pruebas de tus archivos. Si dispones de herramientas Context7 (mcp_context7_*), consúltalas siempre para verificar las APIs y mejores prácticas vigentes de librerías.`,
-    tools:
-      resolvedSkill.tools.length > 0
-        ? resolvedSkill.tools
-        : [...getFileSystemToolSpecs(), getBrowserSandboxToolSpec(), getSandboxToolSpec()],
+Guarda los archivos completos y transpilables/interpretables en el workspace respetando estrictamente las rutas y contratos indicados en el slice de scaffolding.`,
+  })
+
+  const llmCode = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+    roleId: 'Component_Implementer',
+    maxToolIterations: 5,
+    images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
+    assembledContext: phase3ImplAssembled,
+    systemPrompt: phase3ImplAssembled.systemPrompt,
+    userPrompt: phase3ImplAssembled.userPrompt,
+    tools: implTools,
     defaultFallback: () => ({
       content: defaultFiles
         .map((f) => {
@@ -310,27 +324,38 @@ Guarda los archivos completos y transpilables/interpretables en el workspace (di
     }
 
     try {
-      const repairLlm = await streamLlmPhase({
-        sessionId: state.sessionId,
-        phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
+      const fallbackTools =
+        resolvedSkill.tools.length > 0
+          ? resolvedSkill.tools
+          : [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+      const fallbackAssembled = assemblePhaseContext({
+        state,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
-        systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Desarrollador de Software de LocalLoop. Tu turno anterior no produjo código fuente completo o válido para el componente "${comp.name}" (\`${compId}\`).
-Escribe los archivos de código completos, transpilables y listos para producción utilizando "fs_write_file" o bloques de código \`\`\`<lenguaje> path="ruta/archivo.ext".
-Respeta estrictamente el marco técnico acordado: ${frameworkName} y la estructura de directorios del proyecto.`,
-        userPrompt: `Implementa el componente: ${comp.name} (\`${compId}\`)
+        rolePrologue: resolvedSkill.rolePrologue,
+        roleAddendum: `Fallback de Autocorrección de Construcción: Tu turno anterior no produjo código fuente completo o válido para "${comp.name}" (\`${compId}\`). Escribe los archivos completos y transpilables usando "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.`,
+        validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+        allowedToolNames: fallbackTools.map((t) => t.function.name),
+        componentId: compId,
+        engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+        ephemeralTaskPrompt: `Implementa el componente: ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
-${depContextLines ? `Dependencias ya construidas en el workspace:\n${depContextLines}\n` : ''}Contratos Aprobados en la Solución Técnica:
-${(state.technicalDesigns?.[compId]?.[0]?.contracts || []).map((c) => c.schema).join('\n\n')}
 
 Archivos requeridos para esta funcionalidad:
 ${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
 
 IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido usando fs_write_file o bloques de código anotados con path="...".`,
-        tools:
-          resolvedSkill.tools.length > 0
-            ? resolvedSkill.tools
-            : [...getFileSystemToolSpecs(), getSandboxToolSpec()],
+      })
+
+      const repairLlm = await streamLlmPhase({
+        sessionId: state.sessionId,
+        phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
+        sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+        roleId: 'Component_Implementer',
+        assembledContext: fallbackAssembled,
+        systemPrompt: fallbackAssembled.systemPrompt,
+        userPrompt: fallbackAssembled.userPrompt,
+        tools: fallbackTools,
         defaultFallback: () => ({ content: '', thought: 'Fallback de autocorrección no disponible.' }),
       })
 
@@ -398,20 +423,38 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
       const primaryImpl = Array.from(finalFilesMap.values()).find(
         (f) => !f.path.startsWith('tests/') && !f.path.includes('/types/'),
       )
+      const testSkillCtx = RuntimeSkillLoader.resolveContext({
+        ...state,
+        activeSkill: 'UnitTest_Engineer',
+      })
+      const testGenTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+      const testGenAssembled = assemblePhaseContext({
+        state,
+        sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+        roleId: 'UnitTest_Engineer',
+        rolePrologue: testSkillCtx.rolePrologue,
+        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}". Escribe el archivo usando "fs_write_file" o un bloque con path="tests/${compId}.test.ts".`,
+        validatedMcpSupplement: testSkillCtx.mcpPromptSupplement,
+        allowedToolNames: testGenTools.map((t) => t.function.name),
+        componentId: compId,
+        engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}).
+Código de implementación existente:
+--- "${primaryImpl?.path || defaultTarget}" ---
+${primaryImpl?.content || ''}
+
+Asegura aserciones claras que validen el contrato y funcionamiento del componente.`,
+      })
+
       const testLlm = await streamLlmPhase({
         sessionId: state.sessionId,
         phaseName: `Fase 3: Generación de Pruebas Unitarias — ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'UnitTest_Engineer',
-        systemPrompt: `Eres el Ingeniero de Pruebas Unitarias de LocalLoop. Tu tarea es generar la suite de pruebas unitarias para el componente "${compId}" (${comp.name}) conforme al marco "${frameworkName}".
-Escribe el archivo de prueba unitaria usando "fs_write_file" o un bloque con path="tests/${compId}.test.ts".`,
-        userPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}).
-Código de implementación existente:
---- "${primaryImpl?.path || defaultTarget}" ---
-${primaryImpl?.content.slice(0, 2000) || ''}
-
-Asegura aserciones claras que validen el contrato y funcionamiento del componente.`,
-        tools: [...getFileSystemToolSpecs(), getSandboxToolSpec()],
+        assembledContext: testGenAssembled,
+        systemPrompt: testGenAssembled.systemPrompt,
+        userPrompt: testGenAssembled.userPrompt,
+        tools: testGenTools,
         defaultFallback: () => ({ content: '', thought: 'No test fallback' }),
       })
 
@@ -795,27 +838,55 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
     let browserExec = browserExecInitial
     let passed = Boolean(browserExec.ok)
     let execError = browserExec.error
+    const browserRepairGuardrails: LearnedGuardrail[] = []
 
     if (!passed) {
       trace(`[SDLCGraph] Fallo en Browser Sandbox para ${compId}. Intentando auto-reparación...`)
-      if (callbacks && state.sessionId) {
-        callbacks.onThinking?.({
-          sessionId: state.sessionId,
-          thought: `Fallo visual detectado en ${compId}: "${execError || 'Error'}". Intentando auto-reparación...`,
-          phase: 'thinking',
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+      const repairLedger = createRepairAttemptLedger('unit_test', compId)
+      const initialErrorText = execError || 'Error de renderizado en Browser Sandbox'
+      const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+        sessionId: state.sessionId,
+        scope: `component_${compId}`,
+        artifactType: 'component_scaffold_contract',
+      }).catch(() => null)
+      const scaffoldContract =
+        storedScaffoldRec?.payload ??
+        buildComponentScaffoldContract({
+          component: comp,
+          phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+          scaffold: state.projectScaffold,
+          frameworkConfig: state.frameworkConfig,
+          declaredDependencies: state.declaredDependencies,
+          chosenDesign: state.technicalDesigns?.[compId]?.[0],
         })
-      }
+      const repairRoleCtx = RuntimeSkillLoader.resolveContext({
+        ...state,
+        activeSkill: 'Component_Implementer',
+      })
+      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-      try {
-        const repairLlm = await streamLlmPhase({
-          sessionId: state.sessionId,
-          phaseName: `Fase 3: Auto-reparación visual de ${compId}`,
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          roleId: 'Component_Implementer',
-          systemPrompt: `Eres el Desarrollador de Software de LocalLoop. Tu tarea es corregir el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones en el sandbox de navegador.
-Escribe las correcciones completas con fs_write_file o bloques de código con path="...".`,
-          userPrompt: `El componente ${comp.name} (${compId}) ha fallado en la verificación del navegador con el siguiente error:
+      for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
+        if (callbacks && state.sessionId) {
+          callbacks.onThinking?.({
+            sessionId: state.sessionId,
+            thought: `Fallo visual detectado en ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Intentando auto-reparación...`,
+            phase: 'thinking',
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+          })
+        }
+
+        try {
+          const repairAssembled = assemblePhaseContext({
+            state,
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            roleId: 'Component_Implementer',
+            rolePrologue: repairRoleCtx.rolePrologue,
+            roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+            validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
+            allowedToolNames: repairTools.map((t) => t.function.name),
+            componentId: compId,
+            engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
+            ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en la verificación del navegador con el siguiente error:
 \`\`\`
 ${execError || 'Error de renderizado'}
 \`\`\`
@@ -823,57 +894,106 @@ Logs:
 \`\`\`
 ${browserExec.logs.join('\n')}
 \`\`\`
-Archivos actuales del componente:
-${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content.slice(0, 1500)}`).join('\n\n')}
+Archivos actuales completos del componente:
+${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
 Corrige el archivo o archivos necesarios.`,
-          tools: [...getFileSystemToolSpecs(), getSandboxToolSpec()],
-          defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-        })
+            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
+          })
 
-        let fixedAny = false
-        for (const tc of repairLlm.toolCalls) {
-          if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-            const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
-            const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
-            if (isValidSourceCodeForPath(cleanP, cleanC)) {
-              await writeWorkspaceFileDirect(cleanP, cleanC)
-              const existingF = comp.files?.find((f) => f.path === cleanP)
-              if (existingF) existingF.content = cleanC
-              fixedAny = true
+          const repairLlm = await streamLlmPhase({
+            sessionId: state.sessionId,
+            phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            roleId: 'Component_Implementer',
+            assembledContext: repairAssembled,
+            systemPrompt: repairAssembled.systemPrompt,
+            userPrompt: repairAssembled.userPrompt,
+            tools: repairTools,
+            defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
+          })
+
+          const modifiedPaths: string[] = []
+          for (const tc of repairLlm.toolCalls) {
+            if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
+              const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+              const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
+              if (isValidSourceCodeForPath(cleanP, cleanC)) {
+                await writeWorkspaceFileDirect(cleanP, cleanC)
+                const existingF = comp.files?.find((f) => f.path === cleanP)
+                if (existingF) existingF.content = cleanC
+                if (!modifiedPaths.includes(cleanP)) modifiedPaths.push(cleanP)
+              }
             }
           }
-        }
 
-        const blockRegex =
-          /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
-        let m: RegExpExecArray | null
-        while ((m = blockRegex.exec(repairLlm.content)) !== null) {
-          const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
-          const fileContent = m[4]?.trim()
-          if (filePath && fileContent) {
-            const cleanC = extractCleanSourceCode(fileContent, filePath)
-            if (isValidSourceCodeForPath(filePath, cleanC)) {
-              await writeWorkspaceFileDirect(filePath, cleanC)
-              const existingF = comp.files?.find((f) => f.path === filePath)
-              if (existingF) existingF.content = cleanC
-              fixedAny = true
+          const blockRegex =
+            /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
+          let m: RegExpExecArray | null
+          while ((m = blockRegex.exec(repairLlm.content)) !== null) {
+            const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+            const fileContent = m[4]?.trim()
+            if (filePath && fileContent) {
+              const cleanC = extractCleanSourceCode(fileContent, filePath)
+              if (isValidSourceCodeForPath(filePath, cleanC)) {
+                await writeWorkspaceFileDirect(filePath, cleanC)
+                const existingF = comp.files?.find((f) => f.path === filePath)
+                if (existingF) existingF.content = cleanC
+                if (!modifiedPaths.includes(filePath)) modifiedPaths.push(filePath)
+              }
             }
           }
-        }
 
-        if (fixedAny) {
-          const reExec = await executeBrowserSandbox(browserOptions)
+          if (modifiedPaths.length === 0) {
+            break
+          }
+
+          const updatedHtml = comp.files?.find((f) => f.path.endsWith('.html'))?.content || browserOptions.html
+          const updatedCss = comp.files?.find((f) => f.path.endsWith('.css'))?.content
+          const reExec = await executeBrowserSandbox({
+            ...browserOptions,
+            html: updatedHtml,
+            css: (defaultGen.browserTest?.css ? defaultGen.browserTest.css + '\n' : '') + (updatedCss || ''),
+            files: comp.files || browserOptions.files,
+          })
+
+          recordRepairAttempt(repairLedger, {
+            attempt: repairAttempt,
+            errorText: reExec.ok ? initialErrorText : (reExec.error || execError || 'Error persistente'),
+            filesModified: modifiedPaths,
+            changeSummary: `Actualizados ${modifiedPaths.join(', ')} en Browser Sandbox`,
+            resolved: Boolean(reExec.ok),
+          })
+
           if (reExec.ok) {
             browserExec = reExec
             passed = true
             execError = undefined
-            trace(`[SDLCGraph] ✅ Auto-reparación visual exitosa para ${compId}.`)
+            trace(`[SDLCGraph] ✅ Auto-reparación visual exitosa para ${compId} en intento ${repairAttempt}.`)
+            const learned = await recordAndPersistLearnedGuardrail({
+              sessionId: state.sessionId,
+              scopeHint: 'unit_test',
+              componentId: compId,
+              errorText: initialErrorText,
+              repairedFiles: modifiedPaths,
+            })
+            if (learned) browserRepairGuardrails.push(learned)
+            break
+          } else {
+            browserExec = reExec
+            execError = reExec.error
           }
+        } catch (err) {
+          trace(`[SDLCGraph] Error en auto-reparación visual de ${compId}: ${err}`)
+          break
         }
-      } catch (err) {
-        trace(`[SDLCGraph] Error en auto-reparación visual de ${compId}: ${err}`)
       }
+    }
+    if (browserRepairGuardrails.length > 0) {
+      ;(state as any).__pendingUnitGuardrails = [
+        ...((state as any).__pendingUnitGuardrails || []),
+        ...browserRepairGuardrails,
+      ]
     }
 
     unitEvidence = {
@@ -970,27 +1090,55 @@ Corrige el archivo o archivos necesarios.`,
     let sandboxExec = sandboxExecInitial
     let passed = Boolean(sandboxExec.ok)
     let execError = sandboxExec.error
+    const jsRepairGuardrails: LearnedGuardrail[] = []
 
     if (!passed) {
       trace(`[SDLCGraph] Prueba unitaria fallida para ${compId}. Intentando auto-reparación...`)
-      if (callbacks && state.sessionId) {
-        callbacks.onThinking?.({
-          sessionId: state.sessionId,
-          thought: `Fallo detectado en pruebas de ${compId}: "${execError || 'Error'}". Iniciando auto-reparación...`,
-          phase: 'thinking',
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+      const repairLedger = createRepairAttemptLedger('unit_test', compId)
+      const initialErrorText = execError || 'Aserciones unitarias no superadas'
+      const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+        sessionId: state.sessionId,
+        scope: `component_${compId}`,
+        artifactType: 'component_scaffold_contract',
+      }).catch(() => null)
+      const scaffoldContract =
+        storedScaffoldRec?.payload ??
+        buildComponentScaffoldContract({
+          component: comp,
+          phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+          scaffold: state.projectScaffold,
+          frameworkConfig: state.frameworkConfig,
+          declaredDependencies: state.declaredDependencies,
+          chosenDesign: state.technicalDesigns?.[compId]?.[0],
         })
-      }
+      const repairRoleCtx = RuntimeSkillLoader.resolveContext({
+        ...state,
+        activeSkill: 'Component_Implementer',
+      })
+      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
 
-      try {
-        const repairLlm = await streamLlmPhase({
-          sessionId: state.sessionId,
-          phaseName: `Fase 3: Auto-reparación de ${compId}`,
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          roleId: 'Component_Implementer',
-          systemPrompt: `Eres el Desarrollador de Software de LocalLoop. Tu tarea es corregir el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones.
-Escribe las correcciones completas con fs_write_file o bloques de código con path="...".`,
-          userPrompt: `El componente ${comp.name} (${compId}) ha fallado en sus pruebas unitarias con el siguiente error:
+      for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
+        if (callbacks && state.sessionId) {
+          callbacks.onThinking?.({
+            sessionId: state.sessionId,
+            thought: `Fallo detectado en pruebas de ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Iniciando auto-reparación...`,
+            phase: 'thinking',
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+          })
+        }
+
+        try {
+          const repairAssembled = assemblePhaseContext({
+            state,
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            roleId: 'Component_Implementer',
+            rolePrologue: repairRoleCtx.rolePrologue,
+            roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+            validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
+            allowedToolNames: repairTools.map((t) => t.function.name),
+            componentId: compId,
+            engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
+            ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en sus pruebas unitarias con el siguiente error:
 \`\`\`
 ${execError || 'Aserciones no superadas'}
 \`\`\`
@@ -998,57 +1146,112 @@ Logs de ejecución:
 \`\`\`
 ${sandboxExec.logs.join('\n')}
 \`\`\`
-Archivos actuales del componente:
-${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content.slice(0, 1500)}`).join('\n\n')}
+Archivos actuales completos del componente:
+${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
 Corrige el archivo o archivos necesarios para resolver este fallo.`,
-          tools: [...getFileSystemToolSpecs(), getSandboxToolSpec()],
-          defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-        })
+            repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
+          })
 
-        let fixedAny = false
-        for (const tc of repairLlm.toolCalls) {
-          if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-            const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
-            const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
-            if (isValidSourceCodeForPath(cleanP, cleanC)) {
-              await writeWorkspaceFileDirect(cleanP, cleanC)
-              const existingF = comp.files?.find((f) => f.path === cleanP)
-              if (existingF) existingF.content = cleanC
-              fixedAny = true
+          const repairLlm = await streamLlmPhase({
+            sessionId: state.sessionId,
+            phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            roleId: 'Component_Implementer',
+            assembledContext: repairAssembled,
+            systemPrompt: repairAssembled.systemPrompt,
+            userPrompt: repairAssembled.userPrompt,
+            tools: repairTools,
+            defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
+          })
+
+          const modifiedPaths: string[] = []
+          for (const tc of repairLlm.toolCalls) {
+            if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
+              const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+              const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
+              if (isValidSourceCodeForPath(cleanP, cleanC)) {
+                await writeWorkspaceFileDirect(cleanP, cleanC)
+                const existingF = comp.files?.find((f) => f.path === cleanP)
+                if (existingF) existingF.content = cleanC
+                if (!modifiedPaths.includes(cleanP)) modifiedPaths.push(cleanP)
+              }
             }
           }
-        }
 
-        const blockRegex =
-          /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
-        let m: RegExpExecArray | null
-        while ((m = blockRegex.exec(repairLlm.content)) !== null) {
-          const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
-          const fileContent = m[4]?.trim()
-          if (filePath && fileContent) {
-            const cleanC = extractCleanSourceCode(fileContent, filePath)
-            if (isValidSourceCodeForPath(filePath, cleanC)) {
-              await writeWorkspaceFileDirect(filePath, cleanC)
-              const existingF = comp.files?.find((f) => f.path === filePath)
-              if (existingF) existingF.content = cleanC
-              fixedAny = true
+          const blockRegex =
+            /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
+          let m: RegExpExecArray | null
+          while ((m = blockRegex.exec(repairLlm.content)) !== null) {
+            const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+            const fileContent = m[4]?.trim()
+            if (filePath && fileContent) {
+              const cleanC = extractCleanSourceCode(fileContent, filePath)
+              if (isValidSourceCodeForPath(filePath, cleanC)) {
+                await writeWorkspaceFileDirect(filePath, cleanC)
+                const existingF = comp.files?.find((f) => f.path === filePath)
+                if (existingF) existingF.content = cleanC
+                if (!modifiedPaths.includes(filePath)) modifiedPaths.push(filePath)
+              }
             }
           }
-        }
 
-        if (fixedAny) {
-          const reTest = await executeSandboxedJs(scriptToRun)
+          if (modifiedPaths.length === 0) {
+            break
+          }
+
+          // Reconstruir el script de prueba con el contenido actualizado de comp.files
+          const updatedCustomServiceFiles = (comp.files || []).filter(
+            (f) =>
+              /\.(ts|js)$/i.test(f.path) &&
+              !/\.(test|spec|d)\.(ts|js)$/i.test(f.path) &&
+              !/\/types\//i.test(f.path) &&
+              (/\bclass\s+[A-Za-z_$]/.test(f.content) ||
+                /\bexport\s+(?:function|const|class)\s+[A-Za-z_$]/.test(f.content)),
+          )
+          const updatedScript =
+            updatedCustomServiceFiles.length > 0
+              ? `${updatedCustomServiceFiles.map((f) => sanitizeTsForBrowser(f.content)).join('\n\n')}\n\nconsole.log('Revalidando ${compId}...');\n({ verified: true, componentId: '${compId}' });`
+              : scriptToRun
+
+          const reTest = await executeSandboxedJs(updatedScript)
+          recordRepairAttempt(repairLedger, {
+            attempt: repairAttempt,
+            errorText: reTest.ok ? initialErrorText : (reTest.error || execError || 'Aserciones fallidas'),
+            filesModified: modifiedPaths,
+            changeSummary: `Actualizados ${modifiedPaths.join(', ')} en JS Sandbox`,
+            resolved: Boolean(reTest.ok),
+          })
+
           if (reTest.ok) {
             sandboxExec = reTest
             passed = true
             execError = undefined
-            trace(`[SDLCGraph] ✅ Auto-reparación exitosa para ${compId}. Pruebas unitarias superadas tras reintento.`)
+            trace(`[SDLCGraph] ✅ Auto-reparación exitosa para ${compId}. Pruebas unitarias superadas en intento ${repairAttempt}.`)
+            const learned = await recordAndPersistLearnedGuardrail({
+              sessionId: state.sessionId,
+              scopeHint: 'unit_test',
+              componentId: compId,
+              errorText: initialErrorText,
+              repairedFiles: modifiedPaths,
+            })
+            if (learned) jsRepairGuardrails.push(learned)
+            break
+          } else {
+            sandboxExec = reTest
+            execError = reTest.error
           }
+        } catch (repairErr) {
+          trace(`[SDLCGraph] Error durante auto-reparación de ${compId}: ${repairErr}`)
+          break
         }
-      } catch (repairErr) {
-        trace(`[SDLCGraph] Error durante auto-reparación de ${compId}: ${repairErr}`)
       }
+    }
+    if (jsRepairGuardrails.length > 0) {
+      ;(state as any).__pendingUnitGuardrails = [
+        ...((state as any).__pendingUnitGuardrails || []),
+        ...jsRepairGuardrails,
+      ]
     }
 
     unitEvidence = {
@@ -1086,13 +1289,28 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     activeSkill: 'UnitTest_Engineer',
   })
 
-  const llmUnitReport = await streamLlmPhase({
+  const unitScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
     sessionId: state.sessionId,
-    phaseName: `Fase 3: Pruebas Unitarias Sandbox — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    scope: `component_${compId}`,
+    artifactType: 'component_scaffold_contract',
+  }).catch(() => null)
+  const unitScaffoldContract =
+    unitScaffoldRec?.payload ??
+    buildComponentScaffoldContract({
+      component: compGraph[compId],
+      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+      scaffold: state.projectScaffold,
+      frameworkConfig: state.frameworkConfig,
+      declaredDependencies: state.declaredDependencies,
+      chosenDesign: state.technicalDesigns?.[compId]?.[0],
+    })
+
+  const unitReportAssembled = assemblePhaseContext({
+    state,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-    systemPrompt:
-      `${resolvedSkill.systemPrompt}\n\n` +
-      `Eres el Ingeniero de Calidad y Pruebas Automatizadas de LocalLoop.\n` +
+    roleId: 'UnitTest_Engineer',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum:
       `Redacta el informe formal de verificación unitaria en Markdown estructurado y profesional conforme a las siguientes pautas estrictas:\n` +
       `1. Encabezado principal: ### Informe de Verificación Unitaria: \`${compId}\`\n` +
       `2. Metadatos del informe en líneas separadas:\n` +
@@ -1104,7 +1322,11 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
       `4. Resultados de las pruebas: DEBEN presentarse en una tabla Markdown estándar GFM con columnas (| ID | Descripción de la Prueba | Resultado | Observaciones |), incluyendo saltos de línea normales entre filas y usando ${passed ? '✅ PASS' : '❌ FAIL'} en la columna Resultado.\n` +
       `5. Logs y capturas DOM: DEBEN envolverse en bloques de código cercados con triple acento grave (\`\`\`log y \`\`\`html).\n` +
       `6. NO generes etiquetas HTML crudas ni estilos en línea (no uses <span style="..."> ni <div align="...">); usa exclusivamente Markdown estándar puro.`,
-    userPrompt:
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    componentId: compId,
+    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(unitScaffoldContract),
+    ephemeralTaskPrompt:
       `Componente: ${comp.name} (\`${compId}\`)\n` +
       `Entorno de Verificación: ${isBrowserComp ? 'Browser Iframe Sandbox (DOM, CSS y Renderizado Visual)' : 'Sandbox JS Seguro'}\n` +
       `Resultado General: ${passed ? 'Superado (PASS)' : 'Fallo en Pruebas (FAIL)'}.\n` +
@@ -1117,6 +1339,16 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
         ? `\nSnapshot del DOM Capturado:\n\`\`\`html\n${unitEvidence.domSnapshot.slice(0, 500)}\n\`\`\`\n`
         : '') +
       `\nGenera el informe formal de verificación unitaria en Markdown siguiendo rigurosamente las pautas de formato.`,
+  })
+
+  const llmUnitReport = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 3: Pruebas Unitarias Sandbox — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+    roleId: 'UnitTest_Engineer',
+    assembledContext: unitReportAssembled,
+    systemPrompt: unitReportAssembled.systemPrompt,
+    userPrompt: unitReportAssembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: () => ({
       content:
@@ -1210,12 +1442,42 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     ),
   )
 
+  // Extraer de forma determinista (coste 0) el Digest Comprimido de Interfaces del componente y persistir en Engram
+  const componentDigest = extractComponentInterfaceDigest({
+    component: compGraph[compId],
+    unitEvidence,
+    approvedDesign: state.technicalDesigns?.[compId]?.[0],
+  })
+  try {
+    await upsertScopedEngramArtifact({
+      sessionId: state.sessionId,
+      scope: `component_${compId}`,
+      artifactType: 'component_interface_digest',
+      title: `Digest de Interfaces Verificadas: ${comp.name} (${compId})`,
+      payload: componentDigest,
+      tags: [`comp:${compId}`, 'interface_digest', passed ? 'verified' : 'failed'],
+    })
+  } catch (digestErr) {
+    trace(`[SDLCGraph] Aviso guardando component_interface_digest en Engram: ${digestErr}`)
+  }
+
+  const collectedGuardrails: LearnedGuardrail[] = (state as any).__pendingUnitGuardrails || []
+  if ((state as any).__pendingUnitGuardrails) {
+    delete (state as any).__pendingUnitGuardrails
+  }
+
   return {
     componentsGraph: compGraph,
     unitEvidences: { ...state.unitEvidences, [compId]: unitEvidence },
+    componentInterfaceDigests: {
+      ...(state.componentInterfaceDigests || {}),
+      [compId]: componentDigest,
+    },
+    ...(collectedGuardrails.length > 0 ? { learnedGuardrails: collectedGuardrails } : {}),
     progressEvents: [...state.progressEvents, progressEvent],
     activeComponentId: null, // Liberamos el componente activo para volver al scheduler
     currentPhase: '3_COMPONENT_CONSTRUCTION',
+    phaseEphemeralContext: {},
     messages: [...state.messages, phase3Msg],
   }
 }

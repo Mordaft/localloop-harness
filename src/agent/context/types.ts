@@ -1,0 +1,178 @@
+import type { SdlcPhase } from '../sdlc-state'
+
+export const ENGRAM_GLOBAL_PROJECT = 'localloop-global'
+export const ENGRAM_GLOBAL_LESSONS_SCOPE = 'global_lessons'
+
+export type ScopedArtifactType =
+  | 'phase0_anchor'
+  | 'phase1_design_anchor'
+  | 'component_scaffold_contract'
+  | 'component_interface_digest'
+  | 'learned_guardrail'
+
+export interface GlobalPhase0Anchor {
+  frozenAt: string
+  featureTitle: string
+  businessNarrative: string
+  needs: Array<{ id: string; description: string; expectedImpact: string }>
+  marketArchStandard: string
+  enterpriseArch: {
+    asIs: { title: string; points: string[] }
+    toBe: { title: string; points: string[] }
+    transition?: { title: string; points: string[] }
+  }
+  useCases: Array<{
+    id: string
+    title: string
+    actor: string
+    expectedBusinessOutcome: string
+    acceptanceCriteriaGherkin: string
+  }>
+  designDocumentRef?: {
+    name: string
+    mimeType: string
+    description?: string
+  }
+}
+
+export interface GlobalPhase1DesignAnchor {
+  frozenAt: string
+  /** Secciones estructuradas: hoy se serializan enteras; preparadas para futuro particionado */
+  architectureOverview: string
+  stackAndConventions: {
+    framework: string
+    runtime: string
+    archetype: string
+    hasUI: boolean
+    packageManager?: string
+    bundler?: string
+    testRunner?: string
+    directories: {
+      components: string
+      services: string
+      tests: string
+    }
+    manifestPaths: string[]
+    lifecycleCommands: {
+      setup: string
+      start: string
+      test: string
+    }
+    declaredDependencies: Record<string, string>
+    declaredDevDependencies: Record<string, string>
+  }
+  dagSummary: Array<{
+    id: string
+    name: string
+    targetState: 'DESIRED' | 'TRANSITION'
+    dependsOn: string[]
+  }>
+  /** Directrices explícitas aprobadas/ajustadas por el usuario en HITL Fase 1 */
+  userHitlDirectives: string
+  /** Blueprints de alto nivel por componente procedentes de la propuesta aprobada */
+  componentBlueprints: Record<string, string>
+}
+
+export interface ComponentScaffoldContract {
+  componentId: string
+  componentName: string
+  phaseOrigin: '1_STRATEGY_AND_PLAN' | '2_TECHNICAL_DESIGN_GATE'
+  updatedAt: string
+  allowedPaths: string[]
+  directoryConstraints: {
+    baseDir: string
+    testDir: string
+    fileExtension: string
+  }
+  runtimeConstraints: {
+    runtime: string
+    framework: string
+    hasUI: boolean
+    allowedDependencies: string[]
+  }
+  approvedApproachName?: string
+  approvedApproachDescription?: string
+  contracts: Array<{ name: string; schema: string }>
+  gatekeeperFeedback?: string
+  technicalDebtNote?: string
+  dependsOn: string[]
+}
+
+export interface ComponentInterfaceDigestFile {
+  path: string
+  language: string
+  /** Firmas reales exportadas sin cuerpos de implementación */
+  exports: string[]
+  /** Selectores DOM y eventos observables para componentes UI */
+  domSelectors?: string[]
+  events?: string[]
+}
+
+export interface ComponentInterfaceDigest {
+  componentId: string
+  componentName: string
+  updatedAt: string
+  status: 'VERIFIED' | 'FAILED' | 'IN_BUILD'
+  files: ComponentInterfaceDigestFile[]
+  unitVerificationSummary: string
+  dependsOn: string[]
+}
+
+export interface RepairAttemptEntry {
+  attempt: number
+  timestamp: string
+  errorSignature: string
+  errorSummary: string
+  filesModified: string[]
+  changeSummary: string
+  outcome: 'STILL_FAILING' | 'NEW_ERROR' | 'RESOLVED'
+}
+
+export interface RepairAttemptLedger {
+  loopId: string
+  scope: 'unit_test' | 'compilation' | 'e2e_remediation'
+  componentId?: string
+  attempts: RepairAttemptEntry[]
+}
+
+export interface LearnedGuardrail {
+  id: string
+  /** 'global' persiste entre todos los desarrollos (localloop-global); 'component' es local a un componente */
+  scope: 'global' | 'component'
+  componentId?: string
+  category: 'COMPILATION' | 'DEPENDENCY_API' | 'SANDBOX_UI' | 'CONTRACT' | 'BUSINESS_RULE'
+  /** Regla accionable concisa (máx. 1-2 líneas) */
+  rule: string
+  /** Error o RCA que originó la lección */
+  evidenceRef?: string
+  createdAt: string
+}
+
+export interface ContextTokenBreakdown {
+  sdlcPhase?: SdlcPhase
+  roleId: string
+  componentId?: string
+  systemHarnessTokens: number
+  systemGlobalLessonsTokens: number
+  systemPhase0Tokens: number
+  systemPhase1Tokens: number
+  userRolePrologueTokens: number
+  userSessionLessonsTokens: number
+  userEngramSliceTokens: number
+  userTaskAndRepairTokens: number
+  totalEstimatedTokens: number
+  systemPrefixFingerprint: string
+}
+
+export interface AssembledPhaseContext {
+  /** MESSAGE 0 (role: system) — 100% inmutable post-Fase 1 para maximizar prefix/KV cache */
+  systemPrompt: string
+  /** MESSAGE 1 (role: user) — Prólogo de rol efímero + lecciones delta + slice Engram + tarea */
+  userPrompt: string
+  /** Identificador de rol activo (efímero, no propagable) */
+  roleId: string
+  /** Herramientas permitidas para validación en runtime si stableToolCatalog está activo */
+  allowedToolNames?: string[]
+  /** Desglose observable de tokens por capa y huella del prefijo system */
+  breakdown: ContextTokenBreakdown
+}

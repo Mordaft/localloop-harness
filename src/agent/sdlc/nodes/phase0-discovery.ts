@@ -1,12 +1,18 @@
 import { trace } from '../../../diagnostics'
 import { getActiveWorkspacePath } from '../../../fs/workspace-fs'
-import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  getPersistentEngram,
+  listGlobalLearnedGuardrails,
+  saveSdlcPhaseArtifact,
+  upsertScopedEngramArtifact,
+} from '../../../memory/engram-memory'
 import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById, listMcpServers, updateSessionMetrics } from '../../../memory/app-db'
 import { SessionStatus } from '../../../enums'
 import { getSessionCallbacks } from '../../agent-graph'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { isAbsoluteOsPath, isTetherServer } from '../../../mcp/mcp-client'
 import { messageContentToString } from '../../../llm/llm-client'
+import { buildGlobalPhase0Anchor } from '../../context/context-assembler'
 import type { BusinessUseCase, SDLCStateType } from '../../sdlc-state'
 
 export class CriticalWorkspacePathError extends Error {
@@ -127,8 +133,30 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   const hasUseCases = state.useCases && state.useCases.length > 0
   const hasStandard = Boolean(state.marketArchStandard && state.marketArchStandard.trim().length > 0)
 
+  const initialGlobalLessons =
+    state.initialGlobalLessons && state.initialGlobalLessons.length > 0
+      ? state.initialGlobalLessons
+      : await listGlobalLearnedGuardrails().catch(() => [])
+
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
   if (hasUseCases && hasStandard) {
+    const globalPhase0Anchor = buildGlobalPhase0Anchor({
+      ...state,
+      ...(designDoc ? { designDocument: designDoc } : {}),
+    })
+    try {
+      await upsertScopedEngramArtifact({
+        sessionId: state.sessionId,
+        scope: 'global',
+        artifactType: 'phase0_anchor',
+        title: `Base Global Fase 0: ${globalPhase0Anchor.featureTitle}`,
+        payload: globalPhase0Anchor,
+        tags: ['phase:0_DISCOVERY_RIGOR', 'global_anchor'],
+      })
+    } catch (err) {
+      trace(`[SDLCGraph] Aviso guardando phase0_anchor en engram: ${err}`)
+    }
+
     if (state.sessionId) {
       try {
         await saveSdlcPhaseArtifact({
@@ -152,6 +180,9 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
       discoveryInputValid: true,
       currentPhase: '1_STRATEGY_AND_PLAN',
       workspacePath: resolvedWsPath,
+      initialGlobalLessons,
+      globalPhase0Anchor,
+      phaseEphemeralContext: {},
       ...(designDoc ? { designDocument: designDoc } : {}),
     }
   }
@@ -161,6 +192,8 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
     activeSkill: 'ProjectRigor_Interviewer',
     currentPhase: '0_DISCOVERY_RIGOR',
     workspacePath: resolvedWsPath,
+    initialGlobalLessons,
+    phaseEphemeralContext: {},
   }
 }
 
@@ -462,10 +495,37 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
     }
   }
 
+  const initialGlobalLessons =
+    state.initialGlobalLessons && state.initialGlobalLessons.length > 0
+      ? state.initialGlobalLessons
+      : await listGlobalLearnedGuardrails().catch(() => [])
+
+  const globalPhase0Anchor = buildGlobalPhase0Anchor({
+    ...state,
+    ...(phase0Data ? { phase0Data } : {}),
+    ...(designDoc ? { designDocument: designDoc } : {}),
+    useCases,
+  })
+  try {
+    await upsertScopedEngramArtifact({
+      sessionId: state.sessionId,
+      scope: 'global',
+      artifactType: 'phase0_anchor',
+      title: `Base Global Fase 0: ${globalPhase0Anchor.featureTitle}`,
+      payload: globalPhase0Anchor,
+      tags: ['phase:0_DISCOVERY_RIGOR', 'global_anchor'],
+    })
+  } catch (err) {
+    trace(`[SDLCGraph] Aviso guardando phase0_anchor en engram: ${err}`)
+  }
+
   return {
     ...(phase0Data ? { phase0Data } : {}),
     ...(designDoc ? { designDocument: designDoc } : {}),
     useCases,
+    initialGlobalLessons,
+    globalPhase0Anchor,
+    phaseEphemeralContext: {},
     discoveryCompleted: true,
     currentPhase: '1_STRATEGY_AND_PLAN',
     activeSkill: 'GovernanceProject_Planner',

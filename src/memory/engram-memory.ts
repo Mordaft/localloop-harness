@@ -978,3 +978,354 @@ export async function retrieveEngramMemoryContext(
   return `\n\n[MEMORIA EPISÓDICA / CONTEXTO PREVIO RECUPERADO DE ENGRAM-TS]:\n` + memoryBlocks.join('\n\n')
 }
 
+// =====================================================================================
+// ACCESO DETERMINISTA POR SCOPE Y TIPO DE ARTEFACTO (Context Engineering cache-first)
+// Sin truncado arbitrario a 450 caracteres ni mezcla con episodios conversacionales.
+// =====================================================================================
+
+export const ENGRAM_GLOBAL_PROJECT = 'localloop-global'
+export const ENGRAM_GLOBAL_LESSONS_SCOPE = 'global_lessons'
+
+let scopedArtifactSeqCounter = 0
+
+export function resolveScopedEngramProject(sessionId?: number, isGlobal = false): string {
+  if (isGlobal) return ENGRAM_GLOBAL_PROJECT
+  return sessionId ? `session-${sessionId}` : 'localloop'
+}
+
+function extractScopedArtifactSeq(tags: string[]): number {
+  for (const tag of tags) {
+    if (tag.startsWith('seq:')) {
+      const parsed = Number.parseInt(tag.slice(4), 10)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return 0
+}
+
+function extractScopeFromTags(tags: string[]): string | undefined {
+  for (const tag of tags) {
+    if (tag.startsWith('scope:')) {
+      return tag.slice(6)
+    }
+  }
+  return undefined
+}
+
+export interface UpsertScopedEngramArtifactParams<T> {
+  sessionId?: number
+  project?: string
+  isGlobal?: boolean
+  scope: string
+  artifactType: string
+  title: string
+  payload: T
+  tags?: string[]
+  store?: MemoryStore
+}
+
+/**
+ * Persiste (upsert por timestamp + secuencia monotónica) un artefacto estructurado en `engram-ts`
+ * indexado de forma determinista por `(project, scope, artifactType)`.
+ */
+export async function upsertScopedEngramArtifact<T>(
+  params: UpsertScopedEngramArtifactParams<T>,
+): Promise<MemoryHeader> {
+  const engram = getPersistentEngram(params.store)
+  const project = params.project ?? resolveScopedEngramProject(params.sessionId, params.isGlobal)
+  const seq = ++scopedArtifactSeqCounter
+  const serialized = JSON.stringify(params.payload, null, 2)
+
+  const header = await engram.save({
+    title: params.title,
+    type: params.artifactType,
+    project,
+    tags: [
+      'sdlc_scoped',
+      `scope:${params.scope}`,
+      `artifact:${params.artifactType}`,
+      `seq:${seq}`,
+      project,
+      'localloop',
+      ...(params.tags ?? []),
+    ],
+    records: [
+      {
+        title: `${params.artifactType}_json`,
+        content: serialized,
+        tags: [`scope:${params.scope}`, `artifact:${params.artifactType}`, `seq:${seq}`],
+      },
+    ],
+  })
+
+  trace('engram.scoped_artifact.upserted', {
+    project,
+    scope: params.scope,
+    artifactType: params.artifactType,
+    memoryId: header.id,
+    seq,
+    bytes: serialized.length,
+  })
+
+  return header
+}
+
+export interface GetScopedEngramArtifactParams {
+  sessionId?: number
+  project?: string
+  isGlobal?: boolean
+  scope: string
+  artifactType: string
+  store?: MemoryStore
+}
+
+export interface ScopedEngramRecord<T> {
+  header: MemoryHeader
+  scope: string
+  payload: T
+}
+
+/**
+ * Recupera la versión más reciente y completa (sin truncar) de un artefacto determinista
+ * para `(project, scope, artifactType)`.
+ */
+export async function getLatestScopedEngramArtifact<T>(
+  params: GetScopedEngramArtifactParams,
+): Promise<ScopedEngramRecord<T> | null> {
+  const store = params.store ?? getPersistentMemoryStore()
+  const engram = getPersistentEngram(store)
+  const project = params.project ?? resolveScopedEngramProject(params.sessionId, params.isGlobal)
+  const scopeTag = `scope:${params.scope}`
+
+  let headers: MemoryHeader[] = []
+  try {
+    headers = await store.listHeaders()
+  } catch {
+    return null
+  }
+
+  const matching = headers
+    .filter(
+      (h) =>
+        h.project === project &&
+        h.type === params.artifactType &&
+        h.tags.includes('sdlc_scoped') &&
+        h.tags.includes(scopeTag),
+    )
+    .sort((a, b) => {
+      const seqDiff = extractScopedArtifactSeq(b.tags) - extractScopedArtifactSeq(a.tags)
+      if (seqDiff !== 0) return seqDiff
+      return b.updatedAt.localeCompare(a.updatedAt)
+    })
+
+  for (const header of matching) {
+    try {
+      const doc = await engram.getById(header.id)
+      const raw = doc?.records?.[0]?.content
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as T
+      return {
+        header,
+        scope: params.scope,
+        payload: parsed,
+      }
+    } catch {
+      // Continuar con versión previa si hubiese JSON corrupto
+    }
+  }
+
+  return null
+}
+
+export interface ListScopedEngramArtifactsParams {
+  sessionId?: number
+  project?: string
+  isGlobal?: boolean
+  artifactType: string
+  scopes?: string[]
+  /** Si true (por defecto), devuelve solo la versión más reciente de cada scope; si false, todas las entradas */
+  latestPerScope?: boolean
+  store?: MemoryStore
+}
+
+/**
+ * Lista artefactos estructurados deterministas por `(project, artifactType)` opcionalmente filtrados por `scopes`.
+ */
+export async function listLatestScopedEngramArtifacts<T>(
+  params: ListScopedEngramArtifactsParams,
+): Promise<Array<ScopedEngramRecord<T>>> {
+  const store = params.store ?? getPersistentMemoryStore()
+  const engram = getPersistentEngram(store)
+  const project = params.project ?? resolveScopedEngramProject(params.sessionId, params.isGlobal)
+  const allowedScopes = params.scopes ? new Set(params.scopes) : null
+  const latestPerScope = params.latestPerScope ?? true
+
+  let headers: MemoryHeader[] = []
+  try {
+    headers = await store.listHeaders()
+  } catch {
+    return []
+  }
+
+  const filtered = headers
+    .filter((h) => {
+      if (h.project !== project) return false
+      if (h.type !== params.artifactType) return false
+      if (!h.tags.includes('sdlc_scoped')) return false
+      const sc = extractScopeFromTags(h.tags)
+      if (!sc) return false
+      if (allowedScopes && !allowedScopes.has(sc)) return false
+      return true
+    })
+    .sort((a, b) => {
+      const seqDiff = extractScopedArtifactSeq(b.tags) - extractScopedArtifactSeq(a.tags)
+      if (seqDiff !== 0) return seqDiff
+      return b.updatedAt.localeCompare(a.updatedAt)
+    })
+
+  const seenScopes = new Set<string>()
+  const results: Array<ScopedEngramRecord<T>> = []
+
+  for (const header of filtered) {
+    const scope = extractScopeFromTags(header.tags) ?? 'unknown'
+    if (latestPerScope && seenScopes.has(scope)) continue
+
+    try {
+      const doc = await engram.getById(header.id)
+      const raw = doc?.records?.[0]?.content
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as T
+      if (latestPerScope) seenScopes.add(scope)
+      results.push({ header, scope, payload: parsed })
+    } catch {
+      // Ignorar registro malformado
+    }
+  }
+
+  return results
+}
+
+export interface PersistedGuardrailPayload {
+  id: string
+  scope: 'global' | 'component'
+  componentId?: string
+  category: 'COMPILATION' | 'DEPENDENCY_API' | 'SANDBOX_UI' | 'CONTRACT' | 'BUSINESS_RULE'
+  rule: string
+  evidenceRef?: string
+  createdAt: string
+}
+
+function normalizeGuardrailRuleKey(rule: string): string {
+  return rule.trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+/**
+ * Persiste una lección aprendida global en `localloop-global` (compartida entre todas las sesiones)
+ * o a nivel de componente en la sesión actual, evitando duplicados exactos por regla normalizada.
+ */
+export async function saveLearnedGuardrailArtifact(params: {
+  guardrail: PersistedGuardrailPayload
+  sessionId?: number
+  store?: MemoryStore
+}): Promise<boolean> {
+  const { guardrail, sessionId, store } = params
+  const isGlobal = guardrail.scope === 'global'
+  const scope = isGlobal
+    ? ENGRAM_GLOBAL_LESSONS_SCOPE
+    : `component_${guardrail.componentId || 'unknown'}`
+
+  const existing = await listLatestScopedEngramArtifacts<PersistedGuardrailPayload>({
+    sessionId,
+    isGlobal,
+    artifactType: 'learned_guardrail',
+    scopes: [scope],
+    latestPerScope: false,
+    store,
+  })
+
+  const incomingKey = normalizeGuardrailRuleKey(guardrail.rule)
+  if (existing.some((e) => normalizeGuardrailRuleKey(e.payload.rule) === incomingKey)) {
+    return false
+  }
+
+  await upsertScopedEngramArtifact({
+    sessionId,
+    isGlobal,
+    scope,
+    artifactType: 'learned_guardrail',
+    title: `Lección [${guardrail.category}]: ${guardrail.rule.slice(0, 72)}`,
+    payload: guardrail,
+    tags: [
+      `category:${guardrail.category.toLowerCase()}`,
+      ...(guardrail.componentId ? [`comp:${guardrail.componentId}`] : []),
+    ],
+    store,
+  })
+
+  return true
+}
+
+/**
+ * Recupera todas las lecciones aprendidas globales persistidas en `localloop-global`
+ * (deduplicadas en orden cronológico ascendente para mantener estabilidad de prefijo).
+ */
+export async function listGlobalLearnedGuardrails(params?: {
+  store?: MemoryStore
+}): Promise<PersistedGuardrailPayload[]> {
+  const records = await listLatestScopedEngramArtifacts<PersistedGuardrailPayload>({
+    isGlobal: true,
+    artifactType: 'learned_guardrail',
+    scopes: [ENGRAM_GLOBAL_LESSONS_SCOPE],
+    latestPerScope: false,
+    store: params?.store,
+  })
+
+  const ordered = [...records].sort((a, b) =>
+    (a.payload.createdAt || a.header.createdAt).localeCompare(b.payload.createdAt || b.header.createdAt),
+  )
+
+  const seen = new Set<string>()
+  const deduped: PersistedGuardrailPayload[] = []
+  for (const item of ordered) {
+    const key = normalizeGuardrailRuleKey(item.payload.rule)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    deduped.push(item.payload)
+  }
+
+  return deduped
+}
+
+/**
+ * Recupera las lecciones aprendidas específicas de un componente en la sesión actual.
+ */
+export async function listComponentLearnedGuardrails(params: {
+  sessionId?: number
+  componentId: string
+  store?: MemoryStore
+}): Promise<PersistedGuardrailPayload[]> {
+  const records = await listLatestScopedEngramArtifacts<PersistedGuardrailPayload>({
+    sessionId: params.sessionId,
+    isGlobal: false,
+    artifactType: 'learned_guardrail',
+    scopes: [`component_${params.componentId}`],
+    latestPerScope: false,
+    store: params.store,
+  })
+
+  const ordered = [...records].sort((a, b) =>
+    (a.payload.createdAt || a.header.createdAt).localeCompare(b.payload.createdAt || b.header.createdAt),
+  )
+
+  const seen = new Set<string>()
+  const deduped: PersistedGuardrailPayload[] = []
+  for (const item of ordered) {
+    const key = normalizeGuardrailRuleKey(item.payload.rule)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    deduped.push(item.payload)
+  }
+
+  return deduped
+}
+

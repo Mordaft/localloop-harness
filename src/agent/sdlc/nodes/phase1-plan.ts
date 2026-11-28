@@ -1,10 +1,19 @@
 import { trace } from '../../../diagnostics'
 import { getSessionCallbacks } from '../../agent-graph'
-import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  getPersistentEngram,
+  saveSdlcPhaseArtifact,
+  upsertScopedEngramArtifact,
+} from '../../../memory/engram-memory'
 import { SessionStatus } from '../../../enums'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { generateMermaidDag } from '../../../mermaid'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  assemblePhaseContext,
+  buildComponentScaffoldContract,
+  buildGlobalPhase1Anchor,
+} from '../../context/context-assembler'
 import type {
   ComponentNode,
   GatekeeperDecision,
@@ -318,30 +327,37 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
   })
 
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
-  const llmPlan = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG — [Skill: ${resolvedSkill.skill.name}]`,
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    maxToolIterations: 3,
-    images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Arquitecto de Soluciones Técnicas y Planificador de LocalLoop. Tu misión es evaluar los requerimientos técnicos y funcionales de la Fase 0 junto con la propuesta de componentes de alto nivel y diseñar una Propuesta de Solución Técnica completa, rigurosa y visual en Markdown estructurado que debe ser aprobada por el usuario antes de entrar al bucle iterativo de construcción.
-IMPORTANTE: Tu entrega principal y obligatoria es el informe completo en Markdown (secciones 0 a 5). Detalla con máximo rigor el WBS, los componentes, la topología visual en bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`), los contratos TypeScript y el marco tecnológico propuesto. Si utilizas herramientas como propose_project_scaffold o create_components_dag, debes hacerlo de forma complementaria: NUNCA sustituyas la redacción del informe técnico por llamadas a herramientas, ya que el usuario necesita leer la propuesta completa para validarla y aprobarla.`,
-    userPrompt: `Iniciativa: ${state.phase0Data?.step1?.rawBusinessLanguageText || state.useCases[0]?.title || 'Desarrollo de Software'}
-Estándar de Arquitectura: ${state.marketArchStandard}
-${designDoc ? `Diseño Gráfico Conceptual o Sistema de Diseño (Contexto Base):\n- Archivo: ${designDoc.name} (${designDoc.mimeType})\n${designDoc.description ? `- Detalle del diseño: ${designDoc.description}\n` : ''}- IMPORTANTE: Este documento gráfico y la narrativa de negocio constituyen el contexto base del workflow. Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura técnica.\n` : ''}Necesidades de Negocio y Requerimientos:
-${state.phase0Data?.step1?.needsList?.map((n) => `- ${n.id}: ${n.description} (Impacto: ${n.expectedImpact})`).join('\n') || 'Definición de funcionalidades base.'}
-Situación Actual As-Is: ${state.phase0Data?.step2?.currentSituation?.title || 'Sistemas legados existentes'}
-Situación Deseada To-Be: ${state.phase0Data?.step2?.desiredSituation?.title || 'Arquitectura modular limpia'}
-Situación de Transición: ${state.phase0Data?.step2?.transitionSituation?.title || 'No requerida'}
-Propuesta de Componentes de Alto Nivel:
-${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
 
+  const phase1Assembled = assemblePhaseContext({
+    state,
+    sdlcPhase: '1_STRATEGY_AND_PLAN',
+    roleId: 'GovernanceProject_Planner',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum:
+      `IMPORTANTE: Tu entrega principal y obligatoria es el informe completo en Markdown (secciones 0 a 5). Detalla con máximo rigor el WBS, los componentes, la topología visual en bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`), los contratos TypeScript y el marco tecnológico propuesto. Si utilizas herramientas como propose_project_scaffold o create_components_dag, debes hacerlo de forma complementaria: NUNCA sustituyas la redacción del informe técnico por llamadas a herramientas, ya que el usuario necesita leer la propuesta completa para validarla y aprobarla.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
+${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
+${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura técnica.\n` : ''}
 Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación del usuario incluyendo:
 1. Evaluación Técnica de Requerimientos y Plan de Hitos (WBS)
 2. Diseño de la Solución Técnica por Componente: contratos/interfaces principales, responsabilidades técnicas, análisis de trade-offs y si cada componente se construirá de forma directa o mediante descomposición previa en subtareas verificables.
 3. Grafo de Dependencias Fin-Inicio (DAG): Explica la precedencia y represéntalo en un bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`) detallando todos los componentes arquitectónicos de la solución técnica, sus IDs únicos, nombres descriptivos y dependencias Fin-Inicio. (Puedes acompañarlo complementariamente con create_components_dag sin omitir el diagrama Mermaid ni la descripción en el informe).
 4. Marco de Referencia del Desarrollo y Estructura Propuesta (proponiendo manifiestos, configuraciones y comandos de ciclo de vida con propose_project_scaffold).
 5. Solicitud explícita de aprobación al usuario (Iteración con el Usuario - Marco de Referencia y Propuesta Técnica) para pasar al bucle iterativo de construcción de componentes.`,
+  })
+
+  const llmPlan = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG — [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '1_STRATEGY_AND_PLAN',
+    roleId: 'GovernanceProject_Planner',
+    maxToolIterations: 3,
+    images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
+    assembledContext: phase1Assembled,
+    systemPrompt: phase1Assembled.systemPrompt,
+    userPrompt: phase1Assembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackPlan,
   })
@@ -650,9 +666,11 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     technicalDebtList: initialDebtList,
     currentPhase: '1_STRATEGY_AND_PLAN',
     phase1FrameworkAgreed: false,
+    phase1ProposalDraft: effectiveProposalContent,
     projectScaffold: proposedScaffold,
     declaredDependencies,
     declaredDevDependencies,
+    phaseEphemeralContext: {},
     messages: [...state.messages, phase1Msg],
   }
 }
@@ -863,12 +881,15 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
     activeSkill: 'GovernanceProject_Planner',
   })
 
-  const llmConfirm = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: `Fase 1: Marco de Referencia — [Skill: ${resolvedSkill.skill.name}]`,
+  const confirmAssembled = assemblePhaseContext({
+    state,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Arquitecto de Software de LocalLoop. Tu función es reflejar explícitamente la respuesta del usuario ("${userDecisionSummary}"), formalizar el marco tecnológico acordado y confirmar la generación de los scripts de setup inicial (setup.cmd y setup.sh) en la raíz del workspace. Si el usuario pidió ajustar componentes en su respuesta, puedes invocar create_components_dag. IMPORTANTE: No hagas nuevas preguntas al usuario; confirma su decisión y da paso a la construcción autónoma.`,
-    userPrompt: `Respuesta exacta del usuario en el HITL de Fase 1: "${userDecisionSummary}"
+    roleId: 'GovernanceProject_Planner',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `Tu función en este paso de cierre de Fase 1 es reflejar explícitamente la respuesta del usuario ("${userDecisionSummary}"), formalizar el marco tecnológico acordado y confirmar la generación de los scripts de setup inicial (setup.cmd y setup.sh) en la raíz del workspace. Si el usuario pidió ajustar componentes en su respuesta, puedes invocar create_components_dag. IMPORTANTE: No hagas nuevas preguntas al usuario; confirma su decisión y da paso a la construcción autónoma.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    ephemeralTaskPrompt: `Respuesta exacta del usuario en el HITL de Fase 1: "${userDecisionSummary}"
 Marco determinado: ${scaffold.frameworkTitle}
 Estructura:
 ${frameworkConfig.projectStructureSummary}
@@ -877,6 +898,16 @@ Componentes formalizados del DAG que se construirán en las siguientes fases:
 ${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}
 
 Genera el informe de formalización reflejando explícitamente la respuesta del usuario, resumiendo los componentes aprobados que se construirán, indicándole cómo usar los scripts de setup y confirmando el inicio inmediato de la construcción autónoma.`,
+  })
+
+  const llmConfirm = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 1: Marco de Referencia — [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '1_STRATEGY_AND_PLAN',
+    roleId: 'GovernanceProject_Planner',
+    assembledContext: confirmAssembled,
+    systemPrompt: confirmAssembled.systemPrompt,
+    userPrompt: confirmAssembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackConfirm,
   })
@@ -927,12 +958,59 @@ Genera el informe de formalización reflejando explícitamente la respuesta del 
     'Fase 1: Marco de Referencia Formalizado',
   )
 
+  // 5. Congelar Ancla Global de Fase 1 (Diseño de Alto Nivel Aprobado) y persistir Scaffolding por Componente en Engram
+  const globalPhase1Anchor = buildGlobalPhase1Anchor({
+    proposalDraft: state.phase1ProposalDraft,
+    userHitlDirectives: userDecisionSummary,
+    frameworkConfig,
+    scaffold,
+    componentsGraph: updatedComponents,
+    declaredDependencies: state.declaredDependencies,
+    declaredDevDependencies: state.declaredDevDependencies,
+    technicalDesigns: state.technicalDesigns,
+  })
+
+  try {
+    await upsertScopedEngramArtifact({
+      sessionId: state.sessionId,
+      scope: 'global',
+      artifactType: 'phase1_design_anchor',
+      title: `Diseño Detallado de Alto Nivel Aprobado (Fase 1): ${frameworkConfig.framework}`,
+      payload: globalPhase1Anchor,
+      tags: ['phase:1_STRATEGY_AND_PLAN', 'global_anchor', 'approved_design'],
+    })
+
+    for (const comp of Object.values(updatedComponents)) {
+      const scaffoldContract = buildComponentScaffoldContract({
+        component: comp,
+        phaseOrigin: '1_STRATEGY_AND_PLAN',
+        scaffold,
+        frameworkConfig,
+        declaredDependencies: state.declaredDependencies,
+        chosenDesign: state.technicalDesigns?.[comp.id]?.[0],
+        gatekeeperDecision: state.gatekeeperDecisions?.[comp.id],
+      })
+      await upsertScopedEngramArtifact({
+        sessionId: state.sessionId,
+        scope: `component_${comp.id}`,
+        artifactType: 'component_scaffold_contract',
+        title: `Scaffolding y Restricciones (Fase 1): ${comp.name} (${comp.id})`,
+        payload: scaffoldContract,
+        tags: [`comp:${comp.id}`, 'scaffold_constraints', 'phase:1_STRATEGY_AND_PLAN'],
+      })
+    }
+  } catch (engramErr) {
+    trace(`[SDLCGraph] Aviso guardando ancla Fase 1 / scaffolding por componente en Engram: ${engramErr}`)
+  }
+
   return {
     frameworkConfig,
     projectScaffold: scaffold,
+    globalPhase1Anchor,
     phase1FrameworkAgreed: true,
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
     componentsGraph: updatedComponents,
+    phaseEphemeralContext: {},
     messages: [...state.messages, confirmMsg],
   }
 }

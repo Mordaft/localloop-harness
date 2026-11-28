@@ -1,6 +1,26 @@
 import { Annotation } from '@langchain/langgraph'
 import type { ChatMessage, ParsedToolCall } from '../llm/llm-client'
 import type { AtomicTestEvidence } from '../memory/engram-memory'
+import type {
+  ComponentInterfaceDigest,
+  GlobalPhase0Anchor,
+  GlobalPhase1DesignAnchor,
+  LearnedGuardrail,
+} from './context/types'
+
+export type {
+  AssembledPhaseContext,
+  ComponentInterfaceDigest,
+  ComponentInterfaceDigestFile,
+  ComponentScaffoldContract,
+  ContextTokenBreakdown,
+  GlobalPhase0Anchor,
+  GlobalPhase1DesignAnchor,
+  LearnedGuardrail,
+  RepairAttemptEntry,
+  RepairAttemptLedger,
+  ScopedArtifactType,
+} from './context/types'
 
 export type SdlcPhase =
   | '0_DISCOVERY_RIGOR'
@@ -366,6 +386,57 @@ export const SDLCState = Annotation.Root({
   rcaDiagnosis: Annotation<RcaDiagnosis | null>({
     reducer: (_, next) => next,
     default: () => null,
+  }),
+  rcaHistory: Annotation<RcaDiagnosis[]>({
+    reducer: (curr, next) => {
+      if (!next || next.length === 0) return curr
+      const existingKeys = new Set(curr.map((r) => `${r.rootCauseCategory}::${r.failureSummary}`))
+      const additions = next.filter((r) => !existingKeys.has(`${r.rootCauseCategory}::${r.failureSummary}`))
+      return [...curr, ...additions]
+    },
+    default: () => [],
+  }),
+
+  // INGENIERÍA DE CONTEXTO (cache-first): Anclas Globales, Digests, Lecciones y Canal Efímero
+  initialGlobalLessons: Annotation<LearnedGuardrail[]>({
+    reducer: (curr, next) => (curr.length > 0 ? curr : (next ?? curr)),
+    default: () => [],
+  }),
+  globalPhase0Anchor: Annotation<GlobalPhase0Anchor | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  phase1ProposalDraft: Annotation<string | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  globalPhase1Anchor: Annotation<GlobalPhase1DesignAnchor | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  componentInterfaceDigests: Annotation<Record<string, ComponentInterfaceDigest>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  learnedGuardrails: Annotation<LearnedGuardrail[]>({
+    reducer: (curr, next) => {
+      if (!next || next.length === 0) return curr
+      const normRule = (g: LearnedGuardrail) =>
+        `${g.scope}::${g.componentId ?? ''}::${g.rule.trim().toLowerCase().replace(/\s+/g, ' ')}`
+      const seen = new Set(curr.map(normRule))
+      const additions = next.filter((g) => {
+        const key = normRule(g)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      return [...curr, ...additions]
+    },
+    default: () => [],
+  }),
+  phaseEphemeralContext: Annotation<Record<string, unknown>>({
+    reducer: (_, next) => next ?? {},
+    default: () => ({}),
   }),
 
   // FASE 6 / Proyección Desacoplada hacia entregables humanos

@@ -2,6 +2,11 @@ import { trace } from '../../../diagnostics'
 import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
 import type { ProjectProgressEvent, RcaDiagnosis, SDLCStateType } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  assemblePhaseContext,
+  formatE2eInterfaceAtlasMarkdown,
+} from '../../context/context-assembler'
+import { recordAndPersistLearnedGuardrail } from '../../context/error-learning'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
@@ -207,7 +212,6 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     updatedGraph[targetCompId] = {
       ...updatedGraph[targetCompId],
       status: 'READY',
-      description: `${updatedGraph[targetCompId].description} [Remediación solicitada por RCA: ${derivedRca.failureSummary}]`,
     }
     delete updatedUnitEvidences[targetCompId]
 
@@ -248,19 +252,56 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     thought: `Analizando causa raíz a partir de evidencias reales... Categoría: ${derivedRca.rootCauseCategory}`,
   })
 
-  const llmResilience = await streamLlmPhase({
+  // Destilar y persistir lección aprendida (alcance global o componente) antes de re-entrar a Fase 3/Fase 1
+  const learnedFromRca = await recordAndPersistLearnedGuardrail({
     sessionId: state.sessionId,
-    phaseName: `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
+    scopeHint: 'rca',
+    componentId: targetCompId || undefined,
+    errorText: derivedRca.detail,
+    rca: derivedRca,
+  })
+
+  const rcaAtlasMarkdown = formatE2eInterfaceAtlasMarkdown({
+    digests: state.componentInterfaceDigests || {},
+    dagOrder: Object.keys(state.componentsGraph || {}),
+    maxTokenBudget: 2400,
+  })
+  const priorRcaSummary =
+    state.rcaHistory && state.rcaHistory.length > 0
+      ? `\n\n[HISTORIAL DE RCAs PREVIOS EN ESTA SESIÓN (${state.rcaHistory.length})]\n${state.rcaHistory
+          .map((r, i) => `- RCA #${i + 1} [${r.rootCauseCategory}]: ${r.failureSummary} -> ${r.remedyRecommendation}`)
+          .join('\n')}`
+      : ''
+
+  const phase5Assembled = assemblePhaseContext({
+    state,
     sdlcPhase: '5_STRATEGIC_RESILIENCE',
-    systemPrompt: `${resolvedSkill.systemPrompt}\n\nEres el Analista de Causa Raíz (RCA) de LocalLoop. Tu función es diagnosticar las razones exactas del rechazo o fallo analizando estrictamente las evidencias existentes del proyecto, sin inventar causas ni usar textos prefijados.`,
-    userPrompt: `Evidencias existentes:
+    roleId: 'RootCause_Analyzer',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: `Tu función es diagnosticar las razones exactas del rechazo o fallo analizando estrictamente las evidencias existentes del proyecto, sin inventar causas ni usar textos prefijados.`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    componentId: targetCompId || undefined,
+    engramSliceMarkdown: `${rcaAtlasMarkdown}${priorRcaSummary}`.trim(),
+    ephemeralTaskPrompt: `Evidencias existentes:
 - Resumen de fallo derivado: ${derivedRca.failureSummary}
 - Categoría causa raíz: ${derivedRca.rootCauseCategory}
 - Detalle de evidencia: ${derivedRca.detail}
 - Acción correctiva propuesta: ${derivedRca.remedyRecommendation}
+- Componente objetivo de remediación: ${targetCompId || 'Re-planificación global'}
 - Nuevo ítem backlog: ${derivedRca.newBacklogItem?.title}
 
 Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada de las evidencias y la acción correctiva.`,
+  })
+
+  const llmResilience = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '5_STRATEGIC_RESILIENCE',
+    roleId: 'RootCause_Analyzer',
+    assembledContext: phase5Assembled,
+    systemPrompt: phase5Assembled.systemPrompt,
+    userPrompt: phase5Assembled.userPrompt,
     tools: resolvedSkill.tools,
     defaultFallback: fallbackResilience,
   })
@@ -329,6 +370,8 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
 
   return {
     rcaDiagnosis: derivedRca,
+    rcaHistory: [derivedRca],
+    ...(learnedFromRca ? { learnedGuardrails: [learnedFromRca] } : {}),
     projectPlan: {
       milestones: state.projectPlan?.milestones || [],
       backlog: updatedBacklog,
@@ -338,6 +381,7 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
     businessApproval: null, // Resetear la aprobación pendiente para que no se auto-rechace en la siguiente iteración
     e2eEvidences: null,
     progressEvents: [...state.progressEvents, progressEvent],
+    phaseEphemeralContext: {},
     messages: [...state.messages, resilienceMsg],
     currentPhase: targetCompId ? '3_COMPONENT_CONSTRUCTION' : '1_STRATEGY_AND_PLAN',
     activeComponentId: targetCompId,

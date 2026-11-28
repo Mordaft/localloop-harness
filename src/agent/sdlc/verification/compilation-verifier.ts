@@ -24,8 +24,25 @@ import {
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { getSessionCallbacks } from '../../agent-graph'
 import { appendSessionMessage } from '../../../memory/app-db'
+import { upsertScopedEngramArtifact } from '../../../memory/engram-memory'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
-import type { SDLCStateType } from '../../sdlc-state'
+import {
+  assemblePhaseContext,
+  formatE2eInterfaceAtlasMarkdown,
+} from '../../context/context-assembler'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import {
+  createRepairAttemptLedger,
+  extractImplicatedFilePathsFromError,
+  formatRepairAttemptLedgerMarkdown,
+  recordAndPersistLearnedGuardrail,
+  recordRepairAttempt,
+} from '../../context/error-learning'
+import type {
+  ComponentInterfaceDigest,
+  LearnedGuardrail,
+  SDLCStateType,
+} from '../../sdlc-state'
 
 export interface CompilationVerificationResult {
   ok: boolean
@@ -37,6 +54,8 @@ export interface CompilationVerificationResult {
   attempts: number
   error?: string
   lldReason?: string
+  learnedGuardrails?: LearnedGuardrail[]
+  updatedDigests?: Record<string, ComponentInterfaceDigest>
 }
 
 /**
@@ -182,6 +201,10 @@ export async function verifyAndRepairApplicationCompilation(
   let lastExitCode = 0
   let lastLldReason = ''
   let isClean = false
+  let initialFailureText = ''
+  const repairLedger = createRepairAttemptLedger('compilation')
+  const learnedGuardrails: LearnedGuardrail[] = []
+  const updatedDigests: Record<string, ComponentInterfaceDigest> = {}
 
   while (attempt < maxIterations) {
     attempt++
@@ -239,7 +262,43 @@ export async function verifyAndRepairApplicationCompilation(
     if (isCleanCompilation) {
       isClean = true
       trace(`[SDLCGraph] ✅ Compilación y arranque verificados exitosamente con Tether CLI y confirmados por LLD en el intento ${attempt}.`)
+      if (attempt > 1 && repairedFiles.length > 0) {
+        if (repairLedger.attempts.length > 0) {
+          repairLedger.attempts[repairLedger.attempts.length - 1].outcome = 'RESOLVED'
+        }
+        const learned = await recordAndPersistLearnedGuardrail({
+          sessionId: state.sessionId,
+          scopeHint: 'compilation',
+          errorText: initialFailureText || lastOutput,
+          repairedFiles,
+        })
+        if (learned) learnedGuardrails.push(learned)
+
+        // Refrescar el digest de interfaces de los componentes cuyos archivos fueron reparados
+        for (const comp of Object.values(state.componentsGraph)) {
+          if (comp.files?.some((f) => repairedFiles.includes(f.path))) {
+            const refreshedDigest = extractComponentInterfaceDigest({
+              component: comp,
+              unitEvidence: state.unitEvidences?.[comp.id],
+              approvedDesign: state.technicalDesigns?.[comp.id]?.[0],
+            })
+            updatedDigests[comp.id] = refreshedDigest
+            await upsertScopedEngramArtifact({
+              sessionId: state.sessionId,
+              scope: `component_${comp.id}`,
+              artifactType: 'component_interface_digest',
+              title: `Digest de Interfaces Actualizado (post-reparación): ${comp.name} (${comp.id})`,
+              payload: refreshedDigest,
+              tags: [`comp:${comp.id}`, 'interface_digest', 'post_repair'],
+            }).catch(() => {})
+          }
+        }
+      }
       break
+    }
+
+    if (!initialFailureText) {
+      initialFailureText = `${lldValidation.reason}\n${lastOutput}`
     }
 
     trace(
@@ -255,7 +314,7 @@ export async function verifyAndRepairApplicationCompilation(
       })
     }
 
-    // Activar bucle de auto-reparación asistido por LLM
+    // Activar bucle de auto-reparación asistido por LLM (quirúrgico + cache-first + RepairAttemptLedger)
     try {
       const allSourceFiles: Array<{ path: string; content: string }> = []
       for (const comp of Object.values(state.componentsGraph)) {
@@ -271,39 +330,92 @@ export async function verifyAndRepairApplicationCompilation(
         allSourceFiles.push({ path: 'src/main.ts', content: mainTsFile })
       }
 
+      // Selección quirúrgica: inyectar íntegros (sin cortar a 1500 chars) solo los archivos implicados en el error
+      const implicatedPaths = extractImplicatedFilePathsFromError(
+        `${lldValidation.reason}\n${(lldValidation.detectedErrors || []).join('\n')}\n${lastOutput}`,
+        allSourceFiles.map((f) => f.path),
+      )
+      const selectedFiles =
+        implicatedPaths.length > 0
+          ? allSourceFiles.filter((f) => implicatedPaths.includes(f.path))
+          : allSourceFiles.slice(0, 4)
+
+      const filesSection = selectedFiles
+        .map((f) =>
+          implicatedPaths.length > 0
+            ? `--- "${f.path}" (ARCHIVO IMPLICADO COMPLETO) ---\n${f.content}`
+            : `--- "${f.path}" ---\n${f.content.slice(0, 6000)}`,
+        )
+        .join('\n\n')
+
+      // Construir Atlas Comprimido de Interfaces para validar imports/exports entre archivos sanos
+      const atlasDigests: Record<string, ComponentInterfaceDigest> = {
+        ...(state.componentInterfaceDigests || {}),
+      }
+      for (const comp of Object.values(state.componentsGraph)) {
+        if (!atlasDigests[comp.id]) {
+          atlasDigests[comp.id] = extractComponentInterfaceDigest({
+            component: comp,
+            unitEvidence: state.unitEvidences?.[comp.id],
+            approvedDesign: state.technicalDesigns?.[comp.id]?.[0],
+          })
+        }
+      }
+      const atlasMarkdown = formatE2eInterfaceAtlasMarkdown({
+        digests: atlasDigests,
+        dagOrder: Object.keys(state.componentsGraph),
+        maxTokenBudget: 2400,
+      })
+
       const hasContext7 = isContext7Available(mcpReport)
       const context7Hint = hasContext7
-        ? '\n4. Si el error de compilación se debe a dependencias obsoletas, cambios en frameworks o signaturas de librerías externas, dispones de herramientas Context7 (mcp_context7_*). DEBES utilizarlas inmediatamente para consultar la documentación oficial y ejemplos de código vigentes.'
+        ? '\n4. Si el error de compilación se debe a dependencias obsoletas, cambios en frameworks o signaturas de librerías externas, dispones de herramientas Context7 validadas (mcp_context7_*). Úsalas para consultar la documentación oficial vigente.'
         : ''
 
-      const repairPrompt = `Se ha producido el siguiente error de compilación al arrancar o compilar la aplicación generada:
+      const repairSkillCtx = RuntimeSkillLoader.resolveContext({
+        ...state,
+        activeSkill: 'Component_Implementer',
+      })
+      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+
+      const repairAssembled = assemblePhaseContext({
+        state,
+        sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+        roleId: 'Component_Implementer',
+        rolePrologue: repairSkillCtx.rolePrologue,
+        roleAddendum: `Especialista en Corrección Quirúrgica de Compilación (Tether CLI — intento ${attempt}/${maxIterations}):
+Tu tarea es resolver de forma quirúrgica el error de compilación o arranque reportado.
+Emite las correcciones completas con fs_write_file o bloques cercados con path="...".${context7Hint}`,
+        validatedMcpSupplement: repairSkillCtx.mcpPromptSupplement,
+        allowedToolNames: repairTools.map((t) => t.function.name),
+        engramSliceMarkdown: atlasMarkdown,
+        ephemeralTaskPrompt: `Se ha producido el siguiente error de compilación al arrancar o compilar la aplicación generada:
 Comando ejecutado: "${buildCmd}"
 Dictamen del LLD: ${lldValidation.reason}
-${lldValidation.detectedErrors ? `Errores detectados: ${lldValidation.detectedErrors.join(' | ')}\n` : ''}
-Salida de la terminal:
+${lldValidation.detectedErrors ? `Errores detectados: ${lldValidation.detectedErrors.join(' | ')}\n` : ''}Salida de la terminal:
 \`\`\`
-${lastOutput.slice(0, 3000)}
+${lastOutput.slice(0, 3500)}
 \`\`\`
 
-Archivos fuente clave del proyecto:
-${allSourceFiles.map((f) => `--- "${f.path}" ---\n${f.content.slice(0, 1500)}`).join('\n\n')}
+Archivos implicados / relevantes:
+${filesSection}
 
 INSTRUCCIONES DE AUTO-REPARACIÓN:
 1. Analiza el error del compilador (TypeScript/Vite/SyntaxError), identifica exactamente el archivo, línea y causa raíz (import roto, export no coincidente, tipo incorrecto o sintaxis inválida).
 2. Usa la herramienta "fs_write_file" o bloques de código \`\`\`typescript path="ruta/archivo.ts" para escribir el archivo corregido de forma completa y transpilable.
-3. Si dispones de herramientas Tether (${cliTool.qualifiedName}), puedes invocar comandos de validación para asegurar la corrección.${context7Hint}`
+3. Puedes invocar Tether (${cliTool.qualifiedName}) para revalidar antes de responder.${context7Hint}`,
+        repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
+      })
 
       const repairLlm = await streamLlmPhase({
         sessionId: state.sessionId,
         phaseName: `Fase 4: Auto-reparación de Compilación con Tether (intento ${attempt})`,
         sdlcPhase: '4_E2E_BUSINESS_AUDIT',
         roleId: 'Component_Implementer',
-        systemPrompt: `Eres el Desarrollador de Software y Especialista en Corrección de Errores de LocalLoop.
-Tu tarea es resolver de forma quirúrgica cualquier error de compilación o arranque reportado por la terminal de Tether.
-Debes escribir las correcciones completas con fs_write_file o bloques cercados con path="...".
-No te detengas hasta que el código sea 100% válido y transpilable.${context7Hint}`,
-        userPrompt: repairPrompt,
-        tools: [...getFileSystemToolSpecs(), getSandboxToolSpec()],
+        assembledContext: repairAssembled,
+        systemPrompt: repairAssembled.systemPrompt,
+        userPrompt: repairAssembled.userPrompt,
+        tools: repairTools,
         defaultFallback: () => ({
           content: '',
           thought: 'No se pudo generar corrección automática en fallback.',
@@ -311,7 +423,7 @@ No te detengas hasta que el código sea 100% válido y transpilable.${context7Hi
       })
 
       // Extraer y escribir archivos reparados
-      let filesFixedThisIteration = 0
+      const fixedFilesThisAttempt: string[] = []
       const updateGraphFile = (p: string, c: string) => {
         for (const comp of Object.values(state.componentsGraph)) {
           const f = comp.files?.find((x) => x.path === p)
@@ -331,7 +443,7 @@ No te detengas hasta que el código sea 100% válido y transpilable.${context7Hi
             await writeWorkspaceFileDirect(cleanP, cleanC)
             updateGraphFile(cleanP, cleanC)
             if (!repairedFiles.includes(cleanP)) repairedFiles.push(cleanP)
-            filesFixedThisIteration++
+            if (!fixedFilesThisAttempt.includes(cleanP)) fixedFilesThisAttempt.push(cleanP)
           }
         }
       }
@@ -348,14 +460,24 @@ No te detengas hasta que el código sea 100% válido y transpilable.${context7Hi
             await writeWorkspaceFileDirect(filePath, cleanC)
             updateGraphFile(filePath, cleanC)
             if (!repairedFiles.includes(filePath)) repairedFiles.push(filePath)
-            filesFixedThisIteration++
+            if (!fixedFilesThisAttempt.includes(filePath)) fixedFilesThisAttempt.push(filePath)
           }
         }
       }
 
-      if (filesFixedThisIteration === 0) {
+      recordRepairAttempt(repairLedger, {
+        attempt,
+        errorText: `${lldValidation.reason} | ${lastOutput.slice(0, 350)}`,
+        filesModified: fixedFilesThisAttempt,
+        changeSummary:
+          fixedFilesThisAttempt.length > 0
+            ? `Reescritos ${fixedFilesThisAttempt.join(', ')}`
+            : 'Sin archivos modificados',
+        resolved: false,
+      })
+
+      if (fixedFilesThisAttempt.length === 0) {
         trace('[SDLCGraph] El LLM no devolvió archivos reparados en esta iteración.')
-        // Si no devolvió archivos, romper el bucle para no reintentar en falso
         break
       }
     } catch (err) {
@@ -374,5 +496,7 @@ No te detengas hasta que el código sea 100% válido y transpilable.${context7Hi
     attempts: attempt,
     error: isClean ? undefined : `Error de compilación persistente tras ${attempt} intentos: ${lastLldReason ? `[${lastLldReason}] ` : ''}${lastOutput.slice(0, 500)}`,
     lldReason: lastLldReason || undefined,
+    ...(learnedGuardrails.length > 0 ? { learnedGuardrails } : {}),
+    ...(Object.keys(updatedDigests).length > 0 ? { updatedDigests } : {}),
   }
 }

@@ -1,0 +1,672 @@
+import { trace } from '../../diagnostics'
+import { hashCodeSlice } from '../../memory/engram-memory'
+import type {
+  ComponentNode,
+  GatekeeperDecision,
+  ProjectFrameworkConfig,
+  SDLCStateType,
+  SdlcPhase,
+  TechnicalDebtRecord,
+  TechnicalDesignProposal,
+  UniversalProjectScaffold,
+} from '../sdlc-state'
+import type {
+  AssembledPhaseContext,
+  ComponentInterfaceDigest,
+  ComponentScaffoldContract,
+  ContextTokenBreakdown,
+  GlobalPhase0Anchor,
+  GlobalPhase1DesignAnchor,
+  LearnedGuardrail,
+} from './types'
+
+export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP]
+1. Fidelidad Arquitectónica: Respeta estrictamente el marco tecnológico, estructura de directorios, estándares de arquitectura y contratos aprobados para el proyecto. No introduzcas librerías ni frameworks ajenos a lo acordado.
+2. Código Completo de Producción: Todo código fuente emitido debe ser completo, autocontenido y transpilable/ejecutable, sin stubs ni placeholders (\`// TODO\`, \`...\`), sin bloques Markdown anidados dentro del código y con exportaciones explícitas coherentes con sus dependencias.
+3. Persistencia en Workspace: Cuando debas escribir archivos, utiliza la herramienta \`fs_write_file\` (si está autorizada para tu rol) o bloques cercados anotados con \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
+4. Higiene de Runtime TypeScript/Navegador: En entornos TypeScript de navegador nunca importes tipos globales del DOM como \`import { HTMLElement } from 'dom'\` (\`HTMLElement\`, \`Document\`, \`Window\` ya son globales).
+5. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.`
+
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0
+  return Math.max(1, Math.ceil(text.length / 4))
+}
+
+export function computePrefixFingerprint(systemPrompt: string): string {
+  return `pfx_${hashCodeSlice(systemPrompt)}`
+}
+
+export function normalizeGuardrailKey(rule: string): string {
+  return rule.trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+/**
+ * Construye y congela el ancla global breve de Fase 0 (Negocio + Alineación EA + Casos de Uso BDD).
+ */
+export function buildGlobalPhase0Anchor(state: Partial<SDLCStateType>): GlobalPhase0Anchor {
+  const step1 = state.phase0Data?.step1
+  const step2 = state.phase0Data?.step2
+  const designDoc = state.designDocument || step1?.designDocument
+
+  const featureTitle =
+    step1?.featureTitle?.trim() ||
+    state.useCases?.[0]?.title?.trim() ||
+    'Desarrollo de Funcionalidad Empresarial'
+
+  const businessNarrative =
+    step1?.rawBusinessLanguageText?.trim() ||
+    state.useCases?.[0]?.expectedBusinessOutcome?.trim() ||
+    'Especificación funcional capturada en Fase 0.'
+
+  const needs = (step1?.needsList || []).map((n, idx) => ({
+    id: n.id || `NEED-${idx + 1}`,
+    description: n.description,
+    expectedImpact: n.expectedImpact || '',
+  }))
+
+  const marketArchStandard =
+    step2?.marketStandard?.trim() ||
+    state.marketArchStandard?.trim() ||
+    'C4_AND_CLEAN_ARCHITECTURE'
+
+  const useCases = (state.useCases || []).map((u) => ({
+    id: u.id,
+    title: u.title,
+    actor: u.actor,
+    expectedBusinessOutcome: u.expectedBusinessOutcome,
+    acceptanceCriteriaGherkin: u.acceptanceCriteriaGherkin,
+  }))
+
+  return {
+    frozenAt: new Date().toISOString(),
+    featureTitle,
+    businessNarrative,
+    needs,
+    marketArchStandard,
+    enterpriseArch: {
+      asIs: {
+        title: step2?.currentSituation?.title || 'Situación actual base',
+        points: step2?.currentSituation?.limitationsOrCapabilities || [],
+      },
+      toBe: {
+        title: step2?.desiredSituation?.title || 'Arquitectura objetivo modular',
+        points: step2?.desiredSituation?.limitationsOrCapabilities || [],
+      },
+      ...(step2?.transitionSituation
+        ? {
+            transition: {
+              title: step2.transitionSituation.title,
+              points: step2.transitionSituation.limitationsOrCapabilities || [],
+            },
+          }
+        : {}),
+    },
+    useCases,
+    ...(designDoc
+      ? {
+          designDocumentRef: {
+            name: designDoc.name,
+            mimeType: designDoc.mimeType,
+            description: designDoc.description,
+          },
+        }
+      : {}),
+  }
+}
+
+/**
+ * Construye y congela el ancla global de Fase 1 (Diseño Detallado de Alto Nivel Aprobado + DAG + Stack).
+ * Estructurado por secciones para soportar particionado en proyectos complejos en el futuro sin refactor.
+ */
+export function buildGlobalPhase1Anchor(params: {
+  proposalDraft?: string | null
+  userHitlDirectives: string
+  frameworkConfig: ProjectFrameworkConfig
+  scaffold: UniversalProjectScaffold
+  componentsGraph: Record<string, ComponentNode>
+  declaredDependencies?: Record<string, string>
+  declaredDevDependencies?: Record<string, string>
+  technicalDesigns?: Record<string, TechnicalDesignProposal[]>
+}): GlobalPhase1DesignAnchor {
+  const {
+    proposalDraft,
+    userHitlDirectives,
+    frameworkConfig,
+    scaffold,
+    componentsGraph,
+    declaredDependencies,
+    declaredDevDependencies,
+    technicalDesigns,
+  } = params
+
+  const sortedComps = Object.values(componentsGraph).sort((a, b) => a.id.localeCompare(b.id))
+
+  const dagSummary = sortedComps.map((c) => ({
+    id: c.id,
+    name: c.name,
+    targetState: (c.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED') as 'DESIRED' | 'TRANSITION',
+    dependsOn: [...(c.dependsOn || [])],
+  }))
+
+  const componentBlueprints: Record<string, string> = {}
+  for (const c of sortedComps) {
+    const design = technicalDesigns?.[c.id]?.[0]
+    const contractNames = (design?.contracts || []).map((ct) => ct.name).filter(Boolean)
+    const parts = [
+      `${c.name} (${c.id}) -> ruta base: ${c.targetPath || `${scaffold.componentDirectory}/${c.id}.${scaffold.fileExtension || 'ts'}`}`,
+      `Responsabilidad: ${c.description}`,
+      design?.approachName ? `Enfoque base: ${design.approachName}` : '',
+      contractNames.length > 0 ? `Contratos previstos: ${contractNames.join(', ')}` : '',
+      c.dependsOn.length > 0 ? `Depende de (Fin-Inicio): ${c.dependsOn.join(', ')}` : 'Componente raíz (sin dependencias)',
+    ].filter(Boolean)
+    componentBlueprints[c.id] = parts.join(' | ')
+  }
+
+  // Preservar el diseño de alto nivel propuesto sin arrastrar banners de pausa HITL
+  const cleanedDraft = (proposalDraft || '')
+    .replace(/>\s*⚙️\s*\*\*Pausa de Fase 1[\s\S]*$/i, '')
+    .trim()
+
+  const architectureOverview =
+    cleanedDraft ||
+    `Solución técnica modular sobre ${frameworkConfig.framework} (${scaffold.runtime}/${scaffold.archetype}) con ${sortedComps.length} componente(s) orquestados mediante DAG Fin-Inicio.`
+
+  return {
+    frozenAt: new Date().toISOString(),
+    architectureOverview,
+    stackAndConventions: {
+      framework: frameworkConfig.framework || scaffold.frameworkTitle,
+      runtime: scaffold.runtime,
+      archetype: scaffold.archetype,
+      hasUI: scaffold.hasUI,
+      packageManager: scaffold.packageManager || frameworkConfig.packageManager,
+      bundler: frameworkConfig.bundler,
+      testRunner: scaffold.testing.unitTestRunner || frameworkConfig.testRunner,
+      directories: {
+        components: scaffold.componentDirectory,
+        services: scaffold.serviceDirectory,
+        tests: scaffold.testDirectory,
+      },
+      manifestPaths: [
+        ...scaffold.manifestFiles.map((m) => m.path),
+        ...scaffold.configFiles.map((c) => c.path),
+      ],
+      lifecycleCommands: {
+        setup: scaffold.lifecycle.setupCmd,
+        start: scaffold.lifecycle.startCmd,
+        test: scaffold.lifecycle.testCmd,
+      },
+      declaredDependencies: {
+        ...(scaffold.dependencies?.runtime || {}),
+        ...(declaredDependencies || {}),
+      },
+      declaredDevDependencies: {
+        ...(scaffold.dependencies?.devOrTest || {}),
+        ...(declaredDevDependencies || {}),
+      },
+    },
+    dagSummary,
+    userHitlDirectives: userHitlDirectives.trim() || 'Aprobación conforme a la propuesta técnica de Fase 1.',
+    componentBlueprints,
+  }
+}
+
+/**
+ * Construye el contrato de scaffolding y restricciones de estructura para un componente individual (Fase 1-2).
+ */
+export function buildComponentScaffoldContract(params: {
+  component: ComponentNode
+  phaseOrigin: '1_STRATEGY_AND_PLAN' | '2_TECHNICAL_DESIGN_GATE'
+  scaffold?: UniversalProjectScaffold | null
+  frameworkConfig?: ProjectFrameworkConfig | null
+  declaredDependencies?: Record<string, string>
+  chosenDesign?: TechnicalDesignProposal
+  gatekeeperDecision?: GatekeeperDecision
+  debtRecord?: TechnicalDebtRecord
+}): ComponentScaffoldContract {
+  const {
+    component,
+    phaseOrigin,
+    scaffold,
+    frameworkConfig,
+    declaredDependencies,
+    chosenDesign,
+    gatekeeperDecision,
+    debtRecord,
+  } = params
+
+  const isService =
+    component.id.includes('service') || component.name.toLowerCase().includes('servicio')
+  const baseDir = isService
+    ? scaffold?.serviceDirectory || scaffold?.componentDirectory || 'src/services'
+    : scaffold?.componentDirectory || 'src/components'
+  const testDir = scaffold?.testDirectory || 'tests'
+  const rawExt = scaffold?.fileExtension || 'ts'
+  const fileExtension = rawExt.startsWith('.') ? rawExt : `.${rawExt}`
+
+  const allowedPaths =
+    component.targetPaths && component.targetPaths.length > 0
+      ? [...component.targetPaths]
+      : [component.targetPath || `${baseDir}/${component.id}${fileExtension}`]
+
+  const mergedDeps = Object.keys({
+    ...(scaffold?.dependencies?.runtime || {}),
+    ...(declaredDependencies || {}),
+  }).sort()
+
+  return {
+    componentId: component.id,
+    componentName: component.name,
+    phaseOrigin,
+    updatedAt: new Date().toISOString(),
+    allowedPaths,
+    directoryConstraints: {
+      baseDir,
+      testDir,
+      fileExtension,
+    },
+    runtimeConstraints: {
+      runtime: scaffold?.runtime || frameworkConfig?.runtime || 'typescript',
+      framework: frameworkConfig?.framework || scaffold?.frameworkTitle || 'Arquitectura acordada',
+      hasUI: scaffold?.hasUI ?? frameworkConfig?.hasUI ?? false,
+      allowedDependencies: mergedDeps,
+    },
+    approvedApproachName: chosenDesign?.approachName || gatekeeperDecision?.chosenApproachName,
+    approvedApproachDescription: chosenDesign?.description,
+    contracts: (chosenDesign?.contracts || []).map((c) => ({ name: c.name, schema: c.schema })),
+    gatekeeperFeedback: gatekeeperDecision?.feedback,
+    technicalDebtNote: debtRecord
+      ? `${debtRecord.id} [${debtRecord.riskLevel}]: ${debtRecord.title} — Mitigación: ${debtRecord.mitigationPlan}`
+      : undefined,
+    dependsOn: [...(component.dependsOn || [])],
+  }
+}
+
+function renderGlobalLessonsSection(lessons: LearnedGuardrail[]): string {
+  if (!lessons || lessons.length === 0) return ''
+  const lines = lessons.map((l) => `- [${l.category}] ${l.rule.trim()}`)
+  return `[S2: LECCIONES APRENDIDAS GLOBALES DE INGENIERÍA]\nPatrones y restricciones verificados en desarrollos previos (aplícalos proactivamente):\n${lines.join('\n')}`
+}
+
+function renderPhase0AnchorSection(anchor: GlobalPhase0Anchor): string {
+  const parts: string[] = [
+    `[S3: BASE GLOBAL FASE 0 — NEGOCIO Y ALINEACIÓN DE ARQUITECTURA EMPRESARIAL]`,
+    `- Iniciativa: ${anchor.featureTitle}`,
+    `- Narrativa de Negocio: ${anchor.businessNarrative}`,
+    `- Estándar de Arquitectura: ${anchor.marketArchStandard}`,
+    `- Situación Actual (As-Is): ${anchor.enterpriseArch.asIs.title}${anchor.enterpriseArch.asIs.points.length > 0 ? ` (${anchor.enterpriseArch.asIs.points.join('; ')})` : ''}`,
+    `- Situación Deseada (To-Be): ${anchor.enterpriseArch.toBe.title}${anchor.enterpriseArch.toBe.points.length > 0 ? ` (${anchor.enterpriseArch.toBe.points.join('; ')})` : ''}`,
+  ]
+
+  if (anchor.enterpriseArch.transition) {
+    parts.push(
+      `- Transición: ${anchor.enterpriseArch.transition.title}${anchor.enterpriseArch.transition.points.length > 0 ? ` (${anchor.enterpriseArch.transition.points.join('; ')})` : ''}`,
+    )
+  }
+
+  if (anchor.designDocumentRef) {
+    parts.push(
+      `- Diseño Conceptual / Sistema de Diseño: ${anchor.designDocumentRef.name} (${anchor.designDocumentRef.mimeType})${anchor.designDocumentRef.description ? ` — ${anchor.designDocumentRef.description}` : ''}`,
+    )
+  }
+
+  if (anchor.needs.length > 0) {
+    parts.push(
+      `Necesidades de Negocio:\n${anchor.needs
+        .map((n) => `  - ${n.id}: ${n.description}${n.expectedImpact ? ` (Impacto: ${n.expectedImpact})` : ''}`)
+        .join('\n')}`,
+    )
+  }
+
+  if (anchor.useCases.length > 0) {
+    parts.push(
+      `Casos de Uso y Criterios de Aceptación (BDD):\n${anchor.useCases
+        .map(
+          (u) =>
+            `  - ${u.id} (${u.title}) [Actor: ${u.actor}] | Resultado: ${u.expectedBusinessOutcome} | BDD: ${u.acceptanceCriteriaGherkin}`,
+        )
+        .join('\n')}`,
+    )
+  }
+
+  return parts.join('\n')
+}
+
+function renderPhase1AnchorSection(anchor: GlobalPhase1DesignAnchor): string {
+  const s = anchor.stackAndConventions
+  const runtimeDeps = Object.entries(s.declaredDependencies)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}@${v}`)
+  const devDeps = Object.entries(s.declaredDevDependencies)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}@${v}`)
+
+  const parts: string[] = [
+    `[S4: DISEÑO DETALLADO DE ALTO NIVEL APROBADO (FASE 1)]`,
+    `- Marco Tecnológico: ${s.framework} (Runtime: ${s.runtime}, Arquetipo: ${s.archetype}, UI: ${s.hasUI ? 'Sí' : 'No'})`,
+    `- Herramientas: Gestor=${s.packageManager || 'nativo'} | Bundler=${s.bundler || 'none'} | TestRunner=${s.testRunner || 'estándar'}`,
+    `- Directorios Canónicos: componentes=\`${s.directories.components}/\`, servicios=\`${s.directories.services}/\`, tests=\`${s.directories.tests}/\``,
+    `- Manifiestos y Configs: ${s.manifestPaths.join(', ') || 'estándar'}`,
+    `- Comandos Ciclo de Vida: setup=\`${s.lifecycleCommands.setup}\` | start=\`${s.lifecycleCommands.start}\` | test=\`${s.lifecycleCommands.test}\``,
+    ...(runtimeDeps.length > 0 ? [`- Dependencias Runtime: ${runtimeDeps.join(', ')}`] : []),
+    ...(devDeps.length > 0 ? [`- Dependencias Dev/Test: ${devDeps.join(', ')}`] : []),
+    `- Directrices HITL Aprobadas por el Usuario: ${anchor.userHitlDirectives}`,
+    `Topología DAG Fin-Inicio:\n${anchor.dagSummary
+      .map(
+        (d) =>
+          `  - \`${d.id}\` (${d.name}) [${d.targetState}] | dependsOn: ${d.dependsOn.length > 0 ? d.dependsOn.join(', ') : 'ninguno'}`,
+      )
+      .join('\n')}`,
+    `Blueprints de Componentes:\n${Object.keys(anchor.componentBlueprints)
+      .sort()
+      .map((id) => `  - ${anchor.componentBlueprints[id]}`)
+      .join('\n')}`,
+    `Diseño de Alto Nivel Aprobado:\n${anchor.architectureOverview}`,
+  ]
+
+  return parts.join('\n')
+}
+
+/**
+ * Construye MESSAGE 0 (role: 'system') 100% determinista e inmutable post-Fase 1
+ * para maximizar el Prefix / KV Cache y el estado recurrente de Gated DeltaNet.
+ */
+export function buildFixedSystemPrefix(state: Partial<SDLCStateType>): {
+  systemPrompt: string
+  systemHarnessTokens: number
+  systemGlobalLessonsTokens: number
+  systemPhase0Tokens: number
+  systemPhase1Tokens: number
+  systemPrefixFingerprint: string
+} {
+  const s1 = HARNESS_FIXED_GLOBAL_RULES
+  const s2 = renderGlobalLessonsSection(state.initialGlobalLessons || [])
+
+  const hasPhase0Source = Boolean(
+    state.globalPhase0Anchor ||
+      state.phase0Data ||
+      (state.useCases && state.useCases.length > 0),
+  )
+  const effectivePhase0 = state.globalPhase0Anchor ?? (hasPhase0Source ? buildGlobalPhase0Anchor(state) : null)
+  const s3 = effectivePhase0 ? renderPhase0AnchorSection(effectivePhase0) : ''
+  const s4 = state.globalPhase1Anchor ? renderPhase1AnchorSection(state.globalPhase1Anchor) : ''
+
+  const systemPrompt = [s1, s2, s3, s4].filter(Boolean).join('\n\n')
+
+  return {
+    systemPrompt,
+    systemHarnessTokens: estimateTextTokens(s1),
+    systemGlobalLessonsTokens: estimateTextTokens(s2),
+    systemPhase0Tokens: estimateTextTokens(s3),
+    systemPhase1Tokens: estimateTextTokens(s4),
+    systemPrefixFingerprint: computePrefixFingerprint(systemPrompt),
+  }
+}
+
+/**
+ * Renderiza únicamente el delta de lecciones descubiertas durante la sesión en curso
+ * (que aún no están congeladas en `[S2]`), preservando intacto el caché de MESSAGE 0.
+ */
+export function formatSessionDeltaLessonsMarkdown(params: {
+  initialGlobalLessons?: LearnedGuardrail[]
+  sessionGuardrails?: LearnedGuardrail[]
+  componentId?: string
+}): string {
+  const frozenKeys = new Set(
+    (params.initialGlobalLessons || []).map((g) => normalizeGuardrailKey(g.rule)),
+  )
+  const seenDelta = new Set<string>()
+  const applicable: LearnedGuardrail[] = []
+
+  for (const g of params.sessionGuardrails || []) {
+    const key = normalizeGuardrailKey(g.rule)
+    if (!key || frozenKeys.has(key) || seenDelta.has(key)) continue
+    if (g.scope === 'component' && (!params.componentId || g.componentId !== params.componentId)) {
+      continue
+    }
+    seenDelta.add(key)
+    applicable.push(g)
+  }
+
+  if (applicable.length === 0) return ''
+
+  return (
+    `[U2: NUEVAS LECCIONES APRENDIDAS EN ESTA SESIÓN]\n` +
+    `Aplica estas reglas derivadas de errores ya resueltos en esta ejecución:\n` +
+    applicable
+      .map(
+        (g) =>
+          `- [${g.category}${g.scope === 'component' && g.componentId ? ` | ${g.componentId}` : ' | GLOBAL'}] ${g.rule.trim()}`,
+      )
+      .join('\n')
+  )
+}
+
+/**
+ * Formatea el slice determinista de scaffolding y restricciones de un componente (Fases 2 y 3).
+ */
+export function formatComponentScaffoldContractMarkdown(
+  contract: ComponentScaffoldContract | null,
+  dependencyDigests: ComponentInterfaceDigest[] = [],
+): string {
+  const sections: string[] = []
+
+  if (contract) {
+    const lines = [
+      `[U3: SCAFFOLDING Y RESTRICCIONES DEL COMPONENTE \`${contract.componentId}\`]`,
+      `- Componente: ${contract.componentName} (\`${contract.componentId}\`) | Origen: ${contract.phaseOrigin}`,
+      `- Rutas asignadas: ${contract.allowedPaths.map((p) => `\`${p}\``).join(', ')}`,
+      `- Directorios obligatorios: base=\`${contract.directoryConstraints.baseDir}/\`, tests=\`${contract.directoryConstraints.testDir}/\`, ext=\`${contract.directoryConstraints.fileExtension}\``,
+      `- Runtime y Marco: ${contract.runtimeConstraints.framework} (runtime: ${contract.runtimeConstraints.runtime}, UI: ${contract.runtimeConstraints.hasUI ? 'Sí' : 'No'})`,
+      ...(contract.runtimeConstraints.allowedDependencies.length > 0
+        ? [`- Dependencias npm/runtime autorizadas: ${contract.runtimeConstraints.allowedDependencies.join(', ')}`]
+        : []),
+      ...(contract.approvedApproachName ? [`- Enfoque Técnico Aprobado: ${contract.approvedApproachName}`] : []),
+      ...(contract.approvedApproachDescription ? [`- Descripción Técnica: ${contract.approvedApproachDescription}`] : []),
+      ...(contract.gatekeeperFeedback ? [`- Dictamen Gatekeeper: ${contract.gatekeeperFeedback}`] : []),
+      ...(contract.technicalDebtNote ? [`- Deuda Técnica Transicional: ${contract.technicalDebtNote}`] : []),
+    ]
+
+    if (contract.contracts.length > 0) {
+      lines.push(
+        `Contratos de Interfaz Aprobados:\n${contract.contracts
+          .map((c) => `\`\`\`typescript\n// Contrato: ${c.name}\n${c.schema}\n\`\`\``)
+          .join('\n')}`,
+      )
+    }
+    sections.push(lines.join('\n'))
+  }
+
+  if (dependencyDigests.length > 0) {
+    const depBlocks = dependencyDigests.map((dep) => {
+      const fileLines = dep.files
+        .map((f) => {
+          const exps = f.exports.length > 0 ? f.exports.join('; ') : 'sin exports explícitos'
+          const sels = f.domSelectors && f.domSelectors.length > 0 ? ` | Selectores DOM: ${f.domSelectors.join(', ')}` : ''
+          return `  * \`${f.path}\`: ${exps}${sels}`
+        })
+        .join('\n')
+      return `- Dependencia verificada \`${dep.componentId}\` (${dep.componentName}) [${dep.status}]:\n${fileLines}`
+    })
+    sections.push(`[DEPENDENCIAS FIN-INICIO VERIFICADAS (FIRMAS REALES)]\n${depBlocks.join('\n')}`)
+  }
+
+  return sections.join('\n\n')
+}
+
+/**
+ * Formatea el Atlas Comprimido de Interfaces de TODOS los componentes para Fase 4 (E2E) y Auto-reparación.
+ * Ordenado topológicamente y acotado por presupuesto de tokens con compresión progresiva determinista.
+ */
+export function formatE2eInterfaceAtlasMarkdown(params: {
+  digests: Record<string, ComponentInterfaceDigest>
+  dagOrder?: string[]
+  maxTokenBudget?: number
+}): string {
+  const { digests, dagOrder = [], maxTokenBudget = 3600 } = params
+  const allIds = Object.keys(digests)
+  if (allIds.length === 0) return ''
+
+  const orderedIds: string[] = []
+  for (const id of dagOrder) {
+    if (digests[id] && !orderedIds.includes(id)) orderedIds.push(id)
+  }
+  for (const id of allIds.sort()) {
+    if (!orderedIds.includes(id)) orderedIds.push(id)
+  }
+
+  const renderWithExportLimit = (maxExportsPerFile: number): string => {
+    const blocks = orderedIds.map((id) => {
+      const d = digests[id]
+      const filesSummary = d.files
+        .map((f) => {
+          const shownExports = f.exports.slice(0, maxExportsPerFile)
+          const overflow = f.exports.length - shownExports.length
+          const exportsText =
+            shownExports.length > 0
+              ? `${shownExports.join(' | ')}${overflow > 0 ? ` (+${overflow} más)` : ''}`
+              : 'módulo interno / entry point'
+          const domText =
+            f.domSelectors && f.domSelectors.length > 0
+              ? `\n      DOM: ${f.domSelectors.slice(0, 12).join(', ')}`
+              : ''
+          const eventsText =
+            f.events && f.events.length > 0
+              ? `\n      Eventos: ${f.events.slice(0, 8).join(', ')}`
+              : ''
+          return `    - \`${f.path}\` (${f.language}): ${exportsText}${domText}${eventsText}`
+        })
+        .join('\n')
+
+      return (
+        `### Componente \`${d.componentId}\` — ${d.componentName} [${d.status}]\n` +
+        `- Depende de: ${d.dependsOn.length > 0 ? d.dependsOn.join(', ') : 'ninguno'}\n` +
+        `- Verificación unitaria: ${d.unitVerificationSummary}\n` +
+        `- Interfaces y superficie observable:\n${filesSummary || '    - (sin archivos registrados)'}`
+      )
+    })
+
+    return `[U3: ATLAS COMPRIMIDO DE INTERFACES DEL SISTEMA (${orderedIds.length} componentes)]\n${blocks.join('\n\n')}`
+  }
+
+  for (const limit of [24, 12, 6, 3]) {
+    const candidate = renderWithExportLimit(limit)
+    if (estimateTextTokens(candidate) <= maxTokenBudget) {
+      return candidate
+    }
+  }
+
+  const tightest = renderWithExportLimit(2)
+  const maxChars = maxTokenBudget * 4
+  return tightest.length > maxChars
+    ? `${tightest.slice(0, maxChars)}\n... [Atlas comprimido al límite de presupuesto; usa fs_read_file para inspeccionar detalles puntuales]`
+    : tightest
+}
+
+export interface AssemblePhaseContextParams {
+  state: Partial<SDLCStateType>
+  sdlcPhase?: SdlcPhase
+  roleId: string
+  rolePrologue: string
+  roleAddendum?: string
+  /** Suplemento MCP ya filtrado SOLO a servidores habilitados y validados (Tether, Context7, etc.) */
+  validatedMcpSupplement?: string
+  /** Lista de herramientas permitidas por rol (para aviso cuando stableToolCatalog esté activo) */
+  allowedToolNames?: string[]
+  stableToolCatalogActive?: boolean
+  componentId?: string
+  /** Bloque [U3] determinista recuperado de Engram (scaffolding por componente o Atlas E2E) */
+  engramSliceMarkdown?: string
+  /** Bloque [U4] tarea efímera del nodo actual */
+  ephemeralTaskPrompt: string
+  /** Segmento opcional efímero de trayectoria de auto-reparación intra-bucle */
+  repairLedgerMarkdown?: string
+}
+
+/**
+ * Ensamblador central `cache-first` de LocalLoop:
+ * - MESSAGE 0 (`systemPrompt`): Prefijo global inmutable ([S1] + [S2] + [S3] + [S4])
+ * - MESSAGE 1 (`userPrompt`): Prólogo de Rol efímero ([U1]) + Delta Lecciones ([U2]) + Slice Engram ([U3]) + Tarea ([U4])
+ */
+export function assemblePhaseContext(params: AssemblePhaseContextParams): AssembledPhaseContext {
+  const fixed = buildFixedSystemPrefix(params.state)
+
+  // [U1] Prólogo de rol efímero (nunca propagable entre fases)
+  const prologueParts: string[] = [
+    `[U1: PRÓLOGO DE ROL DE FASE — EFÍMERO, NO PROPAGAR]`,
+    params.rolePrologue.trim(),
+  ]
+  if (params.roleAddendum?.trim()) {
+    prologueParts.push(params.roleAddendum.trim())
+  }
+  if (params.validatedMcpSupplement?.trim()) {
+    prologueParts.push(params.validatedMcpSupplement.trim())
+  }
+  if (params.stableToolCatalogActive && params.allowedToolNames && params.allowedToolNames.length > 0) {
+    prologueParts.push(
+      `[HERRAMIENTAS AUTORIZADAS PARA TU ROL EN ESTA FASE]: ${[...params.allowedToolNames].sort().join(', ')}. No invoques herramientas fuera de esta lista.`,
+    )
+  }
+  const u1 = prologueParts.join('\n\n')
+
+  // [U2] Delta de lecciones aprendidas durante la sesión en curso
+  const u2 = formatSessionDeltaLessonsMarkdown({
+    initialGlobalLessons: params.state.initialGlobalLessons,
+    sessionGuardrails: params.state.learnedGuardrails,
+    componentId: params.componentId,
+  })
+
+  // [U3] Slice determinista de Engram
+  const u3 = (params.engramSliceMarkdown || '').trim()
+
+  // [U4] Tarea efímera del turno + RepairAttemptLedger (si aplica)
+  const taskParts = [
+    `[U4: TAREA EFÍMERA DEL TURNO ACTUAL]`,
+    params.ephemeralTaskPrompt.trim(),
+  ]
+  if (params.repairLedgerMarkdown?.trim()) {
+    taskParts.push(params.repairLedgerMarkdown.trim())
+  }
+  const u4 = taskParts.join('\n\n')
+
+  const userPrompt = [u1, u2, u3, u4].filter(Boolean).join('\n\n---\n\n')
+
+  const userRolePrologueTokens = estimateTextTokens(u1)
+  const userSessionLessonsTokens = estimateTextTokens(u2)
+  const userEngramSliceTokens = estimateTextTokens(u3)
+  const userTaskAndRepairTokens = estimateTextTokens(u4)
+
+  const breakdown: ContextTokenBreakdown = {
+    sdlcPhase: params.sdlcPhase,
+    roleId: params.roleId,
+    componentId: params.componentId,
+    systemHarnessTokens: fixed.systemHarnessTokens,
+    systemGlobalLessonsTokens: fixed.systemGlobalLessonsTokens,
+    systemPhase0Tokens: fixed.systemPhase0Tokens,
+    systemPhase1Tokens: fixed.systemPhase1Tokens,
+    userRolePrologueTokens,
+    userSessionLessonsTokens,
+    userEngramSliceTokens,
+    userTaskAndRepairTokens,
+    totalEstimatedTokens:
+      fixed.systemHarnessTokens +
+      fixed.systemGlobalLessonsTokens +
+      fixed.systemPhase0Tokens +
+      fixed.systemPhase1Tokens +
+      userRolePrologueTokens +
+      userSessionLessonsTokens +
+      userEngramSliceTokens +
+      userTaskAndRepairTokens,
+    systemPrefixFingerprint: fixed.systemPrefixFingerprint,
+  }
+
+  trace('context.assembled', { ...breakdown })
+
+  return {
+    systemPrompt: fixed.systemPrompt,
+    userPrompt,
+    roleId: params.roleId,
+    allowedToolNames: params.allowedToolNames ? [...params.allowedToolNames].sort() : undefined,
+    breakdown,
+  }
+}

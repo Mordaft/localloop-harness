@@ -17,6 +17,11 @@ import type { EngramContextFilter, SkillDefinition } from './types'
 
 export interface ResolvedAgentContext {
   skill: SkillDefinition
+  /** Prólogo de rol efímero (sin suplemento MCP; destinado a MESSAGE 1 [U1] en cache-first) */
+  rolePrologue: string
+  /** Suplemento MCP validado exclusivamente para este rol (vacío si no hay MCP validados) */
+  mcpPromptSupplement: string
+  /** Alias retrocompatible: rolePrologue + mcpPromptSupplement */
   systemPrompt: string
   engramFilter: EngramContextFilter
   tools: OpenAiToolSpec[]
@@ -587,7 +592,7 @@ export class RuntimeSkillLoader {
   public static resolveContext(state: SDLCStateType): ResolvedAgentContext {
     const skill = getSkillDefinition(state.activeSkill)
     const engramFilter = skill.resolveEngramFilter(state)
-    let systemPrompt = skill.buildSystemPrompt(state)
+    const rolePrologue = skill.buildSystemPrompt(state)
 
     // Filtrar las herramientas nativas permitidas para esta skill
     const tools: OpenAiToolSpec[] = []
@@ -600,7 +605,7 @@ export class RuntimeSkillLoader {
       }
     }
 
-    // Inyectar capacidades MCP asignadas dinámicamente al rol activo
+    // Inyectar capacidades MCP asignadas dinámicamente al rol activo (solo servidores configurados y validados)
     const mcpAssignment = getMcpToolsForRole(skill.id)
     for (const mcpSpec of mcpAssignment.specs) {
       if (!seenNames.has(mcpSpec.function.name)) {
@@ -609,12 +614,16 @@ export class RuntimeSkillLoader {
       }
     }
 
-    if (mcpAssignment.promptSupplement) {
-      systemPrompt = `${systemPrompt}${mcpAssignment.promptSupplement}`
-    }
+    // Ordenación alfabética determinista de herramientas para estabilidad de serialización / prefix cache
+    tools.sort((a, b) => a.function.name.localeCompare(b.function.name))
+
+    const mcpPromptSupplement = mcpAssignment.promptSupplement || ''
+    const systemPrompt = mcpPromptSupplement ? `${rolePrologue}${mcpPromptSupplement}` : rolePrologue
 
     return {
       skill,
+      rolePrologue,
+      mcpPromptSupplement,
       systemPrompt,
       engramFilter,
       tools,

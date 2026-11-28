@@ -34,11 +34,13 @@ import {
   findCliExecutionTool,
   getMcpToolsForRole,
   isAbsoluteOsPath,
+  isContext7Available,
+  isTetherAvailable,
   ROLE_CAPABILITY_MATRIX,
 } from '../../../mcp/mcp-client'
 import { FsWriteMode } from '../../../enums'
-import { RuntimeSkillLoader } from '../../skills/runtime-loader'
-import type { SdlcPhase } from '../../sdlc-state'
+import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
+import type { AssembledPhaseContext, SdlcPhase } from '../../sdlc-state'
 
 export const ITERATIVE_QUERY_TOOLS = new Set([
   'search_web_guidance',
@@ -104,6 +106,113 @@ export function inferRoleIdForPhase(phaseName: string, sdlcPhase?: SdlcPhase, ex
   return 'skill_general'
 }
 
+const TOOL_OUTPUT_COMPACTION_THRESHOLD = 1600
+
+function isTetherToolName(name: string): boolean {
+  return name.toLowerCase().includes('tether')
+}
+
+function isContext7ToolName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return (
+    lower.includes('context7') ||
+    lower === 'resolve-library-id' ||
+    lower === 'query-docs' ||
+    lower === 'resolve_library_id' ||
+    lower === 'query_docs'
+  )
+}
+
+/**
+ * Ordena determinísticamente las herramientas por nombre y garantiza que las integraciones
+ * basadas en configuración (Tether y Context7) solo se incluyan si están configuradas y validadas.
+ */
+export function buildDeterministicValidatedTools(params: {
+  baseTools: OpenAiToolSpec[]
+  roleMcpSpecs: OpenAiToolSpec[]
+  allValidatedMcpSpecs: OpenAiToolSpec[]
+  tetherValidated: boolean
+  context7Validated: boolean
+  stableToolCatalog: boolean
+}): {
+  publishedTools: OpenAiToolSpec[]
+  allowedRoleToolNames: Set<string>
+} {
+  const filterByValidation = (spec: OpenAiToolSpec): boolean => {
+    const name = spec.function.name
+    if (isTetherToolName(name) && !params.tetherValidated) return false
+    if (isContext7ToolName(name) && !params.context7Validated) return false
+    return true
+  }
+
+  const roleMap = new Map<string, OpenAiToolSpec>()
+  for (const spec of [...params.baseTools, ...params.roleMcpSpecs]) {
+    if (!filterByValidation(spec)) continue
+    if (!roleMap.has(spec.function.name)) {
+      roleMap.set(spec.function.name, spec)
+    }
+  }
+  const allowedRoleToolNames = new Set(roleMap.keys())
+
+  if (!params.stableToolCatalog) {
+    const sorted = Array.from(roleMap.values()).sort((a, b) =>
+      a.function.name.localeCompare(b.function.name),
+    )
+    return { publishedTools: sorted, allowedRoleToolNames }
+  }
+
+  // Modo catálogo estable: incluye catálogo maestro nativo + todas las herramientas MCP validadas,
+  // ordenadas determinísticamente; la restricción de rol se aplica en el Prólogo y en runtime.
+  const catalogMap = new Map<string, OpenAiToolSpec>()
+  for (const spec of getAllMasterToolSpecs().values()) {
+    if (!filterByValidation(spec)) continue
+    if (!catalogMap.has(spec.function.name)) {
+      catalogMap.set(spec.function.name, spec)
+    }
+  }
+  for (const spec of [...params.baseTools, ...params.allValidatedMcpSpecs]) {
+    if (!filterByValidation(spec)) continue
+    if (!catalogMap.has(spec.function.name)) {
+      catalogMap.set(spec.function.name, spec)
+    }
+  }
+
+  const sortedCatalog = Array.from(catalogMap.values()).sort((a, b) =>
+    a.function.name.localeCompare(b.function.name),
+  )
+  return { publishedTools: sortedCatalog, allowedRoleToolNames }
+}
+
+/**
+ * Compacta resultados de herramientas masivos de iteraciones antiguas (<= currentIteration - 2)
+ * dentro del mismo turno para evitar saturación de ventana manteniendo intactas las 2 más recientes.
+ */
+export function compactStaleToolOutputsInConversation(
+  conversationMessages: ChatMessage[],
+  toolMsgIterations: Map<number, number>,
+  currentIteration: number,
+  thresholdChars = TOOL_OUTPUT_COMPACTION_THRESHOLD,
+): number {
+  if (currentIteration < 2) return 0
+  let compactedCount = 0
+  for (let i = 0; i < conversationMessages.length; i++) {
+    const msg = conversationMessages[i]
+    if (msg.role !== 'tool' || typeof msg.content !== 'string') continue
+    const msgIter = toolMsgIterations.get(i)
+    if (msgIter === undefined || msgIter > currentIteration - 2) continue
+    if (msg.content.length <= thresholdChars) continue
+    if (msg.content.startsWith('[Salida compactada de ')) continue
+
+    const preview = msg.content.slice(0, 280).replace(/\s+/g, ' ').trim()
+    conversationMessages[i] = {
+      ...msg,
+      content: `[Salida compactada de "${msg.name || 'tool'}" (iteración ${msgIter + 1}, ${msg.content.length} chars): "${preview}..." — Si necesitas volver a inspeccionar el contenido completo, invoca nuevamente "${msg.name || 'tool'}".]`,
+    }
+    compactedCount++
+  }
+  return compactedCount
+}
+
 export async function streamLlmPhase(params: {
   sessionId: number | undefined
   phaseName: string
@@ -112,6 +221,10 @@ export async function streamLlmPhase(params: {
   workspacePath?: string
   systemPrompt: string
   userPrompt: string
+  /** Contexto estructurado cache-first (MESSAGE 0 inmutable + MESSAGE 1 efímero). Cuando se pasa, prevalece y bloquea mutaciones al systemPrompt. */
+  assembledContext?: AssembledPhaseContext
+  /** Activa modo catálogo estable de herramientas (nativas + MCP validadas) con guardrail de rol en runtime. */
+  stableToolCatalog?: boolean
   images?: Array<{ dataUrl: string; mimeType?: string; detail?: string }>
   tools?: OpenAiToolSpec[]
   toolChoice?: 'auto' | 'required' | 'none'
@@ -130,13 +243,16 @@ export async function streamLlmPhase(params: {
     totalTokens: number
   }
 }> {
-  const { sessionId, phaseName, sdlcPhase, systemPrompt, userPrompt, defaultFallback } = params
+  const { sessionId, phaseName, sdlcPhase, assembledContext, defaultFallback } = params
+  const systemPrompt = assembledContext ? assembledContext.systemPrompt : params.systemPrompt
+  let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
   const maxToolIterations = Math.min(6, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
+  const useStableToolCatalog = Boolean(params.stableToolCatalog ?? config.stableToolCatalog)
 
   let effectiveWs = (params.workspacePath || getActiveWorkspacePath() || '').trim()
   if ((!effectiveWs || !isAbsoluteOsPath(effectiveWs)) && sessionId) {
@@ -173,6 +289,8 @@ export async function streamLlmPhase(params: {
     authContext: mcpAuthContext,
   })
   const roleMcp = getMcpToolsForRole(effectiveRoleId)
+  const tetherValidated = isTetherAvailable(mcpReport)
+  const context7Validated = isContext7Available(mcpReport)
 
   const defaultTools: OpenAiToolSpec[] = [
     ...getFileSystemToolSpecs(),
@@ -181,34 +299,73 @@ export async function streamLlmPhase(params: {
     ...getWebGuidanceToolSpecs(),
   ]
   const baseTools = params.tools ? [...params.tools] : [...defaultTools]
-  const publishedToolNames = new Set(baseTools.map((t) => t.function.name))
-  for (const mcpSpec of roleMcp.specs) {
-    if (!publishedToolNames.has(mcpSpec.function.name)) {
-      baseTools.push(mcpSpec)
-      publishedToolNames.add(mcpSpec.function.name)
+
+  const { publishedTools, allowedRoleToolNames } = buildDeterministicValidatedTools({
+    baseTools,
+    roleMcpSpecs: roleMcp.specs,
+    allValidatedMcpSpecs: mcpReport.allSpecs,
+    tetherValidated,
+    context7Validated,
+    stableToolCatalog: useStableToolCatalog,
+  })
+
+  if (assembledContext?.allowedToolNames) {
+    for (const mcpSpec of roleMcp.specs) {
+      allowedRoleToolNames.add(mcpSpec.function.name)
     }
   }
-  const publishedTools = baseTools
 
   let enrichedSystemPrompt = systemPrompt
-  if (
-    roleMcp.promptSupplement &&
-    !enrichedSystemPrompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]')
-  ) {
-    enrichedSystemPrompt += roleMcp.promptSupplement
-  }
-  if (sessionId) {
-    try {
-      const memoryContext = await retrieveEngramMemoryContext({
-        query: `${phaseName} ${userPrompt}`.slice(0, 100),
-        project: `session-${sessionId}`,
-        limit: 3,
-      })
-      if (memoryContext) {
-        enrichedSystemPrompt += memoryContext
+  if (assembledContext) {
+    // MODO CACHE-FIRST: MESSAGE 0 (`enrichedSystemPrompt`) permanece 100% INMUTABLE.
+    // Si tras syncMcpCapabilities aparecen capacidades MCP validadas no presentes aún en [U1],
+    // se inyectan exclusivamente en el bloque efímero [U1] de MESSAGE 1 (userPrompt).
+    if (
+      roleMcp.promptSupplement &&
+      !userPrompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]')
+    ) {
+      const dividerIdx = userPrompt.indexOf('\n\n---\n\n')
+      if (dividerIdx !== -1) {
+        userPrompt =
+          `${userPrompt.slice(0, dividerIdx)}\n${roleMcp.promptSupplement.trim()}${userPrompt.slice(dividerIdx)}`
+      } else {
+        userPrompt = `${roleMcp.promptSupplement.trim()}\n\n${userPrompt}`
       }
-    } catch {
-      // Ignorar fallo de búsqueda en memoria
+    }
+    if (
+      useStableToolCatalog &&
+      !userPrompt.includes('[HERRAMIENTAS AUTORIZADAS PARA TU ROL EN ESTA FASE]') &&
+      allowedRoleToolNames.size > 0
+    ) {
+      const allowedNotice = `[HERRAMIENTAS AUTORIZADAS PARA TU ROL EN ESTA FASE]: ${Array.from(allowedRoleToolNames).sort().join(', ')}. No invoques herramientas fuera de esta lista.`
+      const dividerIdx = userPrompt.indexOf('\n\n---\n\n')
+      if (dividerIdx !== -1) {
+        userPrompt = `${userPrompt.slice(0, dividerIdx)}\n\n${allowedNotice}${userPrompt.slice(dividerIdx)}`
+      } else {
+        userPrompt = `${allowedNotice}\n\n${userPrompt}`
+      }
+    }
+  } else {
+    // Modo retrocompatible para invocaciones directas heredadas sin AssembledPhaseContext
+    if (
+      roleMcp.promptSupplement &&
+      !enrichedSystemPrompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]')
+    ) {
+      enrichedSystemPrompt += roleMcp.promptSupplement
+    }
+    if (sessionId) {
+      try {
+        const memoryContext = await retrieveEngramMemoryContext({
+          query: `${phaseName} ${userPrompt}`.slice(0, 100),
+          project: `session-${sessionId}`,
+          limit: 3,
+        })
+        if (memoryContext) {
+          enrichedSystemPrompt += memoryContext
+        }
+      } catch {
+        // Ignorar fallo de búsqueda en memoria
+      }
     }
   }
 
@@ -256,8 +413,12 @@ export async function streamLlmPhase(params: {
       { role: 'system', content: enrichedSystemPrompt },
       { role: 'user', content: userContent },
     ]
+    const toolMsgIterations = new Map<number, number>()
 
     for (let iteration = 0; iteration < maxToolIterations; iteration++) {
+      // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
+      compactStaleToolOutputsInConversation(conversationMessages, toolMsgIterations, iteration)
+
       const response = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_iter_${iteration + 1}`,
         messages: conversationMessages,
@@ -375,7 +536,13 @@ export async function streamLlmPhase(params: {
 
         let toolResultOutput = ''
         try {
-          if (tc.name === 'search_web_guidance' || tc.name === 'read_web_guidance_doc') {
+          if (useStableToolCatalog && !allowedRoleToolNames.has(tc.name)) {
+            hasIterativeQueryTool = true
+            toolResultOutput = JSON.stringify({
+              error: `La herramienta "${tc.name}" no está autorizada para el rol activo (${effectiveRoleId}) en esta fase.`,
+              allowedTools: Array.from(allowedRoleToolNames).sort(),
+            })
+          } else if (tc.name === 'search_web_guidance' || tc.name === 'read_web_guidance_doc') {
             toolResultOutput = await executeWebGuidanceTool(tc.name, tc.args)
           } else if (tc.name === 'engram_search' || tc.name === 'memory_search') {
             const engram = getPersistentEngram()
@@ -615,12 +782,13 @@ export async function streamLlmPhase(params: {
           '"data:image/png;base64,[captura_disponible_en_inspector_ui]"',
         )
 
-        conversationMessages.push({
+        const pushedIndex = conversationMessages.push({
           role: 'tool',
           tool_call_id: tc.id,
           name: tc.name,
           content: sanitizedOutput,
-        })
+        }) - 1
+        toolMsgIterations.set(pushedIndex, iteration)
 
         if (sessionId) {
           await appendSessionMessage({
