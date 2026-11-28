@@ -1,7 +1,11 @@
 import { trace } from '../../../diagnostics'
 import { getSessionCallbacks } from '../../agent-graph'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
-import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import {
+  getWorkspaceDirectoryHandle,
+  sanitizeWorkspacePath,
+  writeWorkspaceFileDirect,
+} from '../../../fs/workspace-fs'
 import {
   executeBrowserSandbox,
   executeSandboxedJs,
@@ -43,6 +47,201 @@ import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentCode } from '../codegen/component-codegen'
 
+const VALID_CODE_EXT_RE =
+  /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html?|css|scss|less|json|webmanifest|vue|svelte|py|go|rs|cs|java|kt|rb|php|zig|ex|exs|cpp|c|h|hpp|sql|ya?ml|toml|xml|svg|sh|cmd|md)$/i
+
+function extractPathCandidateFromLine(line: string): string | null {
+  const trimmed = line.trim()
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return null
+
+  // 1. Ruta entre backticks (ej. ### `src/components/board.ts`, **`src/foo.ts`**, Archivo: `src/a.ts`)
+  const backtickMatches = trimmed.matchAll(/`([^`\s]+)`/g)
+  for (const bm of backtickMatches) {
+    const candidate = bm[1]?.trim() || ''
+    if (candidate && !candidate.includes('://') && VALID_CODE_EXT_RE.test(candidate)) {
+      const clean = sanitizeWorkspacePath(candidate)
+      if (clean) return clean
+    }
+  }
+
+  // 2. Etiqueta explícita File:/Path:/Archivo:
+  const labelMatch = trimmed.match(
+    /(?:file|path|archivo|fichero)\s*[:=]\s*["'`]?([a-zA-Z0-9_.\-/\\]+)["'`]?/i,
+  )
+  if (labelMatch?.[1] && VALID_CODE_EXT_RE.test(labelMatch[1])) {
+    const clean = sanitizeWorkspacePath(labelMatch[1])
+    if (clean) return clean
+  }
+
+  // 3. Encabezado o viñeta que apunta directamente a una ruta (ej. ### src/components/board.ts o **src/foo.ts**)
+  const strippedHeading = trimmed
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^(?:\d+\.\s+|[-*]\s+)/, '')
+    .replace(/^\*\*|\*\*$/g, '')
+    .replace(/:$/, '')
+    .trim()
+  if (
+    strippedHeading &&
+    !/\s/.test(strippedHeading) &&
+    !strippedHeading.includes('://') &&
+    VALID_CODE_EXT_RE.test(strippedHeading)
+  ) {
+    const clean = sanitizeWorkspacePath(strippedHeading)
+    if (clean) return clean
+  }
+
+  return null
+}
+
+/**
+ * Extrae todos los archivos fuente generados por el LLM en un turno de Fase 3,
+ * combinando tool calls (`fs_write_file`), entregables de sub-agentes (`plan_and_delegate_tasks`)
+ * y bloques Markdown cercados con cualquier convención habitual (`path="..."`, `lang:ruta`,
+ * encabezado/etiqueta previa a la cerca o comentario en la primera línea del bloque).
+ */
+export function extractCodeFilesFromLlmTurn(params: {
+  content: string
+  toolCalls?: Array<{ name: string; args: Record<string, unknown> }>
+  subagentDeliverables?: Array<{
+    targetPath: string
+    code: string
+    testCode?: string
+    taskId?: string
+    summary?: string
+  }>
+  defaultFallbackPath?: string
+  defaultFallbackDescription?: string
+}): GeneratedComponentFile[] {
+  const filesByPath = new Map<string, GeneratedComponentFile>()
+
+  const recordIfValid = (rawPath: unknown, rawContent: unknown, description: string) => {
+    const cleanPath = sanitizeWorkspacePath(rawPath)
+    if (!cleanPath) return
+    const strContent =
+      typeof rawContent === 'string'
+        ? rawContent
+        : typeof rawContent === 'object' && rawContent !== null
+          ? JSON.stringify(rawContent, null, 2)
+          : ''
+    if (!strContent.trim()) return
+    const cleanContent = extractCleanSourceCode(strContent, cleanPath)
+    if (isValidSourceCodeForPath(cleanPath, cleanContent)) {
+      filesByPath.set(cleanPath, {
+        path: cleanPath,
+        content: cleanContent,
+        description,
+      })
+    }
+  }
+
+  // 1. Archivos escritos mediante tool call fs_write_file (soporta path / filePath / file)
+  for (const tc of params.toolCalls || []) {
+    if (tc.name === 'fs_write_file' && tc.args && typeof tc.args === 'object') {
+      const target = tc.args.path ?? tc.args.filePath ?? tc.args.file
+      recordIfValid(
+        target,
+        tc.args.content,
+        String(tc.args.reason || `Archivo ${sanitizeWorkspacePath(target)}`),
+      )
+    }
+  }
+
+  // 2. Entregables atómicos producidos por sub-agentes fractales (plan_and_delegate_tasks)
+  for (const subDeliv of params.subagentDeliverables || []) {
+    if (subDeliv.targetPath && subDeliv.code?.trim().length > 0) {
+      recordIfValid(
+        subDeliv.targetPath,
+        subDeliv.code,
+        subDeliv.summary || `Subtarea ${subDeliv.taskId || subDeliv.targetPath}`,
+      )
+    }
+  }
+
+  // 3. Bloques cercados Markdown (normalizando CRLF -> LF)
+  const normalizedText = (params.content || '').replace(/\r\n/g, '\n')
+  const fenceRegex = /```([^\n]*)\n([\s\S]*?)```/g
+  let match: RegExpExecArray | null
+  let firstSubstantialBlock: string | null = null
+
+  while ((match = fenceRegex.exec(normalizedText)) !== null) {
+    const header = (match[1] || '').trim()
+    const body = (match[2] || '').trim()
+    if (!body) continue
+    if (!firstSubstantialBlock && body.length > 20) {
+      firstSubstantialBlock = body
+    }
+
+    let resolvedPath: string | null = null
+
+    // 3a. Anotación en la línea de apertura: path="...", file="...", lang:ruta o lang ruta
+    const attrMatch = header.match(/(?:path|file)=["']?([^"'\s>]+)["']?/i)
+    if (attrMatch?.[1]) {
+      resolvedPath = sanitizeWorkspacePath(attrMatch[1])
+    } else {
+      const colonMatch = header.match(/^[a-zA-Z0-9_\-]+:([^\s`"'<>]+)$/)
+      if (colonMatch?.[1] && VALID_CODE_EXT_RE.test(colonMatch[1])) {
+        resolvedPath = sanitizeWorkspacePath(colonMatch[1])
+      } else {
+        const barePathMatch = header.match(/^(?:[a-zA-Z0-9_\-]+\s+)?([a-zA-Z0-9_.\-/\\]+)$/)
+        if (barePathMatch?.[1] && VALID_CODE_EXT_RE.test(barePathMatch[1])) {
+          resolvedPath = sanitizeWorkspacePath(barePathMatch[1])
+        }
+      }
+    }
+
+    // 3b. Comentario de ruta en la primera línea del propio bloque (// File: ruta, // ruta, /* ruta */, <!-- ruta -->, # ruta)
+    if (!resolvedPath) {
+      const firstLine = body.split('\n')[0]?.trim() || ''
+      const commentLabeled = firstLine.match(
+        /^(?:\/\/|\/\*|<!--|#)\s*(?:File|Path|Archivo|Fichero):\s*([a-zA-Z0-9_.\-/\\]+)/i,
+      )
+      if (commentLabeled?.[1] && VALID_CODE_EXT_RE.test(commentLabeled[1])) {
+        resolvedPath = sanitizeWorkspacePath(commentLabeled[1])
+      } else {
+        const commentBare = firstLine.match(
+          /^(?:\/\/|\/\*|<!--|#)\s*([a-zA-Z0-9_.\-/\\]+)(?:\s*(?:\*\/|-->))?$/,
+        )
+        if (commentBare?.[1] && commentBare[1].includes('/') && VALID_CODE_EXT_RE.test(commentBare[1])) {
+          resolvedPath = sanitizeWorkspacePath(commentBare[1])
+        }
+      }
+    }
+
+    // 3c. Encabezado o etiqueta en las 2 líneas no vacías inmediatamente anteriores a la cerca
+    if (!resolvedPath) {
+      const prefixSlice = normalizedText.slice(Math.max(0, match.index - 260), match.index)
+      const prevNonEmptyLines = prefixSlice
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-2)
+        .reverse()
+      for (const prevLine of prevNonEmptyLines) {
+        const found = extractPathCandidateFromLine(prevLine)
+        if (found) {
+          resolvedPath = found
+          break
+        }
+      }
+    }
+
+    if (resolvedPath) {
+      recordIfValid(resolvedPath, body, `Archivo ${resolvedPath}`)
+    }
+  }
+
+  // 4. Fallback a bloque único sin ruta anotada si no se extrajo ningún archivo
+  if (filesByPath.size === 0 && firstSubstantialBlock && params.defaultFallbackPath) {
+    recordIfValid(
+      params.defaultFallbackPath,
+      firstSubstantialBlock,
+      params.defaultFallbackDescription || params.defaultFallbackPath,
+    )
+  }
+
+  return Array.from(filesByPath.values())
+}
+
 /**
  * NODO 3.1: Implementación del Componente (Multi-Fichero)
  * Escribe el código y archivos auxiliares en el workspace local.
@@ -56,13 +255,13 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
   const compGraph = { ...state.componentsGraph }
   compGraph[compId].status = 'IN_BUILD'
 
-  const compDir = state.projectScaffold?.componentDirectory || 'src/components'
+  const compDir = sanitizeWorkspacePath(state.projectScaffold?.componentDirectory) || 'src/components'
   const fileExt = state.projectScaffold?.fileExtension
     ? (state.projectScaffold.fileExtension.startsWith('.')
         ? state.projectScaffold.fileExtension
         : `.${state.projectScaffold.fileExtension}`)
     : '.ts'
-  const defaultTarget = comp.targetPath || `${compDir}/${compId}${fileExt}`
+  const defaultTarget = sanitizeWorkspacePath(comp.targetPath) || `${compDir}/${compId}${fileExt}`
 
   const defaultGen = generateComponentCode(comp, {
     frameworkConfig: state.frameworkConfig,
@@ -190,7 +389,7 @@ Guarda los archivos completos y transpilables/interpretables en el workspace res
     phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'Component_Implementer',
-    maxToolIterations: 5,
+    maxToolIterations: 8,
     images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     assembledContext: phase3ImplAssembled,
     systemPrompt: phase3ImplAssembled.systemPrompt,
@@ -230,86 +429,34 @@ Guarda los archivos completos y transpilables/interpretables en el workspace res
   })
 
   // Extraer archivos de la respuesta del LLM, llamadas fs_write_file o entregables de sub-agentes (descomposición previa)
-  const extractedFiles: GeneratedComponentFile[] = []
+  const extractedFiles: GeneratedComponentFile[] = extractCodeFilesFromLlmTurn({
+    content: llmCode.content,
+    toolCalls: llmCode.toolCalls,
+    subagentDeliverables: llmCode.subagentDeliverables,
+    defaultFallbackPath: defaultFiles[0]?.path || defaultTarget,
+    defaultFallbackDescription: defaultFiles[0]?.description || comp.name,
+  })
 
-  const pushExtractedFileIfValid = (rawPath: string, rawContent: string, description: string) => {
-    const cleanPath = rawPath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
-    if (!cleanPath) return
-    const cleanContent = extractCleanSourceCode(rawContent, cleanPath)
-    if (isValidSourceCodeForPath(cleanPath, cleanContent)) {
-      extractedFiles.push({
-        path: cleanPath,
-        content: cleanContent,
-        description,
-      })
+  const mergeExtractedFiles = (incoming: GeneratedComponentFile[]) => {
+    for (const f of incoming) {
+      const idx = extractedFiles.findIndex((existing) => existing.path === f.path)
+      if (idx >= 0) extractedFiles[idx] = f
+      else extractedFiles.push(f)
     }
   }
 
-  // 0. Archivos escritos directamente mediante tool call fs_write_file o entregados por sub-agentes en descomposición previa
-  for (const tc of llmCode.toolCalls) {
-    if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-      pushExtractedFileIfValid(
-        tc.args.path,
-        tc.args.content,
-        String(tc.args.reason || `Archivo ${tc.args.path.trim()}`),
-      )
-    }
+  // Validar que los archivos extraídos del LLM tengan código fuente válido y transpilable/interpretable
+  const evaluateHasValidCode = (files: GeneratedComponentFile[]): boolean => {
+    const nonTestFiles = files.filter(
+      (f) => !f.path.startsWith('tests/') && !/\.(test|spec)\.[a-z0-9]+$/i.test(f.path),
+    )
+    if (nonTestFiles.length === 0) return false
+    const nonTypeFiles = nonTestFiles.filter((f) => !f.path.includes('/types/'))
+    const candidates = nonTypeFiles.length > 0 ? nonTypeFiles : nonTestFiles
+    return candidates.some((f) => f.content.trim().length >= 20 && isValidSourceCodeForPath(f.path, f.content))
   }
 
-  for (const subDeliv of llmCode.subagentDeliverables || []) {
-    if (subDeliv.targetPath && subDeliv.code.trim().length > 0) {
-      pushExtractedFileIfValid(
-        subDeliv.targetPath,
-        subDeliv.code,
-        subDeliv.summary || `Subtarea ${subDeliv.taskId}`,
-      )
-    }
-  }
-
-  // 1. Bloques con path="...", file="..." o nombre de archivo directo
-  const blockRegex =
-    /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
-  let match: RegExpExecArray | null
-  while ((match = blockRegex.exec(llmCode.content)) !== null) {
-    const filePath = (match[1] || match[2] || match[3] || '').trim().replace(/\\/g, '/')
-    const content = match[4]?.trim()
-    if (filePath && content) {
-      pushExtractedFileIfValid(filePath, content, `Archivo ${filePath}`)
-    }
-  }
-
-  // 2. Bloques con comentarios de encabezado // File: path o <!-- File: path -->
-  if (extractedFiles.length === 0) {
-    const generalBlockRegex = /```(?:[a-zA-Z0-9_\-]+)?\n([\s\S]*?)```/g
-    while ((match = generalBlockRegex.exec(llmCode.content)) !== null) {
-      const blockContent = match[1]?.trim()
-      if (!blockContent) continue
-      const headerMatch = blockContent.match(
-        /^(?:\/\/|\/\*|<!--|#)\s*(?:File|Path|Archivo):\s*([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+)/i,
-      )
-      if (headerMatch && headerMatch[1]) {
-        const filePath = headerMatch[1].trim().replace(/\\/g, '/')
-        pushExtractedFileIfValid(filePath, blockContent, `Archivo ${filePath}`)
-      }
-    }
-  }
-
-  // 3. Fallback a coincidencia única de código estándar si no había rutas anotadas
-  if (extractedFiles.length === 0) {
-    const codeMatch = llmCode.content.match(/```(?:[a-zA-Z0-9_\-]+)?\n([\s\S]*?)```/)
-    if (codeMatch && codeMatch[1] && codeMatch[1].trim().length > 30) {
-      pushExtractedFileIfValid(defaultFiles[0].path, codeMatch[1].trim(), defaultFiles[0].description || defaultFiles[0].path)
-    }
-  }
-
-  // Validar que los archivos extraídos del LLM tengan código fuente válido y transpilable/interpretable;
-  let hasValidCodeFile = extractedFiles.some(
-    (f) =>
-      !f.path.startsWith('tests/') &&
-      !f.path.includes('/types/') &&
-      f.content.trim().length > 50 &&
-      isValidSourceCodeForPath(f.path, f.content),
-  )
+  let hasValidCodeFile = evaluateHasValidCode(extractedFiles)
 
   // Bucle de auto-reparación / fallback con el LLM: si el LLM fue invocado pero no generó archivos válidos
   if (!llmCode.usedFallback && (extractedFiles.length === 0 || !hasValidCodeFile)) {
@@ -352,6 +499,7 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
         phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
+        maxToolIterations: 6,
         assembledContext: fallbackAssembled,
         systemPrompt: fallbackAssembled.systemPrompt,
         userPrompt: fallbackAssembled.userPrompt,
@@ -359,42 +507,17 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
         defaultFallback: () => ({ content: '', thought: 'Fallback de autocorrección no disponible.' }),
       })
 
-      for (const tc of repairLlm.toolCalls) {
-        if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-          pushExtractedFileIfValid(
-            tc.args.path,
-            tc.args.content,
-            String(tc.args.reason || `Archivo ${tc.args.path.trim()}`),
-          )
-        }
-      }
-
-      for (const subDeliv of repairLlm.subagentDeliverables || []) {
-        if (subDeliv.targetPath && subDeliv.code.trim().length > 0) {
-          pushExtractedFileIfValid(
-            subDeliv.targetPath,
-            subDeliv.code,
-            subDeliv.summary || `Subtarea ${subDeliv.taskId}`,
-          )
-        }
-      }
-
-      let repairMatch: RegExpExecArray | null
-      while ((repairMatch = blockRegex.exec(repairLlm.content)) !== null) {
-        const filePath = (repairMatch[1] || repairMatch[2] || repairMatch[3] || '').trim().replace(/\\/g, '/')
-        const content = repairMatch[4]?.trim()
-        if (filePath && content) {
-          pushExtractedFileIfValid(filePath, content, `Archivo ${filePath}`)
-        }
-      }
-
-      hasValidCodeFile = extractedFiles.some(
-        (f) =>
-          !f.path.startsWith('tests/') &&
-          !f.path.includes('/types/') &&
-          f.content.trim().length > 50 &&
-          isValidSourceCodeForPath(f.path, f.content),
+      mergeExtractedFiles(
+        extractCodeFilesFromLlmTurn({
+          content: repairLlm.content,
+          toolCalls: repairLlm.toolCalls,
+          subagentDeliverables: repairLlm.subagentDeliverables,
+          defaultFallbackPath: defaultFiles[0]?.path || defaultTarget,
+          defaultFallbackDescription: defaultFiles[0]?.description || comp.name,
+        }),
       )
+
+      hasValidCodeFile = evaluateHasValidCode(extractedFiles)
     } catch (repairErr) {
       trace(`[SDLCGraph] Aviso en fallback de autocorrección con LLM para ${compId}: ${repairErr}`)
     }
@@ -403,11 +526,14 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
   const finalFilesMap = new Map<string, GeneratedComponentFile>()
   if (llmCode.usedFallback || extractedFiles.length === 0 || !hasValidCodeFile) {
     for (const f of defaultFiles) {
-      finalFilesMap.set(f.path, f)
+      finalFilesMap.set(sanitizeWorkspacePath(f.path) || f.path, {
+        ...f,
+        path: sanitizeWorkspacePath(f.path) || f.path,
+      })
     }
   }
   for (const f of extractedFiles) {
-    if (f.content.trim().length > 20 && isValidSourceCodeForPath(f.path, f.content)) {
+    if (f.content.trim().length >= 10 && isValidSourceCodeForPath(f.path, f.content)) {
       finalFilesMap.set(f.path, f)
     }
   }
@@ -458,26 +584,21 @@ Asegura aserciones claras que validen el contrato y funcionamiento del component
         defaultFallback: () => ({ content: '', thought: 'No test fallback' }),
       })
 
-      for (const tc of testLlm.toolCalls) {
-        if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-          pushExtractedFileIfValid(tc.args.path, tc.args.content, `Test ${tc.args.path}`)
-        }
-      }
-      let testMatch: RegExpExecArray | null
-      while ((testMatch = blockRegex.exec(testLlm.content)) !== null) {
-        const filePath = (testMatch[1] || testMatch[2] || testMatch[3] || '').trim().replace(/\\/g, '/')
-        const content = testMatch[4]?.trim()
-        if (filePath && content) {
-          pushExtractedFileIfValid(filePath, content, `Test ${filePath}`)
-        }
-      }
-      for (const f of extractedFiles) {
-        if (f.path.startsWith('tests/') && isValidSourceCodeForPath(f.path, f.content)) {
+      const testFilesFromLlm = extractCodeFilesFromLlmTurn({
+        content: testLlm.content,
+        toolCalls: testLlm.toolCalls,
+        subagentDeliverables: testLlm.subagentDeliverables,
+        defaultFallbackPath: `tests/${compId}.test.ts`,
+        defaultFallbackDescription: `Pruebas unitarias para ${comp.name}`,
+      })
+      mergeExtractedFiles(testFilesFromLlm)
+      for (const f of testFilesFromLlm) {
+        if ((f.path.startsWith('tests/') || /\.(test|spec)\.[a-z0-9]+$/i.test(f.path)) && isValidSourceCodeForPath(f.path, f.content)) {
           finalFilesMap.set(f.path, f)
         }
       }
       hasValidTestFile = Array.from(finalFilesMap.values()).some(
-        (f) => f.path.startsWith('tests/') && isValidSourceCodeForPath(f.path, f.content),
+        (f) => (f.path.startsWith('tests/') || /\.(test|spec)\.[a-z0-9]+$/i.test(f.path)) && isValidSourceCodeForPath(f.path, f.content),
       )
     } catch (testErr) {
       trace(`[SDLCGraph] Aviso en generación de test con LLM para ${compId}: ${testErr}`)
@@ -533,10 +654,24 @@ describe('${comp.name} (${compId})', () => {
   }
 
   // Reparar imports relativos rotos hacia archivos inexistentes (ej. './i_comp_landing_ui_service')
+  // Incluyendo también los archivos consolidados en el scaffolding para no alterar imports reales
   const knownProjectFiles = new Map<string, string>()
+  for (const sf of [
+    ...(state.projectScaffold?.skeletonFiles || []),
+    ...(state.projectScaffold?.configFiles || []),
+    ...(state.projectScaffold?.manifestFiles || []),
+  ]) {
+    const cleanSp = sanitizeWorkspacePath(sf.path)
+    if (cleanSp) {
+      knownProjectFiles.set(cleanSp.replace(/\.(ts|tsx|js|jsx)$/, ''), sf.content)
+    }
+  }
   for (const c of Object.values(state.componentsGraph)) {
     for (const cf of c.files || []) {
-      knownProjectFiles.set(cf.path.replace(/\.(ts|tsx|js|jsx)$/, ''), cf.content)
+      const cleanCp = sanitizeWorkspacePath(cf.path)
+      if (cleanCp) {
+        knownProjectFiles.set(cleanCp.replace(/\.(ts|tsx|js|jsx)$/, ''), cf.content)
+      }
     }
   }
   for (const ff of finalFilesMap.values()) {
@@ -595,15 +730,19 @@ describe('${comp.name} (${compId})', () => {
     return { ...file, content: repairedContent }
   })
 
-  // Escribir todos los archivos en el workspace
+  // Escribir todos los archivos del componente en el workspace (disco + propuesta aplicada + notificación UI)
+  const persistedPaths: string[] = []
   for (const file of filesToWrite) {
+    const safePath = sanitizeWorkspacePath(file.path)
+    if (!safePath) continue
+    file.path = safePath
     try {
       await executeFileSystemTool(
         'fs_write_file',
         {
-          path: file.path,
+          path: safePath,
           content: file.content,
-          reason: `Implementación multi-fichero de ${comp.name} (${compId}): ${file.path}`,
+          reason: `Implementación multi-fichero de ${comp.name} (${compId}): ${safePath}`,
         },
         {
           sessionId: state.sessionId || 0,
@@ -611,10 +750,30 @@ describe('${comp.name} (${compId})', () => {
           onProposalCreated: callbacks?.onProposalCreated,
         },
       )
+      persistedPaths.push(safePath)
     } catch (err) {
-      trace(`[SDLCGraph] Aviso al escribir archivo con executeFileSystemTool (${file.path}): ${err}`)
-      await writeWorkspaceFileDirect(file.path, file.content)
+      trace(`[SDLCGraph] Aviso al escribir archivo con executeFileSystemTool (${safePath}): ${err}`)
+      try {
+        await writeWorkspaceFileDirect(safePath, file.content)
+        persistedPaths.push(safePath)
+      } catch (directErr) {
+        trace('phase3.file.persist_failed', {
+          compId,
+          path: safePath,
+          error: directErr instanceof Error ? directErr.message : String(directErr),
+        })
+      }
     }
+  }
+
+  trace('phase3.files.persisted', {
+    compId,
+    filesCount: persistedPaths.length,
+    files: persistedPaths,
+    hasDirectoryHandle: Boolean(getWorkspaceDirectoryHandle()),
+  })
+  if (state.sessionId) {
+    callbacks?.onStepUpdate?.(state.sessionId)
   }
 
   // Seleccionar el archivo principal de implementación (priorizando componentes o servicios sobre archivos de tipos o tests)
@@ -914,34 +1073,34 @@ Corrige el archivo o archivos necesarios.`,
           })
 
           const modifiedPaths: string[] = []
-          for (const tc of repairLlm.toolCalls) {
-            if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-              const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
-              const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
-              if (isValidSourceCodeForPath(cleanP, cleanC)) {
-                await writeWorkspaceFileDirect(cleanP, cleanC)
-                const existingF = comp.files?.find((f) => f.path === cleanP)
-                if (existingF) existingF.content = cleanC
-                if (!modifiedPaths.includes(cleanP)) modifiedPaths.push(cleanP)
-              }
+          const repairedVisualFiles = extractCodeFilesFromLlmTurn({
+            content: repairLlm.content,
+            toolCalls: repairLlm.toolCalls,
+            subagentDeliverables: repairLlm.subagentDeliverables,
+          })
+          for (const rf of repairedVisualFiles) {
+            try {
+              await executeFileSystemTool(
+                'fs_write_file',
+                {
+                  path: rf.path,
+                  content: rf.content,
+                  reason: `Auto-reparación visual de ${comp.name} (${compId}): ${rf.path}`,
+                },
+                {
+                  sessionId: state.sessionId || 0,
+                  fsWriteMode: FsWriteMode.AUTO,
+                  onProposalCreated: callbacks?.onProposalCreated,
+                },
+              )
+            } catch {
+              await writeWorkspaceFileDirect(rf.path, rf.content)
             }
-          }
-
-          const blockRegex =
-            /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
-          let m: RegExpExecArray | null
-          while ((m = blockRegex.exec(repairLlm.content)) !== null) {
-            const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
-            const fileContent = m[4]?.trim()
-            if (filePath && fileContent) {
-              const cleanC = extractCleanSourceCode(fileContent, filePath)
-              if (isValidSourceCodeForPath(filePath, cleanC)) {
-                await writeWorkspaceFileDirect(filePath, cleanC)
-                const existingF = comp.files?.find((f) => f.path === filePath)
-                if (existingF) existingF.content = cleanC
-                if (!modifiedPaths.includes(filePath)) modifiedPaths.push(filePath)
-              }
-            }
+            if (!comp.files) comp.files = []
+            const existingF = comp.files.find((f) => f.path === rf.path)
+            if (existingF) existingF.content = rf.content
+            else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
+            if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
           }
 
           if (modifiedPaths.length === 0) {
@@ -1166,34 +1325,34 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
           })
 
           const modifiedPaths: string[] = []
-          for (const tc of repairLlm.toolCalls) {
-            if (tc.name === 'fs_write_file' && typeof tc.args.path === 'string' && typeof tc.args.content === 'string') {
-              const cleanP = tc.args.path.trim().replace(/\\/g, '/').replace(/^\/+/, '')
-              const cleanC = extractCleanSourceCode(tc.args.content, cleanP)
-              if (isValidSourceCodeForPath(cleanP, cleanC)) {
-                await writeWorkspaceFileDirect(cleanP, cleanC)
-                const existingF = comp.files?.find((f) => f.path === cleanP)
-                if (existingF) existingF.content = cleanC
-                if (!modifiedPaths.includes(cleanP)) modifiedPaths.push(cleanP)
-              }
+          const repairedVisualFiles = extractCodeFilesFromLlmTurn({
+            content: repairLlm.content,
+            toolCalls: repairLlm.toolCalls,
+            subagentDeliverables: repairLlm.subagentDeliverables,
+          })
+          for (const rf of repairedVisualFiles) {
+            try {
+              await executeFileSystemTool(
+                'fs_write_file',
+                {
+                  path: rf.path,
+                  content: rf.content,
+                  reason: `Auto-reparación visual de ${comp.name} (${compId}): ${rf.path}`,
+                },
+                {
+                  sessionId: state.sessionId || 0,
+                  fsWriteMode: FsWriteMode.AUTO,
+                  onProposalCreated: callbacks?.onProposalCreated,
+                },
+              )
+            } catch {
+              await writeWorkspaceFileDirect(rf.path, rf.content)
             }
-          }
-
-          const blockRegex =
-            /```(?:[a-zA-Z0-9_\-]+)?\s+(?:path=["']?([^"'\s>]+)["']?|file=["']?([^"'\s>]+)["']?|([a-zA-Z0-9_\-\./\\]+\.[a-zA-Z0-9]+))\n([\s\S]*?)```/g
-          let m: RegExpExecArray | null
-          while ((m = blockRegex.exec(repairLlm.content)) !== null) {
-            const filePath = (m[1] || m[2] || m[3] || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
-            const fileContent = m[4]?.trim()
-            if (filePath && fileContent) {
-              const cleanC = extractCleanSourceCode(fileContent, filePath)
-              if (isValidSourceCodeForPath(filePath, cleanC)) {
-                await writeWorkspaceFileDirect(filePath, cleanC)
-                const existingF = comp.files?.find((f) => f.path === filePath)
-                if (existingF) existingF.content = cleanC
-                if (!modifiedPaths.includes(filePath)) modifiedPaths.push(filePath)
-              }
-            }
+            if (!comp.files) comp.files = []
+            const existingF = comp.files.find((f) => f.path === rf.path)
+            if (existingF) existingF.content = rf.content
+            else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
+            if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
           }
 
           if (modifiedPaths.length === 0) {

@@ -145,7 +145,7 @@ async function internalExecuteFileSystemTool(
   }
 
   if (toolName === 'fs_write_file') {
-    const rawPath = args.path ?? args.filePath
+    const rawPath = args.path ?? args.filePath ?? args.file
     const path = sanitizeWorkspacePath(rawPath)
     if (!path) throw new Error('fs_write_file requiere el argumento "path" válido.')
 

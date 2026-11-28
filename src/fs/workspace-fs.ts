@@ -86,29 +86,64 @@ export function getActiveWorkspaceName(): string {
 }
 
 export function sanitizeWorkspacePath(rawPath: unknown): string {
+  let candidate = ''
   if (typeof rawPath === 'string') {
-    return rawPath.replace(/^\/+/, '').replace(/\\/g, '/').trim()
-  }
-  if (rawPath && typeof rawPath === 'object') {
+    candidate = rawPath
+  } else if (rawPath && typeof rawPath === 'object') {
     const obj = rawPath as Record<string, unknown>
     if (typeof obj.path === 'string') {
-      return obj.path.replace(/^\/+/, '').replace(/\\/g, '/').trim()
+      candidate = obj.path
+    } else if (typeof obj.filePath === 'string') {
+      candidate = obj.filePath
+    } else if (typeof obj.targetPath === 'string') {
+      candidate = obj.targetPath
     }
-    if (typeof obj.filePath === 'string') {
-      return obj.filePath.replace(/^\/+/, '').replace(/\\/g, '/').trim()
-    }
-    if (typeof obj.targetPath === 'string') {
-      return obj.targetPath.replace(/^\/+/, '').replace(/\\/g, '/').trim()
-    }
+  } else if (typeof rawPath === 'number' && Number.isFinite(rawPath)) {
+    return ''
+  } else {
+    candidate = String(rawPath ?? '')
   }
-  if (typeof rawPath === 'number' && Number.isFinite(rawPath)) {
+
+  candidate = candidate.trim().replace(/^["'`]+|["'`]+$/g, '').trim()
+  if (!candidate || candidate === 'undefined' || candidate === 'null' || candidate === '[object Object]' || candidate === '-1') {
     return ''
   }
-  const str = String(rawPath ?? '').trim()
-  if (str === 'undefined' || str === 'null' || str === '[object Object]' || str === '-1') {
-    return ''
+
+  // Normalizar separadores a '/'
+  candidate = candidate.replace(/\\/g, '/')
+
+  // Si el LLM pasó una ruta absoluta del anfitrión que empieza por activeWorkspacePath, convertirla a relativa al workspace
+  if (activeWorkspacePath) {
+    const normWs = activeWorkspacePath.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (normWs && candidate.toLowerCase().startsWith(`${normWs.toLowerCase()}/`)) {
+      candidate = candidate.slice(normWs.length + 1)
+    } else if (normWs && candidate.toLowerCase() === normWs.toLowerCase()) {
+      return ''
+    }
   }
-  return str.replace(/^\/+/, '').replace(/\\/g, '/').trim()
+
+  // Si aún conserva prefijo de unidad Windows (ej. C:/...), eliminar la unidad para evitar getDirectoryHandle('C:')
+  candidate = candidate.replace(/^[a-zA-Z]:\/+/, '')
+  candidate = candidate.replace(/^\/+/, '')
+
+  // Resolver segmentos '.', '..' y barras duplicadas (evita getDirectoryHandle('.') -> TypeError Name is not allowed en Chromium)
+  const rawSegments = candidate.split('/')
+  const cleanSegments: string[] = []
+  for (const seg of rawSegments) {
+    const trimmedSeg = seg.trim()
+    if (!trimmedSeg || trimmedSeg === '.') continue
+    if (trimmedSeg === '..') {
+      if (cleanSegments.length > 0) cleanSegments.pop()
+      continue
+    }
+    // Filtrar caracteres inválidos para File System Access API en Windows/Chromium
+    if (/[<>:"|?*\x00-\x1f]/.test(trimmedSeg)) {
+      return ''
+    }
+    cleanSegments.push(trimmedSeg)
+  }
+
+  return cleanSegments.join('/')
 }
 
 export function setVirtualFile(path: unknown, content: unknown): void {
@@ -430,6 +465,8 @@ export async function readWorkspaceFile(
   }
 }
 
+const BROWSER_RESTRICTED_SCRIPT_EXT_RE = /\.(cmd|bat|sh|exe|dll|msi|vbs|ps1|scr|com|pif)$/i
+
 export async function writeWorkspaceFileDirect(filePath: unknown, content: unknown): Promise<void> {
   const normalized = sanitizeWorkspacePath(filePath)
   if (!normalized) {
@@ -444,23 +481,51 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
 
   virtualFileSystem.set(normalized, stringContent)
 
+  // Recuperación perezosa del handle guardado en IndexedDB si aún no está cargado en este contexto (p. ej. Web Worker)
+  if (!activeDirectoryHandle) {
+    await restoreSavedWorkspaceDirectory().catch(() => undefined)
+  }
+
   if (activeDirectoryHandle) {
-    try {
-      const fileHandle = await resolveFileHandle(activeDirectoryHandle, normalized, true)
+    const writeOnce = async () => {
+      const fileHandle = await resolveFileHandle(activeDirectoryHandle!, normalized, true)
       const writable = await fileHandle.createWritable()
       await writable.write(stringContent)
       await writable.close()
       trace('fs.file.written_to_disk', { path: normalized, bytes: stringContent.length })
+    }
+
+    try {
+      await writeOnce()
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err)
+      const errName = err instanceof Error ? err.name : ''
+
+      // Reintento único ante bloqueo transitorio de escritura concurrente en Chromium (NoModificationAllowedError / InvalidStateError)
+      if (errName === 'NoModificationAllowedError' || errName === 'InvalidStateError') {
+        try {
+          await new Promise((r) => setTimeout(r, 60))
+          await writeOnce()
+          return
+        } catch (retryErr: unknown) {
+          trace('fs.file.disk_write_retry_failed', {
+            path: normalized,
+            error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+          })
+        }
+      }
+
       // El navegador (Chromium/Edge) bloquea la creación directa en disco de extensiones ejecutables o de script
       // (.cmd, .bat, .sh, .exe, etc.) mediante File System Access API arrojando "Name is not allowed" o SecurityError.
-      if (
-        errMsg.includes('Name is not allowed') ||
-        errMsg.includes('not allowed') ||
-        errMsg.includes('SecurityError') ||
-        (err instanceof Error && (err.name === 'TypeError' || err.name === 'SecurityError'))
-      ) {
+      const isRestrictedScript =
+        BROWSER_RESTRICTED_SCRIPT_EXT_RE.test(normalized) &&
+        (errMsg.includes('Name is not allowed') ||
+          errMsg.includes('not allowed') ||
+          errMsg.includes('SecurityError') ||
+          errName === 'TypeError' ||
+          errName === 'SecurityError')
+
+      if (isRestrictedScript) {
         trace('fs.file.disk_restricted_by_browser', {
           path: normalized,
           reason:
@@ -481,6 +546,12 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
         }
         return
       }
+
+      trace('fs.file.disk_write_error', {
+        path: normalized,
+        errorName: errName,
+        error: errMsg,
+      })
       throw err
     }
   } else {

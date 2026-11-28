@@ -1,5 +1,5 @@
 import type { Phase0ThreeStepData } from '../agent/sdlc-state'
-import { setWorkspaceDirectoryHandle } from '../fs/workspace-fs'
+import { setActiveWorkspacePath, setWorkspaceDirectoryHandle } from '../fs/workspace-fs'
 import { setWorkerLlmConfig, type LlmConfig } from '../llm/llm-config'
 import { refreshWebGuidanceEngram } from '../memory/web-guidance-manager'
 import {
@@ -97,7 +97,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       break
     }
     case 'SET_DIRECTORY_HANDLE': {
-      setWorkspaceDirectoryHandle(data.handle, data.workspacePath)
+      if (data.handle) {
+        setWorkspaceDirectoryHandle(data.handle, data.workspacePath)
+      } else if (data.workspacePath) {
+        setActiveWorkspacePath(data.workspacePath)
+      }
       break
     }
     case 'CANCEL_SESSION': {

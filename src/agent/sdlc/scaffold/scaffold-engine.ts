@@ -9,6 +9,7 @@ import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-to
 import {
   deleteWorkspaceFileDirect,
   readWorkspaceFile,
+  sanitizeWorkspacePath,
   writeWorkspaceFileDirect,
 } from '../../../fs/workspace-fs'
 import { FsWriteMode } from '../../../enums'
@@ -204,9 +205,13 @@ export function assembleScaffoldDefinition(
     .map((s) => sanitizeScaffoldFile(s, 'Punto de entrada inicial'))
     .filter((s): s is { path: string; content: string; purpose: string } => s !== null)
 
-  const componentDirectory = proposal.componentDirectory?.trim() || 'src/components'
-  const serviceDirectory = proposal.serviceDirectory?.trim() || componentDirectory
-  const testDirectory = proposal.testDirectory?.trim() || 'tests'
+  const cleanDir = (raw: string | undefined, fallback: string): string => {
+    const sanitized = sanitizeWorkspacePath(raw)
+    return sanitized || fallback
+  }
+  const componentDirectory = cleanDir(proposal.componentDirectory, 'src/components')
+  const serviceDirectory = cleanDir(proposal.serviceDirectory, componentDirectory)
+  const testDirectory = cleanDir(proposal.testDirectory, 'tests')
 
   const rawLifecycle = (proposal.lifecycle || {}) as Record<string, unknown>
   const cleanCmd = (cmd: unknown, fallback: string) => {

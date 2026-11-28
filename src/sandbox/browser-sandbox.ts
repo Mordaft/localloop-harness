@@ -211,17 +211,17 @@ export function isValidSourceCodeForPath(filePath: string, content: string): boo
 
   const lowerPath = filePath.toLowerCase()
   if (/\.(ts|tsx|js|jsx)$/i.test(lowerPath)) {
-    if (cleaned.includes('```')) return false
+    if (/^\s*```/m.test(cleaned)) return false
     const hasCodeKeyword =
-      /\b(export|import|class|function|const|let|var|interface|type|enum|describe|it|test|expect)\b/.test(
+      /\b(export|import|class|function|const|let|var|interface|type|enum|describe|it|test|expect|module\.exports)\b/.test(
         cleaned,
       )
     return hasCodeKeyword
   }
 
-  if (/\.html?$/i.test(lowerPath)) {
-    if (cleaned.includes('```')) return false
-    return /<(!DOCTYPE|html|head|body|div|section|main|header|footer|nav|aside|canvas|form|h1|h2|h3|p|script)\b/i.test(
+  if (/\.(html?|vue|svelte)$/i.test(lowerPath)) {
+    if (/^\s*```/m.test(cleaned)) return false
+    return /<(!DOCTYPE|html|head|body|template|div|section|main|header|footer|nav|aside|article|canvas|svg|form|table|ul|ol|dialog|style|h1|h2|h3|p|script)\b/i.test(
       cleaned,
     )
   }

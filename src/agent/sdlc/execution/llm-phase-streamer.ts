@@ -1,5 +1,10 @@
 import { trace } from '../../../diagnostics'
-import { getActiveWorkspacePath, readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import {
+  getActiveWorkspacePath,
+  readWorkspaceFile,
+  sanitizeWorkspacePath,
+  writeWorkspaceFileDirect,
+} from '../../../fs/workspace-fs'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
 import {
   executeBrowserSandbox,
@@ -248,7 +253,7 @@ export async function streamLlmPhase(params: {
   let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
-  const maxToolIterations = Math.min(6, Math.max(1, params.maxToolIterations ?? 4))
+  const maxToolIterations = Math.min(10, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
@@ -430,6 +435,7 @@ export async function streamLlmPhase(params: {
       { role: 'user', content: userContent },
     ]
     const toolMsgIterations = new Map<number, number>()
+    const writtenFileSignatures = new Set<string>()
 
     for (let iteration = 0; iteration < maxToolIterations; iteration++) {
       // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
@@ -530,6 +536,7 @@ export async function streamLlmPhase(params: {
       })
 
       let hasIterativeQueryTool = false
+      let hasNewConstructionWrite = false
 
       for (const tc of response.toolCalls) {
         if (
@@ -592,6 +599,16 @@ export async function streamLlmPhase(params: {
               onProposalCreated: callbacks?.onProposalCreated,
             })
             toolResultOutput = fsRes.output
+            if (targetToolName === 'fs_write_file' && sdlcPhase === '3_COMPONENT_CONSTRUCTION') {
+              const rawP = tc.args.path ?? tc.args.filePath ?? tc.args.file
+              const cleanP = sanitizeWorkspacePath(rawP)
+              const rawC = typeof tc.args.content === 'string' ? tc.args.content : JSON.stringify(tc.args.content ?? '')
+              const sig = `${cleanP}::${rawC.length}::${rawC.slice(0, 64)}`
+              if (cleanP && !writtenFileSignatures.has(sig)) {
+                writtenFileSignatures.add(sig)
+                hasNewConstructionWrite = true
+              }
+            }
           } else if (tc.name === 'run_sandboxed_js') {
             const code = String(tc.args.code ?? '')
             const jsRes = await executeSandboxedJs(code)
@@ -675,7 +692,7 @@ export async function streamLlmPhase(params: {
             const subResults = []
 
             for (const subTask of orderedTasks) {
-              const targetPath = (subTask.targetPath ?? 'src/components/module.ts').trim().replace(/\\/g, '/')
+              const targetPath = sanitizeWorkspacePath(subTask.targetPath) || 'src/components/module.ts'
               let codeContent = ''
               try {
                 const readRes = await readWorkspaceFile(targetPath)
@@ -719,7 +736,7 @@ export async function streamLlmPhase(params: {
                 false,
               )
 
-              const recordDeliverableIfValid = (rawCode: string, rawTest: string, summaryText: string) => {
+              const recordDeliverableIfValid = async (rawCode: string, rawTest: string, summaryText: string) => {
                 const cleanedCode = extractCleanSourceCode(rawCode, targetPath)
                 if (isValidSourceCodeForPath(targetPath, cleanedCode)) {
                   subagentDeliverables.push({
@@ -730,12 +747,19 @@ export async function streamLlmPhase(params: {
                     summary: summaryText,
                   })
                   completedSiblings.push({ path: targetPath, code: cleanedCode })
-                  void writeWorkspaceFileDirect(targetPath, cleanedCode)
+                  try {
+                    await writeWorkspaceFileDirect(targetPath, cleanedCode)
+                  } catch (writeErr) {
+                    trace('subagent.deliverable.write_warning', {
+                      targetPath,
+                      error: writeErr instanceof Error ? writeErr.message : String(writeErr),
+                    })
+                  }
                 }
               }
 
               if (res.entregable_atomico?.tarea_realizada) {
-                recordDeliverableIfValid(
+                await recordDeliverableIfValid(
                   res.entregable_atomico.tarea_realizada,
                   res.entregable_atomico.prueba_automatizada,
                   res.sumario_ejecutivo,
@@ -743,7 +767,7 @@ export async function streamLlmPhase(params: {
               } else if (res.entregables_subagentes && res.entregables_subagentes.length > 0) {
                 for (const childDeliv of res.entregables_subagentes) {
                   if (childDeliv.entregable_atomico?.tarea_realizada) {
-                    recordDeliverableIfValid(
+                    await recordDeliverableIfValid(
                       childDeliv.entregable_atomico.tarea_realizada,
                       childDeliv.entregable_atomico.prueba_automatizada,
                       childDeliv.descripcion || res.sumario_ejecutivo,
@@ -828,8 +852,14 @@ export async function streamLlmPhase(params: {
         }
       }
 
-      // Si no se invocaron herramientas de lectura/consulta (p. ej. solo se invocó fs_write_file o approve_design), evaluamos invitar a Tether o salir
+      // Si no se invocaron herramientas de lectura/consulta:
+      // En Fase 3 (construcción), si se escribió al menos un archivo nuevo con fs_write_file,
+      // permitimos continuar iterando para que el LLD escriba el resto de ficheros del componente
+      // (el bucle terminará naturalmente cuando el modelo responda sin tool_calls o no escriba ficheros nuevos).
       if (!hasIterativeQueryTool) {
+        if (hasNewConstructionWrite && iteration < maxToolIterations - 1) {
+          continue
+        }
         const cliTool = findCliExecutionTool(mcpReport)
         if (
           cliTool &&
