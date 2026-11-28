@@ -487,3 +487,43 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
     trace('fs.file.written_to_virtual', { path: normalized, bytes: stringContent.length })
   }
 }
+
+/**
+ * Elimina un archivo del sistema virtual y del directorio físico vinculado (si existe).
+ * Útil para limpiar archivos de scaffolding obsoletos cuando el usuario cambia de stack en el HITL de Fase 1.
+ */
+export async function deleteWorkspaceFileDirect(filePath: unknown): Promise<boolean> {
+  const normalized = sanitizeWorkspacePath(filePath)
+  if (!normalized) return false
+
+  let deleted = virtualFileSystem.delete(normalized)
+
+  if (activeDirectoryHandle) {
+    try {
+      const parts = normalized.split('/').filter(Boolean)
+      if (parts.length > 0) {
+        let currentDir = activeDirectoryHandle
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          currentDir = await currentDir.getDirectoryHandle(parts[i], { create: false })
+        }
+        await currentDir.removeEntry(parts[parts.length - 1])
+        deleted = true
+        trace('fs.file.deleted_from_disk', { path: normalized })
+      }
+    } catch {
+      // Si el archivo no existía en disco o tiene extensión restringida, intentar limpiar el .txt acompañante
+      try {
+        const companionParts = `${normalized}.txt`.split('/').filter(Boolean)
+        let currentDir = activeDirectoryHandle
+        for (let i = 0; i < companionParts.length - 1; i += 1) {
+          currentDir = await currentDir.getDirectoryHandle(companionParts[i], { create: false })
+        }
+        await currentDir.removeEntry(companionParts[companionParts.length - 1])
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return deleted
+}

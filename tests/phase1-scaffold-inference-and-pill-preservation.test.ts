@@ -10,7 +10,9 @@ import {
   node_phase1_strategy_and_plan,
 } from '../src/agent/sdlc/nodes/phase1-plan'
 import { buildGlobalPhase0Anchor } from '../src/agent/context/context-assembler'
+import { streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
 import { clearVirtualFiles, getVirtualFile } from '../src/fs/workspace-fs'
+import { listSessionMessages } from '../src/memory/app-db'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 
 async function runPhase1LldDrivenScaffoldingTests(): Promise<void> {
@@ -96,10 +98,10 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
       seenSystems.push(String(body.messages?.[0]?.content || ''))
       llmCallNumber++
 
-      // Llamada 1 (Fase 1 strategy_and_plan): LLD redacta propuesta Markdown pero aún no invocó propose_project_scaffold
+      // Llamada 1 (Fase 1 strategy_and_plan): LLD redacta propuesta Markdown usando encabezados ## (sin ###) y sin invocar aún propose_project_scaffold
       if (llmCallNumber === 1) {
         const md =
-          '### Propuesta de Solución Técnica\n\n#### 1. Arquitectura\nServicio en Elixir + Phoenix.\n\n#### 2. Componentes\n* **`comp_engine`** (Motor): Núcleo funcional. Depende de: ninguno\n\n#### 3. Aprobación\nConfirma si apruebas esta arquitectura.'
+          '## Propuesta de Solución Técnica\n\n## 1. Arquitectura\nServicio en Elixir + Phoenix orientado a colas concurrentes de baja latencia.\n\n## 2. Componentes\n* **`comp_engine`** (Motor): Núcleo funcional de procesamiento de eventos. Depende de: ninguno\n\n## 3. Aprobación\nConfirma si apruebas esta arquitectura.'
         const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: md } }] })}\n\ndata: [DONE]\n\n`
         return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
       }
@@ -268,6 +270,33 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
     assert.strictEqual(planRes.projectScaffold?.manifestFiles[0].path, 'mix.exs')
     assert.strictEqual(seenSystems[0], seenSystems[1], 'El turno de formalización debe reutilizar el mismo MESSAGE 0 cacheado')
 
+    // Verificar que los archivos de scaffolding YA fueron consolidados en el workspace ANTES de la pantalla HITL
+    assert.ok(getVirtualFile('mix.exs'), 'mix.exs DEBE consolidarse en el workspace antes del HITL de Fase 1')
+    assert.ok(
+      getVirtualFile('lib/app/application.ex'),
+      'lib/app/application.ex DEBE consolidarse en el workspace antes del HITL de Fase 1',
+    )
+    assert.ok(getVirtualFile('setup.cmd'), 'setup.cmd DEBE consolidarse en el workspace antes del HITL de Fase 1')
+    assert.ok(getVirtualFile('setup.sh'), 'setup.sh DEBE consolidarse en el workspace antes del HITL de Fase 1')
+
+    // Verificar que la pastilla/mensaje persistido en Dexie preserva la propuesta real del LLM (aunque use ##)
+    // e incluye el resumen verificable del scaffolding consolidado para revisión en HITL
+    const persistedMsgs = await listSessionMessages(888)
+    const phase1AssistantMsg = [...persistedMsgs].reverse().find((m) => m.role === 'assistant')
+    assert.ok(phase1AssistantMsg, 'Debe persistirse el mensaje del asistente de Fase 1 en el historial')
+    assert.ok(
+      phase1AssistantMsg.content.includes('Servicio en Elixir + Phoenix'),
+      'La pastilla persistida debe preservar íntegra la propuesta redactada por el LLM (incluso con encabezados ##)',
+    )
+    assert.ok(
+      phase1AssistantMsg.content.includes('Scaffolding Consolidado en el Workspace'),
+      'La pastilla persistida debe incluir el resumen de archivos de scaffolding consolidados',
+    )
+    assert.ok(
+      phase1AssistantMsg.content.includes('`mix.exs`') && phase1AssistantMsg.content.includes('`setup.cmd`'),
+      'El resumen de scaffolding debe listar explícitamente los manifiestos y scripts consolidados',
+    )
+
     // Simular respuesta HITL del usuario pidiendo cambiar a Zig CLI
     const confirmState = {
       ...baseState,
@@ -284,8 +313,76 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
     assert.strictEqual(confirmRes.frameworkConfig?.bundler, 'none', 'No debe imponer bundler vite para Zig CLI')
     assert.strictEqual(confirmRes.componentsGraph?.comp_engine?.targetPath, 'src/comp_engine.zig', 'Debe asignar extensión .zig definida por el LLD')
     assert.ok(getVirtualFile('build.zig'), 'build.zig debe haberse materializado en el workspace')
+    assert.strictEqual(
+      getVirtualFile('mix.exs'),
+      undefined,
+      'Los archivos obsoletos del stack anterior (mix.exs) deben limpiarse al cambiar de stack en HITL',
+    )
     assert.strictEqual(getVirtualFile('package.json'), undefined, 'NO debe contaminarse con package.json')
     assert.strictEqual(confirmRes.globalPhase1Anchor?.stackAndConventions.runtime, 'zig', 'Ancla global Fase 1 debe congelar Zig')
+
+    // Test 4: Preservación de contenido en streamLlmPhase entre múltiples iteraciones de tools
+    console.log('[Test 4] Verificando preservación de contenido multi-iteración en streamLlmPhase...')
+    let multiIterCall = 0
+    globalThis.fetch = (async () => {
+      multiIterCall++
+      if (multiIterCall === 1) {
+        const sse = `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                content: '## Arquitectura Propuesta\n\nDiseño detallado del motor distribuido en Rust con tokio y hyper.',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'tc_iter1',
+                    type: 'function',
+                    function: { name: 'engram_search', arguments: JSON.stringify({ query: 'rust' }) },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\ndata: [DONE]\n\n`
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      // Iteración 2 emite solo saltos de línea (patrón típico de Qwen antes de tool_call) + tool call
+      const sse = `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              content: '\n\n',
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'tc_iter2',
+                  type: 'function',
+                  function: { name: 'create_components_dag', arguments: JSON.stringify({ components: [] }) },
+                },
+              ],
+            },
+          },
+        ],
+      })}\n\ndata: [DONE]\n\n`
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as typeof fetch
+
+    const multiRes = await streamLlmPhase({
+      sessionId: undefined,
+      phaseName: 'Fase 1: Multi-Iteración',
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      maxToolIterations: 3,
+      defaultFallback: () => ({ content: 'fallback' }),
+    })
+    assert.ok(
+      multiRes.content.includes('Diseño detallado del motor distribuido en Rust'),
+      'Iteración 2 con saltos de línea NO debe sobrescribir ni borrar el contenido acumulado de Iteración 1',
+    )
+    assert.strictEqual(multiRes.toolCalls.length, 2, 'Debe registrar las tool calls de ambas iteraciones')
+    console.log('✓ Preservación multi-iteración de streamLlmPhase verificada.')
   } finally {
     globalThis.fetch = originalFetch
   }

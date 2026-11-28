@@ -15,7 +15,7 @@ import {
 
 export type WorkerInboundMessage =
   | { type: 'SYNC_CONFIG'; config: LlmConfig }
-  | { type: 'SET_DIRECTORY_HANDLE'; handle?: FileSystemDirectoryHandle }
+  | { type: 'SET_DIRECTORY_HANDLE'; handle?: FileSystemDirectoryHandle; workspacePath?: string }
   | {
       type: 'RUN_AGENT_SESSION'
       sessionId: number
@@ -97,7 +97,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       break
     }
     case 'SET_DIRECTORY_HANDLE': {
-      setWorkspaceDirectoryHandle(data.handle)
+      setWorkspaceDirectoryHandle(data.handle, data.workspacePath)
       break
     }
     case 'CANCEL_SESSION': {

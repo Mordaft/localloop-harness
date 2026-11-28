@@ -7,6 +7,11 @@ import { compiledSDLCGraph } from '../agent/sdlc-graph'
 import type { Phase0ThreeStepData, SdlcPhase } from '../agent/sdlc-state'
 import { trace } from '../diagnostics'
 import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums'
+import {
+  getWorkspaceDirectoryHandle,
+  restoreSavedWorkspaceDirectory,
+  setActiveWorkspacePath,
+} from '../fs/workspace-fs'
 import type { ChatMessage } from '../llm/llm-client'
 import { getLlmConfig } from '../llm/llm-config'
 import {
@@ -76,6 +81,14 @@ export async function executeSessionTurn(
   const session = await getSessionById(sessionId)
   if (!session) {
     throw new Error(`Sesión #${sessionId} no encontrada.`)
+  }
+
+  // Asegurar que el Web Worker disponga del FileSystemDirectoryHandle y la ruta activa del workspace
+  if (session.workspacePath) {
+    setActiveWorkspacePath(session.workspacePath)
+  }
+  if (!getWorkspaceDirectoryHandle()) {
+    await restoreSavedWorkspaceDirectory().catch(() => undefined)
   }
 
   // Interceptar comando explícito de reinicio / iniciar desde cero en cualquier momento
@@ -270,8 +283,11 @@ export async function executeSessionTurn(
         }
       }
 
+      const currentSession = await getSessionById(sessionId)
       let resolvedStatus: SessionStatusType = SessionStatus.COMPLETED
-      if (finalState.currentPhase === '0_DISCOVERY_RIGOR' && !finalState.discoveryCompleted) {
+      if (currentSession?.status === SessionStatus.ERROR) {
+        resolvedStatus = SessionStatus.ERROR
+      } else if (finalState.currentPhase === '0_DISCOVERY_RIGOR' && !finalState.discoveryCompleted) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (finalState.currentPhase === '1_STRATEGY_AND_PLAN' && !finalState.phase1FrameworkAgreed) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
@@ -281,7 +297,6 @@ export async function executeSessionTurn(
         resolvedStatus = SessionStatus.IDLE
       }
 
-      const currentSession = await getSessionById(sessionId)
       const allSessionMessages = await listSessionMessages(sessionId)
       const totalTokensFromMsgs = allSessionMessages.reduce((acc, m) => acc + (m.tokenUsage?.totalTokens || 0), 0)
       const finalTokensUsed = Math.max(currentSession?.tokensUsed || 0, totalTokensFromMsgs)

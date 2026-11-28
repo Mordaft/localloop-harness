@@ -391,11 +391,27 @@ export async function streamLlmPhase(params: {
   }
 
   let accumulatedContent = ''
+  const completedIterationContents: string[] = []
   let accumulatedThought = ''
   let totalPhasePromptTokens = 0
   let totalPhaseCompletionTokens = 0
   const allExecutedToolCalls: ParsedToolCall[] = []
   const subagentDeliverables: SubagentComponentDeliverable[] = []
+
+  const composeStreamContent = (currentIterContent: string): string => {
+    const trimmedCurrent = currentIterContent.trim()
+    if (completedIterationContents.length === 0) {
+      return trimmedCurrent ? currentIterContent : accumulatedContent
+    }
+    if (!trimmedCurrent) {
+      return completedIterationContents.join('\n\n')
+    }
+    const lastSaved = completedIterationContents[completedIterationContents.length - 1]
+    if (trimmedCurrent === lastSaved || lastSaved.includes(trimmedCurrent)) {
+      return completedIterationContents.join('\n\n')
+    }
+    return [...completedIterationContents, currentIterContent].join('\n\n')
+  }
 
   try {
     const userContent: MessageContent =
@@ -451,13 +467,14 @@ export async function streamLlmPhase(params: {
           }
         },
         onContentDelta: (contentSoFar, delta) => {
-          accumulatedContent = contentSoFar
-          if (sessionId) {
+          const composed = composeStreamContent(contentSoFar)
+          accumulatedContent = composed
+          if (sessionId && composed.trim().length > 0) {
             const currentPrompt = totalPhasePromptTokens || Math.max(1, Math.ceil((enrichedSystemPrompt.length + userPrompt.length) / 4))
-            const currentCompletion = totalPhaseCompletionTokens + Math.max(1, Math.ceil((contentSoFar.length + accumulatedThought.length) / 4))
+            const currentCompletion = totalPhaseCompletionTokens + Math.max(1, Math.ceil((composed.length + accumulatedThought.length) / 4))
             callbacks?.onStreamChunk?.({
               sessionId,
-              contentSoFar,
+              contentSoFar: composed,
               delta,
               thought: accumulatedThought,
               phase: phaseName,
@@ -477,11 +494,20 @@ export async function streamLlmPhase(params: {
       totalPhasePromptTokens += (response.promptTokens || 0)
       totalPhaseCompletionTokens += (response.completionTokens || 0)
 
-      if (response.contentBuffer.trim().length > 0) {
-        accumulatedContent = response.contentBuffer.trim()
+      const iterTrimmed = response.contentBuffer.trim()
+      if (iterTrimmed.length > 0) {
+        const lastSaved = completedIterationContents[completedIterationContents.length - 1]
+        if (!lastSaved || (iterTrimmed !== lastSaved && !lastSaved.includes(iterTrimmed))) {
+          completedIterationContents.push(iterTrimmed)
+        }
+        accumulatedContent = completedIterationContents.join('\n\n')
       }
       if (response.thoughtBuffer.trim().length > 0) {
-        accumulatedThought = response.thoughtBuffer.trim()
+        accumulatedThought = accumulatedThought
+          ? (accumulatedThought.includes(response.thoughtBuffer.trim())
+              ? accumulatedThought
+              : `${accumulatedThought}\n\n${response.thoughtBuffer.trim()}`)
+          : response.thoughtBuffer.trim()
       }
 
       if (!response.toolCalls || response.toolCalls.length === 0) {

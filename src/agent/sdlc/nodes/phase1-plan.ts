@@ -30,6 +30,7 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import {
   buildUniversalScaffold,
+  cleanupObsoleteScaffoldFiles,
   extractComponentsFromText,
   extractExplicitScaffoldToolPayloadFromText,
   materializeUniversalScaffold,
@@ -248,11 +249,11 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
   const capturedNeedsMd =
     state.phase0Data?.step1?.needsList && state.phase0Data.step1.needsList.length > 0
       ? state.phase0Data.step1.needsList
-          .map((n) => `  - **${n.id}:** ${n.description} *(Impacto: ${n.expectedImpact || 'Directo'})*`)
-          .join('\n')
+        .map((n) => `  - **${n.id}:** ${n.description} *(Impacto: ${n.expectedImpact || 'Directo'})*`)
+        .join('\n')
       : state.useCases
-          .map((u) => `  - **${u.id} (${u.title}):** ${u.expectedBusinessOutcome}`)
-          .join('\n')
+        .map((u) => `  - **${u.id} (${u.title}):** ${u.expectedBusinessOutcome}`)
+        .join('\n')
 
   const generateProposalMarkdown = (
     comps: Record<string, ComponentNode> = componentsGraph,
@@ -280,10 +281,9 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
           ? 'Descomposición previa en subtareas verificables (`plan_and_delegate_tasks`)'
           : 'Construcción directa atómica (`fs_write_file` + test unitario)'
         return (
-          `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${
-            c.dependsOn.length > 0
-              ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
-              : 'Ninguno (Componente Raíz)'
+          `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${c.dependsOn.length > 0
+            ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
+            : 'Ninguno (Componente Raíz)'
           }\n` +
           `  > *Responsabilidad:* ${c.description}\n` +
           `  > *Enfoque Técnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
@@ -522,6 +522,9 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     rawProposedScaffold = extractExplicitScaffoldToolPayloadFromText(llmPlan.content) ?? undefined
   }
 
+  let formalizeTokenUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined
+  let formalizeThought: string | undefined
+
   // Si estamos ante un LLM vivo y el LLD redactó la propuesta pero omitió invocar propose_project_scaffold,
   // realizar un turno focalizado al propio LLD (cache-first) para que formalice sus decisiones tecnológicas.
   if (!rawProposedScaffold && !llmPlan.usedFallback) {
@@ -556,6 +559,9 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
         defaultFallback: () => ({ content: '', thought: '' }),
       })
 
+      formalizeTokenUsage = formalizeRes.tokenUsage
+      formalizeThought = formalizeRes.thought
+
       const scaffoldTc = formalizeRes.toolCalls.find((tc) => tc.name === 'propose_project_scaffold')
       if (scaffoldTc?.args && typeof scaffoldTc.args === 'object') {
         rawProposedScaffold = scaffoldTc.args as Partial<UniversalProjectScaffold>
@@ -565,10 +571,13 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     }
   }
 
-  // Validación e instanciación estricta del scaffolding decidido íntegramente por el LLD
+  // Validación iterativa y consolidación física del scaffolding decidido íntegramente por el LLD en el workspace
   // (sin inferencia ni plantillas tecnológicas hardcodeadas desde código)
+  const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
+  const phase1LearnedGuardrails: LearnedGuardrail[] = []
   let proposedScaffold: UniversalProjectScaffold | undefined = undefined
   let scaffoldViabilityFailure: string | null = null
+  let scaffoldRequiresAssistance = false
 
   try {
     proposedScaffold = await buildUniversalScaffold({
@@ -579,12 +588,15 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
       userText: initiativeNarrative,
       contextInitiative: initiativeTitle,
       sessionId: state.sessionId,
-      skipMaterialize: true,
+      workspacePath: state.workspacePath,
+      onProposalCreated: callbacks?.onProposalCreated,
       componentsGraph,
       sdlcState: state,
+      onLearnedGuardrail: (g) => phase1LearnedGuardrails.push(g),
     })
   } catch (err) {
     if (err instanceof ScaffoldAssistanceRequiredError) {
+      scaffoldRequiresAssistance = true
       scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos. Se requiere asistencia del usuario: ${err.message}`
     } else {
       scaffoldViabilityFailure = err instanceof Error ? err.message : String(err)
@@ -595,53 +607,64 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
   // Sanitizar cualquier fragmento residual de <tool_call> del texto del LLM
   const sanitizedPlanContent = llmPlan.content
     ? llmPlan.content
-        .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
-        .replace(/<function=[^>]+>/gi, '')
-        .replace(/<parameter=[^>]+>/gi, '')
-        .trim()
+      .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
+      .replace(/<function=[^>]+>/gi, '')
+      .replace(/<parameter=[^>]+>/gi, '')
+      .trim()
     : ''
 
+  const isToolOnlyStub = /^Herramientas ejecutadas:/i.test(sanitizedPlanContent)
   const isCompleteProposal =
-    sanitizedPlanContent.length >= 250 &&
-    (sanitizedPlanContent.includes('###') || sanitizedPlanContent.includes('####'))
+    sanitizedPlanContent.length >= 120 && !isToolOnlyStub
 
   const effectiveProposalContent = isCompleteProposal
     ? sanitizedPlanContent
     : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns, proposedScaffold)
 
+  const combinedThought = [llmPlan.thought, formalizeThought].filter((t) => Boolean(t && t.trim())).join('\n\n') || undefined
+  const combinedTokenUsage = formalizeTokenUsage
+    ? {
+        promptTokens: (llmPlan.tokenUsage?.promptTokens || 0) + (formalizeTokenUsage.promptTokens || 0),
+        completionTokens: (llmPlan.tokenUsage?.completionTokens || 0) + (formalizeTokenUsage.completionTokens || 0),
+        totalTokens: (llmPlan.tokenUsage?.totalTokens || 0) + (formalizeTokenUsage.totalTokens || 0),
+      }
+    : llmPlan.tokenUsage
+
   // REGLA FUNDAMENTAL DE GOBERNANZA:
   // Si el LLM no detalló la información necesaria o está offline, ese error invalida completamente
   // la viabilidad del proyecto: se detiene inmediatamente el flujo informando al usuario del problema.
   if (!proposedScaffold) {
-    const isAssistanceRequired = scaffoldViabilityFailure?.includes('asistencia del usuario')
+    const isAssistanceRequired = scaffoldRequiresAssistance || scaffoldViabilityFailure?.includes('asistencia del usuario')
     const failureContent = isAssistanceRequired
       ? `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-        `El proceso iterativo del LLD ha copiado los archivos y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
-        `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
-        `💬 **Solicitud de Asistencia al Usuario:** Por favor, revisa en el chat los comandos de inicialización, las dependencias o el entorno para que el proyecto pueda validarse correctamente.`
+      `El proceso iterativo del LLD ha copiado los archivos en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
+      `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
+      `💬 **Solicitud de Asistencia al Usuario:** Por favor, revisa en el chat los comandos de inicialización, las dependencias o el entorno para que el proyecto pueda validarse correctamente.`
       : `### ❌ Detención Inmediata del SDLC — Viabilidad del Proyecto Invalidada\n\n` +
-        `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
-        `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
-        `**Regla de Integridad de LocalLoop:** Sin una arquitectura y ciclo de vida formalmente especificados por el modelo, **la viabilidad del proyecto queda completamente invalidada**. El flujo se detiene inmediatamente para evitar construir componentes sobre asunciones o marcos no fundamentados.\n\n` +
-        `Por favor, verifica la disponibilidad del modelo o reformula los requerimientos funcionales de la iniciativa para reintentar la planificación técnica.`
+      `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
+      `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
+      `**Regla de Integridad de LocalLoop:** Sin una arquitectura y ciclo de vida formalmente especificados por el modelo, **la viabilidad del proyecto queda completamente invalidada**. El flujo se detiene inmediatamente para evitar construir componentes sobre asunciones o marcos no fundamentados.\n\n` +
+      `Por favor, verifica la disponibilidad del modelo o reformula los requerimientos funcionales de la iniciativa para reintentar la planificación técnica.`
 
     const proposalMsg = {
       role: 'assistant' as const,
       content: effectiveProposalContent,
-      thought: llmPlan.thought,
+      thought: combinedThought,
     }
 
     const failureMsg = {
       role: 'assistant' as const,
       content: failureContent,
-      thought: 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
+      thought: isAssistanceRequired
+        ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; esperando asistencia del usuario (HITL).'
+        : 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
     }
 
     if (state.sessionId) {
       try {
         await updateSessionMetrics(state.sessionId, {
           currentPhase: '1_STRATEGY_AND_PLAN',
-          status: SessionStatus.ERROR,
+          status: isAssistanceRequired ? SessionStatus.WAITING_APPROVAL : SessionStatus.ERROR,
         })
       } catch {
         // ignore
@@ -655,13 +678,17 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
         proposalMsg,
         'Fase 1: Propuesta Técnica (Borrador)',
         '1_STRATEGY_AND_PLAN',
+        combinedTokenUsage,
+        'Fase 1: Propuesta de Solución Técnica',
       )
     }
 
     await emitSDLCProgress(
       state.sessionId,
       failureMsg,
-      'Fase 1: Viabilidad Técnica Invalidada (Flujo Detenido)',
+      isAssistanceRequired
+        ? 'Validación de Scaffolding: Esperando Asistencia del Usuario'
+        : 'Fase 1: Viabilidad Técnica Invalidada (Flujo Detenido)',
       '1_STRATEGY_AND_PLAN',
     )
 
@@ -674,18 +701,46 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
       currentPhase: '1_STRATEGY_AND_PLAN',
       phase1FrameworkAgreed: false,
       projectScaffold: undefined,
+      ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
       messages: effectiveProposalContent.trim()
         ? [...state.messages, proposalMsg, failureMsg]
         : [...state.messages, failureMsg],
     }
   }
 
+  // Construir bloque verificable del scaffolding consolidado por el LLD para revisión en la pantalla HITL
+  const consolidatedFilePaths = [
+    ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
+    ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
+    ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
+    '`setup.cmd`',
+    '`setup.sh`',
+    '`start.cmd`',
+    '`start.sh`',
+  ]
+  const validationNote = proposedScaffold.validationResult
+    ? `${proposedScaffold.validationResult.ok ? '✅ Validado' : '⚠️ Con incidencias'} (${proposedScaffold.validationResult.attempts} intento(s)${proposedScaffold.validationResult.validationCommand ? ` — comando: \`${proposedScaffold.validationResult.validationCommand}\`` : ''})`
+    : '✅ Consolidado en workspace'
+
+  const scaffoldConsolidatedSection =
+    `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
+    `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
+    `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
+    `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
+    `* **Validación del Scaffolding:** ${validationNote}`
+
+  const proposalWithScaffoldSummary = effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
+    ? effectiveProposalContent
+    : `${effectiveProposalContent}${scaffoldConsolidatedSection}`
+
   const phase1Msg = {
     role: 'assistant' as const,
-    content: effectiveProposalContent.includes('Pausa de Fase 1') || effectiveProposalContent.includes('Iteración con el Usuario (Fase 1')
-      ? effectiveProposalContent
-      : `${effectiveProposalContent}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia):** Responde en el chat aprobando la propuesta o indicando tus ajustes de arquitectura/framework.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para generar \`setup.cmd\`/\`setup.sh\` e iniciar la construcción.`,
-    thought: llmPlan.thought,
+    content:
+      proposalWithScaffoldSummary.includes('Pausa de Fase 1') ||
+      proposalWithScaffoldSummary.includes('Iteración con el Usuario (Fase 1')
+        ? proposalWithScaffoldSummary
+        : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia):** Revisa la propuesta técnica y los archivos consolidados en el panel «Archivos». Responde en el chat aprobando la propuesta o indicando tus ajustes de arquitectura/stack.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para iniciar la construcción autónoma de componentes.`,
+    thought: combinedThought,
   }
 
   if (state.sessionId) {
@@ -702,10 +757,10 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
   await emitSDLCProgress(
     state.sessionId,
     phase1Msg,
-    'Propuesta de Solución Técnica y Marco de Referencia (Esperando Aprobación HITL)',
+    'Propuesta de Solución Técnica y Scaffolding Consolidado (Esperando Aprobación HITL)',
     '1_STRATEGY_AND_PLAN',
-    llmPlan.tokenUsage,
-    'Fase 1: Propuesta de Solución Técnica',
+    combinedTokenUsage,
+    'Fase 1: Propuesta de Solución Técnica y Scaffolding',
   )
 
   return {
@@ -716,10 +771,11 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     technicalDebtList: initialDebtList,
     currentPhase: '1_STRATEGY_AND_PLAN',
     phase1FrameworkAgreed: false,
-    phase1ProposalDraft: effectiveProposalContent,
+    phase1ProposalDraft: proposalWithScaffoldSummary,
     projectScaffold: proposedScaffold,
     declaredDependencies,
     declaredDevDependencies,
+    ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
     phaseEphemeralContext: {},
     messages: [...state.messages, phase1Msg],
   }
@@ -752,6 +808,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
   const updatedComponents: Record<string, ComponentNode> = { ...state.componentsGraph }
   let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
   let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
+  const previousScaffold = state.projectScaffold
   let scaffold: Partial<UniversalProjectScaffold> | UniversalProjectScaffold | null = state.projectScaffold
   const scaffoldLearnedGuardrails: LearnedGuardrail[] = []
 
@@ -765,9 +822,9 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
 
   const currentScaffoldSummary = scaffold
     ? `- Marco Tecnológico Propuesto: ${scaffold.frameworkTitle || `${scaffold.runtime} (${scaffold.archetype})`}\n` +
-      `- Runtime: ${scaffold.runtime} | Arquetipo: ${scaffold.archetype} | UI: ${scaffold.hasUI ? 'Sí' : 'No'}\n` +
-      `- Directorios: componentes=${scaffold.componentDirectory || 'N/D'}, servicios=${scaffold.serviceDirectory || 'N/D'}, tests=${scaffold.testDirectory || 'N/D'}\n` +
-      `- Manifiestos: ${(scaffold.manifestFiles || []).map((m) => m.path).join(', ')}`
+    `- Runtime: ${scaffold.runtime} | Arquetipo: ${scaffold.archetype} | UI: ${scaffold.hasUI ? 'Sí' : 'No'}\n` +
+    `- Directorios: componentes=${scaffold.componentDirectory || 'N/D'}, servicios=${scaffold.serviceDirectory || 'N/D'}, tests=${scaffold.testDirectory || 'N/D'}\n` +
+    `- Manifiestos: ${(scaffold.manifestFiles || []).map((m) => m.path).join(', ')}`
     : 'Ningún scaffolding previo definido (DEBE invocarse propose_project_scaffold).'
 
   const confirmAssembled = assemblePhaseContext({
@@ -898,6 +955,9 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
         onProposalCreated: callbacks?.onProposalCreated,
       })
     }
+    if (previousScaffold && previousScaffold !== validatedScaffold) {
+      await cleanupObsoleteScaffoldFiles(previousScaffold, validatedScaffold)
+    }
   } catch (err) {
     if (err instanceof ScaffoldAssistanceRequiredError) {
       const assistanceMsg = {
@@ -914,7 +974,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
         await updateSessionMetrics(state.sessionId, {
           currentPhase: '1_STRATEGY_AND_PLAN',
           status: SessionStatus.WAITING_APPROVAL,
-        }).catch(() => {})
+        }).catch(() => { })
       }
       await emitSDLCProgress(
         state.sessionId,
@@ -994,13 +1054,12 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
   const compSummaryList =
     Object.values(updatedComponents).length > 0
       ? Object.values(updatedComponents)
-          .map(
-            (c) =>
-              `  - **\`${c.id}\`** (${c.name}): *Estado:* \`${c.status}\` | *Depende de:* ${
-                c.dependsOn.length > 0 ? c.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguno (Raíz)'
-              }`,
-          )
-          .join('\n')
+        .map(
+          (c) =>
+            `  - **\`${c.id}\`** (${c.name}): *Estado:* \`${c.status}\` | *Depende de:* ${c.dependsOn.length > 0 ? c.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguno (Raíz)'
+            }`,
+        )
+        .join('\n')
       : '  - Ningún componente pendiente.'
 
   const fallbackConfirmMarkdown =

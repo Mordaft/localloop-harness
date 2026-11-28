@@ -6,7 +6,7 @@ import type {
   ScaffoldValidationResult,
 } from '../../sdlc-state'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
-import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import { deleteWorkspaceFileDirect, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { FsWriteMode } from '../../../enums'
 import { trace } from '../../../diagnostics'
 import {
@@ -336,7 +336,7 @@ export function resolveValidationCommand(
 async function executeValidationCommand(
   command: string,
   params: BuildScaffoldParams,
-): Promise<{ ok: boolean; output: string; exitCode: number }> {
+): Promise<{ ok: boolean; output: string; exitCode: number; staticOnly?: boolean }> {
   if (params.executeCommand) {
     return await params.executeCommand(command)
   }
@@ -370,6 +370,7 @@ async function executeValidationCommand(
     ok: true,
     output: `Archivos copiados en workspace. Verificación estructural satisfactoria (sin Tether CLI para "${command}").`,
     exitCode: 0,
+    staticOnly: true,
   }
 }
 
@@ -448,15 +449,23 @@ async function runIterativeScaffoldValidation(
     lastOutput = execRes.output
     lastExitCode = execRes.exitCode
 
-    // Validar rigurosamente con el LLD si la salida obtenida encaja con el resultado esperado
-    const lldValidation = await validateExecutionWithLld({
-      command: validationCommand,
-      output: lastOutput,
-      exitCode: lastExitCode,
-      expectedPurpose: `Validación de scaffolding y scripts de ciclo de vida (${currentScaffold.frameworkTitle || currentScaffold.runtime})`,
-      sessionId: params.sessionId ? String(params.sessionId) : undefined,
-      customValidator: params.validateWithLld,
-    })
+    // Validar rigurosamente con el LLD cuando se ejecutó un comando CLI real (Tether o executor inyectado)
+    const lldValidation: LldExecutionValidationResult =
+      execRes.staticOnly && !params.validateWithLld
+        ? {
+            isValid: execRes.ok,
+            reason:
+              'Archivos consolidados físicamente en el workspace. Validación estructural completada (sin servidor Tether CLI activo para ejecutar comandos).',
+            validatedBy: 'deterministic_rules',
+          }
+        : await validateExecutionWithLld({
+            command: validationCommand,
+            output: lastOutput,
+            exitCode: lastExitCode,
+            expectedPurpose: `Validación de scaffolding y scripts de ciclo de vida (${currentScaffold.frameworkTitle || currentScaffold.runtime})`,
+            sessionId: params.sessionId ? String(params.sessionId) : undefined,
+            customValidator: params.validateWithLld,
+          })
 
     const isValidationSuccessful = execRes.ok && lldValidation.isValid
 
@@ -931,6 +940,7 @@ export async function materializeUniversalScaffold(
         ? f.reason.trim()
         : 'Archivo de scaffolding'
 
+    let written = false
     try {
       await executeFileSystemTool(
         'fs_write_file',
@@ -941,16 +951,75 @@ export async function materializeUniversalScaffold(
           onProposalCreated: options?.onProposalCreated,
         },
       )
-    } catch {
-      // ignore
+      written = true
+    } catch (toolErr) {
+      trace('scaffold.materialize.fs_tool_warning', {
+        path: rawPath,
+        error: toolErr instanceof Error ? toolErr.message : String(toolErr),
+      })
     }
-    try {
-      await writeWorkspaceFileDirect(rawPath, cleanContent)
+    if (!written) {
+      try {
+        await writeWorkspaceFileDirect(rawPath, cleanContent)
+        written = true
+      } catch (diskErr) {
+        trace('scaffold.materialize.disk_warning', {
+          path: rawPath,
+          error: diskErr instanceof Error ? diskErr.message : String(diskErr),
+        })
+      }
+    }
+    if (written) {
       results.push({ path: rawPath, bytesWritten: cleanContent.length })
-    } catch {
-      // ignore
     }
   }
 
+  trace('scaffold.materialize.complete', {
+    sessionId: options?.sessionId,
+    filesCount: results.length,
+    files: results.map((r) => r.path),
+  })
+
   return results
+}
+
+/**
+ * Elimina del workspace los archivos de un scaffolding anterior que ya no forman parte del nuevo scaffolding
+ * (por ejemplo, cuando el usuario solicita cambiar de stack tecnológico en el HITL de Fase 1).
+ */
+export async function cleanupObsoleteScaffoldFiles(
+  previousScaffold: Partial<UniversalProjectScaffold> | null | undefined,
+  nextScaffold: UniversalProjectScaffold,
+): Promise<string[]> {
+  if (!previousScaffold) return []
+
+  const normalize = (p: string) => p.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  const nextPaths = new Set<string>([
+    ...nextScaffold.manifestFiles.map((f) => normalize(f.path)),
+    ...nextScaffold.configFiles.map((f) => normalize(f.path)),
+    ...nextScaffold.skeletonFiles.map((f) => normalize(f.path)),
+    'setup.cmd',
+    'setup.sh',
+    'start.cmd',
+    'start.sh',
+  ])
+
+  const prevPaths = [
+    ...(previousScaffold.manifestFiles || []).map((f) => normalize(f.path)),
+    ...(previousScaffold.configFiles || []).map((f) => normalize(f.path)),
+    ...(previousScaffold.skeletonFiles || []).map((f) => normalize(f.path)),
+  ]
+
+  const removed: string[] = []
+  for (const prevPath of prevPaths) {
+    if (prevPath && !nextPaths.has(prevPath)) {
+      const ok = await deleteWorkspaceFileDirect(prevPath).catch(() => false)
+      if (ok) removed.push(prevPath)
+    }
+  }
+
+  if (removed.length > 0) {
+    trace('scaffold.cleanup.obsolete_files', { removedCount: removed.length, removed })
+  }
+  return removed
 }

@@ -41,6 +41,8 @@ let activeStreamListener: (() => void) | undefined
 let activeThinkingListener: (() => void) | undefined
 let activeProgressListener: (() => void) | undefined
 let activeStreamBatcher: StreamingQueueBatcher | undefined
+let workspaceRenderInFlight = false
+let workspaceRenderPending: { root: HTMLElement; sessionId: number; rerender?: () => void } | null = null
 
 // Estado del Wizard de 3 Pasos de la Fase 0
 let phase0SubStep = 1
@@ -1534,7 +1536,7 @@ class StreamingQueueBatcher {
     }
 
     const contentBox = bubble.querySelector<HTMLElement>('#stream-content-box')
-    if (contentBox && chunk.contentSoFar) {
+    if (contentBox && chunk.contentSoFar && chunk.contentSoFar.trim().length > 0) {
       contentBox.innerHTML = renderFormattedMarkdown(chunk.contentSoFar)
       if (contentBox.querySelector('.mermaid:not([data-processed="true"])')) {
         void renderMermaidInDom(contentBox)
@@ -1599,6 +1601,39 @@ export async function renderWorkspaceScreen(
   sessionId: number,
   rerender?: () => void,
 ): Promise<void> {
+  if (workspaceRenderInFlight) {
+    workspaceRenderPending = { root, sessionId, rerender }
+    return
+  }
+  workspaceRenderInFlight = true
+  try {
+    await renderWorkspaceScreenImpl(root, sessionId, rerender)
+  } finally {
+    workspaceRenderInFlight = false
+    if (workspaceRenderPending) {
+      const next = workspaceRenderPending
+      workspaceRenderPending = null
+      void renderWorkspaceScreen(next.root, next.sessionId, next.rerender)
+    }
+  }
+}
+
+async function renderWorkspaceScreenImpl(
+  root: HTMLElement,
+  sessionId: number,
+  rerender?: () => void,
+): Promise<void> {
+  // Capturar posición de scroll y presencia de pastilla viva antes de repintar el DOM
+  const prevScrollEl = root.querySelector<HTMLElement>('#chat-messages-scroll')
+  const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0
+  const hadLiveBubble = Boolean(
+    root.querySelector(`#live-streaming-bubble-${sessionId}`) ||
+    root.querySelector('[data-sealed-phase="true"]'),
+  )
+  const wasNearBottom = prevScrollEl
+    ? prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight < 240
+    : true
+
   await restoreSavedWorkspaceDirectory()
 
   const [session, messages, files] = await Promise.all([
@@ -2146,7 +2181,7 @@ export async function renderWorkspaceScreen(
                       </div>
                     </div>
                     <div class="rounded-xl border border-border-default bg-bg-app p-3 text-xs text-text-secondary">
-                      <p>💡 <em>Tras tu confirmación o ajustes, el agente generará en la raíz del workspace los scripts <code>setup.cmd</code> y <code>setup.sh</code>, <code>package.json</code>, <code>tsconfig.json</code> e iniciará la construcción verificada.</em></p>
+                      <p>💡 <em>El agente ya ha consolidado los archivos base del scaffolding en tu workspace (puedes inspeccionarlos en el panel <strong>Archivos</strong> y revisar la propuesta arriba). Si apruebas, iniciará la construcción autónoma de los componentes; si pides ajustes de arquitectura o tecnología en el chat, actualizará y revalidará el scaffolding antes de construir.</em></p>
                     </div>
                     <div class="flex items-center justify-between pt-1">
                       <button id="hitl-phase1-reset-btn" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
@@ -3163,6 +3198,24 @@ export async function renderWorkspaceScreen(
 
   // Renderizado de diagramas Mermaid en los mensajes existentes
   void renderMermaidInDom(root)
+
+  // Restaurar scroll o enfocar la propuesta más reciente y el bloque HITL sin saltar arriba
+  const newScrollEl = root.querySelector<HTMLElement>('#chat-messages-scroll')
+  if (newScrollEl) {
+    if (hadLiveBubble || wasNearBottom || isPhase1Waiting || isPhase4Waiting) {
+      // Mostrar el inicio de la última pastilla del agente si existe para que el usuario pueda revisarla antes de confirmar
+      const assistantCards = newScrollEl.querySelectorAll<HTMLElement>('[data-message-role="assistant"]')
+      const lastAssistantCard = assistantCards.length > 0 ? assistantCards[assistantCards.length - 1] : null
+      if (hadLiveBubble && lastAssistantCard && (isPhase1Waiting || isPhase4Waiting)) {
+        const cardTop = Math.max(0, lastAssistantCard.offsetTop - 24)
+        newScrollEl.scrollTop = cardTop
+      } else {
+        newScrollEl.scrollTop = newScrollEl.scrollHeight
+      }
+    } else if (prevScrollTop > 0) {
+      newScrollEl.scrollTop = prevScrollTop
+    }
+  }
 }
 
 export { renderWorkspaceScreen as renderAgentWorkspace }

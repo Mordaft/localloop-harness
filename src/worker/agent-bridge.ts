@@ -1,7 +1,7 @@
 import type { Phase0ThreeStepData } from '../agent/sdlc-state'
 import { trace } from '../diagnostics'
 import { SessionStatus } from '../enums'
-import { getWorkspaceDirectoryHandle } from '../fs/workspace-fs'
+import { getActiveWorkspacePath, getWorkspaceDirectoryHandle } from '../fs/workspace-fs'
 import { getLlmConfig } from '../llm/llm-config'
 import { resetSessionFromScratch, updateSessionMetrics, type AgentSession } from '../memory/app-db'
 import { executeBrowserSandbox } from '../sandbox/browser-sandbox'
@@ -158,8 +158,9 @@ export function syncWorkerEnvironment(): void {
   const config = getLlmConfig()
   postToWorker({ type: 'SYNC_CONFIG', config })
   const handle = getWorkspaceDirectoryHandle()
-  if (handle) {
-    postToWorker({ type: 'SET_DIRECTORY_HANDLE', handle })
+  const workspacePath = getActiveWorkspacePath()
+  if (handle || workspacePath) {
+    postToWorker({ type: 'SET_DIRECTORY_HANDLE', handle, workspacePath })
   }
 }
 
