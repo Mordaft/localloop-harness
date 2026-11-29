@@ -3,7 +3,8 @@ import {
   registerSessionCallbacks,
   unregisterSessionCallbacks,
 } from '../agent/agent-graph'
-import { compiledSDLCGraph } from '../agent/sdlc-graph'
+import { compiledSDLCGraph, buildLiveSdlcTimeline } from '../agent/sdlc-graph'
+import type { LiveSdlcTimelineModel } from '../agent/sdlc/timeline/live-timeline-projector'
 import { parseAssistedExecutionUserResponse } from '../agent/sdlc'
 import type { Phase0ThreeStepData, SdlcPhase } from '../agent/sdlc-state'
 import { trace } from '../diagnostics'
@@ -63,6 +64,35 @@ export function abortRunningSession(sessionId: number): void {
 
 export function isSessionCurrentlyRunning(sessionId: number): boolean {
   return activeAbortControllers.has(sessionId)
+}
+
+/**
+ * Lee el checkpoint vivo del grafo SDLC en IndexedDB para el `threadId` indicado y proyecta
+ * el modelo completo del Mapa & Timeline (fases macro, DAG expandido, tiempos e iteraciones).
+ */
+export async function getLiveSdlcTimelineForThread(
+  threadId: string,
+  options?: {
+    fallbackPhase?: SdlcPhase
+    phase0Data?: Phase0ThreeStepData | null
+    sessionCreatedAt?: string
+  },
+): Promise<LiveSdlcTimelineModel> {
+  const graphState = await compiledSDLCGraph
+    .getState({ configurable: { thread_id: threadId } })
+    .catch(() => null)
+  const rawValues = (graphState?.values || {}) as Record<string, any>
+  const mergedState = {
+    ...rawValues,
+    currentPhase: rawValues.currentPhase || options?.fallbackPhase || '0_DISCOVERY_RIGOR',
+    ...(rawValues.phase0Data ? {} : options?.phase0Data ? { phase0Data: options.phase0Data } : {}),
+  }
+  const nextNodes = Array.isArray(graphState?.next)
+    ? (graphState.next as string[]).filter(Boolean)
+    : []
+  return buildLiveSdlcTimeline(mergedState, nextNodes, {
+    sessionCreatedAt: options?.sessionCreatedAt,
+  })
 }
 
 export interface StalledSdlcRecoveryPlan {
@@ -355,21 +385,21 @@ export async function executeSessionTurn(
           updatePayload.businessApproval = null
         } else if (currentPhase === '4_E2E_BUSINESS_AUDIT' && trimmedPrompt && !isExplicitResumeCmd) {
           const isExplicitReject =
-            /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|rca|bug)\b/i.test(
+            /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|resiliencia|resilience|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|reparar|rehacer|incorrecto|incompleto|rca|bug)\b/i.test(
               lowerPrompt,
             )
           const isExplicitApprove =
-            /\b(apruebo|aprobado|aprobar|aprobación|conforme|ok|adelante|proceder|accept|accepted|approve|approved|sí|si|de acuerdo|visto bueno|validado|correcto)\b/i.test(
+            /\b(apruebo|aprobado|aprobar|aprobación|conforme|ok|adelante|proceder|accept|accepted|approve|approved|sí|de acuerdo|visto bueno|validado|correcto)\b/i.test(
               lowerPrompt,
-            )
+            ) || /^\s*si\b/i.test(lowerPrompt)
 
-          if (isExplicitReject && !isExplicitApprove) {
+          if (isExplicitReject) {
             updatePayload.businessApproval = {
               approved: false,
               stakeholderComments: trimmedPrompt,
               evaluatedAt: new Date().toISOString(),
             }
-          } else if (isExplicitApprove && !isExplicitReject) {
+          } else if (isExplicitApprove) {
             updatePayload.businessApproval = {
               approved: true,
               stakeholderComments: trimmedPrompt,

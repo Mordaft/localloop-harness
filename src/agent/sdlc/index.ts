@@ -94,3 +94,14 @@ export {
 export { node_phase5_resilience, deriveRcaFromEvidence } from './nodes/phase5-resilience'
 
 export { node_phase6_doc_projection } from './documentation/doc-projector'
+
+// Proyector de Mapa Vivo y Timeline SDLC
+export {
+  buildLiveSdlcTimeline,
+  withActivityTimeline,
+  type LiveSdlcTimelineModel,
+  type LiveSdlcTimelineSummary,
+  type TimelineIterationGroup,
+  type TimelineLane,
+  type TimelinePill,
+} from './timeline/live-timeline-projector'

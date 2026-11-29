@@ -38,9 +38,18 @@ import {
   TETHER_CONNECTED_RETRY_MARKER,
 } from '../agent/sdlc'
 import { renderMermaidInDom } from '../mermaid'
+import { getLiveSdlcTimelineForThread } from '../worker/session-runner'
+import {
+  attachSdlcTimelineListeners,
+  createDefaultTimelineUiState,
+  renderSdlcTimelineView,
+  type SdlcTimelineUiState,
+} from './sdlc-timeline-view'
 
 let isFileDrawerOpen = false
 let selectedFilePath = ''
+let activeWorkspaceTab: 'chat' | 'timeline' = 'chat'
+const timelineUiStateBySession = new Map<number, SdlcTimelineUiState>()
 let activeStreamListener: (() => void) | undefined
 let activeThinkingListener: (() => void) | undefined
 let activeProgressListener: (() => void) | undefined
@@ -1684,7 +1693,24 @@ async function renderWorkspaceScreenImpl(
   const isVisionAvailable = isVisionSupported(config)
   const running = isSessionRunning(sessionId)
   const thinkingState = getSessionThinkingState(sessionId)
-  const effectiveStatus: SessionStatusType = running ? SessionStatus.RUNNING : session.status
+  const isInterruptedMidRun = !running && session.status === SessionStatus.RUNNING
+  const effectiveStatus: SessionStatusType = running
+    ? SessionStatus.RUNNING
+    : isInterruptedMidRun
+      ? SessionStatus.IDLE
+      : session.status
+
+  let timelineUiState = timelineUiStateBySession.get(sessionId)
+  if (!timelineUiState) {
+    timelineUiState = createDefaultTimelineUiState()
+    timelineUiStateBySession.set(sessionId, timelineUiState)
+  }
+  const timelineModel = await getLiveSdlcTimelineForThread(session.threadId, {
+    fallbackPhase: session.currentPhase,
+    phase0Data: session.phase0Data,
+    sessionCreatedAt: session.createdAt,
+  }).catch(() => null)
+  const effectiveCurrentPhase = timelineModel?.currentPhase || session.currentPhase
 
   // Filtrar mensajes que sean plantilla de inicialización
   const visibleMessages = messages.filter(
@@ -1697,8 +1723,9 @@ async function renderWorkspaceScreenImpl(
   const lastMessage = messages[messages.length - 1]?.content ?? ''
   const isPhase4Waiting =
     !running &&
-    (session.currentPhase === '4_E2E_BUSINESS_AUDIT' ||
-      (!session.currentPhase &&
+    !isInterruptedMidRun &&
+    (effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
+      (!effectiveCurrentPhase &&
         effectiveStatus === SessionStatus.WAITING_APPROVAL &&
         (lastMessage.includes('Fase 4: Solicitud de Aprobación Formal de Negocio') ||
           lastMessage.includes('Aprobación Formal de Negocio'))))
@@ -1750,8 +1777,8 @@ async function renderWorkspaceScreenImpl(
     !isPhase4Waiting &&
     !isPhase3Waiting &&
     !isPhase1Waiting &&
-    (session.currentPhase === '0_DISCOVERY_RIGOR' ||
-      (!session.currentPhase &&
+    (effectiveCurrentPhase === '0_DISCOVERY_RIGOR' ||
+      (!effectiveCurrentPhase &&
         (lastMessage.includes('Fase 0: Descubrimiento') ||
           messages.length <= 1 ||
           session.title.includes('Nueva sesión'))))
@@ -1808,9 +1835,41 @@ async function renderWorkspaceScreenImpl(
 
         <!-- Sub-header: Contexto & Stepper de Fases SDLC Progresivo Dinámico -->
         <div class="border-b border-border-default bg-bg-app px-8 py-3 space-y-2">
-          <p class="text-xs text-text-muted font-medium">
-            ${escapeHtml(session.goal || 'Ciclo de Vida de Software Guiado por Árbol de Habilidades y Arquitectura Empresarial')}
-          </p>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <p class="text-xs text-text-muted font-medium truncate">
+              ${escapeHtml(session.goal || 'Ciclo de Vida de Software Guiado por Árbol de Habilidades y Arquitectura Empresarial')}
+            </p>
+            <div role="tablist" aria-label="Vistas de la sesión" class="inline-flex items-center rounded-lg border border-border-default bg-bg-card p-0.5 text-[11px] shrink-0">
+              <button
+                type="button"
+                role="tab"
+                data-workspace-tab="chat"
+                aria-selected="${activeWorkspaceTab === 'chat' ? 'true' : 'false'}"
+                class="inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${activeWorkspaceTab === 'chat' ? 'bg-primary text-white shadow-sm' : 'text-text-secondary hover:text-text-primary'}"
+              >
+                <span>💬 Conversación</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-workspace-tab="timeline"
+                aria-selected="${activeWorkspaceTab === 'timeline' ? 'true' : 'false'}"
+                class="inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${activeWorkspaceTab === 'timeline' ? 'bg-primary text-white shadow-sm' : 'text-text-secondary hover:text-text-primary'}"
+              >
+                <span>🗺️ Mapa &amp; Timeline</span>
+                ${
+                  timelineModel
+                    ? `<span class="rounded px-1.5 py-0.2 font-mono text-[10px] ${activeWorkspaceTab === 'timeline' ? 'bg-white/20 text-white' : 'bg-bg-app text-text-muted'}">${timelineModel.summary.completedActivities}/${timelineModel.summary.totalPlannedActivities}</span>`
+                    : ''
+                }
+                ${
+                  timelineModel && timelineModel.summary.remediationActivities > 0
+                    ? `<span class="rounded bg-orange-500/20 px-1.5 py-0.2 font-mono text-[10px] font-bold text-orange-400" title="Auto-remediaciones / RCA">↻ ${timelineModel.summary.remediationActivities}</span>`
+                    : ''
+                }
+              </button>
+            </div>
+          </div>
           <div id="sdlc-lifecycle-stepper"
                data-session-status="${effectiveStatus}"
                data-current-phase="${session.currentPhase || ''}"
@@ -1830,9 +1889,12 @@ async function renderWorkspaceScreenImpl(
           </div>
         </div>
 
-        <!-- Canvas Principal de Conversación -->
+        <!-- Canvas Principal de Conversación / Mapa & Timeline SDLC -->
         <main class="flex flex-1 flex-col overflow-hidden bg-bg-app">
-          <div id="chat-messages-scroll" class="flex-1 overflow-y-auto px-8 py-6 space-y-5">
+          <div id="workspace-timeline-panel" class="${activeWorkspaceTab === 'timeline' ? 'flex flex-1 flex-col overflow-hidden' : 'hidden'}">
+            ${timelineModel ? renderSdlcTimelineView(timelineModel, timelineUiState) : ''}
+          </div>
+          <div id="chat-messages-scroll" class="${activeWorkspaceTab === 'timeline' ? 'hidden' : 'flex-1 overflow-y-auto px-8 py-6 space-y-5'}">
             ${!handle || !session.workspacePath
               ? `
                   <div class="max-w-3xl w-full rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 shadow-sm space-y-3">
@@ -2415,21 +2477,21 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
-            <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida antes de COMPLETED (sin tarjeta HITL activa) -->
+            <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida o interrumpida tras recarga antes de COMPLETED -->
             ${!running &&
               !isPhase0Waiting &&
               !isPhase1Waiting &&
               !isPhase3Waiting &&
               !isPhase4Waiting &&
-              session.currentPhase !== 'COMPLETED' &&
-              (session.status === SessionStatus.IDLE || session.status === SessionStatus.ERROR) &&
+              effectiveCurrentPhase !== 'COMPLETED' &&
+              (effectiveStatus === SessionStatus.IDLE || effectiveStatus === SessionStatus.ERROR || isInterruptedMidRun) &&
               messages.length > 0
       ? `
                   <div id="sdlc-resume-card" class="max-w-3xl w-full rounded-2xl border border-primary/30 bg-bg-card p-4 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div class="space-y-0.5 min-w-0">
                       <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
                         ${heroIcon('arrow-path', 'h-4 w-4 text-primary shrink-0')}
-                        <span>Ejecución SDLC detenida en <code class="font-mono text-primary">${escapeHtml(session.currentPhase || 'SDLC')}</code></span>
+                        <span>${isInterruptedMidRun ? 'Ejecución SDLC interrumpida a medias (tras recarga) en' : 'Ejecución SDLC detenida en'} <code class="font-mono text-primary">${escapeHtml(effectiveCurrentPhase || 'SDLC')}</code></span>
                       </div>
                       <p class="text-[11px] text-text-muted">
                         El último checkpoint está guardado. Puedes reanudar el grafo desde este punto sin perder el progreso verificado.
@@ -3102,6 +3164,27 @@ async function renderWorkspaceScreenImpl(
     updateLifecycleStepperInDom(root, sessionId)
     void runAgentSessionTurn(sessionId, promptMessage, phase0ThreeStepPayload)
     await renderWorkspaceScreen(root, sessionId, rerender)
+  }
+
+  // Conmutar entre pestaña de Conversación y Mapa & Timeline SDLC
+  root.querySelectorAll<HTMLButtonElement>('[data-workspace-tab]').forEach((tabBtn) => {
+    tabBtn.addEventListener('click', () => {
+      const nextTab = tabBtn.dataset.workspaceTab as 'chat' | 'timeline'
+      if ((nextTab === 'chat' || nextTab === 'timeline') && nextTab !== activeWorkspaceTab) {
+        activeWorkspaceTab = nextTab
+        void renderWorkspaceScreen(root, sessionId, rerender)
+      }
+    })
+  })
+
+  // Enlazar interactividad de pastillas expandibles, filtros y detalle en Mapa & Timeline
+  const timelineContainer = root.querySelector('#workspace-timeline-panel')
+  if (timelineContainer && timelineModel && activeWorkspaceTab === 'timeline') {
+    const rebindTimeline = () => {
+      timelineContainer.innerHTML = renderSdlcTimelineView(timelineModel, timelineUiState)
+      attachSdlcTimelineListeners(timelineContainer, timelineModel, timelineUiState, rebindTimeline)
+    }
+    attachSdlcTimelineListeners(timelineContainer, timelineModel, timelineUiState, rebindTimeline)
   }
 
   // Reanudar ejecución SDLC desde el último checkpoint guardado

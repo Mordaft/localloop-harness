@@ -252,6 +252,29 @@ export interface ProjectProgressEvent {
   evidenceSummary: string
 }
 
+export type SdlcActivityKind = 'planned' | 'remediation' | 'hitl' | 'rca' | 'routing'
+export type SdlcActivityStatus = 'planned' | 'running' | 'completed' | 'waiting' | 'failed' | 'skipped'
+
+export interface SdlcActivityEntry {
+  id: string
+  nodeName: string
+  label: string
+  phase: SdlcPhase
+  iteration: number
+  kind: SdlcActivityKind
+  status: SdlcActivityStatus
+  componentId?: string
+  parentId?: string
+  dependsOn?: string[]
+  startedAt: string
+  endedAt?: string
+  durationMs?: number
+  attempt?: number
+  verificationRoute?: 'js_sandbox' | 'browser_iframe_sandbox' | 'tether_cli' | 'assisted_hitl'
+  summary?: string
+  triggeredByActivityId?: string
+}
+
 export interface AssistedExecutionRequest {
   requestId: string
   componentId?: string
@@ -481,6 +504,27 @@ export const SDLCState = Annotation.Root({
       const existingIds = new Set(curr.map((e) => e.id))
       const newItems = next.filter((e) => !existingIds.has(e.id))
       return [...curr, ...newItems]
+    },
+    default: () => [],
+  }),
+
+  // TRAZABILIDAD TEMPORAL EN VIVO (Mapa & Timeline SDLC con rondas e iteraciones)
+  iterationNumber: Annotation<number>({
+    reducer: (curr, next) => (typeof next === 'number' && next >= 1 ? Math.max(curr, next) : curr),
+    default: () => 1,
+  }),
+  activityTimeline: Annotation<SdlcActivityEntry[]>({
+    reducer: (curr, next) => {
+      if (!next || next.length === 0) return curr
+      const map = new Map<string, SdlcActivityEntry>()
+      for (const item of curr) {
+        map.set(item.id, item)
+      }
+      for (const item of next) {
+        const prev = map.get(item.id)
+        map.set(item.id, prev ? { ...prev, ...item } : item)
+      }
+      return Array.from(map.values())
     },
     default: () => [],
   }),

@@ -934,17 +934,17 @@ export async function node_phase4_business_decision(state: SDLCStateType): Promi
     explicitDecision = state.businessApproval.approved ? 'APPROVED' : 'REJECTED'
   } else if (trimmedUser.length > 0) {
     const isExplicitReject =
-      /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|rca|bug)\b/i.test(
+      /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|resiliencia|resilience|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|reparar|rehacer|incorrecto|incompleto|rca|bug)\b/i.test(
         lowerUser,
       )
     const isExplicitApprove =
-      /\b(apruebo|aprobado|aprobar|aprobación|conforme|ok|adelante|proceder|accept|accepted|approve|approved|sí|si|de acuerdo|visto bueno|validado|correcto)\b/i.test(
+      /\b(apruebo|aprobado|aprobar|aprobación|conforme|ok|adelante|proceder|accept|accepted|approve|approved|sí|de acuerdo|visto bueno|validado|correcto)\b/i.test(
         lowerUser,
-      )
+      ) || /^\s*si\b/i.test(lowerUser)
 
-    if (isExplicitReject && !isExplicitApprove) {
+    if (isExplicitReject) {
       explicitDecision = 'REJECTED'
-    } else if (isExplicitApprove && !isExplicitReject) {
+    } else if (isExplicitApprove) {
       explicitDecision = 'APPROVED'
     } else {
       explicitDecision = 'AMBIGUOUS'

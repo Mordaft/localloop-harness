@@ -2,6 +2,10 @@ import { END, START, StateGraph } from '@langchain/langgraph'
 import { getSharedIndexedDBSaver } from '../memory/indexeddb-saver'
 import { SDLCState } from './sdlc-state'
 import {
+  buildLiveSdlcTimeline,
+  withActivityTimeline,
+} from './sdlc/timeline/live-timeline-projector'
+import {
   node_phase0_assess,
   node_phase0_ask_discovery,
   node_phase0_process_discovery,
@@ -23,38 +27,38 @@ import {
 /**
  * CONSTRUCCIÓN DEL GRAFO DE ESTADOS SDLC (LANGGRAPH)
  * Orquesta el ciclo de vida completo de ingeniería de software (Fases 0 a 6)
- * con dependencias Fin-Inicio en componentes y 3 puntos de interrupción HITL.
+ * con dependencias Fin-Inicio en componentes y 4 puntos de interrupción HITL.
  */
 const workflow = new StateGraph(SDLCState)
   // Nodos Fase 0: Descubrimiento & Rigor Arquitectónico
-  .addNode('phase0_assess', node_phase0_assess)
-  .addNode('phase0_ask_discovery', node_phase0_ask_discovery)
-  .addNode('phase0_process_discovery', node_phase0_process_discovery)
+  .addNode('phase0_assess', withActivityTimeline('phase0_assess', node_phase0_assess))
+  .addNode('phase0_ask_discovery', withActivityTimeline('phase0_ask_discovery', node_phase0_ask_discovery))
+  .addNode('phase0_process_discovery', withActivityTimeline('phase0_process_discovery', node_phase0_process_discovery))
 
   // Nodos Fase 1: Planificación WBS, DAG y Framework
-  .addNode('phase1_strategy_and_plan', node_phase1_strategy_and_plan)
-  .addNode('phase1_confirm_framework', node_phase1_confirm_framework)
+  .addNode('phase1_strategy_and_plan', withActivityTimeline('phase1_strategy_and_plan', node_phase1_strategy_and_plan))
+  .addNode('phase1_confirm_framework', withActivityTimeline('phase1_confirm_framework', node_phase1_confirm_framework))
 
   // Despachador de Componentes (Fin-Inicio)
-  .addNode('component_scheduler', node_component_scheduler)
+  .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
 
   // Nodos Fase 2 & 3: Diseño, Construcción, Pruebas Unitarias y Ejecución Asistida HITL por Componente
-  .addNode('phase2_technical_design', node_phase2_technical_design)
-  .addNode('phase2_gatekeeper', node_phase2_gatekeeper)
-  .addNode('phase3_implement_component', node_phase3_implement_component)
-  .addNode('phase3_unit_tests', node_phase3_unit_tests)
-  .addNode('phase3_assisted_execution', node_phase3_assisted_execution)
+  .addNode('phase2_technical_design', withActivityTimeline('phase2_technical_design', node_phase2_technical_design))
+  .addNode('phase2_gatekeeper', withActivityTimeline('phase2_gatekeeper', node_phase2_gatekeeper))
+  .addNode('phase3_implement_component', withActivityTimeline('phase3_implement_component', node_phase3_implement_component))
+  .addNode('phase3_unit_tests', withActivityTimeline('phase3_unit_tests', node_phase3_unit_tests))
+  .addNode('phase3_assisted_execution', withActivityTimeline('phase3_assisted_execution', node_phase3_assisted_execution))
 
   // Nodos Fase 4: Integración E2E y Auditoría de Negocio
-  .addNode('phase4_e2e_runner', node_phase4_e2e_runner)
-  .addNode('phase4_business_compile', node_phase4_business_compile)
-  .addNode('phase4_business_decision', node_phase4_business_decision)
+  .addNode('phase4_e2e_runner', withActivityTimeline('phase4_e2e_runner', node_phase4_e2e_runner))
+  .addNode('phase4_business_compile', withActivityTimeline('phase4_business_compile', node_phase4_business_compile))
+  .addNode('phase4_business_decision', withActivityTimeline('phase4_business_decision', node_phase4_business_decision))
 
   // Nodo Fase 5: Resiliencia y RCA
-  .addNode('phase5_resilience', node_phase5_resilience)
+  .addNode('phase5_resilience', withActivityTimeline('phase5_resilience', node_phase5_resilience))
 
   // Nodo Fase 6: Proyección Documental y Cierre
-  .addNode('phase6_doc_projection', node_phase6_doc_projection)
+  .addNode('phase6_doc_projection', withActivityTimeline('phase6_doc_projection', node_phase6_doc_projection))
 
   // BORDES Y RUTAS CONDICIONALES
   .addEdge(START, 'phase0_assess')
@@ -185,3 +189,4 @@ export {
   generateComponentCode,
   type GeneratedComponentArtifacts,
 } from './sdlc'
+export { buildLiveSdlcTimeline, withActivityTimeline }
