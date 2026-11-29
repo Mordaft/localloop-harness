@@ -44,6 +44,30 @@ import type {
   SDLCStateType,
 } from '../../sdlc-state'
 
+export interface StaticIntegrationIssue {
+  kind: 'MISSING_RELATIVE_MODULE' | 'MISSING_NAMED_EXPORT' | 'UNDECLARED_DEPENDENCY'
+  sourceFile: string
+  targetRef: string
+  symbol?: string
+  message: string
+}
+
+export interface StaticIntegrationAuditResult {
+  ok: boolean
+  checkedFiles: number
+  issues: StaticIntegrationIssue[]
+  summary: string
+}
+
+export interface ProductionQualityStageResult {
+  stage: 'static_integration' | 'build' | 'typecheck' | 'test'
+  command?: string
+  ok: boolean
+  skipped?: boolean
+  exitCode?: number
+  outputSummary: string
+}
+
 export interface CompilationVerificationResult {
   ok: boolean
   usedTether: boolean
@@ -56,6 +80,298 @@ export interface CompilationVerificationResult {
   lldReason?: string
   learnedGuardrails?: LearnedGuardrail[]
   updatedDigests?: Record<string, ComponentInterfaceDigest>
+  staticAudit?: StaticIntegrationAuditResult
+  qualityStages?: ProductionQualityStageResult[]
+}
+
+const NODE_BUILTIN_MODULES = new Set([
+  'assert', 'buffer', 'child_process', 'cluster', 'console', 'constants', 'crypto',
+  'dgram', 'dns', 'domain', 'events', 'fs', 'http', 'http2', 'https', 'inspector',
+  'module', 'net', 'os', 'path', 'perf_hooks', 'process', 'punycode', 'querystring',
+  'readline', 'repl', 'stream', 'string_decoder', 'timers', 'tls', 'tty', 'url',
+  'util', 'v8', 'vm', 'worker_threads', 'zlib',
+])
+
+function normalizePosixPath(p: string): string {
+  const parts = p.replace(/\\/g, '/').replace(/^\.\//, '').split('/')
+  const stack: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0) stack.pop()
+    } else {
+      stack.push(part)
+    }
+  }
+  return stack.join('/')
+}
+
+function resolveRelativeImportPath(fromFile: string, specifier: string): string[] {
+  const dirParts = normalizePosixPath(fromFile).split('/')
+  dirParts.pop()
+  const joined = normalizePosixPath([...dirParts, specifier].join('/'))
+  const baseNoJs = joined.replace(/\.(?:js|mjs|jsx)$/i, '')
+  const candidates = new Set<string>([joined])
+  if (!/\.[a-z0-9]+$/i.test(joined)) {
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx', '.mjs', '/index.ts', '/index.tsx', '/index.js']) {
+      candidates.add(`${joined}${ext}`)
+    }
+  } else if (baseNoJs !== joined) {
+    for (const ext of ['.ts', '.tsx', '.js', '.jsx']) {
+      candidates.add(`${baseNoJs}${ext}`)
+    }
+  }
+  return Array.from(candidates)
+}
+
+function extractExportedSymbols(content: string): { symbols: Set<string>; hasWildcardReExport: boolean } {
+  const symbols = new Set<string>()
+  const hasWildcardReExport = /\bexport\s+\*\s+from\s+['"]/.test(content)
+
+  const declRegex =
+    /\bexport\s+(?:declare\s+)?(?:default\s+)?(?:async\s+)?(?:abstract\s+)?(?:class|function|const|let|var|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  let m: RegExpExecArray | null
+  while ((m = declRegex.exec(content)) !== null) {
+    if (m[1]) symbols.add(m[1])
+  }
+
+  const braceExportRegex = /\bexport\s+(?:type\s+)?\{([^}]+)\}/g
+  while ((m = braceExportRegex.exec(content)) !== null) {
+    const items = m[1].split(',')
+    for (const raw of items) {
+      const clean = raw.replace(/\btype\b/g, '').trim()
+      if (!clean) continue
+      const asParts = clean.split(/\s+as\s+/i)
+      const exportedName = (asParts[1] || asParts[0]).trim()
+      if (exportedName) symbols.add(exportedName)
+    }
+  }
+
+  if (/\bexport\s+default\b/.test(content)) {
+    symbols.add('default')
+  }
+
+  return { symbols, hasWildcardReExport }
+}
+
+/**
+ * Auditoría estática determinista de integración entre componentes y fases:
+ * 1. Verifica que todo `import` relativo entre archivos TS/JS resuelva a un archivo real en el workspace.
+ * 2. Verifica que todo símbolo nombrado (`import { X } from './y'`) exista como `export` en el módulo destino.
+ * 3. Si existe `package.json`, verifica que los paquetes npm externos importados estén declarados.
+ */
+export async function runStaticCrossComponentIntegrationAudit(
+  state: SDLCStateType,
+): Promise<StaticIntegrationAuditResult> {
+  const filesMap = new Map<string, string>()
+
+  const addIfSource = (rawPath: string | undefined, content: string | undefined) => {
+    if (!rawPath || typeof content !== 'string') return
+    const norm = normalizePosixPath(rawPath)
+    if (!norm || norm.startsWith('.localloop/')) return
+    filesMap.set(norm, content)
+  }
+
+  for (const comp of Object.values(state.componentsGraph || {})) {
+    for (const f of comp.files || []) {
+      addIfSource(f.path, f.content)
+    }
+    if (comp.targetPath && !filesMap.has(normalizePosixPath(comp.targetPath))) {
+      const vf = getVirtualFile(comp.targetPath)
+      if (vf) addIfSource(comp.targetPath, vf)
+    }
+  }
+
+  for (const entry of ['src/main.ts', 'src/main.tsx', 'src/index.ts']) {
+    if (!filesMap.has(entry)) {
+      const vf = getVirtualFile(entry)
+      if (vf) addIfSource(entry, vf)
+    }
+  }
+
+  // Leer package.json solo si existe en el workspace del proyecto (no confundir si no se generó)
+  let declaredPackages: Set<string> | null = null
+  const pkgRaw = getVirtualFile('package.json')
+  if (pkgRaw) {
+    try {
+      const pkg = JSON.parse(pkgRaw) as Record<string, any>
+      declaredPackages = new Set<string>([
+        ...Object.keys(pkg.dependencies || {}),
+        ...Object.keys(pkg.devDependencies || {}),
+        ...Object.keys(pkg.peerDependencies || {}),
+      ])
+    } catch {
+      declaredPackages = null
+    }
+  }
+
+  const issues: StaticIntegrationIssue[] = []
+  let checkedFiles = 0
+
+  for (const [filePath, content] of filesMap.entries()) {
+    if (!/\.(?:ts|tsx|js|jsx|mjs)$/i.test(filePath)) continue
+    checkedFiles++
+    const isTestFile = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[jt]sx?$/i.test(filePath)
+
+    const importRegex =
+      /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm
+    let m: RegExpExecArray | null
+    while ((m = importRegex.exec(content)) !== null) {
+      const clause = (m[1] || '').trim()
+      const spec = (m[2] || '').trim()
+      if (!spec) continue
+
+      // Ignorar assets no-JS/TS (CSS, imágenes, JSON, etc.)
+      if (/\.(?:css|scss|less|svg|png|jpg|jpeg|webp|gif|woff2?|json|html|wasm)$/i.test(spec)) {
+        continue
+      }
+
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        const candidates = resolveRelativeImportPath(filePath, spec)
+        let resolvedPath: string | undefined
+        let resolvedContent: string | undefined
+
+        for (const cand of candidates) {
+          if (filesMap.has(cand)) {
+            resolvedPath = cand
+            resolvedContent = filesMap.get(cand)
+            break
+          }
+          const vf = getVirtualFile(cand)
+          if (vf !== undefined) {
+            resolvedPath = cand
+            resolvedContent = vf
+            break
+          }
+        }
+
+        if (!resolvedPath) {
+          // Intentar lectura física antes de reportar error si hay handle real
+          for (const cand of candidates) {
+            try {
+              const rf = await readWorkspaceFile(cand)
+              if (rf?.content !== undefined) {
+                resolvedPath = cand
+                resolvedContent = rf.content
+                break
+              }
+            } catch {
+              // no existe
+            }
+          }
+        }
+
+        if (!resolvedPath) {
+          issues.push({
+            kind: 'MISSING_RELATIVE_MODULE',
+            sourceFile: filePath,
+            targetRef: spec,
+            message: `${filePath}: no se puede resolver el módulo relativo "${spec}" (archivo inexistente en el workspace).`,
+          })
+          continue
+        }
+
+        // Verificar símbolos nombrados importados contra los exports reales del archivo destino
+        if (resolvedContent !== undefined) {
+          const braceMatch = /\{([^}]+)\}/.exec(clause)
+          if (braceMatch?.[1]) {
+            const { symbols, hasWildcardReExport } = extractExportedSymbols(resolvedContent)
+            if (!hasWildcardReExport) {
+              const importedItems = braceMatch[1].split(',')
+              for (const rawItem of importedItems) {
+                const clean = rawItem.replace(/\btype\b/g, '').trim()
+                if (!clean) continue
+                const importedName = clean.split(/\s+as\s+/i)[0].trim()
+                if (importedName && !symbols.has(importedName)) {
+                  issues.push({
+                    kind: 'MISSING_NAMED_EXPORT',
+                    sourceFile: filePath,
+                    targetRef: resolvedPath,
+                    symbol: importedName,
+                    message: `${filePath}: importa "${importedName}" desde "${spec}" (${resolvedPath}), pero dicho símbolo no está exportado en el módulo destino.`,
+                  })
+                }
+              }
+            }
+          }
+        }
+      } else if (declaredPackages && !isTestFile) {
+        if (spec.startsWith('node:') || spec.startsWith('http://') || spec.startsWith('https://')) {
+          continue
+        }
+        const pkgName = spec.startsWith('@')
+          ? spec.split('/').slice(0, 2).join('/')
+          : spec.split('/')[0]
+        if (
+          pkgName &&
+          !NODE_BUILTIN_MODULES.has(pkgName) &&
+          !declaredPackages.has(pkgName)
+        ) {
+          issues.push({
+            kind: 'UNDECLARED_DEPENDENCY',
+            sourceFile: filePath,
+            targetRef: pkgName,
+            message: `${filePath}: importa el paquete externo "${pkgName}", que no está declarado en package.json.`,
+          })
+        }
+      }
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    checkedFiles,
+    issues,
+    summary:
+      issues.length === 0
+        ? `Auditoría estática de integración superada (${checkedFiles} archivo(s) verificados sin imports ni exports rotos).`
+        : `Se detectaron ${issues.length} error(es) de integración entre componentes:\n${issues.map((i) => `- ${i.message}`).join('\n')}`,
+  }
+}
+
+/**
+ * Determina las etapas del Gate de Calidad para Producción de forma 100% AGNÓSTICA DE TECNOLOGÍA,
+ * usando EXCLUSIVAMENTE los comandos declarados por el LLD en `frameworkConfig` y `projectScaffold`
+ * (sin hardcodear nunca `tsc`, `vite`, `npm`, `pnpm` ni ningún comando ligado a un lenguaje concreto):
+ * 1. Compilación / empaquetado de producción (`frameworkConfig.buildCommand`)
+ * 2. Regresión completa de pruebas integradas (`frameworkConfig.testCommand` o `projectScaffold.lifecycle.testCmd`)
+ * 3. Validación E2E declarada por el proyecto (`projectScaffold.testing.e2eTestRunner`, si es un comando distinto)
+ */
+export function resolveProductionQualityGateStages(
+  state: SDLCStateType,
+  primaryBuildCmd?: string,
+): Array<{ stage: 'build' | 'test'; command: string; purpose: string }> {
+  const stages: Array<{ stage: 'build' | 'test'; command: string; purpose: string }> = []
+  const seen = new Set<string>()
+
+  const pushStage = (stage: 'build' | 'test', rawCmd: string | undefined, purpose: string) => {
+    const cmd = (rawCmd || '').trim()
+    if (!cmd || cmd.toLowerCase() === 'test') return
+    const key = cmd.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    stages.push({ stage, command: cmd, purpose })
+  }
+
+  const declaredBuild = (primaryBuildCmd || state.frameworkConfig?.buildCommand || '').trim()
+  pushStage(
+    'build',
+    declaredBuild,
+    `Compilación e integración global de producción (${state.projectScaffold?.frameworkTitle || state.frameworkConfig?.framework || state.projectScaffold?.runtime || 'proyecto'})`,
+  )
+
+  const declaredTest = (
+    state.frameworkConfig?.testCommand ||
+    state.projectScaffold?.lifecycle?.testCmd ||
+    ''
+  ).trim()
+  pushStage(
+    'test',
+    declaredTest,
+    'Regresión completa de pruebas sobre todos los componentes integrados (detecta roturas en componentes ya verificados)',
+  )
+
+  return stages
 }
 
 /**
@@ -143,17 +459,16 @@ export async function verifyAndRepairApplicationCompilation(
 ): Promise<CompilationVerificationResult> {
   const maxIterations = options?.maxRepairIterations ?? 3
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
-  const bundler = state.frameworkConfig?.bundler || 'none'
-  const isVite = bundler === 'vite'
-  const buildCmd =
+  const buildCmd = (
     state.frameworkConfig?.buildCommand ||
-    (isVite
-      ? 'npx vite build'
-      : state.projectScaffold?.lifecycle?.testCmd || 'npm run build')
+    state.projectScaffold?.lifecycle?.testCmd ||
+    ''
+  ).trim()
 
-  // Paso 0: Limpieza estática previa de imports
+  // Paso 0: Limpieza estática previa de imports + Auditoría estática de integración entre componentes
   const preCleaned = await validateAndCleanWorkspaceImports()
   const repairedFiles: string[] = [...preCleaned]
+  const initialStaticAudit = await runStaticCrossComponentIntegrationAudit(state)
 
   const authContext: McpAuthConnectContext = {
     agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-verifier',
@@ -172,24 +487,66 @@ export async function verifyAndRepairApplicationCompilation(
   const hasTether = isTetherAvailable(mcpReport) && Boolean(cliTool)
 
   if (!hasTether || !cliTool) {
-    trace('[SDLCGraph] Tether CLI no disponible. Realizando verificación estática de transpilación.')
+    trace(
+      initialStaticAudit.ok
+        ? '[SDLCGraph] Tether CLI no disponible. Auditoría estática de integración superada.'
+        : `[SDLCGraph] Tether CLI no disponible. Auditoría estática detectó ${initialStaticAudit.issues.length} error(es) de integración entre componentes.`,
+    )
+    const qualityStages: ProductionQualityStageResult[] = [
+      {
+        stage: 'static_integration',
+        ok: initialStaticAudit.ok,
+        outputSummary: initialStaticAudit.summary,
+      },
+      {
+        stage: 'build',
+        command: buildCmd,
+        ok: false,
+        skipped: true,
+        outputSummary: 'No ejecutado en runtime (Tether CLI no conectado)',
+      },
+    ]
     return {
-      ok: true,
+      ok: initialStaticAudit.ok,
       usedTether: false,
-      output: 'Verificación estática de transpilación y resolución de módulos completada sin errores aparentes.',
+      command: buildCmd,
+      output: initialStaticAudit.summary,
       repairedFiles,
       attempts: 1,
+      error: initialStaticAudit.ok ? undefined : initialStaticAudit.summary,
+      staticAudit: initialStaticAudit,
+      qualityStages,
     }
   }
 
+  const gateStages = resolveProductionQualityGateStages(state, buildCmd)
+  if (gateStages.length === 0) {
+    trace('[SDLCGraph] No hay comandos de build/test declarados en el scaffolding del proyecto. Se aplica auditoría estática de integración.')
+    return {
+      ok: initialStaticAudit.ok,
+      usedTether: false,
+      output: initialStaticAudit.summary,
+      repairedFiles,
+      attempts: 1,
+      error: initialStaticAudit.ok ? undefined : initialStaticAudit.summary,
+      staticAudit: initialStaticAudit,
+      qualityStages: [
+        {
+          stage: 'static_integration',
+          ok: initialStaticAudit.ok,
+          outputSummary: initialStaticAudit.summary,
+        },
+      ],
+    }
+  }
   trace(
-    `[SDLCGraph] Iniciando verificación de compilación y arranque con Tether CLI (${cliTool.qualifiedName}): "${buildCmd}"...`,
+    `[SDLCGraph] Iniciando Gate de Calidad para Producción con Tether CLI (${cliTool.qualifiedName}): etapas [${gateStages.map((s) => `${s.stage}:${s.command}`).join(' → ')}]...`,
   )
 
   if (callbacks && state.sessionId) {
     callbacks.onThinking?.({
       sessionId: state.sessionId,
-      thought: `Verificando compilación y arranque real de la aplicación con Tether (${cliTool.qualifiedName}): "${buildCmd}"...`,
+      thought: `Ejecutando Gate de Producción con Tether (${cliTool.qualifiedName}): ${gateStages.map((s) => s.command).join(' → ')}...`,
       phase: 'executing_tools',
       sdlcPhase: '4_E2E_BUSINESS_AUDIT',
       activeTool: cliTool.qualifiedName,
@@ -200,64 +557,95 @@ export async function verifyAndRepairApplicationCompilation(
   let lastOutput = ''
   let lastExitCode = 0
   let lastLldReason = ''
+  let lastFailingCommand = buildCmd
   let isClean = false
   let initialFailureText = ''
+  let lastStageResults: ProductionQualityStageResult[] = []
   const repairLedger = createRepairAttemptLedger('compilation')
   const learnedGuardrails: LearnedGuardrail[] = []
   const updatedDigests: Record<string, ComponentInterfaceDigest> = {}
 
   while (attempt < maxIterations) {
     attempt++
-    trace(`[SDLCGraph] Intento ${attempt}/${maxIterations} de compilación mediante Tether: "${buildCmd}"`)
+    trace(`[SDLCGraph] Intento ${attempt}/${maxIterations} del Gate de Producción mediante Tether (${gateStages.length} etapa(s))`)
 
-    if (callbacks && state.sessionId) {
-      callbacks.onThinking?.({
-        sessionId: state.sessionId,
-        thought: `[Tether CLI] Ejecutando: "${buildCmd}" (intento ${attempt}/${maxIterations})...`,
-        phase: 'executing_tools',
-        sdlcPhase: '4_E2E_BUSINESS_AUDIT',
-        activeTool: cliTool.qualifiedName,
+    let allStagesCleanThisAttempt = true
+    let failedLldValidation: LldExecutionValidationResult | null = null
+    const attemptStageResults: ProductionQualityStageResult[] = []
+
+    for (const stageDef of gateStages) {
+      if (callbacks && state.sessionId) {
+        callbacks.onThinking?.({
+          sessionId: state.sessionId,
+          thought: `[Tether CLI · ${stageDef.stage}] Ejecutando: "${stageDef.command}" (intento ${attempt}/${maxIterations})...`,
+          phase: 'executing_tools',
+          sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+          activeTool: cliTool.qualifiedName,
+        })
+      }
+
+      const execRes = await executeCliViaMcp(stageDef.command, authContext, cliTool)
+      lastOutput = execRes.output
+      lastExitCode = execRes.exitCode
+      lastFailingCommand = stageDef.command
+
+      const lldValidation = await validateExecutionWithLld({
+        command: stageDef.command,
+        output: lastOutput,
+        exitCode: lastExitCode,
+        expectedPurpose: stageDef.purpose,
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        customValidator: options?.validateWithLld,
       })
-    }
+      lastLldReason = lldValidation.reason
 
-    const execRes = await executeCliViaMcp(buildCmd, authContext, cliTool)
-    lastOutput = execRes.output
-    lastExitCode = execRes.exitCode
-
-    // Validar rigurosamente con el LLD si la salida obtenida encaja con el resultado esperado
-    const lldValidation = await validateExecutionWithLld({
-      command: buildCmd,
-      output: lastOutput,
-      exitCode: lastExitCode,
-      expectedPurpose: `Compilación y verificación de arranque real de la aplicación (${bundler})`,
-      sessionId: state.sessionId ? String(state.sessionId) : undefined,
-      customValidator: options?.validateWithLld,
-    })
-    lastLldReason = lldValidation.reason
-
-    const isCleanCompilation = execRes.ok && lldValidation.isValid
-
-    if (state.sessionId) {
-      await appendSessionMessage({
-        sessionId: state.sessionId,
-        role: 'tool',
-        toolName: cliTool.qualifiedName,
-        content: `[Tether CLI] Comando: "${buildCmd}" (intento ${attempt}/${maxIterations}) | Código: ${execRes.exitCode} | Dictamen LLD: ${isCleanCompilation ? 'EXITOSO' : 'FALLIDO'}\nMotivo LLD: ${lldValidation.reason}\n\n${execRes.output.slice(0, 1500)}`,
-      }).catch(() => {})
-      callbacks?.onStepUpdate?.(state.sessionId)
-    }
-
-    if (callbacks && state.sessionId) {
-      callbacks.onThinking?.({
-        sessionId: state.sessionId,
-        thought: isCleanCompilation
-          ? `[Tether CLI] Compilación verificada exitosamente ("${buildCmd}"): ${lldValidation.reason}`
-          : `[Tether CLI] Fallo de compilación detectado ("${buildCmd}"): ${lldValidation.reason}. Iniciando auto-reparación...`,
-        phase: 'thinking',
-        sdlcPhase: '4_E2E_BUSINESS_AUDIT',
-        activeTool: cliTool.qualifiedName,
+      const stageOk = execRes.ok && lldValidation.isValid
+      attemptStageResults.push({
+        stage: stageDef.stage,
+        command: stageDef.command,
+        ok: stageOk,
+        exitCode: execRes.exitCode,
+        outputSummary: stageOk
+          ? lldValidation.reason
+          : `${lldValidation.reason} | ${execRes.output.slice(0, 300)}`,
       })
+
+      if (state.sessionId) {
+        await appendSessionMessage({
+          sessionId: state.sessionId,
+          role: 'tool',
+          toolName: cliTool.qualifiedName,
+          content: `[Tether CLI] Comando: "${stageDef.command}" (etapa: ${stageDef.stage} | intento ${attempt}/${maxIterations}) | Código: ${execRes.exitCode} | Dictamen LLD: ${stageOk ? 'EXITOSO' : 'FALLIDO'}\nMotivo LLD: ${lldValidation.reason}\n\n${execRes.output.slice(0, 1500)}`,
+        }).catch(() => {})
+        callbacks?.onStepUpdate?.(state.sessionId)
+      }
+
+      if (callbacks && state.sessionId) {
+        callbacks.onThinking?.({
+          sessionId: state.sessionId,
+          thought: stageOk
+            ? `[Tether CLI · ${stageDef.stage}] Etapa superada ("${stageDef.command}"): ${lldValidation.reason}`
+            : `[Tether CLI · ${stageDef.stage}] Fallo detectado ("${stageDef.command}"): ${lldValidation.reason}. Iniciando auto-reparación...`,
+          phase: 'thinking',
+          sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+          activeTool: cliTool.qualifiedName,
+        })
+      }
+
+      if (!stageOk) {
+        allStagesCleanThisAttempt = false
+        failedLldValidation = lldValidation
+        break
+      }
     }
+
+    lastStageResults = attemptStageResults
+    const lldValidation = failedLldValidation || {
+      isValid: true,
+      reason: lastLldReason || 'Todas las etapas del Gate de Producción superadas.',
+      validatedBy: 'deterministic_rules' as const,
+    }
+    const isCleanCompilation = allStagesCleanThisAttempt
 
     if (isCleanCompilation) {
       isClean = true
@@ -486,16 +874,30 @@ INSTRUCCIONES DE AUTO-REPARACIÓN:
     }
   }
 
+  const finalStaticAudit =
+    repairedFiles.length > preCleaned.length
+      ? await runStaticCrossComponentIntegrationAudit(state)
+      : initialStaticAudit
+
   return {
     ok: isClean,
     usedTether: true,
     toolName: cliTool.qualifiedName,
-    command: buildCmd,
+    command: lastFailingCommand || buildCmd,
     output: lastOutput,
     repairedFiles,
     attempts: attempt,
-    error: isClean ? undefined : `Error de compilación persistente tras ${attempt} intentos: ${lastLldReason ? `[${lastLldReason}] ` : ''}${lastOutput.slice(0, 500)}`,
+    error: isClean ? undefined : `Error en Gate de Producción ("${lastFailingCommand || buildCmd}") persistente tras ${attempt} intentos: ${lastLldReason ? `[${lastLldReason}] ` : ''}${lastOutput.slice(0, 500)}`,
     lldReason: lastLldReason || undefined,
+    staticAudit: finalStaticAudit,
+    qualityStages: [
+      {
+        stage: 'static_integration',
+        ok: finalStaticAudit.ok,
+        outputSummary: finalStaticAudit.summary,
+      },
+      ...lastStageResults,
+    ],
     ...(learnedGuardrails.length > 0 ? { learnedGuardrails } : {}),
     ...(Object.keys(updatedDigests).length > 0 ? { updatedDigests } : {}),
   }

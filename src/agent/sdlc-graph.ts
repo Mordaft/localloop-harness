@@ -143,8 +143,14 @@ const workflow = new StateGraph(SDLCState)
     return state.currentPhase === '5_STRATEGIC_RESILIENCE' ? 'phase5_resilience' : 'phase6_doc_projection'
   })
 
-  // Enrutamiento tras el bucle de resiliencia (salto directo a Fase 3 para desarrollo y pruebas unitarias de remediación)
+  // Enrutamiento tras el bucle de resiliencia:
+  // - Modo 2 (Iteración transversal de integración Fase 2 + Fase 3): entra en phase2_technical_design sin resetear el DAG
+  // - Modo 1 (Remediación localizada de un componente): salto directo a phase3_implement_component
+  // - Re-planificación global: retorno a phase1_strategy_and_plan
   .addConditionalEdges('phase5_resilience', (state) => {
+    if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE' && state.activeComponentId) {
+      return 'phase2_technical_design'
+    }
     if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && state.activeComponentId) {
       return 'phase3_implement_component'
     }

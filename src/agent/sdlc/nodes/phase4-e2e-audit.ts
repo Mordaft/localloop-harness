@@ -693,50 +693,109 @@ if (typeof document !== 'undefined') {
     await writeWorkspaceFileDirect(sf.path, sf.content)
   }
 
-  // 2.5 Verificación de compilación y arranque con Tether CLI
+  // 2.5 Gate Formal de Calidad para Producción (integración entre componentes + build + tests declarados)
   const compilationCheck = await verifyAndRepairApplicationCompilation(state)
-  if (compilationCheck.usedTether && !compilationCheck.ok) {
+  if (!compilationCheck.ok) {
+    const failureSource = compilationCheck.usedTether
+      ? `Gate de Producción Tether CLI (\`${compilationCheck.command}\`)`
+      : 'Auditoría Estática de Integración entre Componentes'
+    const fullDiagnosticOutput = (
+      compilationCheck.output ||
+      compilationCheck.error ||
+      ''
+    ).trim()
+    const boundedDiagnosticOutput = fullDiagnosticOutput.slice(0, 3000)
+    const boundedError = (
+      compilationCheck.error ||
+      fullDiagnosticOutput.slice(0, 1800)
+    ).slice(0, 1800)
+
+    // Extraer rutas de archivos implicados (de auditoría estática y de la salida del compilador/test runner)
+    const implicatedPathsSet = new Set<string>()
+    for (const issue of compilationCheck.staticAudit?.issues || []) {
+      if (issue.sourceFile) implicatedPathsSet.add(issue.sourceFile.replace(/\\/g, '/'))
+      if (issue.targetRef && issue.targetRef.includes('/')) {
+        implicatedPathsSet.add(issue.targetRef.replace(/\\/g, '/'))
+      }
+    }
+    const pathMatches = fullDiagnosticOutput.matchAll(
+      /(?:^|[\s('"`:])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?=[:(\s'"`),]|$)/gm,
+    )
+    for (const m of pathMatches) {
+      if (m[1] && !m[1].startsWith('http')) {
+        implicatedPathsSet.add(m[1].replace(/\\/g, '/'))
+      }
+    }
+    const implicatedPaths = Array.from(implicatedPathsSet).slice(0, 20)
+
     const compDebt: TechnicalDebtRecord = {
       id: 'td-compilation-failure',
       componentId: state.activeComponentId || 'system',
-      title: 'Fallo de compilación detectado por Tether CLI',
-      description: `Fallo de compilación o arranque detectado por Tether CLI: ${compilationCheck.error || compilationCheck.output.slice(0, 300)}`,
+      title: `Fallo en ${failureSource}`,
+      description: `Fallo en validación de calidad para producción (${failureSource}): ${boundedError}`,
       riskLevel: 'ALTO',
-      mitigationPlan: 'Revisar imports y exports y corregir los defectos en las fases de diseño y construcción.',
+      mitigationPlan: 'Corregir los errores de integración entre fases (imports, exports, tipos, compilación o regresión de tests) antes de solicitar aprobación de negocio.',
       syncedToMcp: false,
       createdAt: new Date().toISOString(),
     }
-    if (!state.technicalDebtList.some((d) => d.id === compDebt.id)) {
+    const existingDebtIdx = state.technicalDebtList.findIndex((d) => d.id === compDebt.id)
+    if (existingDebtIdx >= 0) {
+      state.technicalDebtList[existingDebtIdx] = compDebt
+    } else {
       state.technicalDebtList.push(compDebt)
     }
+
+    const stagesSummaryMd = (compilationCheck.qualityStages || [])
+      .map(
+        (st) =>
+          `- **${st.stage}**${st.command ? ` (\`${st.command}\`)` : ''}: ${st.skipped ? '⏭️ Omitida' : st.ok ? '✅ PASS' : '❌ FAIL'} — ${st.outputSummary.slice(0, 260)}`,
+      )
+      .join('\n')
 
     const failureMsg = {
       role: 'assistant' as const,
       content:
-        `### ❌ Fase 4: Fallo de Compilación y Verificación de Arranque\n\n` +
-        `Se ha detectado un fallo al verificar la compilación o arranque de la aplicación con Tether CLI:\n\n` +
-        `> 🛑 **Detalle:** \`${compilationCheck.error || compilationCheck.output.slice(0, 300)}\`\n\n` +
-        `> 🔄 **Acción Automática:** La Fase 4 valida sin alterar el contenido del proyecto. Se activa el bucle de Resiliencia Estratégica (Fase 5) para diagnosticar la causa raíz y devolver la solución a las fases de diseño y construcción.`,
-      thought: 'Fallo de compilación o arranque en Fase 4. Redirigiendo a Fase 5 (Resiliencia & RCA) para corrección...',
+        `### ❌ Fase 4: Bloqueo en Gate de Calidad para Producción\n\n` +
+        `La solución **no cumple todavía los criterios mínimos para traspaso a producción** (${failureSource}):\n\n` +
+        (stagesSummaryMd ? `${stagesSummaryMd}\n\n` : '') +
+        `> 🛑 **Detalle:** \`${(compilationCheck.error || compilationCheck.output).slice(0, 600)}\`\n\n` +
+        `> 🔄 **Acción Automática:** Se bloquea la pantalla de Aprobación Formal de Negocio y se activa automáticamente la **Fase 5 (Resiliencia Estratégica / RCA)** para diagnosticar la causa raíz y corregir los componentes afectados.`,
+      thought: 'Gate de Calidad para Producción fallido en Fase 4. Activando Fase 5 (Resiliencia & RCA)...',
     }
 
     if (state.sessionId) {
       await updateSessionMetrics(state.sessionId, {
         currentPhase: '5_STRATEGIC_RESILIENCE',
-        status: SessionStatus.WAITING_APPROVAL,
+        status: SessionStatus.RUNNING,
       }).catch(() => {})
     }
 
     await emitSDLCProgress(
       state.sessionId,
       failureMsg,
-      'Fallo de compilación detectado. Activando Resiliencia...',
+      'Gate de producción fallido. Activando Resiliencia (Fase 5)...',
       '4_E2E_BUSINESS_AUDIT',
     )
 
     return {
       currentPhase: '5_STRATEGIC_RESILIENCE',
       technicalDebtList: state.technicalDebtList,
+      e2eEvidences: {
+        ...(state.e2eEvidences || {}),
+        allAssertionsPassed: false,
+        error: boundedError,
+        productionReadinessGate: {
+          passed: false,
+          usedTether: compilationCheck.usedTether,
+          command: compilationCheck.command,
+          stages: (compilationCheck.qualityStages || []).map((st) => ({
+            ...st,
+            outputSummary: st.outputSummary.slice(0, 1500),
+          })),
+          diagnosticOutput: boundedDiagnosticOutput,
+          implicatedPaths,
+        },
+      },
       ...(compilationCheck.learnedGuardrails?.length
         ? { learnedGuardrails: compilationCheck.learnedGuardrails }
         : {}),

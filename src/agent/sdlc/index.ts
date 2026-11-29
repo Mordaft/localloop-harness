@@ -44,7 +44,12 @@ export {
 export {
   verifyAndRepairApplicationCompilation,
   validateAndCleanWorkspaceImports,
+  runStaticCrossComponentIntegrationAudit,
+  resolveProductionQualityGateStages,
   type CompilationVerificationResult,
+  type StaticIntegrationIssue,
+  type StaticIntegrationAuditResult,
+  type ProductionQualityStageResult,
 } from './verification/compilation-verifier'
 export {
   ASSISTED_EXECUTION_TOOL_NAME,

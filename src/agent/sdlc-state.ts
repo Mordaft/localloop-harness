@@ -120,6 +120,8 @@ export interface ComponentNode {
   /** Ficheros generados con su contenido y descripción */
   files?: GeneratedComponentFile[]
   targetState?: 'DESIRED' | 'TRANSITION'
+  /** Alcance de remediación cuando el nodo representa una iteración transversal de integración */
+  remediationScope?: 'single_component' | 'cross_component_integration'
   /** IDs de componentes que deben estar en estado VERIFIED antes de poder iniciar este componente (Fin-Inicio) */
   dependsOn: string[]
   status:

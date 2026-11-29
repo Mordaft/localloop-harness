@@ -10,6 +10,7 @@ import {
   assemblePhaseContext,
   buildComponentScaffoldContract,
   formatComponentScaffoldContractMarkdown,
+  formatE2eInterfaceAtlasMarkdown,
 } from '../../context/context-assembler'
 import type {
   ComponentInterfaceDigest,
@@ -32,20 +33,37 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
   const comp = state.componentsGraph[compId]
   trace(`[SDLCGraph] Elaborando opciones de diseño técnico para ${compId}...`)
 
+  const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
+  const phase4GateRemedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
+    ?.phase4GateRemediation as
+    | {
+        crossComponentMode?: boolean
+        implicatedPaths?: string[]
+        formattedEvidenceMarkdown?: string
+        diagnosticOutput?: string
+      }
+    | undefined
+
   const design = generateComponentDesign(comp, state.marketArchStandard)
   let proposals: TechnicalDesignProposal[] = [
     {
       componentId: compId,
-      approachName: design.approachName,
+      approachName: isCrossComponentRemediation
+        ? 'Plan Quirúrgico de Remediación Transversal (Multi-Componente)'
+        : design.approachName,
       isChosen: true,
-      description: design.description,
+      description: isCrossComponentRemediation
+        ? `Alineación coordinada de contratos, imports/exports e interfaces entre componentes para resolver los errores detectados en el Gate de Producción de Fase 4 (${(phase4GateRemedy?.implicatedPaths || comp.targetPaths || []).join(', ') || 'múltiples módulos'}).`
+        : design.description,
       contracts: design.contracts,
       dependencies: comp.dependsOn || [],
-      tradeOffAnalysis: design.tradeOffAnalysis,
+      tradeOffAnalysis: isCrossComponentRemediation
+        ? 'Minimiza el riesgo de regresiones manteniendo el estado VERIFIED de componentes sanos y aplicando cambios quirúrgicos coordinados entre los archivos implicados.'
+        : design.tradeOffAnalysis,
     },
   ]
 
-  if (hasLoadedWebGuidanceDocs()) {
+  if (isCrossComponentRemediation || hasLoadedWebGuidanceDocs()) {
     const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
     const isUiComp = comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
     const resolvedSkill = RuntimeSkillLoader.resolveContext({
@@ -84,22 +102,41 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       }
     }
 
+    const fullSystemAtlasMd = isCrossComponentRemediation
+      ? formatE2eInterfaceAtlasMarkdown({
+          digests: state.componentInterfaceDigests || {},
+          dagOrder: Object.keys(state.componentsGraph || {}),
+          maxTokenBudget: 3200,
+        })
+      : ''
+
     const phase2DesignAssembled = assemblePhaseContext({
       state,
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
       roleId: 'ComponentTechnical_Designer',
       rolePrologue: resolvedSkill.rolePrologue,
-      roleAddendum: `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos TypeScript SIN hacer preguntas al usuario ni pedir confirmación.`,
+      roleAddendum: isCrossComponentRemediation
+        ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 2): Esta iteración NO está limitada a un único componente. Tu único objetivo es analizar todos los errores detectados en el Gate de Producción de Fase 4, identificar qué contratos/archivos de distintos componentes han divergido y definir un plan quirúrgico coordinado de cambios por archivo sin preguntar al usuario.`
+        : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos SIN hacer preguntas al usuario ni pedir confirmación.`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
       componentId: compId,
-      engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-      ephemeralTaskPrompt: `Componente objetivo: ${comp.name} (\`${compId}\`)\nDescripción: ${comp.description}\nDefine el diseño técnico definitivo y sus contratos TypeScript consultando search_web_guidance y read_web_guidance_doc si aplica.`,
+      engramSliceMarkdown: isCrossComponentRemediation
+        ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
+        : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+      ephemeralTaskPrompt: isCrossComponentRemediation
+        ? `Iteración transversal de remediación: ${comp.name} (\`${compId}\`)
+Objetivo: ${comp.description}
+${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
+Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin restringirte a un solo componente), qué interfaces, imports, tipos o firmas deben corregirse para que la solución completa compile y supere todas las pruebas de integración/regresión.`
+        : `Componente objetivo: ${comp.name} (\`${compId}\`)\nDescripción: ${comp.description}\nDefine el diseño técnico definitivo y sus contratos consultando search_web_guidance y read_web_guidance_doc si aplica.`,
     })
 
     const llmDesign = await streamLlmPhase({
       sessionId: state.sessionId,
-      phaseName: `Fase 2.1: Diseño Técnico — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+      phaseName: isCrossComponentRemediation
+        ? `Fase 2.1: Diseño de Remediación Transversal — ${compId} [Skill: ${resolvedSkill.skill.name}]`
+        : `Fase 2.1: Diseño Técnico — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
       roleId: 'ComponentTechnical_Designer',
       images: isUiComp && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
@@ -109,8 +146,8 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       tools: resolvedSkill.tools,
       maxToolIterations: 3,
       defaultFallback: () => ({
-        content: design.description,
-        thought: `Diseñando contratos técnicos para ${comp.name}...`,
+        content: proposals[0].description,
+        thought: `Diseñando plan técnico para ${comp.name}...`,
       }),
     })
     const proposeCall = llmDesign.toolCalls.find((tc) => tc.name === 'propose_design_options')
@@ -119,12 +156,19 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       proposals = [
         {
           componentId: compId,
-          approachName: String(firstApproach.approachName || design.approachName),
+          approachName: String(firstApproach.approachName || proposals[0].approachName),
           isChosen: true,
-          description: String(firstApproach.description || design.description),
+          description: String(firstApproach.description || proposals[0].description),
           contracts: design.contracts,
           dependencies: comp.dependsOn || [],
-          tradeOffAnalysis: String(firstApproach.tradeOffs || design.tradeOffAnalysis),
+          tradeOffAnalysis: String(firstApproach.tradeOffs || proposals[0].tradeOffAnalysis),
+        },
+      ]
+    } else if (isCrossComponentRemediation && llmDesign.content.trim().length > 20) {
+      proposals = [
+        {
+          ...proposals[0],
+          description: llmDesign.content.trim().slice(0, 2600),
         },
       ]
     }
@@ -217,22 +261,37 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     debtRecord,
   })
 
+  const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
+  const existingPhase4Remedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
+    ?.phase4GateRemediation
+
+  const gatekeeperAtlasMd = isCrossComponentRemediation
+    ? formatE2eInterfaceAtlasMarkdown({
+        digests: state.componentInterfaceDigests || {},
+        dagOrder: Object.keys(state.componentsGraph || {}),
+        maxTokenBudget: 2800,
+      })
+    : ''
+
   const gatekeeperAssembled = assemblePhaseContext({
     state,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'EnterpriseArch_Gatekeeper',
     rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: `IMPORTANTE: Esta es una validación técnica interna del flujo de construcción; NO plantees preguntas abiertas al usuario ni solicites una respuesta humana adicional en esta fase.`,
+    roleAddendum: isCrossComponentRemediation
+      ? `MODO GATEKEEPER TRANSVERSAL (FASE 2): Valida que el plan de remediación multi-componente corrige todos los errores del Gate de Fase 4 sin romper los contratos de los demás componentes. NO plantees preguntas al usuario.`
+      : `IMPORTANTE: Esta es una validación técnica interna del flujo de construcción; NO plantees preguntas abiertas al usuario ni solicites una respuesta humana adicional en esta fase.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     componentId: compId,
-    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(refinedScaffoldContract),
+    engramSliceMarkdown:
+      gatekeeperAtlasMd || formatComponentScaffoldContractMarkdown(refinedScaffoldContract),
     ephemeralTaskPrompt: `Componente a auditar: ${comp.name} (\`${compId}\`)
 Propuesta Técnica Seleccionada: ${chosenProposal.approachName}
 Descripción: ${chosenProposal.description}
 Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED'}
 ¿Es componente transicional de convivencia?: ${isTransition ? 'SÍ (Generar Deuda Técnica)' : 'NO'}
-
+${existingPhase4Remedy?.formattedEvidenceMarkdown ? `\n${existingPhase4Remedy.formattedEvidenceMarkdown}\n` : ''}
 Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en Markdown conciso, sin solicitar intervención del usuario.`,
   })
 
@@ -319,7 +378,15 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     technicalDebtList: debtRecord ? [...state.technicalDebtList, debtRecord] : state.technicalDebtList,
     activeSkill: 'Component_Implementer',
     currentPhase: '3_COMPONENT_CONSTRUCTION',
-    phaseEphemeralContext: {},
+    phaseEphemeralContext:
+      isCrossComponentRemediation && existingPhase4Remedy
+        ? {
+            phase4GateRemediation: {
+              ...existingPhase4Remedy,
+              approvedRemediationPlan: chosenProposal.description,
+            },
+          }
+        : {},
     messages: [...state.messages, gatekeeperMsg],
   }
 }

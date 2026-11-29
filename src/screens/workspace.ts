@@ -729,11 +729,10 @@ export function renderFormattedMarkdown(raw: string): string {
         return `\n___LOCALLOOP_CODE_BLOCK_${idx}___\n`
       }
 
-      const blockHtml = `<div class="my-2.5 overflow-hidden rounded-xl border border-border-default bg-bg-app shadow-sm">${
-        cleanLang
+      const blockHtml = `<div class="my-2.5 overflow-hidden rounded-xl border border-border-default bg-bg-app shadow-sm">${cleanLang
           ? `<div class="flex items-center justify-between border-b border-border-default bg-bg-card/70 px-3 py-1 font-mono text-[10px] text-text-muted"><span class="font-bold uppercase text-primary">${escapeHtmlText(cleanLang)}</span></div>`
           : ''
-      }<pre class="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed text-text-primary whitespace-pre"><code>${escapedCode}</code></pre></div>`
+        }<pre class="overflow-x-auto p-3 font-mono text-[11px] leading-relaxed text-text-primary whitespace-pre"><code>${escapedCode}</code></pre></div>`
       codeBlocks.push(blockHtml)
       return `\n___LOCALLOOP_CODE_BLOCK_${idx}___\n`
     },
@@ -1521,14 +1520,13 @@ class StreamingQueueBatcher {
             <span id="stream-status-badge" class="rounded bg-primary/15 border border-primary/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-primary">En curso</span>
           </div>
         </div>
-        ${
-          config.renderThinking
-            ? `
+        ${config.renderThinking
+          ? `
         <div id="stream-thought-box" class="hidden rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-[11px] text-text-secondary">
           <div class="font-semibold text-primary mb-1 select-none">Razonamiento del Modelo (&lt;think&gt;)</div>
           <pre class="font-mono text-[10px] text-text-muted whitespace-pre-wrap"></pre>
         </div>`
-            : ''
+          : ''
         }
         <div id="stream-content-box" class="leading-relaxed space-y-2 text-text-secondary"></div>
       `
@@ -1815,6 +1813,19 @@ async function renderWorkspaceScreenImpl(
           </div>
 
           <div class="flex items-center gap-2.5">
+            ${!running &&
+      (Boolean(timelineModel && timelineModel.summary.componentsTotal > 0) ||
+        effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
+        effectiveCurrentPhase === '5_STRATEGIC_RESILIENCE' ||
+        effectiveCurrentPhase === 'COMPLETED')
+      ? `
+                <button id="header-rerun-phase4-btn" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-semibold text-primary transition hover:bg-primary/20" title="Forzar relanzamiento completo de Fase 4 (E2E + Gate de Calidad para Producción)">
+                  ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                  <span>Relanzar Fase 4</span>
+                </button>
+              `
+      : ''
+    }
             <button id="reset-session-from-scratch-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-400 transition hover:bg-red-500/20 hover:text-red-300 hover:border-red-500/50" title="${i18n.common.resetProcess}">
               ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
               <span>${i18n.common.restartFromScratch}</span>
@@ -1857,16 +1868,14 @@ async function renderWorkspaceScreenImpl(
                 class="inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${activeWorkspaceTab === 'timeline' ? 'bg-primary text-white shadow-sm' : 'text-text-secondary hover:text-text-primary'}"
               >
                 <span>🗺️ Mapa &amp; Timeline</span>
-                ${
-                  timelineModel
-                    ? `<span class="rounded px-1.5 py-0.2 font-mono text-[10px] ${activeWorkspaceTab === 'timeline' ? 'bg-white/20 text-white' : 'bg-bg-app text-text-muted'}">${timelineModel.summary.completedActivities}/${timelineModel.summary.totalPlannedActivities}</span>`
-                    : ''
-                }
-                ${
-                  timelineModel && timelineModel.summary.remediationActivities > 0
-                    ? `<span class="rounded bg-orange-500/20 px-1.5 py-0.2 font-mono text-[10px] font-bold text-orange-400" title="Auto-remediaciones / RCA">↻ ${timelineModel.summary.remediationActivities}</span>`
-                    : ''
-                }
+                ${timelineModel
+      ? `<span class="rounded px-1.5 py-0.2 font-mono text-[10px] ${activeWorkspaceTab === 'timeline' ? 'bg-white/20 text-white' : 'bg-bg-app text-text-muted'}">${timelineModel.summary.completedActivities}/${timelineModel.summary.totalPlannedActivities}</span>`
+      : ''
+    }
+                ${timelineModel && timelineModel.summary.remediationActivities > 0
+      ? `<span class="rounded bg-orange-500/20 px-1.5 py-0.2 font-mono text-[10px] font-bold text-orange-400" title="Auto-remediaciones / RCA">↻ ${timelineModel.summary.remediationActivities}</span>`
+      : ''
+    }
               </button>
             </div>
           </div>
@@ -1875,17 +1884,17 @@ async function renderWorkspaceScreenImpl(
                data-current-phase="${session.currentPhase || ''}"
                class="flex items-center gap-2 overflow-x-auto text-[11px] font-medium py-1 scrollbar-none">
             ${renderLifecycleStepperHtml(
-    computeSdlcPhasesState({
-      sessionStatus: effectiveStatus,
-      currentPhase: session.currentPhase,
-      turnsUsed: session.turnsUsed,
-      messages: visibleMessages,
-      running,
-      isThinking: Boolean(thinkingState?.isThinking),
-      thinkingPhase: thinkingState?.phase,
-      thinkingThought: thinkingState?.thought,
-    }),
-  )}
+      computeSdlcPhasesState({
+        sessionStatus: effectiveStatus,
+        currentPhase: session.currentPhase,
+        turnsUsed: session.turnsUsed,
+        messages: visibleMessages,
+        running,
+        isThinking: Boolean(thinkingState?.isThinking),
+        thinkingPhase: thinkingState?.phase,
+        thinkingThought: thinkingState?.thought,
+      }),
+    )}
           </div>
         </div>
 
@@ -1896,7 +1905,7 @@ async function renderWorkspaceScreenImpl(
           </div>
           <div id="chat-messages-scroll" class="${activeWorkspaceTab === 'timeline' ? 'hidden' : 'flex-1 overflow-y-auto px-8 py-6 space-y-5'}">
             ${!handle || !session.workspacePath
-              ? `
+      ? `
                   <div class="max-w-3xl w-full rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 shadow-sm space-y-3">
                     <div class="flex items-center justify-between gap-4">
                       <div class="flex items-center gap-3">
@@ -1922,13 +1931,13 @@ async function renderWorkspaceScreenImpl(
                     </div>
                   </div>
                 `
-              : ''
-            }
+      : ''
+    }
 
             ${visibleMessages.map((m) => renderMessageItem(m)).join('')}
 
             ${effectiveStatus === SessionStatus.ERROR
-              ? `
+      ? `
                 <div class="max-w-3xl w-full rounded-2xl border border-red-500/40 bg-red-500/10 p-5 shadow-sm space-y-3 animate-in fade-in">
                   <div class="flex items-center gap-2.5 text-red-400 font-bold text-sm">
                     <span>⚠️</span>
@@ -1943,8 +1952,8 @@ async function renderWorkspaceScreenImpl(
                   </button>
                 </div>
               `
-              : ''
-            }
+      : ''
+    }
 
             <!-- WIDGET INTERACTIVO HITL 1: FASE 0 EN 3 PASOS RIGUROSOS -->
             ${isPhase0Waiting
@@ -2043,7 +2052,7 @@ async function renderWorkspaceScreenImpl(
                                           </p>
 
                                           ${p0State.designDocument
-                ? `
+              ? `
                                               <div class="flex items-start gap-3 rounded-xl border border-border-default bg-bg-card p-2.5">
                                                 <div class="shrink-0 relative group">
                                                   <img src="${p0State.designDocument.dataUrl}" alt="Diseño conceptual" class="h-20 w-28 object-cover rounded-lg border border-border-default shadow-sm" />
@@ -2062,7 +2071,7 @@ async function renderWorkspaceScreenImpl(
                                                 </div>
                                               </div>
                                             `
-                : `
+              : `
                                               <input type="file" id="step1-design-file-input" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/*" class="hidden" />
                                               <div id="step1-design-dropzone" class="flex flex-col items-center justify-center border-2 border-dashed border-border-default hover:border-primary/60 rounded-xl p-4 cursor-pointer transition bg-bg-card hover:bg-bg-elevated text-center group">
                                                 <div class="p-2 rounded-full bg-primary/10 text-primary mb-1.5 group-hover:scale-105 transition-transform">
@@ -2072,7 +2081,7 @@ async function renderWorkspaceScreenImpl(
                                                 <span class="text-[10px] text-text-muted mt-0.5">Formatos admitidos: PNG, JPG, WebP, SVG (No obligatorio)</span>
                                               </div>
                                             `
-              }
+            }
                                         </div>
                                       `
             : ''
@@ -2453,8 +2462,18 @@ async function renderWorkspaceScreenImpl(
                     </div>
 
                     <div class="rounded-xl border border-border-default bg-bg-app p-3.5 text-xs text-text-secondary space-y-1.5">
-                      <p>✓ <strong>Componentes del DAG:</strong> Verificados unitariamente en Sandbox JS.</p>
-                      <p>✓ <strong>Pruebas E2E de Casos de Uso:</strong> 100% aserciones superadas.</p>
+                      <p>✓ <strong>Integración entre Componentes:</strong> ${timelineModel
+        ? `${timelineModel.summary.componentsVerified}/${timelineModel.summary.componentsTotal} componente(s) verificados y contratos de imports/exports auditados.`
+        : 'Contratos de imports/exports auditados.'
+      }</p>
+                      <p>${lastMessage.includes('Compilación real superada') || lastMessage.includes('EXITOSA')
+        ? '✓ <strong>Gate de Compilación &amp; Regresión (Producción):</strong> Validado en host real mediante Tether CLI con los comandos del proyecto.'
+        : '⚠️ <strong>Gate de Compilación en Host:</strong> Validación estática superada; conecta Tether CLI o ejecuta los scripts generados (<code class="font-mono">start.cmd</code> / <code class="font-mono">start.sh</code>) para confirmar el artefacto de producción.'
+      }</p>
+                      <p>${lastMessage.includes('Simulación Registrada')
+        ? '⚠️ <strong>Pruebas E2E de Casos de Uso:</strong> Simulación registrada — requiere verificación interactiva antes de aprobar traspaso a producción.'
+        : '✓ <strong>Pruebas E2E de Casos de Uso:</strong> Aserciones verificadas.'
+      }</p>
                     </div>
 
                     <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
@@ -2463,6 +2482,10 @@ async function renderWorkspaceScreenImpl(
                         <span>${i18n.common.restartFromScratch}</span>
                       </button>
                       <div class="flex flex-col sm:flex-row items-center gap-3">
+                        <button id="hitl-phase4-rerun-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-primary/40 bg-primary/10 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition" title="Volver a ejecutar Fase 4 completa (E2E + Gate de Calidad para Producción)">
+                          ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                          <span>Relanzar Fase 4</span>
+                        </button>
                         <button id="hitl-reject-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-border-default bg-bg-app px-4 py-2 text-xs font-semibold text-warning hover:bg-bg-elevated transition">
                           ${heroIcon('arrow-path', 'h-4 w-4')}
                           <span>Rechazar / Activar Resiliencia (RCA)</span>
@@ -2479,13 +2502,13 @@ async function renderWorkspaceScreenImpl(
 
             <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida o interrumpida tras recarga antes de COMPLETED -->
             ${!running &&
-              !isPhase0Waiting &&
-              !isPhase1Waiting &&
-              !isPhase3Waiting &&
-              !isPhase4Waiting &&
-              effectiveCurrentPhase !== 'COMPLETED' &&
-              (effectiveStatus === SessionStatus.IDLE || effectiveStatus === SessionStatus.ERROR || isInterruptedMidRun) &&
-              messages.length > 0
+      !isPhase0Waiting &&
+      !isPhase1Waiting &&
+      !isPhase3Waiting &&
+      !isPhase4Waiting &&
+      effectiveCurrentPhase !== 'COMPLETED' &&
+      (effectiveStatus === SessionStatus.IDLE || effectiveStatus === SessionStatus.ERROR || isInterruptedMidRun) &&
+      messages.length > 0
       ? `
                   <div id="sdlc-resume-card" class="max-w-3xl w-full rounded-2xl border border-primary/30 bg-bg-card p-4 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div class="space-y-0.5 min-w-0">
@@ -2513,12 +2536,12 @@ async function renderWorkspaceScreenImpl(
                 <span data-thinking-phase="${sessionId}" class="font-bold">Ejecutando ciclo agéntico SDLC...</span>
                 <p data-thinking-text="${sessionId}" class="truncate font-mono text-[11px] text-text-secondary mt-0.5">
                   ${escapeHtml(
-                    config.renderThinking
-                      ? (thinkingState?.thought ?? 'Procesando paso en LangGraph...')
-                      : (thinkingState?.phase === 'executing_tools' && thinkingState.activeTool
-                          ? `Ejecutando herramienta ${thinkingState.activeTool}...`
-                          : 'Procesando paso en LangGraph...')
-                  )}
+      config.renderThinking
+        ? (thinkingState?.thought ?? 'Procesando paso en LangGraph...')
+        : (thinkingState?.phase === 'executing_tools' && thinkingState.activeTool
+          ? `Ejecutando herramienta ${thinkingState.activeTool}...`
+          : 'Procesando paso en LangGraph...')
+    )}
                 </p>
               </div>
             </div>
@@ -2701,13 +2724,12 @@ async function renderWorkspaceScreenImpl(
               <span class="rounded bg-bg-app px-2 py-0.5 font-mono text-[10px] text-text-muted">${fileData.totalLines} líneas</span>
             </div>
             <div class="flex items-center gap-2">
-              ${
-                isMd
-                  ? `<button id="toggle-file-preview-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 text-xs font-semibold text-primary hover:bg-bg-elevated transition">
+              ${isMd
+            ? `<button id="toggle-file-preview-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 text-xs font-semibold text-primary hover:bg-bg-elevated transition">
                       <span>${isPreviewMode ? '🔢 Ver Código' : '👁️ Vista Previa'}</span>
                     </button>`
-                  : ''
-              }
+            : ''
+          }
               <button id="copy-file-content-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 text-xs font-semibold text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition">
                 <span>📋 Copiar</span>
               </button>
@@ -3274,7 +3296,7 @@ async function renderWorkspaceScreenImpl(
     const cmdVal = root.querySelector<HTMLInputElement>('#hitl-phase3-cmd-input')?.value.trim() || ''
     const btn = ev.currentTarget as HTMLButtonElement
     if (cmdVal && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(cmdVal).catch(() => {})
+      await navigator.clipboard.writeText(cmdVal).catch(() => { })
       const orig = btn.textContent
       btn.textContent = 'Copiado ✓'
       setTimeout(() => {
@@ -3354,6 +3376,23 @@ async function renderWorkspaceScreenImpl(
           : 'Aprobada la propuesta de solución técnica y el marco de referencia propuesto. Proceder con el setup y la construcción.',
     )
     await renderWorkspaceScreen(root, sessionId, rerender)
+  })
+
+  // Relanzamiento forzado de Fase 4 (cabecera y tarjeta HITL de Fase 4)
+  const handleForceRerunPhase4 = async () => {
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(sessionId, '/rerun-phase4')
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  }
+
+  root.querySelector<HTMLButtonElement>('#header-rerun-phase4-btn')?.addEventListener('click', () => {
+    void handleForceRerunPhase4()
+  })
+
+  root.querySelector<HTMLButtonElement>('#hitl-phase4-rerun-btn')?.addEventListener('click', () => {
+    void handleForceRerunPhase4()
   })
 
   // Submit interactivo HITL 2: FASE 4 (Aprobación Formal)

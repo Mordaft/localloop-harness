@@ -12,14 +12,48 @@ import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 
 /**
+ * Formatea la evidencia estructurada del Gate de Calidad para Producción (Fase 4)
+ * para su inyección determinista en el contexto [U4] de Fase 5 (RCA) y Fase 3 (Remediación).
+ */
+export function formatProductionGateEvidenceForContext(e2eEvidences: any): string {
+  const gate = e2eEvidences?.productionReadinessGate
+  if (!gate || gate.passed !== false) return ''
+  const lines: string[] = [
+    `[EVIDENCIA DEL GATE DE CALIDAD PARA PRODUCCIÓN (FASE 4 — BLOQUEO AUTOMÁTICO)]`,
+    `- Modo de validación: ${gate.usedTether ? `Tether CLI en host real (${gate.command || 'comandos declarados del proyecto'})` : 'Auditoría Estática de Integración entre Componentes'}`,
+  ]
+  if (Array.isArray(gate.implicatedPaths) && gate.implicatedPaths.length > 0) {
+    lines.push(`- Archivos implicados detectados: ${gate.implicatedPaths.join(', ')}`)
+  }
+  if (Array.isArray(gate.stages) && gate.stages.length > 0) {
+    lines.push('- Resultado por etapa del Gate:')
+    for (const st of gate.stages) {
+      const badge = st.skipped ? 'OMITIDA' : st.ok ? 'PASS' : 'FAIL'
+      lines.push(
+        `  * ${st.stage}${st.command ? ` (\`${st.command}\`)` : ''}: ${badge} — ${String(st.outputSummary || '').slice(0, 600)}`,
+      )
+    }
+  }
+  const diag = String(gate.diagnosticOutput || e2eEvidences?.error || '').trim()
+  if (diag) {
+    lines.push(`- Salida técnica de diagnóstico:\n\`\`\`\n${diag.slice(0, 2400)}\n\`\`\``)
+  }
+  return lines.join('\n')
+}
+
+/**
  * Deriva el diagnóstico RCA de las evidencias existentes en el estado del SDLC
- * (comentarios del stakeholder, errores de pruebas unitarias, fallos de integración E2E, simulaciones y deuda técnica).
+ * (comentarios del stakeholder, errores de pruebas unitarias, fallos del Gate de Fase 4, E2E, simulaciones y deuda técnica).
  */
 export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
-  const stakeholderFeedback =
-    state.businessApproval?.stakeholderComments?.trim() ||
-    messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
-    ''
+  const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
+  const isAutomatedPhase4GateFailure = productionGate?.passed === false
+
+  const stakeholderFeedback = isAutomatedPhase4GateFailure
+    ? state.businessApproval?.stakeholderComments?.trim() || ''
+    : state.businessApproval?.stakeholderComments?.trim() ||
+      messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
+      ''
 
   const failedUnits = Object.entries(state.unitEvidences || {}).filter(
     ([_, ev]) => ev && ev.exito === false,
@@ -32,8 +66,9 @@ export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
   const e2eFailed = state.e2eEvidences && state.e2eEvidences.allAssertionsPassed === false
   const e2eSimulation = state.e2eEvidences?.isSimulation === true
   const isCompilationOrBuildDefect =
+    isAutomatedPhase4GateFailure ||
     Boolean(state.technicalDebtList?.some((d) => d.id === 'td-compilation-failure')) ||
-    /\b(build|pnpm|npm|vite|tsc|compila|transpila|error|falla|fallo|bug|fichero|archivo|sintaxis|syntax|typeerror|cannot find module|exception)\b/i.test(
+    /\b(build|compila|transpila|error|falla|fallo|bug|fichero|archivo|sintaxis|syntax|typeerror|cannot find module|exception)\b/i.test(
       stakeholderFeedback,
     )
   const hasTechDefects = failedUnits.length > 0 || failedCompNodes.length > 0 || Boolean(e2eError) || isCompilationOrBuildDefect
@@ -47,21 +82,36 @@ export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
   if (hasTechDefects) {
     rootCauseCategory = 'TECH_DEFECT'
     const failedNames = failedCompNodes.map((c) => `${c.name} (${c.id})`)
+    const failedGateStages: string[] = Array.isArray(productionGate?.stages)
+      ? productionGate.stages
+          .filter((s: any) => !s.ok && !s.skipped)
+          .map((s: any) => `${s.stage}${s.command ? ` (${s.command})` : ''}: ${String(s.outputSummary || '').slice(0, 300)}`)
+      : []
     const firstErr =
       failedUnits[0]?.[1]?.error ||
+      (failedGateStages.length > 0 ? failedGateStages.join(' | ') : undefined) ||
       e2eError ||
       (isCompilationOrBuildDefect ? stakeholderFeedback : 'Aserción técnica no superada')
     failureSummary =
       failedCompNodes.length > 0
         ? `Defecto técnico detectado en componente(s): ${failedNames.join(', ')}. Error: ${firstErr}`
-        : `Defecto de compilación o ejecución detectado en la aplicación: "${firstErr}"`
-    detail = `Evidencia de fallo en ejecución/build: ${
-      failedUnits[0]?.[1]?.logs?.slice(-2).join(' | ') || firstErr
-    }. Feedback stakeholder: "${stakeholderFeedback || 'Rechazado por fallo técnico'}"`
-    remedyRecommendation = `Subsanar el defecto de implementación en ${
-      failedNames.join(', ') || 'los módulos afectados'
-    } y revalidar aserciones unitarias en Sandbox y compilación.`
-    remedyTitle = `Corrección de defecto técnico: ${failedCompNodes[0]?.name || 'Código Fuente / Compilación'}`
+        : isAutomatedPhase4GateFailure
+          ? `Fallo en Gate de Calidad para Producción (Fase 4): ${firstErr}`
+          : `Defecto de compilación o ejecución detectado en la aplicación: "${firstErr}"`
+    detail = isAutomatedPhase4GateFailure
+      ? `Bloqueo automático en Fase 4 (${productionGate.usedTether ? 'Tether CLI' : 'Auditoría Estática de Integración'}). ${
+          failedGateStages.length > 0 ? `Etapas fallidas: ${failedGateStages.join(' ; ')}. ` : ''
+        }Diagnóstico: ${String(productionGate.diagnosticOutput || e2eError || '').slice(0, 1200)}`
+      : `Evidencia de fallo en ejecución/build: ${
+          failedUnits[0]?.[1]?.logs?.slice(-2).join(' | ') || firstErr
+        }. Feedback stakeholder: "${stakeholderFeedback || 'Rechazado por fallo técnico'}"`
+    remedyRecommendation = `Subsanar el defecto de integración/implementación en ${
+      failedNames.join(', ') ||
+      (Array.isArray(productionGate?.implicatedPaths) && productionGate.implicatedPaths.length > 0
+        ? productionGate.implicatedPaths.join(', ')
+        : 'los módulos afectados')
+    } y revalidar las pruebas y el Gate de Producción de Fase 4.`
+    remedyTitle = `Corrección de defecto técnico: ${failedCompNodes[0]?.name || 'Integración / Gate de Producción'}`
   } else if (
     state.technicalDebtList &&
     state.technicalDebtList.length > 0 &&
@@ -140,9 +190,20 @@ export function identifyTargetComponentForRemediation(
     }
   }
 
-  // 3. Si el feedback o la deuda técnica mencionan una ruta o nombre de archivo de algún componente
+  // 3. Si el feedback, la deuda técnica o el Gate de Producción de Fase 4 mencionan una ruta o nombre de archivo de algún componente
+  const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
+  const gateStageTexts = Array.isArray(productionGate?.stages)
+    ? productionGate.stages.map((st: any) => String(st.outputSummary || '').toLowerCase())
+    : []
+  const gateImplicatedPaths = Array.isArray(productionGate?.implicatedPaths)
+    ? productionGate.implicatedPaths.map((p: string) => p.toLowerCase())
+    : []
   const allTextsToSearch = [
     lowerFeedback,
+    String(state.e2eEvidences?.error || '').toLowerCase(),
+    String(productionGate?.diagnosticOutput || '').toLowerCase(),
+    ...gateImplicatedPaths,
+    ...gateStageTexts,
     ...(state.technicalDebtList || []).map((d) => (d.description || '').toLowerCase()),
     ...(state.e2eEvidences?.traceLog || []).map((t: string) => t.toLowerCase()),
   ].join(' ')
@@ -198,41 +259,77 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
   // Derivar diagnóstico RCA real a partir de las evidencias acumuladas
   const derivedRca = deriveRcaFromEvidence(state)
 
+  const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
+  const productionGateEvidenceMd = formatProductionGateEvidenceForContext(state.e2eEvidences)
   const stakeholderFeedback =
-    state.businessApproval?.stakeholderComments?.trim() ||
-    messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
-    ''
+    productionGate?.passed === false
+      ? state.businessApproval?.stakeholderComments?.trim() || ''
+      : state.businessApproval?.stakeholderComments?.trim() ||
+        messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
+        ''
 
-  // Identificar el componente a corregir en Fase 3
-  let targetCompId = identifyTargetComponentForRemediation(state, stakeholderFeedback)
+  // Determinar estrategia de remediación:
+  // - Modo 2 (Iteración transversal Fase 2 + Fase 3): cuando el bloqueo proviene del Gate de Calidad de Fase 4,
+  //   los errores suelen cruzar múltiples componentes ya VERIFIED. En lugar de resetear el DAG en cascada,
+  //   creamos una tarea transversal dedicada (remediationScope: 'cross_component_integration') que recorre
+  //   Fase 2 (diseño quirúrgico multi-archivo) -> Fase 3 (corrección coordinada + validación global) -> Fase 4.
+  // - Modo 1 (Remediación localizada): para fallos de un único componente / rechazo manual acotado.
+  const isCrossComponentPhase4Remediation = productionGate?.passed === false
   const updatedGraph = { ...state.componentsGraph }
   const updatedUnitEvidences = { ...state.unitEvidences }
+  let targetCompId: string | null = null
 
-  if (targetCompId && updatedGraph[targetCompId]) {
-    updatedGraph[targetCompId] = {
-      ...updatedGraph[targetCompId],
-      status: 'READY',
-    }
-    delete updatedUnitEvidences[targetCompId]
+  if (isCrossComponentPhase4Remediation) {
+    const existingCrossRemedyCount = Object.values(updatedGraph).filter(
+      (c) => c.remediationScope === 'cross_component_integration',
+    ).length
+    const iterNum = Math.max((state.iterationNumber || 1) + 1, existingCrossRemedyCount + 2)
+    const remedyId = `integration_remedy_iter_${iterNum}`
+    const implicatedPaths: string[] = Array.isArray(productionGate?.implicatedPaths)
+      ? productionGate.implicatedPaths.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
+      : []
 
-    // Bloquear componentes dependientes para que se re-evalúen en el DAG
-    for (const other of Object.values(updatedGraph)) {
-      if (other.dependsOn?.includes(targetCompId) && other.status === 'VERIFIED') {
-        other.status = 'BLOCKED'
-        delete updatedUnitEvidences[other.id]
-      }
-    }
-  } else if (!targetCompId && Object.keys(updatedGraph).length > 0) {
-    const remedyId = `comp_remedy_${Date.now().toString(36)}`
     updatedGraph[remedyId] = {
       id: remedyId,
-      name: derivedRca.newBacklogItem?.title || 'Remediación de Defectos',
-      description: derivedRca.remedyRecommendation || 'Corregir defectos de compilación y validar en pruebas.',
+      name: `Remediación Transversal de Integración (Iter. ${iterNum})`,
+      description:
+        derivedRca.remedyRecommendation ||
+        'Resolver de forma coordinada los errores de integración, contratos y regresión detectados en el Gate de Producción de Fase 4 sin alterar el alcance de los componentes ya verificados.',
       dependsOn: [],
       status: 'READY',
-      targetPath: 'src/components/remedy.ts',
+      remediationScope: 'cross_component_integration',
+      targetPath: implicatedPaths[0],
+      targetPaths: implicatedPaths,
     }
     targetCompId = remedyId
+  } else {
+    targetCompId = identifyTargetComponentForRemediation(state, stakeholderFeedback)
+    if (targetCompId && updatedGraph[targetCompId]) {
+      updatedGraph[targetCompId] = {
+        ...updatedGraph[targetCompId],
+        status: 'READY',
+      }
+      delete updatedUnitEvidences[targetCompId]
+
+      // Bloquear componentes dependientes para que se re-evalúen en el DAG
+      for (const other of Object.values(updatedGraph)) {
+        if (other.dependsOn?.includes(targetCompId) && other.status === 'VERIFIED') {
+          other.status = 'BLOCKED'
+          delete updatedUnitEvidences[other.id]
+        }
+      }
+    } else if (!targetCompId && Object.keys(updatedGraph).length > 0) {
+      const remedyId = `comp_remedy_${Date.now().toString(36)}`
+      updatedGraph[remedyId] = {
+        id: remedyId,
+        name: derivedRca.newBacklogItem?.title || 'Remediación de Defectos',
+        description: derivedRca.remedyRecommendation || 'Corregir defectos de compilación y validar en pruebas.',
+        dependsOn: [],
+        status: 'READY',
+        targetPath: 'src/components/remedy.ts',
+      }
+      targetCompId = remedyId
+    }
   }
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
@@ -290,7 +387,7 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 - Acción correctiva propuesta: ${derivedRca.remedyRecommendation}
 - Componente objetivo de remediación: ${targetCompId || 'Re-planificación global'}
 - Nuevo ítem backlog: ${derivedRca.newBacklogItem?.title}
-
+${productionGateEvidenceMd ? `\n${productionGateEvidenceMd}\n` : ''}
 Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada de las evidencias y la acción correctiva.`,
   })
 
@@ -380,11 +477,37 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
     unitEvidences: updatedUnitEvidences,
     businessApproval: null, // Resetear la aprobación pendiente para que no se auto-rechace en la siguiente iteración
     e2eEvidences: null,
-    progressEvents: [...state.progressEvents, progressEvent],
-    phaseEphemeralContext: {},
+    progressEvents: [...(state.progressEvents || []), progressEvent],
+    phaseEphemeralContext:
+      productionGate?.passed === false
+        ? {
+            phase4GateRemediation: {
+              crossComponentMode: true,
+              targetComponentId: targetCompId || undefined,
+              usedTether: Boolean(productionGate.usedTether),
+              command: productionGate.command || '',
+              implicatedPaths: Array.isArray(productionGate.implicatedPaths)
+                ? productionGate.implicatedPaths
+                : [],
+              stages: Array.isArray(productionGate.stages) ? productionGate.stages : [],
+              diagnosticOutput: String(
+                productionGate.diagnosticOutput || state.e2eEvidences?.error || '',
+              ).slice(0, 2600),
+              formattedEvidenceMarkdown: productionGateEvidenceMd,
+            },
+          }
+        : {},
     messages: [...state.messages, resilienceMsg],
-    currentPhase: targetCompId ? '3_COMPONENT_CONSTRUCTION' : '1_STRATEGY_AND_PLAN',
+    currentPhase: isCrossComponentPhase4Remediation
+      ? '2_TECHNICAL_DESIGN_GATE'
+      : targetCompId
+        ? '3_COMPONENT_CONSTRUCTION'
+        : '1_STRATEGY_AND_PLAN',
     activeComponentId: targetCompId,
-    activeSkill: targetCompId ? 'Component_Implementer' : 'GovernanceProject_Planner',
+    activeSkill: isCrossComponentPhase4Remediation
+      ? 'ComponentTechnical_Designer'
+      : targetCompId
+        ? 'Component_Implementer'
+        : 'GovernanceProject_Planner',
   }
 }

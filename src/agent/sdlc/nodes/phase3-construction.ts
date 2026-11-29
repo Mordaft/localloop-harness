@@ -3,6 +3,7 @@ import { getSessionCallbacks } from '../../agent-graph'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
 import {
   getWorkspaceDirectoryHandle,
+  readWorkspaceFile,
   sanitizeWorkspacePath,
   writeWorkspaceFileDirect,
 } from '../../../fs/workspace-fs'
@@ -35,8 +36,10 @@ import {
   assemblePhaseContext,
   buildComponentScaffoldContract,
   formatComponentScaffoldContractMarkdown,
+  formatE2eInterfaceAtlasMarkdown,
 } from '../../context/context-assembler'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import { verifyAndRepairApplicationCompilation } from '../verification/compilation-verifier'
 import {
   createRepairAttemptLedger,
   formatRepairAttemptLedgerMarkdown,
@@ -387,20 +390,81 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     | undefined
   const activeUnitRemedy =
     unitFailureRemedy && unitFailureRemedy.componentId === compId ? unitFailureRemedy : undefined
+  const phase4GateRemedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
+    ?.phase4GateRemediation as
+    | {
+        crossComponentMode?: boolean
+        targetComponentId?: string
+        usedTether?: boolean
+        command?: string
+        implicatedPaths?: string[]
+        stages?: Array<{ stage: string; command?: string; ok: boolean; skipped?: boolean; outputSummary: string }>
+        diagnosticOutput?: string
+        formattedEvidenceMarkdown?: string
+        approvedRemediationPlan?: string
+      }
+    | undefined
+  const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
+
+  // En modo iteración transversal de integración, cargar el contenido actual de TODOS los archivos implicados
+  // (de cualquier componente del proyecto) y el Atlas completo de interfaces en [U3].
+  let crossComponentFilesContext = ''
+  let crossComponentAtlasMd = ''
+  if (isCrossComponentRemediation) {
+    crossComponentAtlasMd = formatE2eInterfaceAtlasMarkdown({
+      digests: state.componentInterfaceDigests || {},
+      dagOrder: Object.keys(state.componentsGraph || {}),
+      maxTokenBudget: 3200,
+    })
+    const candidatePaths = Array.from(
+      new Set([
+        ...(phase4GateRemedy?.implicatedPaths || []),
+        ...(comp.targetPaths || []),
+      ]),
+    ).slice(0, 12)
+    const loadedSnippets: string[] = []
+    for (const relPath of candidatePaths) {
+      let content = ''
+      const fromDisk = await readWorkspaceFile(relPath).catch(() => null)
+      if (fromDisk?.content) {
+        content = fromDisk.content
+      } else {
+        for (const cNode of Object.values(state.componentsGraph || {})) {
+          const matchFile = cNode.files?.find((f) => f.path === relPath)
+          if (matchFile?.content) {
+            content = matchFile.content
+            break
+          }
+        }
+      }
+      if (content) {
+        loadedSnippets.push(`--- "${relPath}" ---\n${content.slice(0, 2600)}`)
+      }
+    }
+    if (loadedSnippets.length > 0) {
+      crossComponentFilesContext = `- Archivos implicados en los errores de integración (puedes editar cualquiera de ellos o cualquier otro archivo del workspace con fs_write_file):\n${loadedSnippets.join('\n\n')}\n`
+    }
+  }
 
   const phase3ImplAssembled = assemblePhaseContext({
     state,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'Component_Implementer',
     rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`):
+    roleAddendum: isCrossComponentRemediation
+      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente mediante "fs_write_file" (o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`). Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos.`
+      : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`):
 1. **Construcción Directa**: Consultar search_web_guidance / read_web_guidance_doc si aplica (máximo 1 consulta) y escribir directamente los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
 2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
 ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando los contratos aprobados y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, métodos y modelos de datos acordados.'}`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: implTools.map((t) => t.function.name),
     componentId: compId,
-    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+    engramSliceMarkdown: isCrossComponentRemediation
+      ? [crossComponentAtlasMd, formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)]
+          .filter(Boolean)
+          .join('\n\n')
+      : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
     repairLedgerMarkdown: activeUnitRemedy?.repairLedgerMarkdown,
     ephemeralTaskPrompt: `${
       activeUnitRemedy
@@ -418,16 +482,26 @@ Corrige de forma completa y quirúrgica los errores detectados en los archivos d
 - Fallo detectado: ${state.rcaDiagnosis.failureSummary}
 - Detalle / Causa raíz: ${state.rcaDiagnosis.detail}
 - Acción requerida: ${state.rcaDiagnosis.remedyRecommendation}
-- Criterios de aceptación de la corrección: ${state.rcaDiagnosis.newBacklogItem?.acceptanceCriteria || 'Superar pruebas unitarias y compilación'}
-Debes corregir de forma completa los errores en los archivos correspondientes.\n\n`
+- Criterios de aceptación de la corrección: ${state.rcaDiagnosis.newBacklogItem?.acceptanceCriteria || 'Superar pruebas y compilación'}
+${phase4GateRemedy?.approvedRemediationPlan ? `- Plan quirúrgico aprobado en Fase 2:\n${phase4GateRemedy.approvedRemediationPlan}\n` : ''}${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}${
+            isCrossComponentRemediation && crossComponentFilesContext
+              ? `\n${crossComponentFilesContext}\n`
+              : !activeUnitRemedy && comp.files && comp.files.length > 0
+                ? `- Archivos actuales del componente a corregir:\n${comp.files.map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}\n`
+                : ''
+          }Debes corregir de forma completa y quirúrgica los errores en los archivos correspondientes preservando compatibilidad con los contratos del resto de componentes.\n\n`
         : ''
-    }Implementa el componente: ${comp.name} (\`${compId}\`)
+    }${
+      isCrossComponentRemediation
+        ? `Aplica las correcciones coordinadas multi-componente para: ${comp.name} (\`${compId}\`). Guarda únicamente los archivos que necesiten corrección con su contenido completo mediante fs_write_file.`
+        : `Implementa el componente: ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
 
 Archivos sugeridos para esta funcionalidad:
 ${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
 
-Guarda los archivos completos y transpilables/interpretables en el workspace respetando estrictamente las rutas y contratos indicados en el slice de scaffolding.`,
+Guarda los archivos completos y transpilables/interpretables en el workspace respetando estrictamente las rutas y contratos indicados en el slice de scaffolding.`
+    }`,
   })
 
   const llmCode = await streamLlmPhase({
@@ -570,7 +644,7 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
   }
 
   const finalFilesMap = new Map<string, GeneratedComponentFile>()
-  if (llmCode.usedFallback || extractedFiles.length === 0 || !hasValidCodeFile) {
+  if (!isCrossComponentRemediation && (llmCode.usedFallback || extractedFiles.length === 0 || !hasValidCodeFile)) {
     for (const f of defaultFiles) {
       finalFilesMap.set(sanitizeWorkspacePath(f.path) || f.path, {
         ...f,
@@ -839,11 +913,53 @@ describe('${comp.name} (${compId})', () => {
     ) ||
     filesToWrite[0]
 
-  compGraph[compId].targetPath = primaryFile.path
-  compGraph[compId].targetPaths = filesToWrite.map((f) => f.path)
+  compGraph[compId].targetPath = primaryFile?.path || compGraph[compId].targetPath
+  compGraph[compId].targetPaths = filesToWrite.length > 0 ? filesToWrite.map((f) => f.path) : compGraph[compId].targetPaths
   compGraph[compId].files = filesToWrite
 
-  if (state.sessionId) {
+  // Si es una iteración transversal multi-componente, sincronizar cada archivo modificado
+  // en su componente propietario dentro de compGraph y refrescar su digest de interfaz.
+  let updatedDigests: Record<string, ComponentInterfaceDigest> | undefined
+  if (isCrossComponentRemediation && filesToWrite.length > 0) {
+    const touchedCompIds = new Set<string>()
+    for (const updatedFile of filesToWrite) {
+      for (const [ownerId, ownerNode] of Object.entries(compGraph)) {
+        if (ownerId === compId) continue
+        const existingFiles = ownerNode.files || []
+        const fileIdx = existingFiles.findIndex((f) => f.path === updatedFile.path)
+        if (fileIdx >= 0) {
+          const nextFiles = [...existingFiles]
+          nextFiles[fileIdx] = updatedFile
+          compGraph[ownerId] = { ...ownerNode, files: nextFiles }
+          touchedCompIds.add(ownerId)
+        } else if (
+          ownerNode.targetPath === updatedFile.path ||
+          ownerNode.targetPaths?.includes(updatedFile.path)
+        ) {
+          compGraph[ownerId] = {
+            ...ownerNode,
+            files: [...existingFiles, updatedFile],
+          }
+          touchedCompIds.add(ownerId)
+        }
+      }
+    }
+    if (touchedCompIds.size > 0) {
+      updatedDigests = { ...(state.componentInterfaceDigests || {}) }
+      for (const ownerId of touchedCompIds) {
+        const ownerNode = compGraph[ownerId]
+        if (ownerNode) {
+          updatedDigests[ownerId] = extractComponentInterfaceDigest({
+            component: ownerNode,
+            unitEvidence: state.unitEvidences?.[ownerId],
+            approvedDesign: state.technicalDesigns?.[ownerId]?.[0],
+          })
+        }
+      }
+    }
+  }
+
+  if (state.sessionId && primaryFile) {
     try {
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
@@ -866,6 +982,7 @@ describe('${comp.name} (${compId})', () => {
 
   return {
     componentsGraph: compGraph,
+    ...(updatedDigests ? { componentInterfaceDigests: updatedDigests } : {}),
     activeSkill: 'UnitTest_Engineer',
     currentPhase: '3_COMPONENT_CONSTRUCTION',
   }
@@ -1105,6 +1222,111 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   const compId = state.activeComponentId!
   const comp = state.componentsGraph[compId]
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
+
+  // Modo 2 (Iteración transversal de integración): validar mediante el Gate agnóstico global del proyecto
+  // (auditoría estática cruzada + build/test declarados vía Tether) en lugar de una prueba unitaria aislada.
+  if (comp?.remediationScope === 'cross_component_integration') {
+    trace(`[SDLCGraph] Validando remediación transversal de integración (${compId}) con Gate agnóstico global...`)
+    const integrationCheck = await verifyAndRepairApplicationCompilation(state, { maxRepairIterations: 1 })
+    const compGraph = { ...state.componentsGraph }
+    const repairCount = state.componentRepairCounts?.[compId] ?? 0
+    const stagesMd = (integrationCheck.qualityStages || [])
+      .map(
+        (st) =>
+          `- **${st.stage}**${st.command ? ` (\`${st.command}\`)` : ''}: ${st.skipped ? '⏭️ Omitida' : st.ok ? '✅ PASS' : '❌ FAIL'} — ${st.outputSummary.slice(0, 220)}`,
+      )
+      .join('\n')
+
+    if (integrationCheck.ok) {
+      compGraph[compId] = { ...compGraph[compId], status: 'VERIFIED' }
+      const okSummary = `Validación transversal de integración superada (${integrationCheck.usedTether ? integrationCheck.command || 'Tether CLI' : 'Auditoría Estática'}).`
+      const evidence = {
+        ejecutada: true,
+        exito: true,
+        resumen: okSummary,
+        modo: (integrationCheck.usedTether ? 'tether_cli' : 'js_sandbox') as 'tether_cli' | 'js_sandbox',
+        logs: [okSummary],
+        durationMs: 1,
+      }
+      const okMsg = {
+        role: 'assistant' as const,
+        content:
+          `### ✅ Fase 3: Verificación de Remediación Transversal Superada — \`${compId}\`\n\n` +
+          (stagesMd ? `${stagesMd}\n\n` : '') +
+          `> 🚀 Retornando a **Fase 4 (Gate de Producción & Aprobación Formal de Negocio)** sin alterar los demás componentes verificados.`,
+        thought: `Remediación transversal ${compId} verificada con éxito.`,
+      }
+      await emitSDLCProgress(
+        state.sessionId,
+        okMsg,
+        `Remediación transversal ${compId} verificada`,
+        '3_COMPONENT_CONSTRUCTION',
+      )
+      return {
+        componentsGraph: compGraph,
+        unitEvidences: { ...state.unitEvidences, [compId]: evidence },
+        ...(integrationCheck.updatedDigests
+          ? { componentInterfaceDigests: integrationCheck.updatedDigests }
+          : {}),
+        phaseEphemeralContext: {},
+        activeComponentId: null,
+        messages: [...state.messages, okMsg],
+      }
+    }
+
+    const nextAttempt = repairCount + 1
+    const canRetryInPhase3 = nextAttempt <= 2
+    compGraph[compId] = { ...compGraph[compId], status: 'FAILED' }
+    const errText = (integrationCheck.error || integrationCheck.output || 'Error en validación de integración').slice(0, 1800)
+    const failEvidence = {
+      ejecutada: true,
+      exito: false,
+      resumen: `Errores pendientes en validación transversal de integración: ${errText.slice(0, 240)}`,
+      modo: (integrationCheck.usedTether ? 'tether_cli' : 'js_sandbox') as 'tether_cli' | 'js_sandbox',
+      error: errText,
+      logs: [errText],
+      durationMs: 1,
+    }
+    const failMsg = {
+      role: 'assistant' as const,
+      content:
+        `### ⚠️ Fase 3: Remediación Transversal con Errores Pendientes — \`${compId}\` (Intento ${nextAttempt}/2)\n\n` +
+        (stagesMd ? `${stagesMd}\n\n` : '') +
+        `> 🛠️ **Detalle:** \`${errText.slice(0, 500)}\`\n\n` +
+        (canRetryInPhase3
+          ? `> 🔄 Reintentando corrección quirúrgica multi-componente en Fase 3...`
+          : `> 🔁 Límite de reintentos alcanzado; devolviendo control a Fase 5 (RCA).`),
+      thought: `Errores pendientes en remediación transversal ${compId} (intento ${nextAttempt}).`,
+    }
+    await emitSDLCProgress(
+      state.sessionId,
+      failMsg,
+      `Errores pendientes en remediación transversal ${compId}`,
+      '3_COMPONENT_CONSTRUCTION',
+    )
+    const prevP4Remedy = (state.phaseEphemeralContext as Record<string, any> | undefined)?.phase4GateRemediation
+    return {
+      componentsGraph: compGraph,
+      unitEvidences: { ...state.unitEvidences, [compId]: failEvidence },
+      componentRepairCounts: { ...(state.componentRepairCounts || {}), [compId]: nextAttempt },
+      currentPhase: canRetryInPhase3 ? '3_COMPONENT_CONSTRUCTION' : '5_STRATEGIC_RESILIENCE',
+      activeComponentId: canRetryInPhase3 ? compId : null,
+      phaseEphemeralContext: canRetryInPhase3
+        ? {
+            ...(prevP4Remedy ? { phase4GateRemediation: prevP4Remedy } : {}),
+            unitFailureRemediation: {
+              componentId: compId,
+              attempt: nextAttempt,
+              error: errText,
+              logs: [errText],
+              sourceMode: integrationCheck.usedTether ? 'tether_cli' : 'static_integration_audit',
+            },
+          }
+        : {},
+      messages: [...state.messages, failMsg],
+    }
+  }
+
   const defaultGen = generateComponentCode(comp, {
     frameworkConfig: state.frameworkConfig,
     projectScaffold: state.projectScaffold,

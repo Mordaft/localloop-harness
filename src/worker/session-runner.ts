@@ -232,6 +232,18 @@ export function resolveStalledSdlcRecovery(
 }
 
 /**
+ * Detecta si el usuario ha solicitado explícitamente forzar el relanzamiento de la Fase 4
+ * (E2E + Gate de Calidad para Producción + Aprobación Formal de Negocio).
+ */
+export function isForceRerunPhase4Command(prompt: string | undefined): boolean {
+  const trimmed = (prompt || '').trim()
+  if (!trimmed) return false
+  return /^\s*(\/rerun-phase4|\/rerun-fase4|\/phase4|\/fase4|\/relanzar-fase4|\/revalidar-fase4|(?:forzar|relanzar|re-?ejecutar|volver\s+a\s+(?:lanzar|ejecutar)|rerun|force)\s+(?:el\s+relanzamiento\s+de\s+)?(?:la\s+)?(?:fase|phase)\s*4)\s*$/i.test(
+    trimmed,
+  )
+}
+
+/**
  * Runs a complete cyclic LangGraph turn for a given session, persisting checkpoints
  * in IndexedDBSaver and messages in Dexie (`localloop-app-db`).
  */
@@ -368,6 +380,7 @@ export async function executeSessionTurn(
         /^\s*(\/resume|\/continuar|contin[uú]a|contrin[uú]a|continuar|reanuda|reanudar|seguir|sigue|resume|continue)\s*$/i.test(
           trimmedPrompt,
         )
+      const isForcePhase4Cmd = isForceRerunPhase4Command(trimmedPrompt)
 
       const buildResumeUpdatePayload = (): Record<string, any> => {
         const updatePayload: Record<string, any> = {
@@ -433,7 +446,37 @@ export async function executeSessionTurn(
       }
 
       let finalState: any
-      if (hasPendingNodes) {
+      if (isForcePhase4Cmd && hasStoredState) {
+        // Relanzamiento forzado de Fase 4: reenganchamos en `component_scheduler` con `currentPhase = '4_E2E_BUSINESS_AUDIT'`
+        // para que LangGraph enrute directamente a `phase4_e2e_runner` -> `phase4_business_compile` (Gate de Calidad para Producción).
+        const existingDebts = Array.isArray(storedValues.technicalDebtList)
+          ? storedValues.technicalDebtList.filter((d: any) => d?.id !== 'td-compilation-failure')
+          : []
+        const forcePhase4Patch: Record<string, any> = {
+          ...buildResumeUpdatePayload(),
+          currentPhase: '4_E2E_BUSINESS_AUDIT',
+          activeComponentId: null,
+          businessApproval: null,
+          pendingAssistedExecution: null,
+          assistedExecutionResponse: null,
+          e2eEvidences: null,
+          technicalDebtList: existingDebts,
+        }
+        trace('sdlc.phase4.force_rerun', {
+          sessionId,
+          previousPhase: currentPhase,
+        })
+        hooks.onThinking?.({
+          sessionId,
+          isThinking: true,
+          thought: 'Forzando relanzamiento completo de Fase 4 (E2E + Gate de Calidad para Producción)...',
+          phase: 'thinking',
+          sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+          updatedAt: Date.now(),
+        })
+        await compiledSDLCGraph.updateState(threadConfig, forcePhase4Patch, 'component_scheduler')
+        finalState = await compiledSDLCGraph.invoke(null, threadConfig)
+      } else if (hasPendingNodes) {
         // Checkpoint activo con nodos pendientes en `next`: actualizar estado y reanudar directamente.
         const updatePayload = buildResumeUpdatePayload()
         await compiledSDLCGraph.updateState(threadConfig, updatePayload)
