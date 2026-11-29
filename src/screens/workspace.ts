@@ -2415,6 +2415,34 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
+            <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida antes de COMPLETED (sin tarjeta HITL activa) -->
+            ${!running &&
+              !isPhase0Waiting &&
+              !isPhase1Waiting &&
+              !isPhase3Waiting &&
+              !isPhase4Waiting &&
+              session.currentPhase !== 'COMPLETED' &&
+              (session.status === SessionStatus.IDLE || session.status === SessionStatus.ERROR) &&
+              messages.length > 0
+      ? `
+                  <div id="sdlc-resume-card" class="max-w-3xl w-full rounded-2xl border border-primary/30 bg-bg-card p-4 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                    <div class="space-y-0.5 min-w-0">
+                      <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
+                        ${heroIcon('arrow-path', 'h-4 w-4 text-primary shrink-0')}
+                        <span>Ejecución SDLC detenida en <code class="font-mono text-primary">${escapeHtml(session.currentPhase || 'SDLC')}</code></span>
+                      </div>
+                      <p class="text-[11px] text-text-muted">
+                        El último checkpoint está guardado. Puedes reanudar el grafo desde este punto sin perder el progreso verificado.
+                      </p>
+                    </div>
+                    <button id="btn-resume-sdlc" type="button" class="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-primary/40 bg-primary/15 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition">
+                      <span>▶ Reanudar ejecución</span>
+                    </button>
+                  </div>
+                `
+      : ''
+    }
+
             <!-- Banner de Feedback en Tiempo Real (Fases Autónomas) -->
             <div data-thinking-pill="${sessionId}" class="${thinkingState?.isThinking || running ? 'flex' : 'hidden'
     } max-w-3xl items-center gap-3 rounded-xl border border-primary/30 bg-primary/10 px-4 py-3 text-xs text-primary shadow-sm">
@@ -3075,6 +3103,15 @@ async function renderWorkspaceScreenImpl(
     void runAgentSessionTurn(sessionId, promptMessage, phase0ThreeStepPayload)
     await renderWorkspaceScreen(root, sessionId, rerender)
   }
+
+  // Reanudar ejecución SDLC desde el último checkpoint guardado
+  root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', async () => {
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(sessionId, '/resume')
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  })
 
   // Vincular carpeta desde el banner de advertencia si no estaba vinculada
   root.querySelector<HTMLButtonElement>('#btn-banner-link-workspace')?.addEventListener('click', async () => {

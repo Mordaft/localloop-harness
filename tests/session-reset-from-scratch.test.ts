@@ -11,7 +11,8 @@ import {
 } from '../src/memory/app-db'
 import { getSharedIndexedDBSaver } from '../src/memory/indexeddb-saver'
 import { SessionStatus, FileProposalStatus } from '../src/enums'
-import { executeSessionTurn } from '../src/worker/session-runner'
+import { executeSessionTurn, resolveStalledSdlcRecovery } from '../src/worker/session-runner'
+import { compiledSDLCGraph } from '../src/agent/sdlc-graph'
 import {
   resetAgentSessionFromScratch,
   isSessionRunning,
@@ -204,6 +205,92 @@ async function runTests() {
   assert.strictEqual(p0State.featureTitle, 'E-Commerce Global', 'featureTitle restaurado correctamente')
   assert.strictEqual(p0State.rawBusinessLanguageText, 'Plataforma B2B', 'rawBusinessLanguageText restaurado correctamente')
   assert.strictEqual(p0State.components[0].componentId, 'comp_cart', 'Componentes restaurados correctamente')
+
+  // 8. Probar recuperación real de checkpoint detenido con next=[] (p. ej. tras error o recarga de página)
+  console.log('🧪 [Test 8] Verificando reanudación real de checkpoint detenido (next=[]) con updateState(..., asNode) + invoke(null)...')
+  const stalledThreadId = `thread-stalled-resume-${Date.now()}`
+  const stalledConfig = { configurable: { thread_id: stalledThreadId } }
+
+  // Simular un checkpoint existente cuyo grafo se detuvo dejando c1 VERIFIED y c2 atascado en UNIT_TESTING, con next=[]
+  await compiledSDLCGraph.updateState(
+    stalledConfig,
+    {
+      sessionId,
+      threadId: stalledThreadId,
+      workspacePath: process.cwd().replace(/\\/g, '/'),
+      discoveryInputValid: true,
+      discoveryCompleted: true,
+      phase1FrameworkAgreed: true,
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      activeComponentId: 'c2',
+      componentsGraph: {
+        c1: {
+          id: 'c1',
+          name: 'Módulo C1',
+          description: 'Componente ya verificado previamente',
+          dependsOn: [],
+          status: 'VERIFIED',
+          targetPath: 'src/components/c1.ts',
+        },
+        c2: {
+          id: 'c2',
+          name: 'Módulo C2',
+          description: 'Componente puro de lógica que quedó atascado en UNIT_TESTING',
+          dependsOn: ['c1'],
+          status: 'UNIT_TESTING',
+          targetPath: 'src/components/c2.ts',
+        },
+      },
+      useCases: [
+        {
+          id: 'UC-RESUME',
+          title: 'Reanudar flujo detenido',
+          actor: 'Usuario',
+          happyPath: ['Reanudar desde c2'],
+          exceptions: [],
+          expectedBusinessOutcome: 'c2 verificado y paso a Fase 4',
+          acceptanceCriteriaGherkin: 'Given c2 detenido, When se reanuda, Then avanza a Fase 4.',
+        },
+      ],
+    },
+    'phase6_doc_projection',
+  )
+
+  const stateBeforeResume = await compiledSDLCGraph.getState(stalledConfig)
+  assert.strictEqual(
+    stateBeforeResume.next.length,
+    0,
+    `El checkpoint detenido debe tener next vacío antes de recuperar (recibido: ${JSON.stringify(stateBeforeResume.next)})`,
+  )
+
+  const recoveryPlan = resolveStalledSdlcRecovery(
+    stateBeforeResume.values as Record<string, any>,
+    '3_COMPONENT_CONSTRUCTION',
+    { sessionId, threadId: stalledThreadId },
+  )
+  assert.strictEqual(recoveryPlan.asNode, 'phase1_confirm_framework', 'Debe reenganchar desde phase1_confirm_framework hacia component_scheduler')
+  assert.strictEqual(recoveryPlan.patch.componentsGraph.c1.status, 'VERIFIED', 'Debe preservar c1 como VERIFIED')
+  assert.strictEqual(recoveryPlan.patch.componentsGraph.c2.status, 'READY', 'Debe desbloquear c2 de UNIT_TESTING a READY')
+
+  await compiledSDLCGraph.updateState(stalledConfig, recoveryPlan.patch, recoveryPlan.asNode)
+  const stateAfterPatch = await compiledSDLCGraph.getState(stalledConfig)
+  assert(
+    stateAfterPatch.next.includes('component_scheduler'),
+    `Tras updateState(..., asNode) LangGraph debe poblar next=['component_scheduler'], recibido: ${JSON.stringify(stateAfterPatch.next)}`,
+  )
+
+  const resumedState = await compiledSDLCGraph.invoke(null, stalledConfig)
+  assert.strictEqual(
+    resumedState.componentsGraph['c2']?.status,
+    'VERIFIED',
+    'Tras reanudar con invoke(null), c2 debe haberse construido y verificado',
+  )
+  assert.strictEqual(
+    resumedState.currentPhase,
+    '4_E2E_BUSINESS_AUDIT',
+    'Tras verificar c2, el grafo reanudado debe avanzar hasta la pausa HITL de Fase 4',
+  )
+  console.log('✓ Reanudación real desde checkpoint detenido (next=[]) verificada con éxito.')
 
   console.log('✅ Todas las pruebas de Iniciar el Proceso Desde Cero Pasaron Exitosamente.')
 }

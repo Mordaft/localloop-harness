@@ -65,6 +65,142 @@ export function isSessionCurrentlyRunning(sessionId: number): boolean {
   return activeAbortControllers.has(sessionId)
 }
 
+export interface StalledSdlcRecoveryPlan {
+  asNode?: string
+  restartFromStart?: boolean
+  patch: Record<string, any>
+  description: string
+}
+
+/**
+ * Calcula cómo reenganchar un checkpoint SDLC que tiene estado guardado (`values`) pero sin nodos
+ * pendientes en `next` (`next: []`) — situación habitual tras una excepción en un nodo, recarga de
+ * página, aborto del worker o parada prematura en `END`.
+ * Usar `updateState(threadConfig, patch, asNode)` hace que LangGraph recalcule las aristas salientes
+ * desde `asNode` y vuelva a poblar `next` sin perder el trabajo ya verificado en fases anteriores.
+ */
+export function resolveStalledSdlcRecovery(
+  storedValues: Record<string, any>,
+  currentPhase: string | undefined,
+  updatePayload: Record<string, any>,
+): StalledSdlcRecoveryPlan {
+  const phase = currentPhase || storedValues.currentPhase || '0_DISCOVERY_RIGOR'
+
+  if (phase === '0_DISCOVERY_RIGOR' || (!storedValues.discoveryCompleted && phase !== '1_STRATEGY_AND_PLAN')) {
+    if (storedValues.discoveryInputValid) {
+      return {
+        asNode: 'phase0_process_discovery',
+        patch: { ...updatePayload, discoveryInputValid: true },
+        description: 'Reanudando desde Fase 1 (Estrategia y Planificación) tras descubrimiento validado.',
+      }
+    }
+    return {
+      restartFromStart: true,
+      patch: { ...storedValues, ...updatePayload },
+      description: 'Reevaluando entrada de Fase 0 (Descubrimiento).',
+    }
+  }
+
+  if (phase === '1_STRATEGY_AND_PLAN') {
+    if (storedValues.phase1FrameworkAgreed) {
+      return {
+        asNode: 'phase1_confirm_framework',
+        patch: { ...updatePayload, phase1FrameworkAgreed: true },
+        description: 'Reanudando despacho de componentes tras marco de Fase 1 acordado.',
+      }
+    }
+    return {
+      asNode: 'phase0_process_discovery',
+      patch: { ...updatePayload, discoveryInputValid: true, discoveryCompleted: true },
+      description: 'Reanudando Fase 1 (Estrategia, Plan WBS y Scaffolding).',
+    }
+  }
+
+  if (phase === '2_TECHNICAL_DESIGN_GATE' || phase === '3_COMPONENT_CONSTRUCTION') {
+    if (storedValues.pendingAssistedExecution && updatePayload.assistedExecutionResponse) {
+      return {
+        asNode: 'phase3_assisted_execution',
+        patch: {
+          ...updatePayload,
+          pendingAssistedExecution: null,
+          activeComponentId: storedValues.activeComponentId,
+        },
+        description: `Reanudando pruebas unitarias asistidas del componente ${storedValues.activeComponentId || ''}.`,
+      }
+    }
+
+    const rawGraph = (storedValues.componentsGraph || {}) as Record<string, any>
+    const recoveredGraph: Record<string, any> = {}
+    const repairCounts = { ...((storedValues.componentRepairCounts || {}) as Record<string, number>) }
+    let hasReady = false
+
+    for (const [id, comp] of Object.entries(rawGraph)) {
+      const copy = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
+      if (copy.status === 'IN_DESIGN' || copy.status === 'IN_DEVELOPMENT' || copy.status === 'UNIT_TESTING') {
+        copy.status = 'READY'
+      }
+      if (copy.status === 'READY') hasReady = true
+      recoveredGraph[id] = copy
+    }
+
+    if (!hasReady) {
+      for (const [id, comp] of Object.entries(recoveredGraph)) {
+        if (comp.status === 'FAILED') {
+          comp.status = 'READY'
+          repairCounts[id] = 0
+        }
+      }
+    }
+
+    return {
+      asNode: 'phase1_confirm_framework',
+      patch: {
+        ...updatePayload,
+        phase1FrameworkAgreed: true,
+        componentsGraph: recoveredGraph,
+        componentRepairCounts: repairCounts,
+        activeComponentId: null,
+        pendingAssistedExecution: null,
+      },
+      description: 'Reanudando planificador de componentes (Fase 2/3) desde el último estado verificado.',
+    }
+  }
+
+  if (phase === '4_E2E_BUSINESS_AUDIT') {
+    if (storedValues.e2eEvidences && updatePayload.businessApproval) {
+      return {
+        asNode: 'phase4_business_decision',
+        patch: {
+          ...updatePayload,
+          currentPhase: updatePayload.businessApproval.approved ? '6_DOCUMENTATION_SYNC' : '5_STRATEGIC_RESILIENCE',
+        },
+        description: updatePayload.businessApproval.approved
+          ? 'Reanudando Fase 6 (Proyección Documental y Cierre) tras aprobación de negocio.'
+          : 'Reanudando Fase 5 (Resiliencia / RCA) tras rechazo en auditoría de negocio.',
+      }
+    }
+    return {
+      asNode: 'component_scheduler',
+      patch: { ...updatePayload, currentPhase: '4_E2E_BUSINESS_AUDIT', activeComponentId: null },
+      description: 'Reanudando Fase 4 (Validación E2E y Compilación).',
+    }
+  }
+
+  if (phase === '5_STRATEGIC_RESILIENCE') {
+    return {
+      asNode: 'phase4_business_compile',
+      patch: { ...updatePayload, currentPhase: '5_STRATEGIC_RESILIENCE' },
+      description: 'Reanudando Fase 5 (Resiliencia y Análisis de Causa Raíz).',
+    }
+  }
+
+  return {
+    asNode: 'phase1_confirm_framework',
+    patch: { ...updatePayload, phase1FrameworkAgreed: true },
+    description: 'Reanudando ejecución del grafo SDLC desde el último checkpoint disponible.',
+  }
+}
+
 /**
  * Runs a complete cyclic LangGraph turn for a given session, persisting checkpoints
  * in IndexedDBSaver and messages in Dexie (`localloop-app-db`).
@@ -189,31 +325,35 @@ export async function executeSessionTurn(
         ...baseThreadConfig,
         recursionLimit: Math.max(250, knownCompCount * 20 + 60),
       }
-      const currentPhase: string | undefined =
-        (currentGraphState?.values as any)?.currentPhase || session.currentPhase
-      const pendingAssistedExec = (currentGraphState?.values as any)?.pendingAssistedExecution
-      const hasActiveCheckpoint = Boolean(
-        currentGraphState &&
-          ((Array.isArray(currentGraphState.next) && currentGraphState.next.length > 0) ||
-            (currentGraphState.values && Object.keys(currentGraphState.values).length > 0)),
-      )
+      const storedValues = (currentGraphState?.values || {}) as Record<string, any>
+      const pendingNextNodes: string[] = Array.isArray(currentGraphState?.next)
+        ? (currentGraphState.next as string[]).filter(Boolean)
+        : []
+      const hasPendingNodes = pendingNextNodes.length > 0
+      const hasStoredState = Object.keys(storedValues).length > 0
+      const currentPhase: string | undefined = storedValues.currentPhase || session.currentPhase
+      const pendingAssistedExec = storedValues.pendingAssistedExecution
+      const trimmedPrompt = (userPrompt || '').trim()
+      const isExplicitResumeCmd =
+        /^\s*(\/resume|\/continuar|contin[uú]a|contrin[uú]a|continuar|reanuda|reanudar|seguir|sigue|resume|continue)\s*$/i.test(
+          trimmedPrompt,
+        )
 
-      let finalState: any
-      if (userPrompt && userPrompt.trim().length > 0 && hasActiveCheckpoint) {
+      const buildResumeUpdatePayload = (): Record<string, any> => {
         const updatePayload: Record<string, any> = {
           sessionId,
           threadId: session.threadId,
           workspacePath: session.workspacePath,
           messages: historyMessages,
         }
-        const lowerPrompt = userPrompt.toLowerCase()
-        if (pendingAssistedExec && currentPhase === '3_COMPONENT_CONSTRUCTION') {
+        const lowerPrompt = trimmedPrompt.toLowerCase()
+        if (pendingAssistedExec && currentPhase === '3_COMPONENT_CONSTRUCTION' && trimmedPrompt) {
           updatePayload.assistedExecutionResponse = parseAssistedExecutionUserResponse(
-            userPrompt.trim(),
+            trimmedPrompt,
             pendingAssistedExec,
           )
           updatePayload.businessApproval = null
-        } else if (currentPhase === '4_E2E_BUSINESS_AUDIT') {
+        } else if (currentPhase === '4_E2E_BUSINESS_AUDIT' && trimmedPrompt && !isExplicitResumeCmd) {
           const isExplicitReject =
             /\b(rechazo|rechazar|rechazado|reject|rejected|denegar|denegado|no apruebo|no conforme|error|falla|fallo|no funciona|no transpila|no compila|corregir|arreglar|rca|bug)\b/i.test(
               lowerPrompt,
@@ -226,20 +366,20 @@ export async function executeSessionTurn(
           if (isExplicitReject && !isExplicitApprove) {
             updatePayload.businessApproval = {
               approved: false,
-              stakeholderComments: userPrompt.trim(),
+              stakeholderComments: trimmedPrompt,
               evaluatedAt: new Date().toISOString(),
             }
           } else if (isExplicitApprove && !isExplicitReject) {
             updatePayload.businessApproval = {
               approved: true,
-              stakeholderComments: userPrompt.trim(),
+              stakeholderComments: trimmedPrompt,
               evaluatedAt: new Date().toISOString(),
             }
           } else {
             // Decisión ambigua: mantener aprobación formal pendiente
             updatePayload.businessApproval = null
           }
-        } else {
+        } else if (currentPhase !== '4_E2E_BUSINESS_AUDIT') {
           // Asegurar que respuestas de Fase 0 o Fase 1 nunca auto-aprueben la Fase 4 por adelantado
           updatePayload.businessApproval = null
         }
@@ -259,8 +399,43 @@ export async function executeSessionTurn(
             }
           }
         }
+        return updatePayload
+      }
+
+      let finalState: any
+      if (hasPendingNodes) {
+        // Checkpoint activo con nodos pendientes en `next`: actualizar estado y reanudar directamente.
+        const updatePayload = buildResumeUpdatePayload()
         await compiledSDLCGraph.updateState(threadConfig, updatePayload)
         finalState = await compiledSDLCGraph.invoke(null, threadConfig)
+      } else if (hasStoredState && currentPhase !== 'COMPLETED') {
+        // Checkpoint detenido sin nodos pendientes (`next: []`) antes de COMPLETED
+        // (p. ej. tras error en nodo, recarga de página o parada prematura en END).
+        // Reenganchamos explícitamente el nodo de origen (`asNode`) para que LangGraph
+        // recalcule `next` y ejecute la continuación real en lugar de terminar en vacío.
+        const updatePayload = buildResumeUpdatePayload()
+        const recovery = resolveStalledSdlcRecovery(storedValues, currentPhase, updatePayload)
+        trace('sdlc.resume.stalled_checkpoint', {
+          sessionId,
+          currentPhase,
+          asNode: recovery.asNode,
+          restartFromStart: Boolean(recovery.restartFromStart),
+          description: recovery.description,
+        })
+        hooks.onThinking?.({
+          sessionId,
+          isThinking: true,
+          thought: recovery.description,
+          phase: 'thinking',
+          sdlcPhase: currentPhase,
+          updatedAt: Date.now(),
+        })
+        if (recovery.restartFromStart) {
+          finalState = await compiledSDLCGraph.invoke(recovery.patch, threadConfig)
+        } else {
+          await compiledSDLCGraph.updateState(threadConfig, recovery.patch, recovery.asNode)
+          finalState = await compiledSDLCGraph.invoke(null, threadConfig)
+        }
       } else {
         finalState = await compiledSDLCGraph.invoke(
           {

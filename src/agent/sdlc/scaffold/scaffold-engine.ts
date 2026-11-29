@@ -170,6 +170,82 @@ function sanitizeScaffoldFile(
 }
 
 /**
+ * Normaliza `manifestFiles`, `configFiles` o `skeletonFiles` emitidos por el LLD cuando el modelo
+ * serializa el array como string JSON, envía un único objeto `{ path, content }` o un mapa `{ [path]: content }`,
+ * evitando errores de ejecución `(proposal.manifestFiles || []).map is not a function`.
+ */
+function normalizeScaffoldFileList(
+  raw: unknown,
+): Array<Partial<{ path: string; content: string; purpose: string }>> {
+  if (!raw) return []
+  if (Array.isArray(raw)) {
+    return raw as Array<Partial<{ path: string; content: string; purpose: string }>>
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return []
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        return normalizeScaffoldFileList(JSON.parse(trimmed))
+      } catch {
+        return []
+      }
+    }
+    return []
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    // Caso 1: Objeto único de archivo { path/filePath/filename, content }
+    if (
+      typeof obj.path === 'string' ||
+      typeof obj.filePath === 'string' ||
+      typeof obj.filename === 'string'
+    ) {
+      const normalizedPath = String(obj.path ?? obj.filePath ?? obj.filename ?? '')
+      const rawContent = obj.content
+      const normalizedContent =
+        typeof rawContent === 'string'
+          ? rawContent
+          : rawContent !== undefined && rawContent !== null
+            ? JSON.stringify(rawContent, null, 2)
+            : ''
+      return [
+        {
+          path: normalizedPath,
+          content: normalizedContent,
+          purpose: typeof obj.purpose === 'string' ? obj.purpose : undefined,
+        },
+      ]
+    }
+    // Caso 2: Mapa diccionario { "package.json": "{...}", "tsconfig.json": { ... } }
+    const entries: Array<Partial<{ path: string; content: string; purpose: string }>> = []
+    for (const [k, v] of Object.entries(obj)) {
+      const cleanKey = k.trim()
+      if (!cleanKey) continue
+      if (v && typeof v === 'object' && !Array.isArray(v) && ('path' in (v as any) || 'content' in (v as any))) {
+        const inner = v as Record<string, unknown>
+        entries.push({
+          path: typeof inner.path === 'string' ? inner.path : cleanKey,
+          content:
+            typeof inner.content === 'string'
+              ? inner.content
+              : inner.content !== undefined && inner.content !== null
+                ? JSON.stringify(inner.content, null, 2)
+                : JSON.stringify(v, null, 2),
+          purpose: typeof inner.purpose === 'string' ? inner.purpose : undefined,
+        })
+      } else if (typeof v === 'string') {
+        entries.push({ path: cleanKey, content: v })
+      } else if (v !== undefined && v !== null && typeof v === 'object') {
+        entries.push({ path: cleanKey, content: JSON.stringify(v, null, 2) })
+      }
+    }
+    return entries
+  }
+  return []
+}
+
+/**
  * Ensambla y valida estrictamente la estructura canónica de UniversalProjectScaffold
  * a partir de la propuesta emitida por el LLD, sin inventar ni condicionar tecnologías,
  * manifiestos, dependencias ni runners desde código.
@@ -187,7 +263,7 @@ export function assembleScaffoldDefinition(
     )
   }
 
-  const sanitizedManifests = (proposal.manifestFiles || [])
+  const sanitizedManifests = normalizeScaffoldFileList(proposal.manifestFiles)
     .map((m) => sanitizeScaffoldFile(m, 'Manifiesto del proyecto'))
     .filter((m): m is { path: string; content: string; purpose: string } => m !== null)
 
@@ -197,11 +273,11 @@ export function assembleScaffoldDefinition(
     )
   }
 
-  const sanitizedConfigs = (proposal.configFiles || [])
+  const sanitizedConfigs = normalizeScaffoldFileList(proposal.configFiles)
     .map((c) => sanitizeScaffoldFile(c, 'Configuración del entorno'))
     .filter((c): c is { path: string; content: string; purpose: string } => c !== null)
 
-  const sanitizedSkeletons = (proposal.skeletonFiles || [])
+  const sanitizedSkeletons = normalizeScaffoldFileList(proposal.skeletonFiles)
     .map((s) => sanitizeScaffoldFile(s, 'Punto de entrada inicial'))
     .filter((s): s is { path: string; content: string; purpose: string } => s !== null)
 
@@ -588,8 +664,12 @@ async function runIterativeScaffoldValidation(
         })
         if (customRepair) {
           currentScaffold = assembleScaffoldDefinition({ ...currentScaffold, ...customRepair }, params)
-          for (const m of customRepair.manifestFiles || []) modifiedThisAttempt.push(m.path)
-          for (const c of customRepair.configFiles || []) modifiedThisAttempt.push(c.path)
+          for (const m of normalizeScaffoldFileList(customRepair.manifestFiles)) {
+            if (m.path) modifiedThisAttempt.push(m.path)
+          }
+          for (const c of normalizeScaffoldFileList(customRepair.configFiles)) {
+            if (c.path) modifiedThisAttempt.push(c.path)
+          }
           repaired = true
         }
       }

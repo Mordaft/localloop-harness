@@ -1,5 +1,6 @@
 import assert from 'node:assert'
 import {
+  assembleScaffoldDefinition,
   buildUniversalScaffold,
   ScaffoldViabilityError,
   ScaffoldAssistanceRequiredError,
@@ -440,6 +441,44 @@ async function runScaffoldEngineIterativeValidationTests(): Promise<void> {
   assert.strictEqual(completeTrace?.detail?.attempts, 1)
   assert.ok(typeof completeTrace?.detail?.elapsedMs === 'number', 'Debe registrar elapsedMs')
   console.log('✓ Monitorización de buildUniversalScaffold (start, assembled, complete, error) verificada.')
+
+  // -------------------------------------------------------------------------
+  // Test 7: Tolerancia a manifestFiles/configFiles/skeletonFiles no-array emitidos por LLMs locales
+  // -------------------------------------------------------------------------
+  console.log('\n[Test 7] Verificando normalización cuando el LLM emite manifestFiles como string JSON, objeto único o diccionario...')
+  const fromJsonString = assembleScaffoldDefinition(
+    {
+      runtime: 'node',
+      archetype: 'WEB_APP',
+      manifestFiles: JSON.stringify([
+        { path: 'package.json', content: '{"name":"from-json-str"}', purpose: 'Manifest' },
+      ]) as any,
+      configFiles: { path: 'tsconfig.json', content: '{"compilerOptions":{}}' } as any,
+      skeletonFiles: { 'src/main.ts': 'export const ok = true' } as any,
+    },
+    {},
+  )
+  assert.strictEqual(fromJsonString.manifestFiles.length, 1)
+  assert.strictEqual(fromJsonString.manifestFiles[0].path, 'package.json')
+  assert.strictEqual(fromJsonString.configFiles.length, 1)
+  assert.strictEqual(fromJsonString.configFiles[0].path, 'tsconfig.json')
+  assert.strictEqual(fromJsonString.skeletonFiles.length, 1)
+  assert.strictEqual(fromJsonString.skeletonFiles[0].path, 'src/main.ts')
+
+  assert.throws(
+    () =>
+      assembleScaffoldDefinition(
+        {
+          runtime: 'node',
+          archetype: 'WEB_APP',
+          manifestFiles: 'valor_invalido_no_array' as any,
+        },
+        {},
+      ),
+    ScaffoldViabilityError,
+    'Un manifestFiles no-array inválido debe lanzar ScaffoldViabilityError y nunca TypeError (.map is not a function)',
+  )
+  console.log('✓ Normalización defensiva de manifestFiles/configFiles/skeletonFiles verificada.')
 
   console.log('\n=== Todas las Pruebas de Scaffolding Iterativo (LLD) Pasaron con Éxito ===')
 }
