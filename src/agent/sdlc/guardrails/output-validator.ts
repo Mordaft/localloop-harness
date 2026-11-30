@@ -60,14 +60,6 @@ const PROGRAMMING_FENCE_LANGS = new Set([
   'vue',
   'svelte',
   'astro',
-  'sql',
-  'sh',
-  'bash',
-  'zsh',
-  'cmd',
-  'bat',
-  'powershell',
-  'ps1',
 ])
 
 const ALLOWED_SPEC_FENCE_LANGS = new Set([
@@ -89,6 +81,11 @@ const ALLOWED_SPEC_FENCE_LANGS = new Set([
   'openapi',
   'asyncapi',
   'csv',
+  'sh',
+  'bash',
+  'cmd',
+  'powershell',
+  'sql',
 ])
 
 const CODE_HEURISTIC_PATTERNS: Array<{ label: string; regex: RegExp }> = [
@@ -171,10 +168,10 @@ export function validateLlmOutputForRole(params: {
   const isPhase1 = params.sdlcPhase === '1_STRATEGY_AND_PLAN'
   const isPhase2 = params.sdlcPhase === '2_TECHNICAL_DESIGN_GATE'
   const correctivePrompt = isPhase1
-    ? `⛔ GUARDRAIL ARQUITECTURA DE SOLUCIÓN VIOLADO: Has incluido ${violations.length} bloque(s) de código fuente (${violations.map((v) => v.language || 'code').join(', ')}). En Fase 1 está TERMINANTEMENTE PROHIBIDO generar una sola línea de código fuente. Reescribe tu respuesta sustituyendo cualquier bloque de código por: (1) documentación descriptiva clara, (2) diagramas Mermaid (\`\`\`mermaid con sequenceDiagram y relaciones de componentes), y (3) interfaces anotadas en formato estándar \`\`\`yaml o \`\`\`json (OpenAPI, AsyncAPI o JSON Schema).`
+    ? `⛔ GUARDRAIL ARQUITECTURA DE SOLUCIÓN VIOLADO: Has incluido ${violations.length} bloque(s) de código fuente (${violations.map((v) => v.language || 'code').join(', ')}). En Fase 1 está TERMINANTEMENTE PROHIBIDO generar código fuente. CONSERVA ÍNTEGRAS todas las secciones, profundidad y nivel de detalle de tu análisis arquitectónico anterior, sustituyendo ÚNICAMENTE los bloques de código fuente por prosa descriptiva, diagramas Mermaid (\`\`\`mermaid con sequenceDiagram y graph TD) e interfaces estándar en \`\`\`yaml o \`\`\`json (OpenAPI, AsyncAPI o JSON Schema). NO resumas ni acortes el informe.`
     : isPhase2
-      ? `⛔ GUARDRAIL DISEÑO TÉCNICO VIOLADO: Has incluido ${violations.length} bloque(s) de código fuente (${violations.map((v) => v.language || 'code').join(', ')}). El Diseño Técnico y el Diseño Externo NO generan código fuente ejecutable. Reescribe tu especificación usando exclusivamente: tablas de detalle de datos, nombres exactos de carpetas/packages/módulos, nombres de ficheros y clases a implementar, diagramas Mermaid (sequenceDiagram y relaciones), contratos en \`\`\`yaml/\`\`\`json estándar y (si hay UI) catálogo de componentes visuales.`
-      : `⛔ GUARDRAIL SDLC VIOLADO: El rol "${policy.roleId}" no está autorizado a emitir código fuente (${violations.map((v) => v.language || 'code').join(', ')}). Reescribe tu informe sin bloques de código fuente.`
+      ? `⛔ GUARDRAIL DISEÑO TÉCNICO VIOLADO: Has incluido ${violations.length} bloque(s) de código fuente (${violations.map((v) => v.language || 'code').join(', ')}). El Diseño Técnico y el Diseño Externo NO generan código fuente ejecutable. CONSERVA ÍNTEGRAS todas las secciones y el detalle de tu especificación anterior, sustituyendo ÚNICAMENTE los bloques de código por tablas de detalle de datos, nombres exactos de carpetas/módulos/ficheros/clases, diagramas Mermaid, contratos en \`\`\`yaml/\`\`\`json y catálogo UI. NO resumas ni acortes la especificación.`
+      : `⛔ GUARDRAIL SDLC VIOLADO: El rol "${policy.roleId}" no está autorizado a emitir código fuente (${violations.map((v) => v.language || 'code').join(', ')}). Conserva íntegro el informe sustituyendo únicamente los bloques de código fuente.`
 
   return {
     ok: false,

@@ -907,19 +907,26 @@ export async function streamLlmPhase(params: {
       }
     }
 
-    // Si el LLM agotó las iteraciones llamando únicamente a herramientas de consulta (ej. search_web_guidance)
-    // sin llegar a emitir la respuesta final o escribir los archivos, forzamos una llamada final de síntesis
+    // Si el LLM agotó las iteraciones llamando a herramientas (ej. create_components_dag, search_web_guidance)
+    // sin llegar a emitir la respuesta completa (o solo emitió un texto mínimo en fases de arquitectura/diseño),
+    // forzamos una llamada final de síntesis para garantizar un informe exhaustivo.
     const rolePolicy = getRoleGuardrailPolicy(effectiveRoleId, sdlcPhase)
     const hasWrittenFile =
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
       subagentDeliverables.length > 0
-    if (accumulatedContent.trim().length === 0 && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
+    const needsSpecSynthesis =
+      !rolePolicy.allowSourceCodeInLlmOutput &&
+      sdlcPhase === '1_STRATEGY_AND_PLAN' &&
+      allExecutedToolCalls.length > 0 &&
+      accumulatedContent.trim().length < 60
+    if ((accumulatedContent.trim().length === 0 || needsSpecSynthesis) && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
       conversationMessages.push({
         role: 'user',
         content: rolePolicy.allowSourceCodeInLlmOutput
           ? 'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.'
-          : 'Con la información recopilada de las herramientas anteriores, emite ahora la especificación/informe completo en Markdown (usando prosa, diagramas Mermaid y contratos JSON/YAML estándar; SIN emitir bloques de código fuente) sin realizar más búsquedas.',
+          : 'Con la información recopilada y el DAG registrado en las herramientas anteriores, redacta ahora el documento COMPLETO, DETALLADO Y EXHAUSTIVO en Markdown (todas las secciones solicitadas, diagramas Mermaid de secuencia y DAG, y contratos estándar en YAML/JSON; SIN emitir bloques de código fuente) sin realizar más llamadas a herramientas.',
       })
+      const priorAccumulated = accumulatedContent
       const synthResponse = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_final_synth`,
         messages: conversationMessages,
@@ -937,11 +944,13 @@ export async function streamLlmPhase(params: {
           }
         },
         onContentDelta: (contentSoFar, delta) => {
-          accumulatedContent = contentSoFar
-          if (sessionId) {
+          if (contentSoFar.trim().length > priorAccumulated.trim().length) {
+            accumulatedContent = contentSoFar
+          }
+          if (sessionId && contentSoFar.trim().length > 0) {
             callbacks?.onStreamChunk?.({
               sessionId,
-              contentSoFar,
+              contentSoFar: accumulatedContent,
               delta,
               thought: accumulatedThought,
               phase: phaseName,
@@ -952,8 +961,10 @@ export async function streamLlmPhase(params: {
         signal: callbacks?.signal,
         requestTimeoutMs: 35000,
       })
-      if (synthResponse.contentBuffer.trim().length > 0) {
+      if (synthResponse.contentBuffer.trim().length > priorAccumulated.trim().length) {
         accumulatedContent = synthResponse.contentBuffer.trim()
+      } else {
+        accumulatedContent = priorAccumulated
       }
     }
 
@@ -979,13 +990,45 @@ export async function streamLlmPhase(params: {
             messages: conversationMessages,
             tools: [],
             toolChoice: 'none',
+            onThinking: (thought) => {
+              accumulatedThought = thought
+              if (sessionId) {
+                callbacks?.onThinking?.({
+                  sessionId,
+                  thought,
+                  phase: 'thinking',
+                  sdlcPhase,
+                })
+              }
+            },
+            onContentDelta: (contentSoFar, delta) => {
+              if (sessionId && contentSoFar.trim().length > 0) {
+                callbacks?.onStreamChunk?.({
+                  sessionId,
+                  contentSoFar,
+                  delta,
+                  thought: accumulatedThought,
+                  phase: phaseName,
+                  sdlcPhase,
+                })
+              }
+            },
             signal: callbacks?.signal,
             requestTimeoutMs: 35000,
           })
-          if (correctedResp.contentBuffer.trim().length > 0) {
-            content = correctedResp.contentBuffer.trim()
+          const correctedTrimmed = correctedResp.contentBuffer.trim()
+          const minAcceptableLen = Math.min(200, Math.floor(content.length * 0.35))
+          if (correctedTrimmed.length >= minAcceptableLen) {
+            content = correctedTrimmed
             totalPhasePromptTokens += correctedResp.promptTokens || 0
             totalPhaseCompletionTokens += correctedResp.completionTokens || 0
+          } else {
+            // Si la reescritura del modelo colapsó a un texto demasiado corto, sanitizar quirúrgicamente
+            // solo los bloques de código prohibidos preservando íntegro el resto del documento.
+            content = content.replace(
+              /```(?:ts|typescript|tsx|js|javascript|jsx|py|python|go|rs|rust|cs|csharp|java|kt|rb|php|cpp|c|html|css|scss|vue|svelte)\b[^\n]*\n[\s\S]*?```/gi,
+              '> *[Bloque de código fuente omitido por Guardrail SDLC — ver especificación en prosa, Mermaid y YAML/JSON]*',
+            )
           }
         } catch (fixErr) {
           trace('guardrail.output.correction_error', {
