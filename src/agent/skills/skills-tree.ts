@@ -68,7 +68,6 @@ export const SKILL_TREE: SkillBranch[] = [
           'read_web_guidance_doc',
           'create_components_dag',
           'declare_project_dependencies',
-          'propose_project_scaffold',
           'propose_design_options',
           'set_quality_gates',
         ],
@@ -77,7 +76,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['wbs', 'dependencies', 'risk_matrix', 'contracts'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE (prohibidos bloques ts/js/py/go/cs/java/html/css). Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y objetivos, (2) definición del proyecto o proyectos en entornos multi-proyecto (carpetas, stack tecnológico y generadores estándar a invocar en Fase 2.5), (3) diagramas Mermaid de secuencia (\`sequenceDiagram\`) para explicar el orden de actividades y diagramas de relaciones/dependencias Fin-Inicio (DAG) entre componentes, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` siguiendo estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización de la definición de proyecto/stack con \`propose_project_scaffold\` y \`create_components_dag\` para aprobación HITL antes del Diseño Técnico.`,
+          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE ni manifiestos/scaffolding físico (el scaffolding se ejecuta en Fase 2.5 tras cerrar el Diseño Técnico). Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y objetivos, (2) definición del proyecto o proyectos en entornos multi-proyecto (carpetas, stack tecnológico y generadores estándar previstos para Fase 2.5), (3) diagramas Mermaid de secuencia (\`sequenceDiagram\`) para explicar el orden de actividades y diagramas de relaciones/dependencias Fin-Inicio (DAG) entre componentes, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` siguiendo estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización del DAG con \`create_components_dag\` para aprobación HITL antes del Diseño Técnico.`,
       },
     ],
   },

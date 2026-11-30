@@ -12,6 +12,9 @@ import {
 } from '../src/agent/sdlc'
 import { executeFileSystemTool } from '../src/fs/fs-tools'
 import { FsWriteMode } from '../src/enums'
+import { streamChatCompletion } from '../src/llm/llm-client'
+import { emitSDLCProgress } from '../src/agent/sdlc/execution/progress-emitter'
+import { listSessionMessages } from '../src/memory/app-db'
 
 async function runTests() {
   console.log('--- Iniciando pruebas de Guardrails Estrictos SDLC ---')
@@ -292,6 +295,45 @@ end_of_record
   })
   assert.strictEqual(hardFailEval.status, 'HARD_FAIL', 'Fichero <75% debe ser HARD_FAIL infranqueable')
   assert.strictEqual(hardFailEval.waiverEligible, false)
+
+  // 6. Regresión: parser XML multi-parámetro (<parameter=...>...</parameter>) sin corromper archetype ni manifestFiles
+  const origFetch = globalThis.fetch
+  try {
+    const xmlToolPayload = `<tool_call>
+<function=propose_project_scaffold>
+<parameter=runtime>node</parameter>
+<parameter=archetype>WEB_APP</parameter>
+<parameter=hasUI>true</parameter>
+<parameter=manifestFiles>[{"path":"package.json","content":"{\\"name\\":\\"demo\\"}"}]</parameter>
+</function>
+</tool_call>`
+    globalThis.fetch = (async () =>
+      new Response(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: xmlToolPayload } }] })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )) as typeof fetch
+    const parsedXmlResp = await streamChatCompletion({
+      scopeId: 'test_xml_multi_param',
+      messages: [{ role: 'user', content: 'test' }],
+      tools: [],
+    })
+    assert.strictEqual(parsedXmlResp.toolCalls.length, 1, 'Debe parsear 1 tool call XML multi-parámetro')
+    const tcArgs = parsedXmlResp.toolCalls[0].args as Record<string, any>
+    assert.strictEqual(tcArgs.runtime, 'node')
+    assert.strictEqual(tcArgs.archetype, 'WEB_APP', 'archetype no debe contener etiquetas </parameter>')
+    assert.strictEqual(tcArgs.hasUI, true)
+    assert.ok(Array.isArray(tcArgs.manifestFiles) && tcArgs.manifestFiles[0]?.path === 'package.json')
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  // 7. Regresión: deduplicación de pastilla en emitSDLCProgress (evita pastilla de Fase 1 duplicada en IndexedDB)
+  const dedupSessionId = 987654
+  const samePhase1Content = '### Fase 1: Arquitectura de Solución Única'
+  await emitSDLCProgress(dedupSessionId, { role: 'assistant', content: samePhase1Content }, 'Fase 1', '1_STRATEGY_AND_PLAN')
+  await emitSDLCProgress(dedupSessionId, { role: 'assistant', content: samePhase1Content }, 'Fase 1', '1_STRATEGY_AND_PLAN')
+  const storedDedupMsgs = (await listSessionMessages(dedupSessionId)).filter((m) => m.content === samePhase1Content)
+  assert.strictEqual(storedDedupMsgs.length, 1, 'emitSDLCProgress no debe duplicar la pastilla de Fase 1 en almacenamiento')
 
   console.log('✓ Todas las pruebas de Guardrails Estrictos SDLC pasaron exitosamente.')
 }

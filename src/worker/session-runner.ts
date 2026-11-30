@@ -530,7 +530,8 @@ export async function executeSessionTurn(
       }
 
       const storedAfterInvoke = await listSessionMessages(sessionId)
-      const storedContents = new Set(storedAfterInvoke.map((m) => m.content.trim()))
+      const normContentKey = (txt: string) => txt.trim().replace(/\s+/g, ' ')
+      const storedContents = new Set(storedAfterInvoke.map((m) => normContentKey(m.content)))
       const graphMessages = finalState.messages || []
       for (const gm of graphMessages) {
         const gmContentStr =
@@ -539,13 +540,14 @@ export async function executeSessionTurn(
             : Array.isArray(gm.content)
               ? gm.content.map((p: any) => (p.type === 'text' ? p.text : '[Imagen adjunta]')).join('\n')
               : String(gm.content ?? '')
-        if (gmContentStr && !storedContents.has(gmContentStr.trim())) {
+        const key = normContentKey(gmContentStr)
+        if (key && !storedContents.has(key)) {
           await appendSessionMessage({
             sessionId,
             role: gm.role,
             content: gmContentStr,
           })
-          storedContents.add(gmContentStr.trim())
+          storedContents.add(key)
         }
       }
 

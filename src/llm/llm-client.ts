@@ -417,24 +417,43 @@ export async function streamChatCompletion(params: {
       const trimmed = rawText.trim()
       if (!trimmed) return
 
-      // Formato XML abierto: <function=NAME>\n<parameter=PARAM>\nVALUE
+      // Formato XML abierto o cerrado:
+      // <function=NAME>\n<parameter=P1>V1</parameter>\n<parameter=P2>V2</parameter>\n</function>
       const funcMatch = trimmed.match(/<function=([a-zA-Z0-9_-]+)>/i)
       if (funcMatch) {
         const fnName = funcMatch[1].trim()
-        const paramMatch = trimmed.match(/<parameter=([a-zA-Z0-9_-]+)>\s*([\s\S]*)/i)
-        let argsString = '{}'
-        if (paramMatch) {
-          const paramName = paramMatch[1].trim()
-          let cleanVal = paramMatch[2].trim()
+        const afterFunc = trimmed
+          .slice((funcMatch.index ?? 0) + funcMatch[0].length)
+          .replace(/<\/function>\s*$/i, '')
+          .replace(/<\/tool_call>\s*$/i, '')
+          .trim()
+
+        const parseParamValue = (rawVal: string): unknown => {
+          let cleanVal = rawVal
+            .replace(/<\/parameter>\s*$/i, '')
+            .replace(/<\/function>\s*$/i, '')
+            .trim()
           const firstChar = cleanVal[0]
           if (firstChar === '[' || firstChar === '{') {
             const openChar = firstChar
             const closeChar = firstChar === '[' ? ']' : '}'
             let depth = 0
+            let inStr = false
+            let escaped = false
             let endIdx = -1
             for (let i = 0; i < cleanVal.length; i++) {
-              if (cleanVal[i] === openChar) depth++
-              else if (cleanVal[i] === closeChar) {
+              const ch = cleanVal[i]
+              if (inStr) {
+                if (escaped) escaped = false
+                else if (ch === '\\') escaped = true
+                else if (ch === '"') inStr = false
+                continue
+              }
+              if (ch === '"') {
+                inStr = true
+              } else if (ch === openChar) {
+                depth++
+              } else if (ch === closeChar) {
                 depth--
                 if (depth === 0) {
                   endIdx = i
@@ -447,14 +466,28 @@ export async function streamChatCompletion(params: {
             }
           }
           try {
-            const parsed = JSON.parse(cleanVal)
-            argsString = JSON.stringify({ [paramName]: parsed })
+            return JSON.parse(cleanVal)
           } catch {
-            argsString = JSON.stringify({ [paramName]: cleanVal })
+            return cleanVal
           }
-        } else {
-          const after = trimmed.slice(funcMatch.index! + funcMatch[0].length).trim()
-          if (after.startsWith('{')) argsString = after
+        }
+
+        const paramTagRe = /<parameter=([a-zA-Z0-9_-]+)>([\s\S]*?)(?=(?:<\/parameter>|<parameter=[a-zA-Z0-9_-]+>|<\/function>|<\/tool_call>|$))/gi
+        const parsedArgsObj: Record<string, unknown> = {}
+        let foundAnyParam = false
+        for (const pm of afterFunc.matchAll(paramTagRe)) {
+          const pName = pm[1]?.trim()
+          const pRawVal = pm[2] ?? ''
+          if (!pName) continue
+          foundAnyParam = true
+          parsedArgsObj[pName] = parseParamValue(pRawVal)
+        }
+
+        let argsString = '{}'
+        if (foundAnyParam) {
+          argsString = JSON.stringify(parsedArgsObj)
+        } else if (afterFunc.startsWith('{')) {
+          argsString = afterFunc
         }
         recordToolCallDelta(toolCallsMap.size, undefined, fnName, argsString)
         return

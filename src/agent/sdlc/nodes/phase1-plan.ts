@@ -8,7 +8,7 @@ import {
 import { SessionStatus } from '../../../enums'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { generateMermaidDag } from '../../../mermaid'
-import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
+import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
   buildComponentScaffoldContract,
@@ -352,7 +352,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente en esta fase. Tu entrega principal y obligatoria es el documento de Arquitectura de Solución en Markdown (secciones 0 a 5) junto con la invocación formal de propose_project_scaffold y create_components_dag. Incluye obligatoriamente: (1) documentación descriptiva clara del funcionamiento, (2) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones entre componentes / DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), (3) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (4) definición del proyecto o proyectos en entornos multi-proyecto junto con el generador estándar de cada tecnología (\`standardGeneratorCmd\`) y comando de compilación (\`buildCmd\`).`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente o manifiestos de scaffolding en esta fase (el scaffolding con generadores estándar se ejecuta en Fase 2.5 tras cerrar el Diseño Técnico). Tu entrega principal y obligatoria es el documento de Arquitectura de Solución en Markdown (secciones 0 a 5) junto con \`create_components_dag\`. Incluye obligatoriamente: (1) documentación descriptiva clara del funcionamiento, (2) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones entre componentes / DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), (3) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (4) definición del proyecto o proyectos en entornos multi-proyecto junto con el stack y generador estándar previsto para Fase 2.5.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
@@ -525,57 +525,10 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     rawProposedScaffold = extractExplicitScaffoldToolPayloadFromText(llmPlan.content) ?? undefined
   }
 
-  let formalizeTokenUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined
-  let formalizeThought: string | undefined
-
-  // Si estamos ante un LLM vivo y el LLD redactó la propuesta pero omitió invocar propose_project_scaffold,
-  // realizar un turno focalizado al propio LLD (cache-first) para que formalice sus decisiones tecnológicas.
-  if (!rawProposedScaffold && !llmPlan.usedFallback) {
-    const proposeToolSpec = getAllMasterToolSpecs().get('propose_project_scaffold')
-    if (proposeToolSpec) {
-      trace('[SDLCGraph] El LLD no invocó propose_project_scaffold en la primera pasada. Solicitando formalización estructurada al LLD...')
-      const formalizeAssembled = assemblePhaseContext({
-        state,
-        sdlcPhase: '1_STRATEGY_AND_PLAN',
-        roleId: 'GovernanceProject_Planner',
-        rolePrologue: resolvedSkill.rolePrologue,
-        roleAddendum:
-          'Formalización obligatoria de Scaffolding por LLD: Invoca la herramienta "propose_project_scaffold" traduciendo fielmente las decisiones tecnológicas, dependencias, estructura de directorios, manifiestos y comandos de ciclo de vida que acabas de definir en tu propuesta técnica.',
-        validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-        allowedToolNames: ['propose_project_scaffold'],
-        ephemeralTaskPrompt: `Tu propuesta de solución técnica redactada:\n${llmPlan.content.slice(0, 6000)}\n\nComponentes del DAG:\n${Object.values(componentsGraph)
-          .map((c) => `- ${c.id} (${c.name}): ${c.description}`)
-          .join('\n')}\n\nInvoca ahora obligatoriamente "propose_project_scaffold" definiendo runtime, archetype, hasUI, frameworkTitle, packageManager (si aplica), componentDirectory, serviceDirectory, testDirectory, fileExtension, manifestFiles (con path y content completos), configFiles, skeletonFiles, dependencies, testing y lifecycle.`,
-      })
-
-      const formalizeRes = await streamLlmPhase({
-        sessionId: state.sessionId,
-        phaseName: 'Fase 1: Formalización de Scaffolding por LLD',
-        sdlcPhase: '1_STRATEGY_AND_PLAN',
-        roleId: 'GovernanceProject_Planner',
-        maxToolIterations: 2,
-        assembledContext: formalizeAssembled,
-        systemPrompt: formalizeAssembled.systemPrompt,
-        userPrompt: formalizeAssembled.userPrompt,
-        tools: [proposeToolSpec],
-        toolChoice: 'required',
-        defaultFallback: () => ({ content: '', thought: '' }),
-      })
-
-      formalizeTokenUsage = formalizeRes.tokenUsage
-      formalizeThought = formalizeRes.thought
-
-      const scaffoldTc = formalizeRes.toolCalls.find((tc) => tc.name === 'propose_project_scaffold')
-      if (scaffoldTc?.args && typeof scaffoldTc.args === 'object') {
-        rawProposedScaffold = scaffoldTc.args as Partial<UniversalProjectScaffold>
-      } else if (formalizeRes.content) {
-        rawProposedScaffold = extractExplicitScaffoldToolPayloadFromText(formalizeRes.content) ?? undefined
-      }
-    }
-  }
-
-  // Validación iterativa y consolidación física del scaffolding decidido íntegramente por el LLD en el workspace
-  // (sin inferencia ni plantillas tecnológicas hardcodeadas desde código)
+  // Fase 1 (Arquitectura de Solución — 0 líneas de código):
+  // El scaffolding físico con generadores estándar se difiere a Fase 2.5 (post-Diseño Técnico).
+  // Solo si se suministró explícitamente una propuesta de scaffolding válida o un preset de test,
+  // se procesa de forma opcional; nunca invalida la Fase 1 por ausencia de manifiestos.
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
   const phase1LearnedGuardrails: LearnedGuardrail[] = []
   let proposedScaffold: UniversalProjectScaffold | undefined = undefined
@@ -583,38 +536,41 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
   let scaffoldViabilityFailure: string | null = null
   let scaffoldRequiresAssistance = false
 
-  try {
-    proposedScaffold = await buildUniversalScaffold({
-      proposedScaffold: rawProposedScaffold,
-      declaredDependencies,
-      declaredDevDependencies,
-      initiativeTitle,
-      userText: initiativeNarrative,
-      contextInitiative: initiativeTitle,
-      sessionId: state.sessionId,
-      workspacePath: state.workspacePath,
-      onProposalCreated: callbacks?.onProposalCreated,
-      componentsGraph,
-      sdlcState: state,
-      onLearnedGuardrail: (g) => phase1LearnedGuardrails.push(g),
-    })
-  } catch (err) {
-    if (err instanceof ScaffoldAssistanceRequiredError) {
-      scaffoldRequiresAssistance = true
-      assistancePreservedScaffold = err.scaffold
-      scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos. Se requiere asistencia del usuario: ${err.message}`
-    } else {
-      scaffoldViabilityFailure = err instanceof Error ? err.message : String(err)
+  if (rawProposedScaffold || llmPlan.usedFallback) {
+    try {
+      proposedScaffold = await buildUniversalScaffold({
+        proposedScaffold: rawProposedScaffold,
+        declaredDependencies,
+        declaredDevDependencies,
+        initiativeTitle,
+        userText: initiativeNarrative,
+        contextInitiative: initiativeTitle,
+        sessionId: state.sessionId,
+        workspacePath: state.workspacePath,
+        onProposalCreated: callbacks?.onProposalCreated,
+        componentsGraph,
+        sdlcState: state,
+        onLearnedGuardrail: (g) => phase1LearnedGuardrails.push(g),
+      })
+    } catch (err) {
+      if (err instanceof ScaffoldAssistanceRequiredError) {
+        scaffoldRequiresAssistance = true
+        assistancePreservedScaffold = err.scaffold
+        scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos. Se requiere asistencia del usuario: ${err.message}`
+        trace(`[SDLCGraph] Asistencia requerida en scaffolding: ${scaffoldViabilityFailure}`)
+      } else {
+        // En Fase 1 el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico); no invalidar la arquitectura
+        trace(`[SDLCGraph] Scaffolding diferido a Fase 2.5 (post-Diseño Técnico): ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
-    trace(`[SDLCGraph] Fallo de viabilidad técnica de scaffolding: ${scaffoldViabilityFailure}`)
   }
 
-  // Sanitizar cualquier fragmento residual de <tool_call> del texto del LLM
+  // Sanitizar cualquier fragmento residual de <tool_call>, <function=...>, <parameter=...> del texto del LLM
   const sanitizedPlanContent = llmPlan.content
     ? llmPlan.content
       .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
-      .replace(/<function=[^>]+>/gi, '')
-      .replace(/<parameter=[^>]+>/gi, '')
+      .replace(/<\/?function(?:=[^>]+)?>/gi, '')
+      .replace(/<\/?parameter(?:=[^>]+)?>/gi, '')
       .trim()
     : ''
 
@@ -626,21 +582,11 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     ? sanitizedPlanContent
     : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns, proposedScaffold ?? assistancePreservedScaffold)
 
-  const combinedThought = [llmPlan.thought, formalizeThought].filter((t) => Boolean(t && t.trim())).join('\n\n') || undefined
-  const combinedTokenUsage = formalizeTokenUsage
-    ? {
-        promptTokens: (llmPlan.tokenUsage?.promptTokens || 0) + (formalizeTokenUsage.promptTokens || 0),
-        completionTokens: (llmPlan.tokenUsage?.completionTokens || 0) + (formalizeTokenUsage.completionTokens || 0),
-        totalTokens: (llmPlan.tokenUsage?.totalTokens || 0) + (formalizeTokenUsage.totalTokens || 0),
-      }
-    : llmPlan.tokenUsage
+  const combinedThought = llmPlan.thought?.trim() || undefined
+  const combinedTokenUsage = llmPlan.tokenUsage
 
-  // REGLA FUNDAMENTAL DE GOBERNANZA:
-  // - Si falló la validación CLI tras 3 intentos (ScaffoldAssistanceRequiredError), la definición y los archivos
-  //   del scaffolding SE PRESERVAN en el estado y workspace para que el usuario resuelva el bloqueo externo
-  //   (ej. `pnpm approve-builds`, permisos, SDKs) y continúe sin reiniciar Fase 1.
-  // - Si el LLM no detalló una arquitectura/scaffolding formal en absoluto, se invalida la viabilidad.
-  if (!proposedScaffold) {
+  // Solo pausar por asistencia de scaffolding si explícitamente se ejecutó y agotó 3 intentos CLI
+  if (!proposedScaffold && scaffoldRequiresAssistance) {
     const isAssistanceRequired = scaffoldRequiresAssistance || scaffoldViabilityFailure?.includes('asistencia del usuario')
     const preservedFilePaths = assistancePreservedScaffold
       ? [
@@ -739,26 +685,31 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
     }
   }
 
-  // Construir bloque verificable del scaffolding consolidado por el LLD para revisión en la pantalla HITL
-  const consolidatedFilePaths = [
-    ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
-    ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
-    ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
-    '`setup.cmd`',
-    '`setup.sh`',
-    '`start.cmd`',
-    '`start.sh`',
-  ]
-  const validationNote = proposedScaffold.validationResult
+  // Construir bloque verificable de resumen (scaffolding consolidado si existe, o aviso de diferimiento a Fase 2.5)
+  const consolidatedFilePaths = proposedScaffold
+    ? [
+        ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
+        ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
+        ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
+        '`setup.cmd`',
+        '`setup.sh`',
+        '`start.cmd`',
+        '`start.sh`',
+      ]
+    : []
+  const validationNote = proposedScaffold?.validationResult
     ? `${proposedScaffold.validationResult.ok ? '✅ Validado' : '⚠️ Con incidencias'} (${proposedScaffold.validationResult.attempts} intento(s)${proposedScaffold.validationResult.validationCommand ? ` — comando: \`${proposedScaffold.validationResult.validationCommand}\`` : ''})`
     : '✅ Consolidado en workspace'
 
-  const scaffoldConsolidatedSection =
-    `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
-    `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
-    `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
-    `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
-    `* **Validación del Scaffolding:** ${validationNote}`
+  const scaffoldConsolidatedSection = proposedScaffold
+    ? `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
+      `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
+      `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
+      `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
+      `* **Validación del Scaffolding:** ${validationNote}`
+    : `\n\n---\n### 📐 Fase 1: Arquitectura de Solución (0 líneas de código)\n` +
+      `* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
+      `* **Scaffolding Multi-Proyecto:** Se ejecutará en **Fase 2.5** (tras cerrar el Diseño Técnico y Diseño Externo) usando los generadores estándar de cada tecnología y validación obligatoria de compilación vía Tether/HITL.`
 
   const proposalWithScaffoldSummary = effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
     ? effectiveProposalContent
@@ -1018,8 +969,46 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     }
   }
 
+  // Si el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico), no exigir manifiestos ni bloquear Fase 1
   if (!scaffold) {
-    throw new Error('No existe un scaffolding formal propuesto por el LLD para el proyecto. Viabilidad invalidada.')
+    const deferredFrameworkConfig: ProjectFrameworkConfig = {
+      framework: state.frameworkConfig?.framework || state.marketArchStandard || 'Arquitectura aprobada en Fase 1',
+      projectStructureSummary:
+        'Arquitectura de Solución aprobada en Fase 1 (0 líneas de código). El scaffolding con generadores estándar y compilación obligatoria se ejecutará en Fase 2.5 tras cerrar el Diseño Técnico.',
+      setupScriptsGenerated: false,
+      startScriptsGenerated: false,
+    }
+    const deferredConfirmContent =
+      llmConfirm.content && llmConfirm.content.trim().length > 0
+        ? llmConfirm.content
+        : `### ✅ Fase 1: Arquitectura de Solución Aprobada\n\n` +
+          `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
+          `La Arquitectura de Solución ha sido aprobada (modo HITL: \`${resolvedHitlMode}\`). ` +
+          `Avanzando a **Fase 2 (Diseño Técnico y Diseño Externo)**; el scaffolding multi-proyecto con generadores estándar se ejecutará al cerrar el diseño.`
+    const deferredConfirmMsg = {
+      role: 'assistant' as const,
+      content: deferredConfirmContent,
+      thought: llmConfirm.thought,
+    }
+    await emitSDLCProgress(
+      state.sessionId,
+      deferredConfirmMsg,
+      'Arquitectura de Solución aprobada. Iniciando Fase 2 (Diseño Técnico)...',
+      '1_STRATEGY_AND_PLAN',
+      llmConfirm.tokenUsage,
+      'Fase 1: Arquitectura Aprobada',
+    )
+    return {
+      frameworkConfig: deferredFrameworkConfig,
+      declaredDependencies,
+      declaredDevDependencies,
+      hitlMode: resolvedHitlMode,
+      phase1FrameworkAgreed: true,
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      componentsGraph: updatedComponents,
+      phaseEphemeralContext: {},
+      messages: [...state.messages, deferredConfirmMsg],
+    }
   }
 
   // 2. Validación iterativa gobernada por LLD y materialización física del scaffolding en el workspace

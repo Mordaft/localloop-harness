@@ -268,60 +268,45 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
     } as unknown as SDLCStateType
 
     const planRes = await node_phase1_strategy_and_plan(baseState)
-    assert.strictEqual(planRes.projectScaffold?.runtime, 'elixir', 'El turno de formalización del LLD debe producir runtime=elixir sin inferencia')
-    assert.strictEqual(planRes.projectScaffold?.manifestFiles[0].path, 'mix.exs')
-    assert.strictEqual(seenSystems[0], seenSystems[1], 'El turno de formalización debe reutilizar el mismo MESSAGE 0 cacheado')
-
-    // Verificar que los archivos de scaffolding YA fueron consolidados en el workspace ANTES de la pantalla HITL
-    assert.ok(getVirtualFile('mix.exs'), 'mix.exs DEBE consolidarse en el workspace antes del HITL de Fase 1')
+    assert.strictEqual(planRes.currentPhase, '1_STRATEGY_AND_PLAN', 'Fase 1 debe pausar en HITL 1 tras redactar la arquitectura')
+    assert.strictEqual(planRes.phase1FrameworkAgreed, false)
+    assert.strictEqual(planRes.projectScaffold, undefined, 'Fase 1 NO debe materializar scaffolding físico (diferido a Fase 2.5 post-Diseño Técnico)')
+    assert.strictEqual(getVirtualFile('mix.exs'), undefined, 'Fase 1 no debe escribir manifiestos de código en el workspace')
     assert.ok(
-      getVirtualFile('lib/app/application.ex'),
-      'lib/app/application.ex DEBE consolidarse en el workspace antes del HITL de Fase 1',
+      getVirtualFile('.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md'),
+      'Fase 1 debe guardar el documento revisable de Arquitectura de Solución bajo .localloop/',
     )
-    assert.ok(getVirtualFile('setup.cmd'), 'setup.cmd DEBE consolidarse en el workspace antes del HITL de Fase 1')
-    assert.ok(getVirtualFile('setup.sh'), 'setup.sh DEBE consolidarse en el workspace antes del HITL de Fase 1')
 
     // Verificar que la pastilla/mensaje persistido en Dexie preserva la propuesta real del LLM (aunque use ##)
-    // e incluye el resumen verificable del scaffolding consolidado para revisión en HITL
+    // y NO se duplica
     const persistedMsgs = await listSessionMessages(888)
-    const phase1AssistantMsg = [...persistedMsgs].reverse().find((m) => m.role === 'assistant')
-    assert.ok(phase1AssistantMsg, 'Debe persistirse el mensaje del asistente de Fase 1 en el historial')
+    const phase1AssistantMsgs = persistedMsgs.filter((m) => m.role === 'assistant')
+    assert.strictEqual(phase1AssistantMsgs.length, 1, 'Solo debe persistirse 1 pastilla de Fase 1 sin duplicados')
+    const phase1AssistantMsg = phase1AssistantMsgs[0]
     assert.ok(
       phase1AssistantMsg.content.includes('Servicio en Elixir + Phoenix'),
       'La pastilla persistida debe preservar íntegra la propuesta redactada por el LLM (incluso con encabezados ##)',
     )
     assert.ok(
-      phase1AssistantMsg.content.includes('Scaffolding Consolidado en el Workspace'),
-      'La pastilla persistida debe incluir el resumen de archivos de scaffolding consolidados',
-    )
-    assert.ok(
-      phase1AssistantMsg.content.includes('`mix.exs`') && phase1AssistantMsg.content.includes('`setup.cmd`'),
-      'El resumen de scaffolding debe listar explícitamente los manifiestos y scripts consolidados',
+      phase1AssistantMsg.content.includes('Fase 2.5'),
+      'La pastilla de Fase 1 debe indicar que el scaffolding se ejecutará en Fase 2.5 tras cerrar el Diseño Técnico',
     )
 
-    // Simular respuesta HITL del usuario pidiendo cambiar a Zig CLI
+    // Simular respuesta HITL del usuario aprobando la arquitectura y activando modo "solo detener en caso de decisiones críticas"
     const confirmState = {
       ...baseState,
       ...planRes,
       messages: [
         ...(planRes.messages || []),
-        { role: 'user' as const, content: 'Cambiemos a Zig 0.13 como CLI nativa en lugar de Elixir.' },
+        { role: 'user' as const, content: 'Aprobado. Solo detener en caso de decisiones críticas.' },
       ],
     } as SDLCStateType
 
     const confirmRes = await node_phase1_confirm_framework(confirmState)
     assert.strictEqual(confirmRes.phase1FrameworkAgreed, true)
-    assert.strictEqual(confirmRes.projectScaffold?.runtime, 'zig', 'El LLD debe haber cambiado el scaffold a Zig tras el HITL')
-    assert.strictEqual(confirmRes.frameworkConfig?.bundler, 'none', 'No debe imponer bundler vite para Zig CLI')
-    assert.strictEqual(confirmRes.componentsGraph?.comp_engine?.targetPath, 'src/comp_engine.zig', 'Debe asignar extensión .zig definida por el LLD')
-    assert.ok(getVirtualFile('build.zig'), 'build.zig debe haberse materializado en el workspace')
-    assert.strictEqual(
-      getVirtualFile('mix.exs'),
-      undefined,
-      'Los archivos obsoletos del stack anterior (mix.exs) deben limpiarse al cambiar de stack en HITL',
-    )
-    assert.strictEqual(getVirtualFile('package.json'), undefined, 'NO debe contaminarse con package.json')
-    assert.strictEqual(confirmRes.globalPhase1Anchor?.stackAndConventions.runtime, 'zig', 'Ancla global Fase 1 debe congelar Zig')
+    assert.strictEqual(confirmRes.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Tras aprobar Fase 1 debe avanzar a Fase 2 (Diseño Técnico)')
+    assert.strictEqual(confirmRes.hitlMode, 'critical_only', 'Debe activar hitlMode=critical_only si el usuario lo solicita')
+    assert.strictEqual(getVirtualFile('package.json'), undefined, 'NO debe contaminarse con package.json en Fase 1')
 
     // Test 4: Preservación de contenido en streamLlmPhase entre múltiples iteraciones de tools
     console.log('[Test 4] Verificando preservación de contenido multi-iteración en streamLlmPhase...')

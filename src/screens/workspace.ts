@@ -1710,12 +1710,22 @@ async function renderWorkspaceScreenImpl(
   }).catch(() => null)
   const effectiveCurrentPhase = timelineModel?.currentPhase || session.currentPhase
 
-  // Filtrar mensajes que sean plantilla de inicialización
-  const visibleMessages = messages.filter(
-    (m) =>
-      m.content.trim().length > 0 &&
-      m.content.trim() !== 'Definición y elaboración de software con SDLC Graph',
-  )
+  // Filtrar mensajes plantilla y deduplicar mensajes idénticos consecutivos/repetidos del asistente
+  const seenAssistantContents = new Set<string>()
+  const visibleMessages = messages.filter((m) => {
+    const trimmed = m.content.trim()
+    if (!trimmed || trimmed === 'Definición y elaboración de software con SDLC Graph') {
+      return false
+    }
+    if (m.role === 'assistant') {
+      const normKey = trimmed.replace(/\s+/g, ' ')
+      if (seenAssistantContents.has(normKey)) {
+        return false
+      }
+      seenAssistantContents.add(normKey)
+    }
+    return true
+  })
 
   // Identificar si estamos en una fase Human-in-the-Loop sincronizado con session.currentPhase
   const lastMessage = messages[messages.length - 1]?.content ?? ''
@@ -1731,6 +1741,7 @@ async function renderWorkspaceScreenImpl(
   const isPhase1Waiting =
     !running &&
     !isPhase4Waiting &&
+    effectiveStatus !== SessionStatus.ERROR &&
     (session.currentPhase === '1_STRATEGY_AND_PLAN' ||
       (!session.currentPhase &&
         effectiveStatus === SessionStatus.WAITING_APPROVAL &&
@@ -3560,7 +3571,7 @@ async function renderWorkspaceScreenImpl(
     activeStreamBatcher?.enqueue(evt)
   })
 
-  // Suscripción a avances y finalización de turnos para repintar la UI si cambia el estado (ej. pausa en WAITING_APPROVAL de Fase 4)
+  // Suscripción a avances y finalización de turnos para repintar la UI si cambia el estado (ej. pausa en WAITING_APPROVAL de Fase 1/4)
   activeProgressListener?.()
   activeProgressListener = onAgentProgress(async (sId) => {
     if (sId !== sessionId) return
@@ -3568,6 +3579,8 @@ async function renderWorkspaceScreenImpl(
       activeStreamBatcher?.stop()
       await renderWorkspaceScreen(root, sessionId, rerender)
     } else {
+      // Asegurar que cualquier chunk pendiente en el batcher se dibuje en vivo inmediatamente
+      activeStreamBatcher?.flush()
       updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     }
   })

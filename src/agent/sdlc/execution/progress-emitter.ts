@@ -1,5 +1,5 @@
 import { trace } from '../../../diagnostics'
-import { appendSessionMessage, updateSessionMetrics } from '../../../memory/app-db'
+import { appendSessionMessage, listSessionMessages, updateSessionMetrics } from '../../../memory/app-db'
 import { getSessionCallbacks } from '../../agent-graph'
 import type { SdlcPhase } from '../../sdlc-state'
 
@@ -19,15 +19,33 @@ export async function emitSDLCProgress(
     if (sdlcPhase) {
       await updateSessionMetrics(sessionId, { currentPhase: sdlcPhase })
     }
-    await appendSessionMessage({
-      sessionId,
-      role: message.role,
-      content: message.content,
-      thought: message.thought,
-      tokenUsage,
-      phaseName,
-    })
+    const existingMessages = await listSessionMessages(sessionId).catch(() => [])
+    const normalizedIncoming = message.content.trim()
+    const isDuplicate = existingMessages.some(
+      (m) => m.role === message.role && m.content.trim() === normalizedIncoming,
+    )
+    if (!isDuplicate) {
+      await appendSessionMessage({
+        sessionId,
+        role: message.role,
+        content: message.content,
+        thought: message.thought,
+        tokenUsage,
+        phaseName,
+      })
+    }
     const callbacks = getSessionCallbacks(sessionId)
+    if (normalizedIncoming.length > 0) {
+      callbacks?.onStreamChunk?.({
+        sessionId,
+        contentSoFar: message.content,
+        delta: '',
+        thought: message.thought,
+        phase: phaseName || thinkingText || 'Fase SDLC',
+        sdlcPhase,
+        tokenUsage,
+      })
+    }
     if (thinkingText) {
       callbacks?.onThinking?.({
         sessionId,
