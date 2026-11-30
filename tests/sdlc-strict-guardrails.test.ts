@@ -13,6 +13,8 @@ import {
   node_phase2_5_scaffolding,
 } from '../src/agent/sdlc'
 import { extractAndPersistGatekeeperGuardrails } from '../src/agent/context/error-learning'
+import { ROLE_CAPABILITY_MATRIX } from '../src/mcp/mcp-client'
+import { getVirtualFile } from '../src/fs/workspace-fs'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { executeFileSystemTool } from '../src/fs/fs-tools'
 import { FsWriteMode } from '../src/enums'
@@ -395,6 +397,52 @@ end_of_record
   } as unknown as SDLCStateType)
   assert.strictEqual(stepBuildA.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras Scaffolding debe iniciar Fase 3')
   assert.strictEqual(stepBuildA.activeComponentId, 'comp_a', 'Debe despachar comp_a primero (Fin-Inicio)')
+
+  // 10. Regresión: Project_Scaffolder registrado en ROLE_CAPABILITY_MATRIX (recibe Tether CLI y Context7),
+  //     resolveValidationCommand encadena standardGeneratorCmd && setupCmd && buildCmd,
+  //     y Gate estricto bloquea paso a Fase 3 si falla scaffolding sin Tether en stack nativo
+  const scaffolderProfile = ROLE_CAPABILITY_MATRIX.find((r) => r.roleId === 'Project_Scaffolder')
+  assert.ok(scaffolderProfile, 'Project_Scaffolder debe estar registrado en ROLE_CAPABILITY_MATRIX')
+  assert.ok(
+    scaffolderProfile.primaryCategories.includes('CLI_EXECUTION_AND_BUILD'),
+    'Project_Scaffolder debe recibir herramientas Tether CLI (CLI_EXECUTION_AND_BUILD)',
+  )
+  assert.ok(
+    resolvedCmd.includes('pnpm create vite') && resolvedCmd.includes('pnpm install') && resolvedCmd.includes('pnpm run build'),
+    `resolveValidationCommand debe encadenar standardGeneratorCmd && setupCmd && buildCmd (obtenido: ${resolvedCmd})`,
+  )
+
+  const blockedScaffoldRes = await node_phase2_5_scaffolding({
+    ...waveAllDesigned,
+    messages: [],
+    projects: [
+      {
+        projectId: 'backend-go',
+        name: 'Backend Go',
+        rootDir: 'services/api',
+        runtime: 'go',
+        archetype: 'API_SERVICE',
+        frameworkTitle: 'Go 1.22',
+        hasUI: false,
+        standardGeneratorCmd: 'go mod init example.com/api',
+        buildCmd: 'go build ./...',
+        browserOnlyCompatible: false,
+      },
+    ],
+  } as unknown as SDLCStateType)
+  assert.strictEqual(
+    blockedScaffoldRes.phase2ScaffoldingCompleted,
+    false,
+    'Gate Fase 2.5 NO debe marcar phase2ScaffoldingCompleted=true si falla o falta Tether en stack nativo',
+  )
+  assert.ok(
+    blockedScaffoldRes.pendingAssistedExecution,
+    'Gate Fase 2.5 debe solicitar asistencia HITL cuando no se puede compilar el artefacto vacío',
+  )
+  assert.ok(
+    getVirtualFile('.localloop/doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
+    'Fase 2.5 debe persistir evidencia revisable en .localloop/doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+  )
 
   console.log('✓ Todas las pruebas de Guardrails Estrictos SDLC pasaron exitosamente.')
 }

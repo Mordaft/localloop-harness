@@ -387,9 +387,12 @@ function isWindowsPlatform(): boolean {
  */
 export function isDaemonOrDevServerCommand(cmd: string): boolean {
   const c = cmd.trim().toLowerCase()
+  if (/\b(?:create|build|typecheck|check|init|new)\b/i.test(c) && !/\b(?:dev|watch|serve)\b/i.test(c)) {
+    return false
+  }
   return (
     /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|watch)\b/i.test(c) ||
-    /\b(?:vite(?:\s+dev)?|nodemon|webpack-dev-server|next\s+dev|astro\s+dev|remix\s+dev|ng\s+serve)\b/i.test(c) ||
+    /(?:^|[\s;&|])(?:npx\s+)?(?:vite(?:\s+dev)?(?:\s|$)|nodemon|webpack-dev-server|next\s+dev|astro\s+dev|remix\s+dev|ng\s+serve)/i.test(c) ||
     /\b(?:python|python3)\s+-m\s+http\.server\b/i.test(c)
   )
 }
@@ -439,10 +442,12 @@ export function resolveValidationCommand(
     if (cleanedCustom) return cleanedCustom
   }
   const isWin = isWindowsPlatform()
+  const rawGenCmd = scaffold.standardGeneratorCmd?.trim() || ''
   const rawSetupCmd = isWin ? scaffold.lifecycle.setupCmd : scaffold.lifecycle.setupSh
   const rawBuildCmd = isWin
     ? (scaffold.lifecycle.buildCmd || scaffold.lifecycle.buildSh)
     : (scaffold.lifecycle.buildSh || scaffold.lifecycle.buildCmd)
+  const cleanedGen = rawGenCmd ? cleanAndFilterValidationCommand(rawGenCmd) : ''
   const cleanedSetup =
     rawSetupCmd && !rawSetupCmd.includes('No setup command defined') && rawSetupCmd.trim().length > 0
       ? cleanAndFilterValidationCommand(rawSetupCmd.trim())
@@ -452,16 +457,20 @@ export function resolveValidationCommand(
       ? cleanAndFilterValidationCommand(rawBuildCmd.trim())
       : ''
 
-  if (cleanedSetup && cleanedBuild) {
-    return cleanedSetup.toLowerCase().includes(cleanedBuild.toLowerCase())
-      ? cleanedSetup
-      : `${cleanedSetup} && ${cleanedBuild}`
+  const orderedCmds: string[] = []
+  const pushUniqueCmd = (cmd: string) => {
+    if (!cmd) return
+    const lower = cmd.toLowerCase()
+    if (!orderedCmds.some((existing) => existing.toLowerCase().includes(lower))) {
+      orderedCmds.push(cmd)
+    }
   }
-  if (cleanedBuild) {
-    return cleanedBuild
-  }
-  if (cleanedSetup) {
-    return cleanedSetup
+  pushUniqueCmd(cleanedGen)
+  pushUniqueCmd(cleanedSetup)
+  pushUniqueCmd(cleanedBuild)
+
+  if (orderedCmds.length > 0) {
+    return orderedCmds.join(' && ')
   }
   const testCmd = isWin ? scaffold.lifecycle.testCmd : scaffold.lifecycle.testSh
   if (testCmd && testCmd !== 'test' && testCmd.trim().length > 0) {

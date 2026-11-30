@@ -115,7 +115,12 @@ const workflow = new StateGraph(SDLCState)
     }
     return 'component_scheduler'
   })
-  .addEdge('phase2_5_scaffolding', 'component_scheduler')
+  .addConditionalEdges('phase2_5_scaffolding', (state) => {
+    if (state.pendingAssistedExecution) {
+      return 'phase3_assisted_execution'
+    }
+    return 'component_scheduler'
+  })
   .addEdge('phase3_implement_component', 'phase3_unit_tests')
   .addConditionalEdges('phase3_unit_tests', (state) => {
     if (state.pendingAssistedExecution) {
@@ -136,6 +141,9 @@ const workflow = new StateGraph(SDLCState)
   .addConditionalEdges('phase3_assisted_execution', (state) => {
     if (state.pendingAssistedExecution) {
       return 'phase3_assisted_execution'
+    }
+    if (!state.phase2ScaffoldingCompleted && !state.activeComponentId) {
+      return 'phase2_5_scaffolding'
     }
     if (state.activeComponentId) {
       return 'phase3_unit_tests'

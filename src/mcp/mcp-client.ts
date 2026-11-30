@@ -353,6 +353,19 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
       'Ejecuta validaciones de arquitectura, chequeos estáticos o comandos de verificación vía MCP para auditar el cumplimiento de gobernanza antes de aprobar el paso a construcción.',
   },
   {
+    roleId: 'Project_Scaffolder',
+    description: 'Fase 2.5 - Ingeniero de Scaffolding Multi-Proyecto (Generadores Estándar y Compilación Base)',
+    primaryCategories: [
+      'CLI_EXECUTION_AND_BUILD',
+      'FILESYSTEM_AND_WORKSPACE',
+      'DOCUMENTATION_AND_KNOWLEDGE',
+      'ARCHITECTURE_AND_LANDSCAPE',
+    ],
+    secondaryCategories: ['TESTING_AND_VALIDATION', 'GENERAL_PURPOSE'],
+    usageDirective:
+      'Usa Tether CLI prioritariamente para inspeccionar los SDKs/herramientas instalados en el host, analizar y seleccionar el generador estándar oficial de cada tecnología (consultando Context7 si está disponible), ejecutar el generador en cada carpeta de proyecto para crear el artefacto vacío base y compilarlo en verde (exitCode=0) antes de habilitar la Fase 3.',
+  },
+  {
     roleId: 'Component_Implementer',
     description: 'Fase 3.1 - Implementador de Componentes y Construcción',
     primaryCategories: [
