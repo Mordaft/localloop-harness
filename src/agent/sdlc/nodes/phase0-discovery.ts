@@ -111,13 +111,22 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
     state.mcpServerConfig?.url && state.mcpServerConfig.url.trim().length > 0
       ? [state.mcpServerConfig.url.trim()]
       : undefined
-  await RuntimeSkillLoader.syncMcpCapabilities({
+  if (callbacks && state.sessionId) {
+    callbacks.onThinking?.({
+      sessionId: state.sessionId,
+      thought: 'Sincronizando capacidades MCP disponibles (timeout acotado)...',
+      phase: 'thinking',
+      sdlcPhase: '0_DISCOVERY_RIGOR',
+    })
+  }
+  const mcpSyncPromise = RuntimeSkillLoader.syncMcpCapabilities({
     extraServerUrls: extraUrls,
     authContext: {
       agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-sdlc-agent',
       agentName: 'LocalLoop (EnterpriseArch_MCP_Connector)',
       workspace: resolvedWsPath,
       sessionId: state.sessionId ? String(state.sessionId) : undefined,
+      approvalTimeoutMs: 8_000,
       onAuthStatus: (msg) => {
         if (callbacks && state.sessionId) {
           callbacks.onThinking?.({
@@ -129,6 +138,21 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
         }
       },
     },
+  }).catch((err) => {
+    trace(`[SDLCGraph] Aviso en syncMcpCapabilities (Fase 0): ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  })
+  let mcpTimeoutId: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    mcpSyncPromise,
+    new Promise<null>((resolve) => {
+      mcpTimeoutId = setTimeout(() => {
+        trace('[SDLCGraph] syncMcpCapabilities excedió 10s en Fase 0; continuando sin bloquear descubrimiento.')
+        resolve(null)
+      }, 10_000)
+    }),
+  ]).finally(() => {
+    if (mcpTimeoutId) clearTimeout(mcpTimeoutId)
   })
   const hasUseCases = state.useCases && state.useCases.length > 0
   const hasStandard = Boolean(state.marketArchStandard && state.marketArchStandard.trim().length > 0)

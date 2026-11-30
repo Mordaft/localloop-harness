@@ -572,35 +572,46 @@ export function isContext7Server(server: { name: string; url: string }): boolean
  * - Si por alguna razón el proxy responde con 404 (no existe), 403 o 405 (método no permitido), se realiza fallback a `fetch` directo.
  */
 export async function mcpFetch(url: string, init?: RequestInit): Promise<Response> {
-  const hasBrowserLocation =
-    typeof location !== 'undefined' &&
-    typeof location.origin === 'string' &&
-    location.origin.startsWith('http')
+  const hasExternalSignal = Boolean(init?.signal)
+  const timeoutController = !hasExternalSignal && typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timeoutId = timeoutController ? setTimeout(() => timeoutController.abort(), 12_000) : null
+  const effectiveInit: RequestInit | undefined = timeoutController
+    ? { ...(init || {}), signal: timeoutController.signal }
+    : init
 
-  if (hasBrowserLocation) {
-    try {
-      const targetUrl = new URL(url)
-      const isOriginLocal = isLocalHostname(location.hostname)
-      const isLocalTarget = isLocalHostname(targetUrl.hostname)
-      const isContext7Target = targetUrl.hostname.includes('context7.com')
+  try {
+    const hasBrowserLocation =
+      typeof location !== 'undefined' &&
+      typeof location.origin === 'string' &&
+      location.origin.startsWith('http')
 
-      // El middleware local `/__mcp_proxy__` de Vite SOLO existe cuando la propia aplicación
-      // se ejecuta desde un servidor local (Vite dev/preview en localhost/127.0.0.1).
-      // En hosts estáticos (como GitHub Pages) no existe backend de proxy en dicho origen.
-      if (isOriginLocal && (isLocalTarget || isContext7Target) && targetUrl.origin !== location.origin) {
-        const proxyUrl = `${location.origin}/__mcp_proxy__?target=${encodeURIComponent(url)}`
-        const proxyResp = await fetch(proxyUrl, init)
-        // Si el proxy no existe (404) o el host rechaza el método (405) o responde 403, fallback a fetch directo
-        if (proxyResp.status !== 404 && proxyResp.status !== 405 && proxyResp.status !== 403) {
-          return proxyResp
+    if (hasBrowserLocation) {
+      try {
+        const targetUrl = new URL(url)
+        const isOriginLocal = isLocalHostname(location.hostname)
+        const isLocalTarget = isLocalHostname(targetUrl.hostname)
+        const isContext7Target = targetUrl.hostname.includes('context7.com')
+
+        // El middleware local `/__mcp_proxy__` de Vite SOLO existe cuando la propia aplicación
+        // se ejecuta desde un servidor local (Vite dev/preview en localhost/127.0.0.1).
+        // En hosts estáticos (como GitHub Pages) no existe backend de proxy en dicho origen.
+        if (isOriginLocal && (isLocalTarget || isContext7Target) && targetUrl.origin !== location.origin) {
+          const proxyUrl = `${location.origin}/__mcp_proxy__?target=${encodeURIComponent(url)}`
+          const proxyResp = await fetch(proxyUrl, effectiveInit)
+          // Si el proxy no existe (404) o el host rechaza el método (405) o responde 403, fallback a fetch directo
+          if (proxyResp.status !== 404 && proxyResp.status !== 405 && proxyResp.status !== 403) {
+            return proxyResp
+          }
         }
+      } catch {
+        // Si el proxy no está disponible o falla por red, hacer fallback a fetch directo
       }
-    } catch {
-      // Si el proxy no está disponible o falla por red, hacer fallback a fetch directo
     }
-  }
 
-  return fetch(url, init)
+    return await fetch(url, effectiveInit)
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId)
+  }
 }
 
 /**

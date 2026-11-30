@@ -71,7 +71,7 @@ function mcpLocalProxyPlugin(): Plugin {
           headers: forwardHeaders,
         }
         const proxyReq = transport.request(
-          requestOptions,
+          { ...requestOptions, timeout: 15_000 },
           (proxyRes) => {
             const respHeaders: http.OutgoingHttpHeaders = {
               ...proxyRes.headers,
@@ -82,6 +82,10 @@ function mcpLocalProxyPlugin(): Plugin {
             proxyRes.pipe(res)
           },
         )
+
+        proxyReq.on('timeout', () => {
+          proxyReq.destroy(new Error('MCP proxy upstream timeout (15s)'))
+        })
 
         proxyReq.on('error', (err) => {
           if (!res.headersSent) {

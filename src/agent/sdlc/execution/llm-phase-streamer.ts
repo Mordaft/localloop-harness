@@ -440,6 +440,7 @@ export async function streamLlmPhase(params: {
     ]
     const toolMsgIterations = new Map<number, number>()
     const writtenFileSignatures = new Set<string>()
+    let finishedWithToolCalls = false
 
     for (let iteration = 0; iteration < maxToolIterations; iteration++) {
       // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
@@ -521,9 +522,11 @@ export async function streamLlmPhase(params: {
       }
 
       if (!response.toolCalls || response.toolCalls.length === 0) {
+        finishedWithToolCalls = false
         break
       }
 
+      finishedWithToolCalls = true
       allExecutedToolCalls.push(...response.toolCalls)
 
       conversationMessages.push({
@@ -907,24 +910,26 @@ export async function streamLlmPhase(params: {
       }
     }
 
-    // Si el LLM agotó las iteraciones llamando a herramientas (ej. create_components_dag, search_web_guidance)
-    // sin llegar a emitir la respuesta completa (o solo emitió un texto mínimo en fases de arquitectura/diseño),
-    // forzamos una llamada final de síntesis para garantizar un informe exhaustivo.
+    // Si el LLM agotó las iteraciones llamando a herramientas (ej. Tether, Context7, search_web_guidance,
+    // create_components_dag) sin emitir todavía su respuesta final sin tools (solo textos breves de transición
+    // tipo "Iniciaré la Fase 1 verificando..."), forzamos una llamada final de síntesis con tools=[] para que
+    // redacte el documento completo y exhaustivo.
     const rolePolicy = getRoleGuardrailPolicy(effectiveRoleId, sdlcPhase)
     const hasWrittenFile =
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
       subagentDeliverables.length > 0
-    const needsSpecSynthesis =
+    const hasStructuredDocument =
+      /^#{1,4}\s+/m.test(accumulatedContent) && accumulatedContent.trim().length >= 500
+    const exhaustedOnToolsWithoutReport =
+      finishedWithToolCalls &&
       !rolePolicy.allowSourceCodeInLlmOutput &&
-      sdlcPhase === '1_STRATEGY_AND_PLAN' &&
-      allExecutedToolCalls.length > 0 &&
-      accumulatedContent.trim().length < 60
-    if ((accumulatedContent.trim().length === 0 || needsSpecSynthesis) && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
+      !hasStructuredDocument
+    if ((accumulatedContent.trim().length === 0 || exhaustedOnToolsWithoutReport) && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
       conversationMessages.push({
         role: 'user',
         content: rolePolicy.allowSourceCodeInLlmOutput
           ? 'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.'
-          : 'Con la información recopilada y el DAG registrado en las herramientas anteriores, redacta ahora el documento COMPLETO, DETALLADO Y EXHAUSTIVO en Markdown (todas las secciones solicitadas, diagramas Mermaid de secuencia y DAG, y contratos estándar en YAML/JSON; SIN emitir bloques de código fuente) sin realizar más llamadas a herramientas.',
+          : 'Has completado las consultas y verificaciones con herramientas. Redacta AHORA el documento COMPLETO, EXHAUSTIVO Y DETALLADO en Markdown con todas las secciones solicitadas (análisis de requerimientos y WBS, arquitectura de solución, componentes, diagramas Mermaid de secuencia y DAG, e interfaces estándar en YAML/JSON; SIN código fuente y SIN realizar más llamadas a herramientas).',
       })
       const priorAccumulated = accumulatedContent
       const synthResponse = await streamChatCompletion({

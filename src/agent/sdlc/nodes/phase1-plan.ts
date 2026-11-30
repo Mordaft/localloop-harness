@@ -374,7 +374,7 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
     phaseName: `Fase 1: Propuesta de Solución Técnica y DAG — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
-    maxToolIterations: 3,
+    maxToolIterations: 5,
     images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     assembledContext: phase1Assembled,
     systemPrompt: phase1Assembled.systemPrompt,
