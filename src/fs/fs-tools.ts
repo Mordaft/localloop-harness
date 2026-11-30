@@ -4,6 +4,15 @@ import type { OpenAiToolSpec } from '../llm/llm-client'
 import { createFileProposal, listFileProposals, updateFileProposalStatus } from '../memory/app-db'
 import { extractCleanSourceCode } from '../sandbox/browser-sandbox'
 import { listWorkspaceFiles, readWorkspaceFile, sanitizeWorkspacePath, writeWorkspaceFileDirect } from './workspace-fs'
+import { evaluateFileWritePolicy } from '../agent/sdlc/guardrails/role-policy'
+import type { SdlcPhase } from '../agent/sdlc-state'
+
+export interface FsGuardrailContext {
+  roleId?: string
+  sdlcPhase?: SdlcPhase
+  projectRootDir?: string
+  projectId?: string
+}
 
 export function getFileSystemToolSpecs(): OpenAiToolSpec[] {
   return [
@@ -80,6 +89,7 @@ export async function executeFileSystemTool(
     sessionId: number
     fsWriteMode: FsWriteModeType
     onProposalCreated?: (proposalId: number, path: string) => void
+    guardrailContext?: FsGuardrailContext
   },
 ): Promise<{ output: string; requiresHumanConfirmation?: boolean; proposalId?: number }> {
   const startTime = Date.now()
@@ -112,6 +122,7 @@ async function internalExecuteFileSystemTool(
     sessionId: number
     fsWriteMode: FsWriteModeType
     onProposalCreated?: (proposalId: number, path: string) => void
+    guardrailContext?: FsGuardrailContext
   },
 ): Promise<{ output: string; requiresHumanConfirmation?: boolean; proposalId?: number }> {
   if (toolName === 'fs_list_dir') {
@@ -148,6 +159,34 @@ async function internalExecuteFileSystemTool(
     const rawPath = args.path ?? args.filePath ?? args.file
     const path = sanitizeWorkspacePath(rawPath)
     if (!path) throw new Error('fs_write_file requiere el argumento "path" válido.')
+
+    if (options.guardrailContext && (options.guardrailContext.roleId || options.guardrailContext.sdlcPhase)) {
+      const policyCheck = evaluateFileWritePolicy({
+        roleId: options.guardrailContext.roleId,
+        sdlcPhase: options.guardrailContext.sdlcPhase,
+        path,
+        projectRootDir: options.guardrailContext.projectRootDir,
+        projectId: options.guardrailContext.projectId,
+      })
+      if (!policyCheck.allowed) {
+        trace('fs.guardrail.blocked', {
+          path,
+          roleId: options.guardrailContext.roleId,
+          sdlcPhase: options.guardrailContext.sdlcPhase,
+          policyApplied: policyCheck.policyApplied,
+          reason: policyCheck.reason,
+        })
+        return {
+          output: JSON.stringify({
+            status: 'blocked_by_guardrail',
+            error: policyCheck.reason,
+            path,
+            policyApplied: policyCheck.policyApplied,
+          }),
+          requiresHumanConfirmation: false,
+        }
+      }
+    }
 
     const rawContent =
       typeof args.content === 'object' && args.content !== null

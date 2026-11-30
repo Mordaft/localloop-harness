@@ -46,6 +46,7 @@ import {
 import { FsWriteMode } from '../../../enums'
 import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
 import type { AssembledPhaseContext, SdlcPhase } from '../../sdlc-state'
+import { getRoleGuardrailPolicy, validateLlmOutputForRole } from '../guardrails'
 
 export const ITERATIVE_QUERY_TOOLS = new Set([
   'search_web_guidance',
@@ -83,6 +84,7 @@ export const PHASE_DEFAULT_ROLE_MAP: Partial<Record<SdlcPhase, string>> = {
   '0_DISCOVERY_RIGOR': 'ProjectRigor_Interviewer',
   '1_STRATEGY_AND_PLAN': 'GovernanceProject_Planner',
   '2_TECHNICAL_DESIGN_GATE': 'ComponentTechnical_Designer',
+  '2_5_PROJECT_SCAFFOLDING': 'Project_Scaffolder',
   '3_COMPONENT_CONSTRUCTION': 'Component_Implementer',
   '4_E2E_BUSINESS_AUDIT': 'E2EAutomation_Runner',
   '5_STRATEGIC_RESILIENCE': 'RootCause_Analyzer',
@@ -224,6 +226,8 @@ export async function streamLlmPhase(params: {
   sdlcPhase?: SdlcPhase
   roleId?: string
   workspacePath?: string
+  projectRootDir?: string
+  projectId?: string
   systemPrompt: string
   userPrompt: string
   /** Contexto estructurado cache-first (MESSAGE 0 inmutable + MESSAGE 1 efímero). Cuando se pasa, prevalece y bloquea mutaciones al systemPrompt. */
@@ -597,9 +601,19 @@ export async function streamLlmPhase(params: {
               sessionId: sessionId || 0,
               fsWriteMode: FsWriteMode.AUTO,
               onProposalCreated: callbacks?.onProposalCreated,
+              guardrailContext: {
+                roleId: effectiveRoleId,
+                sdlcPhase,
+                projectRootDir: params.projectRootDir,
+                projectId: params.projectId,
+              },
             })
             toolResultOutput = fsRes.output
-            if (targetToolName === 'fs_write_file' && sdlcPhase === '3_COMPONENT_CONSTRUCTION') {
+            const blockedByGuardrail = toolResultOutput.includes('"blocked_by_guardrail"')
+            if (blockedByGuardrail) {
+              hasIterativeQueryTool = true
+            }
+            if (!blockedByGuardrail && targetToolName === 'fs_write_file' && sdlcPhase === '3_COMPONENT_CONSTRUCTION') {
               const rawP = tc.args.path ?? tc.args.filePath ?? tc.args.file
               const cleanP = sanitizeWorkspacePath(rawP)
               const rawC = typeof tc.args.content === 'string' ? tc.args.content : JSON.stringify(tc.args.content ?? '')
@@ -895,14 +909,16 @@ export async function streamLlmPhase(params: {
 
     // Si el LLM agotó las iteraciones llamando únicamente a herramientas de consulta (ej. search_web_guidance)
     // sin llegar a emitir la respuesta final o escribir los archivos, forzamos una llamada final de síntesis
+    const rolePolicy = getRoleGuardrailPolicy(effectiveRoleId, sdlcPhase)
     const hasWrittenFile =
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
       subagentDeliverables.length > 0
     if (accumulatedContent.trim().length === 0 && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
       conversationMessages.push({
         role: 'user',
-        content:
-          'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.',
+        content: rolePolicy.allowSourceCodeInLlmOutput
+          ? 'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.'
+          : 'Con la información recopilada de las herramientas anteriores, emite ahora la especificación/informe completo en Markdown (usando prosa, diagramas Mermaid y contratos JSON/YAML estándar; SIN emitir bloques de código fuente) sin realizar más búsquedas.',
       })
       const synthResponse = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_final_synth`,
@@ -941,7 +957,44 @@ export async function streamLlmPhase(params: {
       }
     }
 
-    const content = accumulatedContent.trim()
+    // Guardrail determinista de salida: rechazar bloques de código fuente en fases no autorizadas (Fase 1, Fase 2, Fase 4, Fase 5)
+    let content = accumulatedContent.trim()
+    if (content.length > 0 && !rolePolicy.allowSourceCodeInLlmOutput) {
+      const outputCheck = validateLlmOutputForRole({
+        roleId: effectiveRoleId,
+        sdlcPhase,
+        content,
+      })
+      if (!outputCheck.ok && outputCheck.correctivePrompt) {
+        trace('guardrail.output.violation', {
+          roleId: effectiveRoleId,
+          sdlcPhase,
+          violations: outputCheck.violations,
+        })
+        conversationMessages.push({ role: 'assistant', content })
+        conversationMessages.push({ role: 'user', content: outputCheck.correctivePrompt })
+        try {
+          const correctedResp = await streamChatCompletion({
+            scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_guardrail_fix`,
+            messages: conversationMessages,
+            tools: [],
+            toolChoice: 'none',
+            signal: callbacks?.signal,
+            requestTimeoutMs: 35000,
+          })
+          if (correctedResp.contentBuffer.trim().length > 0) {
+            content = correctedResp.contentBuffer.trim()
+            totalPhasePromptTokens += correctedResp.promptTokens || 0
+            totalPhaseCompletionTokens += correctedResp.completionTokens || 0
+          }
+        } catch (fixErr) {
+          trace('guardrail.output.correction_error', {
+            roleId: effectiveRoleId,
+            error: fixErr instanceof Error ? fixErr.message : String(fixErr),
+          })
+        }
+      }
+    }
     const thought = accumulatedThought.trim()
     if (content.length > 0 || allExecutedToolCalls.length > 0) {
       trace(

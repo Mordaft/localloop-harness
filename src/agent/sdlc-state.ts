@@ -27,11 +27,76 @@ export type SdlcPhase =
   | '0_DISCOVERY_RIGOR'
   | '1_STRATEGY_AND_PLAN'
   | '2_TECHNICAL_DESIGN_GATE'
+  | '2_5_PROJECT_SCAFFOLDING'
   | '3_COMPONENT_CONSTRUCTION'
   | '4_E2E_BUSINESS_AUDIT'
   | '5_STRATEGIC_RESILIENCE'
   | '6_DOCUMENTATION_PROJECTION'
   | 'COMPLETED'
+
+/**
+ * Modo de interrupción HITL configurable por el director de proyecto:
+ * - 'full': pausa en todos los puntos HITL (incluyendo revisión de Diseño Técnico Fase 2).
+ * - 'critical_only': solo detiene en decisiones críticas (arquitectura Fase 1, ausencia de Tether/fallo compilación, dispensa cobertura 75-85% y aprobación final de negocio).
+ */
+export type HitlInterruptionMode = 'full' | 'critical_only'
+
+export interface ProjectWorkspaceSpec {
+  projectId: string
+  name: string
+  /** Carpeta raíz relativa al workspace (ej. '.' en mono-proyecto, 'apps/web', 'services/billing' en multi-proyecto) */
+  rootDir: string
+  runtime: string
+  archetype: string
+  frameworkTitle: string
+  hasUI: boolean
+  packageManager?: string
+  /** Generador estándar de estructura para la tecnología (ej. 'pnpm create vite . --template react-ts', 'dotnet new webapi', 'go mod init ...') */
+  standardGeneratorCmd?: string
+  setupCmd?: string
+  buildCmd?: string
+  testCmd?: string
+  coverageCmd?: string
+  /** True únicamente para stacks simples 100% compatibles con navegador donde se puede relajar Tether con aviso visual */
+  browserOnlyCompatible?: boolean
+  externalInterfaces?: Array<{
+    name: string
+    standard: 'openapi' | 'asyncapi' | 'json-schema' | 'graphql' | 'protobuf'
+    specPath?: string
+  }>
+  scaffoldValidated?: boolean
+  scaffoldValidationOutput?: string
+}
+
+export interface FileImplementationSpec {
+  path: string
+  projectId?: string
+  moduleOrPackage?: string
+  classesOrSymbols: string[]
+  responsibility: string
+  dddLayer?: 'domain' | 'application' | 'infrastructure' | 'presentation' | 'test'
+  internalDependencies?: string[]
+  externalApiDependencies?: string[]
+}
+
+export interface ExternalUiComponentSpec {
+  componentName: string
+  purpose: string
+  visualHierarchy: string
+  propsOrInputs: string[]
+  states: string[]
+  eventsAndInteractions: string[]
+}
+
+export interface TechnicalSpecArtifactRef {
+  componentId: string
+  projectId?: string
+  specFilePath: string
+  externalDesignFilePath?: string
+  fileInventory: FileImplementationSpec[]
+  externalUiComponents?: ExternalUiComponentSpec[]
+  updatedAt: string
+}
 
 export interface BusinessUseCase {
   id: string
@@ -114,6 +179,12 @@ export interface ComponentNode {
   id: string
   name: string
   description: string
+  /** Identificador de proyecto en entornos multi-proyecto (opcional en mono-proyecto) */
+  projectId?: string
+  /** Ruta del fichero revisable de especificación técnica en .localloop/[proyecto/]doc/fase-2-diseno-tecnico/ */
+  specFilePath?: string
+  /** Inventario cerrado de ficheros y funcionalidades derivadas del Diseño Técnico */
+  fileInventory?: FileImplementationSpec[]
   targetPath?: string
   /** Rutas de todos los archivos generados si el componente es multi-fichero */
   targetPaths?: string[]
@@ -211,11 +282,23 @@ export interface UniversalProjectScaffold {
   lifecycle: {
     setupCmd: string
     setupSh: string
+    buildCmd?: string
+    buildSh?: string
     startCmd: string
     startSh: string
     testCmd: string
     testSh: string
+    coverageCmd?: string
+    coverageSh?: string
   }
+  /** Generador oficial de estructura de proyecto si existe para la tecnología (ej. pnpm create vite, dotnet new, cargo init) */
+  standardGeneratorCmd?: string
+  /** Carpeta raíz relativa del proyecto en entornos multi-proyecto (default '.') */
+  projectRootDir?: string
+  /** Identificador del proyecto en entornos multi-proyecto */
+  projectId?: string
+  /** Solo true para stacks simples 100% compatibles con navegador */
+  browserOnlyCompatible?: boolean
   validationResult?: ScaffoldValidationResult
 }
 
@@ -391,6 +474,40 @@ export const SDLCState = Annotation.Root({
   phase1FrameworkAgreed: Annotation<boolean>({
     reducer: (_, next) => next,
     default: () => false,
+  }),
+  hitlMode: Annotation<HitlInterruptionMode>({
+    reducer: (curr, next) => next ?? curr,
+    default: () => 'full',
+  }),
+  projects: Annotation<ProjectWorkspaceSpec[]>({
+    reducer: (curr, next) => (next && next.length > 0 ? next : curr),
+    default: () => [],
+  }),
+  phase2DesignApproved: Annotation<boolean>({
+    reducer: (_, next) => next,
+    default: () => false,
+  }),
+  phase2ScaffoldingCompleted: Annotation<boolean>({
+    reducer: (_, next) => next,
+    default: () => false,
+  }),
+  browserOnlyRelaxationNotice: Annotation<string | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  technicalSpecArtifacts: Annotation<Record<string, TechnicalSpecArtifactRef>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  coverageWaivers: Annotation<
+    Record<string, { filePath: string; approvedPercent: number; justification: string; approvedAt: string }>
+  >({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  coverageEvaluations: Annotation<Record<string, any>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
   }),
 
   // FASE 2 & 3: Componentes en Curso y Control

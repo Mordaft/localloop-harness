@@ -21,13 +21,17 @@ import type {
   VerificationRoutingContext,
 } from './types'
 
-export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP]
-1. Fidelidad Arquitectónica: Respeta estrictamente el marco tecnológico, estructura de directorios, estándares de arquitectura y contratos aprobados para el proyecto. No introduzcas librerías ni frameworks ajenos a lo acordado.
-2. Código Completo de Producción: Todo código fuente emitido debe ser completo, autocontenido y transpilable/ejecutable, sin stubs ni placeholders (\`// TODO\`, \`...\`), sin bloques Markdown anidados dentro del código y con exportaciones explícitas coherentes con sus dependencias.
-3. Persistencia en Workspace: Cuando debas escribir archivos, utiliza la herramienta \`fs_write_file\` (si está autorizada para tu rol) o bloques cercados anotados con \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
-4. Higiene de Runtime TypeScript/Navegador: En entornos TypeScript de navegador nunca importes tipos globales del DOM como \`import { HTMLElement } from 'dom'\` (\`HTMLElement\`, \`Document\`, \`Window\` ya son globales).
-5. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.
-6. Verificación Adaptativa y Reconducción de Caminos: Distingue siempre entre un defecto real del código/contrato y una limitación estructural del sandbox del navegador/JS (ej. código TypeScript modular, imports de paquetes externos, TSX/decoradores o runtimes nativos). Cuando el sandbox por defecto no sea viable, reconduce la validación por caminos alternativos usando las herramientas provistas: ejecución CLI real vía Tether MCP si está activo o solicitud de ejecución asistida HITL (\`request_assisted_execution\`) donde el usuario conecta Tether o ejecuta el comando manualmente y entrega su salida con la misma semántica de herramienta que Tether.`
+export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP — GUARDRAILS ESTRICTOS SDLC]
+1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
+   - Fase 1 (Arquitectura de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente. Entrega únicamente documentación descriptiva clara, diagramas Mermaid (\`sequenceDiagram\`, relaciones entre componentes, DAG), proyectos a crear e interfaces anotadas en JSON o YAML según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).
+   - Fase 2 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
+   - Fase 2.5 (Scaffolding Multi-Proyecto): Usa siempre el generador estándar de la tecnología en cada carpeta de proyecto declarada por la arquitectura y valida obligatoriamente la compilación vía Tether CLI (o HITL si no hay Tether).
+   - Fase 3 (Desarrollo DDD y Pruebas): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas. Enfoque DDD obligatorio, nunca se omiten pruebas y se exige cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%).
+   - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
+2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
+3. Persistencia Controlada en Workspace: Toda escritura con \`fs_write_file\` está sujeta a la política de rutas de tu rol/fase. La documentación de LocalLoop se almacena bajo \`.localloop/[proyecto(opcional)]/doc/...\`.
+4. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.
+5. Verificación Adaptativa y Reconducción de Caminos (Tether Prioritario / HITL): Tether CLI es la herramienta prioritaria de compilación, generación de scaffolding y cobertura. Sin Tether, acude a ejecución asistida HITL (\`request_assisted_execution\`), salvo en stacks simples estrictamente compatibles con navegador informando visualmente de dicha relajación.`
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0
@@ -96,22 +100,22 @@ export function buildGlobalPhase0Anchor(state: Partial<SDLCStateType>): GlobalPh
       },
       ...(step2?.transitionSituation
         ? {
-            transition: {
-              title: step2.transitionSituation.title,
-              points: step2.transitionSituation.limitationsOrCapabilities || [],
-            },
-          }
+          transition: {
+            title: step2.transitionSituation.title,
+            points: step2.transitionSituation.limitationsOrCapabilities || [],
+          },
+        }
         : {}),
     },
     useCases,
     ...(designDoc
       ? {
-          designDocumentRef: {
-            name: designDoc.name,
-            mimeType: designDoc.mimeType,
-            description: designDoc.description,
-          },
-        }
+        designDocumentRef: {
+          name: designDoc.name,
+          mimeType: designDoc.mimeType,
+          description: designDoc.description,
+        },
+      }
       : {}),
   }
 }
@@ -386,8 +390,8 @@ export function buildFixedSystemPrefix(state: Partial<SDLCStateType>): {
 
   const hasPhase0Source = Boolean(
     state.globalPhase0Anchor ||
-      state.phase0Data ||
-      (state.useCases && state.useCases.length > 0),
+    state.phase0Data ||
+    (state.useCases && state.useCases.length > 0),
   )
   const effectivePhase0 = state.globalPhase0Anchor ?? (hasPhase0Source ? buildGlobalPhase0Anchor(state) : null)
   const s3 = effectivePhase0 ? renderPhase0AnchorSection(effectivePhase0) : ''
@@ -574,15 +578,13 @@ export function buildVerificationRoutingMarkdown(ctx?: VerificationRoutingContex
   if (!ctx) return ''
   const lines = [
     `[ESTRATEGIA DE INGENIERÍA DE CONTEXTO — RECONDUCCIÓN DE VERIFICACIÓN Y CAMINOS ALTERNATIVOS]`,
-    `- Método por defecto evaluado: \`${ctx.defaultMethod}\` -> ${
-      ctx.defaultMethodViable
-        ? 'VIABLE (entorno autocontenido compatible)'
-        : `NO VIABLE (${ctx.unviabilityReason || 'código TypeScript modular o dependencias incompatibles con el sandbox de navegador'})`
+    `- Método por defecto evaluado: \`${ctx.defaultMethod}\` -> ${ctx.defaultMethodViable
+      ? 'VIABLE (entorno autocontenido compatible)'
+      : `NO VIABLE (${ctx.unviabilityReason || 'código TypeScript modular o dependencias incompatibles con el sandbox de navegador'})`
     }`,
-    `- Estado de Tether MCP (Ejecución CLI en Anfitrión): ${
-      ctx.tetherAvailable
-        ? `ACTIVO (\`${ctx.tetherToolName || 'mcp_tether'}\`) — disponible como camino alternativo directo`
-        : 'NO ACTIVO (certeza de ausencia de daemon Tether conectado)'
+    `- Estado de Tether MCP (Ejecución CLI en Anfitrión): ${ctx.tetherAvailable
+      ? `ACTIVO (\`${ctx.tetherToolName || 'mcp_tether'}\`) — disponible como camino alternativo directo`
+      : 'NO ACTIVO (certeza de ausencia de daemon Tether conectado)'
     }`,
     `- Comando de verificación canónico del componente: \`${ctx.recommendedTestCommand}\``,
     `- Ruta operativa seleccionada: \`${ctx.activeRoute}\``,

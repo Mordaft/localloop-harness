@@ -77,7 +77,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['wbs', 'dependencies', 'risk_matrix', 'contracts'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones Técnicas y Planificador de LocalLoop. Evalúa los requerimientos funcionales, no funcionales y la arquitectura empresarial junto a la propuesta de componentes de alto nivel. Decide de forma autónoma y razonada el stack tecnológico, runtime, arquetipo, gestor de paquetes, dependencias, estructura de directorios, manifiestos y comandos de ciclo de vida más adecuados para el problema (respetando cualquier preferencia explícita del usuario) y formalízalos obligatoriamente invocando propose_project_scaffold y declare_project_dependencies. Solo si la solución elegida incluye interfaz web (HTML, CSS, DOM, PWA), consulta search_web_guidance y read_web_guidance_doc (en 2-3 iteraciones) para basar la interfaz en buenas prácticas modernas. Diseña una Propuesta de Solución Técnica completa que incluya: (1) Marco tecnológico y estructura del proyecto, (2) Diseño técnico y contratos de interfaz de cada componente en el lenguaje del stack elegido, (3) Estrategia de construcción recomendada por componente (Construcción Directa Atómica vs Descomposición Previa en Subtareas con pruebas de aceptación), (4) Grafo de dependencias Fin-Inicio (DAG) y (5) Solicitud de aprobación al usuario antes de iniciar el bucle iterativo de construcción.`,
+          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE (prohibidos bloques ts/js/py/go/cs/java/html/css). Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y objetivos, (2) definición del proyecto o proyectos en entornos multi-proyecto (carpetas, stack tecnológico y generadores estándar a invocar en Fase 2.5), (3) diagramas Mermaid de secuencia (\`sequenceDiagram\`) para explicar el orden de actividades y diagramas de relaciones/dependencias Fin-Inicio (DAG) entre componentes, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` siguiendo estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización de la definición de proyecto/stack con \`propose_project_scaffold\` y \`create_components_dag\` para aprobación HITL antes del Diseño Técnico.`,
       },
     ],
   },
@@ -89,30 +89,46 @@ export const SKILL_TREE: SkillBranch[] = [
       {
         id: 'ComponentTechnical_Designer',
         branch: 'branch_2_design',
-        name: 'Diseñador Técnico de Componente',
-        title: 'Consolidación de Especificación y Contratos Técnicos',
-        description: 'Define la especificación técnica definitiva y los contratos TypeScript exportados para un componente específico.',
+        name: 'Diseñador Técnico y de Diseño Externo',
+        title: 'Especificación Técnica Revisable (Nivel de Dato, Clases, Ficheros e Interfaces)',
+        description:
+          'Define la especificación técnica detallada a nivel de dato (tablas, carpetas/packages/módulos, ficheros, clases, diagramas de secuencia y relaciones) y Diseño Externo UI sin escribir código funcional.',
         allowedTools: ['engram_search', 'search_web_guidance', 'read_web_guidance_doc', 'propose_design_options'],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
-          tags: ['contracts', 'interfaces', 'local_scope'],
+          tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: ComponentTechnical_Designer] Estás consolidando el diseño técnico definitivo del componente ${state.activeComponentId} dentro del bucle autónomo de construcción (el usuario ya aprobó la estrategia y el marco tecnológico en la Fase 1). Define el enfoque técnico elegido, las interfaces y clases exportadas en TypeScript y su integración con sus dependencias. IMPORTANTE: Esta es una fase autónoma; NUNCA formules preguntas al usuario ni le pidas elegir entre opciones.`,
+          `[SKILL: ComponentTechnical_Designer] Estás redactando la especificación de Diseño Técnico (y Diseño Externo si el componente tiene UI) de ${state.activeComponentId} previa al Scaffolding y al Desarrollo. GUARDRAIL ESTRICTO: NO escribas código fuente ejecutable. Llega a nivel de dato incluyendo obligatoriamente: (1) tablas de detalle de datos y contratos JSON/YAML, (2) estructura exacta de carpetas/packages/módulos y nombres exactos de ficheros y clases DDD a implementar con la lista detallada de funcionalidad por fichero, (3) diagramas Mermaid de secuencia y relaciones de componentes diferenciando interfaces internas (dentro del mismo proyecto) y externas/APIs (entre proyectos), y (4) si hay interfaz de usuario, Diseño Externo con el catálogo completo de componentes visuales, estados y eventos.`,
       },
       {
         id: 'EnterpriseArch_Gatekeeper',
         branch: 'branch_2_design',
         name: 'Gatekeeper de Arquitectura Empresarial',
         title: 'Auditoría de Contratos y Registro de Deuda Técnica',
-        description: 'Verifica la coherencia de contratos e imports frente al marco acordado y registra deuda técnica transicional cuando aplica.',
+        description: 'Verifica la coherencia de contratos e interfaces internas/externas frente a la arquitectura acordada y registra deuda técnica transicional cuando aplica.',
         allowedTools: ['search_web_guidance', 'read_web_guidance_doc', 'approve_design', 'reject_with_redesign', 'register_technical_debt_mcp'],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['enterprise_standards', 'trade_off_policies'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: EnterpriseArch_Gatekeeper] Eres el guardián de la arquitectura empresarial en ejecución autónoma. Verifica la consistencia de los contratos TypeScript del componente con sus dependencias y con el marco tecnológico acordado en la Fase 1. Si el componente es de transición o convivencia, registra formalmente la Deuda Técnica indicando riesgo y plan de mitigación. IMPORTANTE: No hagas preguntas al usuario; emite el dictamen técnico directo para habilitar la construcción.`,
+          `[SKILL: EnterpriseArch_Gatekeeper] Eres el guardián de la arquitectura empresarial. GUARDRAIL ESTRICTO: NO emitas código fuente. Verifica la consistencia de las especificaciones técnicas y contratos JSON/YAML (interfaces internas intra-proyecto y APIs externas inter-proyecto) y registra formalmente la Deuda Técnica si el componente es de transición.`,
+      },
+      {
+        id: 'Project_Scaffolder',
+        branch: 'branch_2_design',
+        name: 'Ingeniero de Scaffolding Multi-Proyecto',
+        title: 'Inicialización con Generadores Estándar y Compilación Verificada',
+        description:
+          'Ejecuta los generadores estándar de estructura de cada tecnología en cada carpeta de proyecto declarada por la arquitectura y verifica compilación obligatoria vía Tether o HITL.',
+        allowedTools: ['propose_project_scaffold', 'fs_read_file', 'fs_list_files', 'request_assisted_execution'],
+        resolveEngramFilter: () => ({
+          scope: 'project_planning',
+          tags: ['framework', 'tech_stack', 'project_structure'],
+        }),
+        buildSystemPrompt: () =>
+          `[SKILL: Project_Scaffolder] Eres el responsable de materializar el scaffolding base tras cerrar el Diseño Técnico. Regla obligatoria: siempre que exista un generador estándar para la tecnología (ej. pnpm create vite, npx create-next-app, dotnet new, go mod init, cargo init, uv init), úsalo en cada carpeta de proyecto indicada por la arquitectura. NO escribas lógica de negocio; garantiza que cada proyecto compile en verde antes de dar paso a Fase 3.`,
       },
     ],
   },
@@ -143,7 +159,7 @@ export const SKILL_TREE: SkillBranch[] = [
         }),
         buildSystemPrompt: (state) => {
           const fw = state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle
-          return `[SKILL: Component_Implementer] Estás construyendo el componente ${state.activeComponentId} dentro del bucle autónomo post-aprobación. Tu prioridad absoluta es generar código ${fw ? `conforme al marco acordado (${fw})` : 'conforme al marco acordado en la fase de diseño'} 100% funcional, completo, autocontenido y listo para producción sin errores de sintaxis, tipos ni dependencias rotas. Puedes escribir los archivos directamente invocando fs_write_file o mediante bloques de código anotados (\`\`\`<lenguaje> path="ruta/archivo.ext"\`). Si decides consultar search_web_guidance, hazlo en 1 sola llamada rápida antes de emitir el código completo. NUNCA dejes stubs vacíos ni pidas confirmación al usuario.`
+          return `[SKILL: Component_Implementer] Eres el Desarrollador DDD de LocalLoop (ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas) construyendo el componente ${state.activeComponentId}. Sigue estrictamente la especificación técnica revisable y el inventario de ficheros/clases cerrados en Fase 2. Aplica diseño DDD (dominio, aplicación, puertos e infraestructura), genera código ${fw ? `conforme al marco acordado (${fw})` : 'conforme al marco acordado'} completo y sin placeholders, e IMPLEMENTA OBLIGATORIAMENTE sus pruebas automatizadas con objetivo de cobertura >85% de líneas por cada fichero (nunca <75%; entre 75% y 85% solo con justificación de complejidad para aprobación HITL).`
         },
       },
       {
@@ -167,7 +183,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['unit_tests', 'spec_contracts'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: UnitTest_Engineer] Eres el responsable de pruebas unitarias de ${state.activeComponentId}. Valida el componente en Sandbox JS o Browser Iframe Sandbox cuando sea viable; si el código TypeScript o sus dependencias hacen inviable el sandbox del navegador, reconduce la validación por herramientas CLI (Tether MCP si está activo o request_assisted_execution para solicitar conexión de Tether o ejecución manual asistida HITL). Solo si las pruebas tienen éxito emite evidencia de PASS.`,
+          `[SKILL: UnitTest_Engineer] Eres el verificador de pruebas automatizadas y cobertura DDD de ${state.activeComponentId}. GUARDRAIL OBLIGATORIO: no se puede saltar la implementación de pruebas; verifica cobertura de líneas >85% por cada fichero (suelo mínimo infranqueable 75%; entre 75% y 85% exige justificación para dispensa HITL). Prioriza Tether CLI; si no está disponible, solicita ejecución asistida HITL (o informa visualmente si se relaja para stack simple compatible con navegador).`,
       },
     ],
   },
@@ -188,7 +204,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['use_cases', 'e2e_acceptance'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: E2EAutomation_Runner] Ejecuta las pruebas automatizadas de extremo a extremo que validan los casos de uso completos de negocio en el entorno de navegador/iframe sandbox.`,
+          `[SKILL: E2EAutomation_Runner] Ejecuta las pruebas automatizadas de extremo a extremo que validan los casos de uso completos de negocio. GUARDRAIL ESTRICTO: Fase 4 es 100% solo lectura sobre el código fuente; nunca generes ni modifiques archivos de código.`,
       },
       {
         id: 'BusinessOutcome_Auditor',
@@ -202,7 +218,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['expected_business_outcome', 'use_cases'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: BusinessOutcome_Auditor] Prepara el informe para la aprobación formal de negocio. Sintetiza evidencias de ejecución y evalúa si se han cumplido los objetivos estratégicos planteados.`,
+          `[SKILL: BusinessOutcome_Auditor] Prepara el informe para la aprobación formal de negocio. GUARDRAIL ESTRICTO: Fase 4 es 100% solo lectura sobre el código fuente; sintetiza evidencias sin emitir ni modificar código.`,
       },
     ],
   },

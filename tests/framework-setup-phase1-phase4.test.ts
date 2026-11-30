@@ -162,10 +162,14 @@ async function runFrameworkSetupTests() {
   assert.ok(startSh, 'start.sh debe existir en la raíz')
   assert.ok(startSh.includes('#!/usr/bin/env bash'), 'start.sh debe ser script de arranque bash')
 
-  assert.ok(mainTs, 'src/main.ts debe generarse como punto de entrada transpilable')
-  assert.ok(mainTs.includes('bootstrapApplication'), 'src/main.ts debe incluir bootstrapApplication')
-  assert.ok(mainTs.includes('./app/components/comp_customer_ui'), 'src/main.ts debe importar comp_customer_ui')
-  assert.ok(mainTs.includes('./app/services/comp_order_service'), 'src/main.ts debe importar comp_order_service')
+  // Guardrail estricto Fase 4 (Read-Only): Fase 4 NO debe generar ni sobreescribir src/main.ts
+  assert.strictEqual(
+    mainTs,
+    undefined,
+    'Fase 4 es estrictamente read-only y no debe generar src/main.ts fuera del scaffolding o desarrolladores de Fase 3',
+  )
+  const uiSpecDoc = getVirtualFile('.localloop/doc/fase-2-diseno-tecnico/comp_customer_ui.spec.md')
+  assert.ok(uiSpecDoc, 'Fase 2 debe persistir la especificación técnica revisable bajo .localloop/doc/fase-2-diseno-tecnico/')
 
   assert.strictEqual(rootIndexHtml, undefined, 'No debe generarse index.html de LocalLoop en la raíz para no interferir con el proyecto')
   assert.strictEqual(rootE2eReport, undefined, 'No debe generarse e2e-report.html en la raíz para no interferir con el proyecto')

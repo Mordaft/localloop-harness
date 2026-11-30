@@ -1,7 +1,7 @@
 import { trace } from '../../../diagnostics'
 import { getSessionCallbacks } from '../../agent-graph'
 import { executeFileSystemTool } from '../../../fs/fs-tools'
-import { readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import {
   executeBrowserSandbox,
   executeSandboxedJs,
@@ -187,9 +187,9 @@ export async function node_phase4_e2e_runner(state: SDLCStateType): Promise<Part
   // Si no hay entorno observable (o el DOM no contiene elementos verificables), se registra como simulación
   const hasObservableDomElements = Boolean(
     hasBrowserComps &&
-      sandboxExec.ok &&
-      ((visualDomSnapshot && visualDomSnapshot.length > 80) ||
-        (sandboxExec.dom?.queriedElements && sandboxExec.dom.queriedElements.length > 0)),
+    sandboxExec.ok &&
+    ((visualDomSnapshot && visualDomSnapshot.length > 80) ||
+      (sandboxExec.dom?.queriedElements && sandboxExec.dom.queriedElements.length > 0)),
   )
 
   const isSimulation = hasBrowserComps ? !hasObservableDomElements : true
@@ -235,53 +235,51 @@ export async function node_phase4_e2e_runner(state: SDLCStateType): Promise<Part
         : [isSimulation ? 'Simulación de interacción de usuario registrada.' : 'Comprobaciones observables E2E completadas.'],
     visualEvidence: hasBrowserComps
       ? {
-          domSnapshot: visualDomSnapshot,
-          screenshotDataUrl: visualScreenshot,
-        }
+        domSnapshot: visualDomSnapshot,
+        screenshotDataUrl: visualScreenshot,
+      }
       : undefined,
   }
 
   const fallbackE2e = () => ({
     content: isSimulation
       ? `### 🧪 Fase 4: Simulación de Integración E2E Registrada\n\n` +
-        `Se ha ejecutado el flujo en **${hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'}** en modo **SIMULACIÓN**:\n\n` +
-        `* **Flujo E2E Evaluado:** ${state.useCases.map((u) => u.title).join(' ➔ ')}\n` +
-        `* **Cadena de Componentes del DAG:** ${Object.keys(state.componentsGraph).map((id) => `\`${id}\``).join(' ➔ ')}\n` +
-        `* **Resultado en Sandbox:** ⚠️ **SIMULACIÓN REGISTRADA (No computada como integración superada)**\n` +
-        `* **Motivo:** ${simulationReason}\n` +
-        `* **Comprobación de Criterios de Aceptación:**\n` +
-        acceptanceCriteriaChecks
-          .map(
-            (c) =>
-              `  - **${c.useCaseId} (${c.title}):** [SIMULACIÓN] Requiere comprobación observable en vivo contra: \`${c.criterion}\``,
-          )
-          .join('\n') +
-        '\n\n' +
-        (visualDomSnapshot
-          ? `* **Snapshot de Integración Visual:**\n\`\`\`html\n${visualDomSnapshot.slice(0, 350)}...\n\`\`\`\n\n`
-          : '') +
-        `> ⚠️ **Aviso de Rigor SDLC:** El flujo solo pudo ejecutar una simulación; se registra explícitamente como simulación y no como integración superada. Se requiere validación del usuario mediante scripts de arranque.`
+      `Se ha ejecutado el flujo en **${hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'}** en modo **SIMULACIÓN**:\n\n` +
+      `* **Flujo E2E Evaluado:** ${state.useCases.map((u) => u.title).join(' ➔ ')}\n` +
+      `* **Cadena de Componentes del DAG:** ${Object.keys(state.componentsGraph).map((id) => `\`${id}\``).join(' ➔ ')}\n` +
+      `* **Resultado en Sandbox:** ⚠️ **SIMULACIÓN REGISTRADA (No computada como integración superada)**\n` +
+      `* **Motivo:** ${simulationReason}\n` +
+      `* **Comprobación de Criterios de Aceptación:**\n` +
+      acceptanceCriteriaChecks
+        .map(
+          (c) =>
+            `  - **${c.useCaseId} (${c.title}):** [SIMULACIÓN] Requiere comprobación observable en vivo contra: \`${c.criterion}\``,
+        )
+        .join('\n') +
+      '\n\n' +
+      (visualDomSnapshot
+        ? `* **Snapshot de Integración Visual:**\n\`\`\`html\n${visualDomSnapshot.slice(0, 350)}...\n\`\`\`\n\n`
+        : '') +
+      `> ⚠️ **Aviso de Rigor SDLC:** El flujo solo pudo ejecutar una simulación; se registra explícitamente como simulación y no como integración superada. Se requiere validación del usuario mediante scripts de arranque.`
       : `### 🧪 Fase 4: Pruebas Automatizadas de Integración E2E (Comprobación Observable)\n\n` +
-        `Se ha ejecutado la suite de integración de extremo a extremo (End-to-End) con comprobaciones observables en **${
-          hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'
-        }**:\n\n` +
-        `* **Flujo E2E Ejecutado:** ${state.useCases.map((u) => u.title).join(' ➔ ')}\n` +
-        `* **Cadena de Componentes del DAG:** ${Object.keys(state.componentsGraph).map((id) => `\`${id}\``).join(' ➔ ')}\n` +
-        `* **Resultado en Sandbox:** ✅ **100% de Aserciones E2E Superadas con Comprobación Observable**\n` +
-        `* **Criterios de Aceptación Auditados:**\n` +
-        acceptanceCriteriaChecks
-          .map((c) => `  - **${c.useCaseId} (${c.title}):** ✅ ${c.evidence}`)
-          .join('\n') +
-        '\n\n' +
-        (visualDomSnapshot
-          ? `* **Snapshot de Integración Visual:**\n\`\`\`html\n${visualDomSnapshot.slice(0, 350)}...\n\`\`\`\n\n`
-          : '') +
-        `> 🎯 **Auditoría:** Se han completado todas las verificaciones técnicas automatizadas observables. Compilando informe para Aprobación Formal de Negocio (HITL).`,
+      `Se ha ejecutado la suite de integración de extremo a extremo (End-to-End) con comprobaciones observables en **${hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'
+      }**:\n\n` +
+      `* **Flujo E2E Ejecutado:** ${state.useCases.map((u) => u.title).join(' ➔ ')}\n` +
+      `* **Cadena de Componentes del DAG:** ${Object.keys(state.componentsGraph).map((id) => `\`${id}\``).join(' ➔ ')}\n` +
+      `* **Resultado en Sandbox:** ✅ **100% de Aserciones E2E Superadas con Comprobación Observable**\n` +
+      `* **Criterios de Aceptación Auditados:**\n` +
+      acceptanceCriteriaChecks
+        .map((c) => `  - **${c.useCaseId} (${c.title}):** ✅ ${c.evidence}`)
+        .join('\n') +
+      '\n\n' +
+      (visualDomSnapshot
+        ? `* **Snapshot de Integración Visual:**\n\`\`\`html\n${visualDomSnapshot.slice(0, 350)}...\n\`\`\`\n\n`
+        : '') +
+      `> 🎯 **Auditoría:** Se han completado todas las verificaciones técnicas automatizadas observables. Compilando informe para Aprobación Formal de Negocio (HITL).`,
     thought: isSimulation
       ? 'Registrando flujo E2E como simulación controlada (sin integración observable directa)...'
-      : `Ejecutando suite de integración de extremo a extremo con comprobaciones observables en ${
-          hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'
-        }...`,
+      : `Ejecutando suite de integración de extremo a extremo con comprobaciones observables en ${hasBrowserComps ? 'Browser Iframe Sandbox' : 'Sandbox JS'
+      }...`,
   })
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
@@ -502,140 +500,6 @@ ${compListItems}
 </body>
 </html>`
 
-  const existingMainTs = await readWorkspaceFile('src/main.ts').catch(() => null)
-  const existingMainTsx = await readWorkspaceFile('src/main.tsx').catch(() => null)
-  const hasExistingMain = Boolean(
-    (existingMainTs && existingMainTs.content && existingMainTs.content.trim().length > 20) ||
-      (existingMainTsx && existingMainTsx.content && existingMainTsx.content.trim().length > 20),
-  )
-
-  const tsComponents = Object.values(state.componentsGraph)
-    .map((c, idx) => {
-      const candidates = [
-        c.targetPath,
-        ...(c.targetPaths || []),
-        ...(c.files?.map((f) => f.path) || []),
-      ].filter(Boolean) as string[]
-      const validCandidates = candidates
-        .map((p) => p.replace(/^\.\//, '').replace(/\\/g, '/'))
-        .filter(
-          (p) =>
-            p.startsWith('src/') &&
-            /\.(ts|tsx)$/i.test(p) &&
-            !/\.(test|spec|d)\.(ts|tsx)$/i.test(p) &&
-            !/^src\/types\//i.test(p) &&
-            p !== 'src/main.ts' &&
-            p !== 'src/main.tsx',
-        )
-        .sort((a, b) => {
-          const rank = (p: string) =>
-            /\/components\//i.test(p) ? 1 : /\/(services|adapters|modules)\//i.test(p) ? 2 : 3
-          return rank(a) - rank(b)
-        })
-
-      const runtimeCandidate =
-        validCandidates.find((p) => {
-          const fObj = c.files?.find((f) => f.path.replace(/^\.\//, '').replace(/\\/g, '/') === p)
-          if (!fObj) return true
-          return /\b(?:export\s+(?:default\s+)?(?:class|function|const|let|var)|class\s+[A-Za-z_$])\b/.test(
-            fObj.content,
-          )
-        }) || validCandidates[0]
-
-      if (!runtimeCandidate) return null
-      const relImport = './' + runtimeCandidate.replace(/^src\//, '').replace(/\.(ts|tsx)$/i, '')
-      return {
-        idx,
-        id: c.id,
-        name: c.name.replace(/'/g, "\\'"),
-        relImport,
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null)
-
-  const mainTsImports = tsComponents.map((tc) => `import * as comp_${tc.idx} from '${tc.relImport}'`).join('\n')
-  const mainTsRegistry = tsComponents
-    .map((tc) => `  { id: '${tc.id}', name: '${tc.name}', moduleRef: comp_${tc.idx} as Record<string, any> },`)
-    .join('\n')
-
-  const generatedMainTs = `${mainTsImports ? mainTsImports + '\n\n' : ''}export interface RegisteredComponentEntry {
-  id: string
-  name: string
-  moduleRef: Record<string, any>
-}
-
-export const registeredComponents: RegisteredComponentEntry[] = [
-${mainTsRegistry}
-]
-
-export function bootstrapApplication(): { initialized: string[]; mounted: number } {
-  const initialized: string[] = []
-  let mounted = 0
-  const viewport =
-    typeof document !== 'undefined'
-      ? document.getElementById('components-viewport') ||
-        document.getElementById('app') ||
-        document.body
-      : null
-
-  for (const entry of registeredComponents) {
-    try {
-      const exportsList = Object.values(entry.moduleRef)
-      for (const exp of exportsList) {
-        if (typeof exp === 'function' && exp.prototype) {
-          const slot = viewport ? document.createElement('div') : null
-          if (slot && viewport) {
-            slot.id = \`slot-\${entry.id}\`
-            viewport.appendChild(slot)
-          }
-          let instance: any
-          try {
-            instance = slot ? new (exp as new (el?: any) => any)(slot) : new (exp as new () => any)()
-          } catch {
-            instance = new (exp as new () => any)()
-          }
-          if (slot && viewport) {
-            if (typeof instance.mount === 'function') {
-              instance.mount(slot)
-              mounted++
-            } else if (typeof instance.render === 'function' && !slot.innerHTML.trim()) {
-              const out = instance.render(slot)
-              if (typeof out === 'string' && !slot.innerHTML.trim()) {
-                slot.innerHTML = out
-              }
-              mounted++
-            } else if (typeof instance.init === 'function' && !slot.innerHTML.trim()) {
-              instance.init(slot)
-              mounted++
-            } else if (slot.innerHTML.trim().length > 0) {
-              mounted++
-            } else if (slot.parentNode === viewport) {
-              viewport.removeChild(slot)
-            }
-          }
-          break
-        }
-      }
-      initialized.push(entry.id)
-    } catch (err) {
-      console.warn(\`[LocalLoop] Aviso inicializando componente \${entry.id}:\`, err)
-    }
-  }
-
-  return { initialized, mounted }
-}
-
-if (typeof document !== 'undefined') {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      bootstrapApplication()
-    })
-  } else {
-    bootstrapApplication()
-  }
-}
-`
-
   const startFiles: Array<{ path: string; content: string; reason: string }> = [
     { path: 'start.cmd', content: startCmdContent, reason: 'Script de arranque para Windows (Pruebas E2E)' },
     { path: 'start.sh', content: startShContent, reason: 'Script de arranque para Linux/macOS (Pruebas E2E)' },
@@ -662,30 +526,23 @@ if (typeof document !== 'undefined') {
     },
   ]
 
-  // Solo para proyectos basados en TypeScript/JavaScript (Web o Node) se genera main.ts si no existe previamente
-  const isTsOrJs =
-    state.projectScaffold?.fileExtension === 'ts' ||
-    state.projectScaffold?.fileExtension === 'tsx' ||
-    state.projectScaffold?.fileExtension === 'js' ||
-    runtime === 'node'
-  const isTemplateMain = Boolean(
-    existingMainTs?.content?.includes('[App] inicializada') ||
-      (existingMainTs?.content && !existingMainTs.content.includes('RegisteredComponentEntry')),
-  )
-  if (isTsOrJs && (!hasExistingMain || isTemplateMain)) {
-    startFiles.push({
-      path: 'src/main.ts',
-      content: generatedMainTs,
-      reason: 'Punto de entrada principal TypeScript que integra y monta los componentes construidos',
-    })
-  }
-
+  // GUARDRAIL ESTRICTO FASE 4 (100% READ-ONLY SOBRE CÓDIGO FUENTE):
+  // Fase 4 NO genera ni modifica src/main.ts ni ningún archivo de código fuente.
+  // Solo persiste scripts de arranque y evidencias de auditoría bajo .localloop/.
   for (const sf of startFiles) {
     try {
       await executeFileSystemTool(
         'fs_write_file',
         { path: sf.path, content: sf.content, reason: sf.reason },
-        { sessionId: state.sessionId || 0, fsWriteMode: FsWriteMode.AUTO, onProposalCreated: callbacks?.onProposalCreated },
+        {
+          sessionId: state.sessionId || 0,
+          fsWriteMode: FsWriteMode.AUTO,
+          onProposalCreated: callbacks?.onProposalCreated,
+          guardrailContext: {
+            roleId: 'BusinessOutcome_Auditor',
+            sdlcPhase: '4_E2E_BUSINESS_AUDIT',
+          },
+        },
       )
     } catch {
       // ignore
@@ -693,8 +550,9 @@ if (typeof document !== 'undefined') {
     await writeWorkspaceFileDirect(sf.path, sf.content)
   }
 
-  // 2.5 Gate Formal de Calidad para Producción (integración entre componentes + build + tests declarados)
-  const compilationCheck = await verifyAndRepairApplicationCompilation(state)
+  // 2.5 Gate Formal de Calidad para Producción (100% Read-Only: maxRepairIterations: 1 ejecuta
+  // exactamente 1 pasada de verificación sin auto-reparación; si falla, enruta a Fase 5 RCA -> Fase 2 -> Fase 3)
+  const compilationCheck = await verifyAndRepairApplicationCompilation(state, { maxRepairIterations: 1 })
   if (!compilationCheck.ok) {
     const failureSource = compilationCheck.usedTether
       ? `Gate de Producción Tether CLI (\`${compilationCheck.command}\`)`
@@ -767,7 +625,7 @@ if (typeof document !== 'undefined') {
       await updateSessionMetrics(state.sessionId, {
         currentPhase: '5_STRATEGIC_RESILIENCE',
         status: SessionStatus.RUNNING,
-      }).catch(() => {})
+      }).catch(() => { })
     }
 
     await emitSDLCProgress(
@@ -843,17 +701,15 @@ if (typeof document !== 'undefined') {
       `* **Casos de Uso Validados:** ${state.useCases.map((u) => u.title).join(', ')}\n` +
       `* **Componentes Construidos & Verificados:** ${Object.keys(state.componentsGraph).map((id) => `\`${id}\``).join(', ')}\n` +
       `* **Pruebas Unitarias en Sandbox JS:** ${Object.keys(state.unitEvidences).length} suites ejecutadas (${Object.values(state.unitEvidences).filter((u) => u.exito).length} aprobadas).\n` +
-      `* **Verificación de Compilación & Arranque (Tether CLI):** ${
-        compilationCheck.usedTether
-          ? (compilationCheck.ok
-              ? `✅ Compilación real superada exitosamente (\`${compilationCheck.command}\` via \`${compilationCheck.toolName}\`).${compilationCheck.repairedFiles.length > 0 ? ` (Archivos auto-reparados: ${compilationCheck.repairedFiles.join(', ')})` : ''}`
-              : `❌ Fallo de compilación persistente tras ${compilationCheck.attempts} intentos con Tether: \`${compilationCheck.command}\`.`)
-          : 'ℹ️ Verificación estática de transpilación (Tether CLI no conectado).'
+      `* **Verificación de Compilación & Arranque (Tether CLI):** ${compilationCheck.usedTether
+        ? (compilationCheck.ok
+          ? `✅ Compilación real superada exitosamente (\`${compilationCheck.command}\` via \`${compilationCheck.toolName}\`).${compilationCheck.repairedFiles.length > 0 ? ` (Archivos auto-reparados: ${compilationCheck.repairedFiles.join(', ')})` : ''}`
+          : `❌ Fallo de compilación persistente tras ${compilationCheck.attempts} intentos con Tether: \`${compilationCheck.command}\`.`)
+        : 'ℹ️ Verificación estática de transpilación (Tether CLI no conectado).'
       }\n` +
-      `* **Pruebas Integradas E2E:** ${
-        state.e2eEvidences?.isSimulation
-          ? '⚠️ **Simulación Registrada** (requiere validación interactiva mediante scripts de arranque).'
-          : '✅ Aserciones y comprobaciones observables superadas al 100%.'
+      `* **Pruebas Integradas E2E:** ${state.e2eEvidences?.isSimulation
+        ? '⚠️ **Simulación Registrada** (requiere validación interactiva mediante scripts de arranque).'
+        : '✅ Aserciones y comprobaciones observables superadas al 100%.'
       }\n` +
       `* **Deuda Técnica en Plan de Proyecto:** ${debts.length > 0 ? `${debts.length} ítems registrados (${debts.map((d) => `\`${d.id}\``).join(', ')}).` : '0 ítems de deuda.'}\n\n` +
       `#### 🚀 Scripts de Arranque Generados en la Raíz del Workspace\n` +
@@ -897,11 +753,10 @@ if (typeof document !== 'undefined') {
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     engramSliceMarkdown: auditAtlasMarkdown,
     ephemeralTaskPrompt: `Suites unitarias: ${Object.keys(state.unitEvidences).length} (${Object.values(state.unitEvidences).filter((u) => u.exito).length} aprobadas)
-Verificación de compilación (Tether CLI): ${
-  compilationCheck.usedTether
-    ? (compilationCheck.ok ? `EXITOSA (${compilationCheck.command})` : `FALLIDA tras ${compilationCheck.attempts} intentos`)
-    : 'Estática (Tether no conectado)'
-}
+Verificación de compilación (Tether CLI): ${compilationCheck.usedTether
+        ? (compilationCheck.ok ? `EXITOSA (${compilationCheck.command})` : `FALLIDA tras ${compilationCheck.attempts} intentos`)
+        : 'Estática (Tether no conectado)'
+      }
 Deuda técnica: ${debts.map((d) => `${d.id} (${d.riskLevel})`).join(', ') || '0 ítems'}
 Scripts de arranque generados en la raíz: start.cmd y start.sh
 Resultados y evidencias LocalLoop generados en: .localloop/e2e-report.html y .localloop/index.html
@@ -923,7 +778,7 @@ Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cóm
   const rawAuditContent = llmAudit.content.trim()
   const formattedAuditContent =
     rawAuditContent.includes('Aprobación Formal de Negocio') ||
-    rawAuditContent.includes('Fase 4: Solicitud de Aprobación Formal')
+      rawAuditContent.includes('Fase 4: Solicitud de Aprobación Formal')
       ? rawAuditContent
       : `### ⚖️ Fase 4: Solicitud de Aprobación Formal de Negocio (HITL)\n\n${rawAuditContent}`
 
@@ -937,7 +792,7 @@ Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cóm
     await updateSessionMetrics(state.sessionId, {
       currentPhase: '4_E2E_BUSINESS_AUDIT',
       status: SessionStatus.WAITING_APPROVAL,
-    }).catch(() => {})
+    }).catch(() => { })
   }
 
   await emitSDLCProgress(state.sessionId, approvalRequestMessage, 'Esperando Aprobación Formal de Negocio...', '4_E2E_BUSINESS_AUDIT')

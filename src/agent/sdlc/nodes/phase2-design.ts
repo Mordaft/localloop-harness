@@ -15,14 +15,19 @@ import {
 import type {
   ComponentInterfaceDigest,
   ComponentScaffoldContract,
+  ExternalUiComponentSpec,
+  FileImplementationSpec,
   GatekeeperDecision,
   SDLCStateType,
   TechnicalDebtRecord,
   TechnicalDesignProposal,
+  TechnicalSpecArtifactRef,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
+import { resolveLocalloopDocPath } from '../guardrails'
+import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 
 /**
  * NODO 2.1: Diseño Técnico por Componente
@@ -176,6 +181,132 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
 
   const updatedDesigns = { ...state.technicalDesigns, [compId]: proposals }
 
+  // Generar e indexar fichero revisable de Especificación Técnica (y Diseño Externo si aplica UI)
+  // bajo .localloop/[proyecto(opcional)]/doc/fase-2-diseno-tecnico/<componentId>.spec.md
+  const isUiComp =
+    comp.id.includes('ui') ||
+    comp.name.toLowerCase().includes('interfaz') ||
+    comp.name.toLowerCase().includes('visual') ||
+    Boolean(state.projectScaffold?.hasUI && comp.id.includes('shell'))
+  const pascalClass =
+    compId
+      .split(/[^a-zA-Z0-9]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join('') || 'Component'
+  const baseDir = state.projectScaffold?.componentDirectory || 'src/components'
+  const testDir = state.projectScaffold?.testDirectory || 'tests'
+  const rawExt = state.projectScaffold?.fileExtension || 'ts'
+  const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`
+  const primaryPath = comp.targetPath || `${baseDir}/${compId}${ext}`
+  const testPath = `${testDir}/${compId}.test${ext}`
+
+  const fileInventory: FileImplementationSpec[] = [
+    {
+      path: primaryPath,
+      projectId: comp.projectId,
+      moduleOrPackage: baseDir,
+      classesOrSymbols: [`${pascalClass}Service`, `${pascalClass}Entity`],
+      responsibility: comp.description,
+      dddLayer: isUiComp ? 'presentation' : 'domain',
+      internalDependencies: comp.dependsOn || [],
+      externalApiDependencies: [],
+    },
+    {
+      path: testPath,
+      projectId: comp.projectId,
+      moduleOrPackage: testDir,
+      classesOrSymbols: [`${pascalClass}UnitTests`],
+      responsibility: `Suite de pruebas unitarias DDD obligatorias para ${comp.name} (objetivo cobertura >85% por fichero, suelo duro 75%).`,
+      dddLayer: 'test',
+      internalDependencies: [primaryPath],
+    },
+  ]
+
+  const externalUiComponents: ExternalUiComponentSpec[] | undefined = isUiComp
+    ? [
+        {
+          componentName: `${pascalClass}View`,
+          purpose: `Componente visual principal de ${comp.name}`,
+          visualHierarchy: 'Contenedor Principal -> Cabecera -> Área Interactiva -> Panel de Estado',
+          propsOrInputs: ['initialState', 'onAction'],
+          states: ['idle', 'loading', 'ready', 'error'],
+          eventsAndInteractions: ['onSubmit', 'onChange', 'onRetry'],
+        },
+      ]
+    : undefined
+
+  const specFilePath = resolveLocalloopDocPath(
+    `doc/fase-2-diseno-tecnico/${compId}.spec.md`,
+    comp.projectId,
+  )
+  const depsSequenceLines =
+    (comp.dependsOn || []).length > 0
+      ? comp.dependsOn.map((d) => `  ${compId}->>${d}: Invocar interfaz interna/externa\n  ${d}-->>${compId}: Resultado tipado`).join('\n')
+      : `  Actor->>${compId}: Solicitud de caso de uso\n  ${compId}-->>Actor: Respuesta validada`
+
+  const specDocMarkdown =
+    `# Especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''}: ${comp.name} (\`${compId}\`)\n\n` +
+    `- **Proyecto:** \`${comp.projectId || 'default'}\`\n` +
+    `- **Estándar Arquitectónico:** \`${state.marketArchStandard}\`\n` +
+    `- **Enfoque DDD:** ${proposals[0]?.approachName || 'Modular DDD'}\n` +
+    `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguna (Raíz)'}\n\n` +
+    `## 1. Descripción y Alcance Funcional\n${proposals[0]?.description || comp.description}\n\n` +
+    `## 2. Inventario Cerrado de Carpetas, Ficheros y Clases a Implementar\n` +
+    `| Fichero | Carpeta / Módulo | Capa DDD | Clases / Símbolos | Funcionalidad a Codificar |\n` +
+    `| :--- | :--- | :--- | :--- | :--- |\n` +
+    fileInventory
+      .map(
+        (fi) =>
+          `| \`${fi.path}\` | \`${fi.moduleOrPackage || '-'}\` | \`${fi.dddLayer || 'domain'}\` | ${fi.classesOrSymbols.map((s) => `\`${s}\``).join(', ')} | ${fi.responsibility} |`,
+      )
+      .join('\n') +
+    `\n\n## 3. Detalle de Datos e Interfaces Estándar (YAML / JSON — 0 Código Fuente)\n` +
+    `| Campo | Tipo | Obligatorio | Descripción |\n` +
+    `| :--- | :--- | :--- | :--- |\n` +
+    `| \`id\` | \`string\` | Sí | Identificador único de entidad de dominio |\n` +
+    `| \`payload\` | \`object\` | Sí | Datos de entrada validados según contrato |\n` +
+    `| \`createdAt\` | \`string (ISO-8601)\` | Sí | Marca temporal de auditoría |\n\n` +
+    `\`\`\`yaml\n${(proposals[0]?.contracts || []).map((c) => c.schema).join('\n---\n')}\n\`\`\`\n\n` +
+    `## 4. Diagrama de Secuencia y Relaciones de Componentes\n` +
+    `\`\`\`mermaid\nsequenceDiagram\n  participant Actor\n  participant ${compId}\n${depsSequenceLines}\n\`\`\`\n` +
+    (externalUiComponents
+      ? `\n## 5. Diseño Externo (Catálogo de Componentes Visuales UI)\n` +
+        `| Componente Visual | Propósito | Jerarquía | Estados | Eventos / Interacciones |\n` +
+        `| :--- | :--- | :--- | :--- | :--- |\n` +
+        externalUiComponents
+          .map(
+            (ui) =>
+              `| \`${ui.componentName}\` | ${ui.purpose} | ${ui.visualHierarchy} | ${ui.states.join(', ')} | ${ui.eventsAndInteractions.join(', ')} |`,
+          )
+          .join('\n') +
+        `\n`
+      : '')
+
+  try {
+    await writeWorkspaceFileDirect(specFilePath, specDocMarkdown)
+  } catch (specWriteErr) {
+    trace(`[SDLCGraph] Aviso guardando especificación técnica revisable (${specFilePath}): ${specWriteErr}`)
+  }
+
+  const specArtifactRef: TechnicalSpecArtifactRef = {
+    componentId: compId,
+    projectId: comp.projectId,
+    specFilePath,
+    fileInventory,
+    externalUiComponents,
+    updatedAt: new Date().toISOString(),
+  }
+
+  const updatedComponentsGraph = {
+    ...state.componentsGraph,
+    [compId]: {
+      ...comp,
+      specFilePath,
+      fileInventory,
+    },
+  }
+
   if (state.sessionId) {
     try {
       await saveSdlcPhaseArtifact({
@@ -185,9 +316,12 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
         artifactType: 'technical_design',
         payload: {
           componentId: compId,
+          specFilePath,
+          fileInventory,
+          externalUiComponents,
           proposals,
         },
-        tags: [`comp:${compId}`, 'architecture_design'],
+        tags: [`comp:${compId}`, 'architecture_design', 'technical_spec'],
       })
     } catch {
       // ignore
@@ -195,7 +329,12 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
   }
 
   return {
+    componentsGraph: updatedComponentsGraph,
     technicalDesigns: updatedDesigns,
+    technicalSpecArtifacts: {
+      ...(state.technicalSpecArtifacts || {}),
+      [compId]: specArtifactRef,
+    },
     activeSkill: 'EnterpriseArch_Gatekeeper',
   }
 }
@@ -311,7 +450,8 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
         `* **Componente:** ${comp.name} (\`${compId}\`)\n` +
         `* **Enfoque Técnico:** ${chosenProposal.approachName}\n` +
         `* **Estado Objetivo:** ${comp.targetState === 'TRANSITION' ? 'Transición (Estadio Intermedio)' : 'Deseado (To-Be)'}\n` +
-        `* **Contratos de Interfaz Tipados:**\n\`\`\`typescript\n${chosenProposal.contracts.map((c) => c.schema).join('\n\n')}\n\`\`\`\n` +
+        `* **Contratos de Interfaz Estándar (YAML/JSON — 0 código):**\n\`\`\`yaml\n${chosenProposal.contracts.map((c) => c.schema).join('\n\n')}\n\`\`\`\n` +
+        `* **Especificación Revisable en Disco:** \`${comp.specFilePath || resolveLocalloopDocPath(`doc/fase-2-diseno-tecnico/${compId}.spec.md`, comp.projectId)}\`\n` +
         `* **Análisis de Trade-offs:** ${chosenProposal.tradeOffAnalysis}\n\n` +
         `#### 2. Dictamen del Gatekeeper de Arquitectura Empresarial\n` +
         `* **Estado:** ${isTransition ? '⚠️ **APROBADO CON REGISTRO DE DEUDA TÉCNICA**' : '✅ **APROBADO CONFORME A ESTÁNDAR**'}\n` +

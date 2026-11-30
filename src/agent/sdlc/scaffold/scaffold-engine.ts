@@ -298,10 +298,26 @@ export function assembleScaffoldDefinition(
   const lifecycle = {
     setupCmd: cleanCmd(rawLifecycle.setupCmd, '@echo off\necho Setup completado\nexit /b 0'),
     setupSh: cleanCmd(rawLifecycle.setupSh, '#!/usr/bin/env bash\necho "Setup completado"\nexit 0'),
+    buildCmd:
+      typeof rawLifecycle.buildCmd === 'string' && rawLifecycle.buildCmd.trim() && rawLifecycle.buildCmd.trim() !== '-1'
+        ? rawLifecycle.buildCmd.trim()
+        : undefined,
+    buildSh:
+      typeof rawLifecycle.buildSh === 'string' && rawLifecycle.buildSh.trim() && rawLifecycle.buildSh.trim() !== '-1'
+        ? rawLifecycle.buildSh.trim()
+        : undefined,
     startCmd: cleanCmd(rawLifecycle.startCmd, '@echo off\necho Start completado\nexit /b 0'),
     startSh: cleanCmd(rawLifecycle.startSh, '#!/usr/bin/env bash\necho "Start completado"\nexit 0'),
     testCmd: cleanCmd(rawLifecycle.testCmd, 'test'),
     testSh: cleanCmd(rawLifecycle.testSh, cleanCmd(rawLifecycle.testCmd, 'test')),
+    coverageCmd:
+      typeof rawLifecycle.coverageCmd === 'string' && rawLifecycle.coverageCmd.trim() && rawLifecycle.coverageCmd.trim() !== '-1'
+        ? rawLifecycle.coverageCmd.trim()
+        : undefined,
+    coverageSh:
+      typeof rawLifecycle.coverageSh === 'string' && rawLifecycle.coverageSh.trim() && rawLifecycle.coverageSh.trim() !== '-1'
+        ? rawLifecycle.coverageSh.trim()
+        : undefined,
   }
 
   return {
@@ -330,11 +346,27 @@ export function assembleScaffoldDefinition(
     lifecycle: {
       setupCmd: lifecycle.setupCmd,
       setupSh: lifecycle.setupSh,
+      ...(lifecycle.buildCmd ? { buildCmd: lifecycle.buildCmd } : {}),
+      ...(lifecycle.buildSh ? { buildSh: lifecycle.buildSh } : {}),
       startCmd: lifecycle.startCmd,
       startSh: lifecycle.startSh,
       testCmd: lifecycle.testCmd || 'test',
       testSh: lifecycle.testSh || 'test',
+      ...(lifecycle.coverageCmd ? { coverageCmd: lifecycle.coverageCmd } : {}),
+      ...(lifecycle.coverageSh ? { coverageSh: lifecycle.coverageSh } : {}),
     },
+    ...(typeof proposal.standardGeneratorCmd === 'string' && proposal.standardGeneratorCmd.trim()
+      ? { standardGeneratorCmd: proposal.standardGeneratorCmd.trim() }
+      : {}),
+    ...(typeof proposal.projectRootDir === 'string' && proposal.projectRootDir.trim()
+      ? { projectRootDir: proposal.projectRootDir.trim() }
+      : {}),
+    ...(typeof proposal.projectId === 'string' && proposal.projectId.trim()
+      ? { projectId: proposal.projectId.trim() }
+      : {}),
+    ...(typeof proposal.browserOnlyCompatible === 'boolean'
+      ? { browserOnlyCompatible: proposal.browserOnlyCompatible }
+      : {}),
   }
 }
 
@@ -408,11 +440,28 @@ export function resolveValidationCommand(
   }
   const isWin = isWindowsPlatform()
   const rawSetupCmd = isWin ? scaffold.lifecycle.setupCmd : scaffold.lifecycle.setupSh
-  if (rawSetupCmd && !rawSetupCmd.includes('No setup command defined') && rawSetupCmd.trim().length > 0) {
-    const cleaned = cleanAndFilterValidationCommand(rawSetupCmd.trim())
-    if (cleaned) {
-      return cleaned
-    }
+  const rawBuildCmd = isWin
+    ? (scaffold.lifecycle.buildCmd || scaffold.lifecycle.buildSh)
+    : (scaffold.lifecycle.buildSh || scaffold.lifecycle.buildCmd)
+  const cleanedSetup =
+    rawSetupCmd && !rawSetupCmd.includes('No setup command defined') && rawSetupCmd.trim().length > 0
+      ? cleanAndFilterValidationCommand(rawSetupCmd.trim())
+      : ''
+  const cleanedBuild =
+    rawBuildCmd && rawBuildCmd.trim().length > 0
+      ? cleanAndFilterValidationCommand(rawBuildCmd.trim())
+      : ''
+
+  if (cleanedSetup && cleanedBuild) {
+    return cleanedSetup.toLowerCase().includes(cleanedBuild.toLowerCase())
+      ? cleanedSetup
+      : `${cleanedSetup} && ${cleanedBuild}`
+  }
+  if (cleanedBuild) {
+    return cleanedBuild
+  }
+  if (cleanedSetup) {
+    return cleanedSetup
   }
   const testCmd = isWin ? scaffold.lifecycle.testCmd : scaffold.lifecycle.testSh
   if (testCmd && testCmd !== 'test' && testCmd.trim().length > 0) {
@@ -1203,5 +1252,174 @@ export async function syncScaffoldFromWorkspaceDisk(
       lifecycle,
     },
     syncedFiles,
+  }
+}
+
+export interface MultiProjectScaffoldExecutionItem {
+  projectId: string
+  rootDir: string
+  generatorExecuted?: string
+  compileCommand?: string
+  ok: boolean
+  usedTether: boolean
+  relaxedBrowserOnly?: boolean
+  requiresHitlAssistance?: boolean
+  visualNotice?: string
+  output: string
+  exitCode: number
+}
+
+export interface MultiProjectScaffoldResult {
+  ok: boolean
+  requiresHitlAssistance: boolean
+  browserOnlyRelaxationNotice: string | null
+  projects: MultiProjectScaffoldExecutionItem[]
+}
+
+/**
+ * Orquesta el Scaffolding Multi-Proyecto (Fase 2.5, tras cerrar el Diseño Técnico):
+ * - Si existe un generador estándar (`standardGeneratorCmd`) para la tecnología, lo ejecuta en `project.rootDir`.
+ * - Valida compilación obligatoria (`buildCmd` / `setupCmd`) vía Tether CLI prioritariamente.
+ * - Si Tether no está disponible: exige ciclo HITL, salvo en stacks simples estrictamente compatibles
+ *   con navegador (`browserOnlyCompatible: true`), donde informa visualmente de la relajación.
+ */
+export async function executeMultiProjectScaffolding(params: {
+  projects: Array<{
+    projectId: string
+    name: string
+    rootDir: string
+    frameworkTitle: string
+    standardGeneratorCmd?: string
+    setupCmd?: string
+    buildCmd?: string
+    browserOnlyCompatible?: boolean
+  }>
+  sessionId?: number
+  workspacePath?: string
+  authContext?: McpAuthConnectContext
+  executeCommand?: (cmd: string, cwd?: string) => Promise<{ ok: boolean; output: string; exitCode: number }>
+  tetherAvailableOverride?: boolean
+}): Promise<MultiProjectScaffoldResult> {
+  const results: MultiProjectScaffoldExecutionItem[] = []
+  let allOk = true
+  let requiresHitlAssistance = false
+  const visualNotices: string[] = []
+
+  const mcpReport =
+    params.tetherAvailableOverride !== undefined || params.executeCommand
+      ? null
+      : await RuntimeSkillLoader.syncMcpCapabilities({
+          authContext: params.authContext ?? {
+            agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
+            agentName: 'LocalLoop (Project_Scaffolder)',
+            workspace: params.workspacePath || '',
+            sessionId: params.sessionId ? String(params.sessionId) : undefined,
+          },
+        }).catch(() => null)
+
+  const cliTool = mcpReport ? findCliExecutionTool(mcpReport) : null
+  const hasTether =
+    params.tetherAvailableOverride !== undefined
+      ? params.tetherAvailableOverride
+      : Boolean(params.executeCommand) || (Boolean(mcpReport) && isTetherAvailable(mcpReport) && Boolean(cliTool))
+
+  for (const proj of params.projects) {
+    const cleanRoot = (proj.rootDir || '.').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || '.'
+    const prefixCd = cleanRoot !== '.' ? `cd ${cleanRoot} && ` : ''
+    const commands: string[] = []
+    if (proj.standardGeneratorCmd?.trim()) {
+      commands.push(proj.standardGeneratorCmd.trim())
+    }
+    if (proj.setupCmd?.trim()) {
+      commands.push(proj.setupCmd.trim())
+    }
+    if (proj.buildCmd?.trim()) {
+      commands.push(proj.buildCmd.trim())
+    }
+    const fullCmd = commands.length > 0 ? `${prefixCd}${commands.join(' && ')}` : ''
+
+    if (!hasTether) {
+      if (proj.browserOnlyCompatible) {
+        const notice =
+          `⚠️ **Aviso Visual (Relajación de Tether para Navegador):** El proyecto \`${proj.projectId}\` (${proj.frameworkTitle}) ` +
+          `es un stack simple estrictamente compatible con navegador. Al no estar conectado Tether CLI, se relaja la compilación nativa ` +
+          `en host y se valida en modo navegador.`
+        visualNotices.push(notice)
+        results.push({
+          projectId: proj.projectId,
+          rootDir: cleanRoot,
+          generatorExecuted: proj.standardGeneratorCmd,
+          compileCommand: proj.buildCmd,
+          ok: true,
+          usedTether: false,
+          relaxedBrowserOnly: true,
+          requiresHitlAssistance: false,
+          visualNotice: notice,
+          output: notice,
+          exitCode: 0,
+        })
+        continue
+      }
+
+      allOk = false
+      requiresHitlAssistance = true
+      const reason =
+        `Tether CLI no está disponible para ejecutar el generador estándar y verificar la compilación del proyecto "${proj.projectId}" en "${cleanRoot}". ` +
+        `Ejecuta manualmente: \`${fullCmd || 'build'}\` y entrega la salida en el ciclo HITL.`
+      results.push({
+        projectId: proj.projectId,
+        rootDir: cleanRoot,
+        generatorExecuted: proj.standardGeneratorCmd,
+        compileCommand: proj.buildCmd,
+        ok: false,
+        usedTether: false,
+        requiresHitlAssistance: true,
+        output: reason,
+        exitCode: 1,
+      })
+      continue
+    }
+
+    let execRes: { ok: boolean; output: string; exitCode: number }
+    if (params.executeCommand) {
+      execRes = await params.executeCommand(fullCmd, cleanRoot)
+    } else if (cliTool) {
+      execRes = await executeCliViaMcp(
+        fullCmd,
+        params.authContext ?? {
+          agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
+          agentName: 'LocalLoop (Project_Scaffolder)',
+          workspace: params.workspacePath || '',
+          sessionId: params.sessionId ? String(params.sessionId) : undefined,
+        },
+        cliTool,
+      )
+    } else {
+      execRes = { ok: false, output: 'No CLI tool available', exitCode: 1 }
+    }
+
+    if (!execRes.ok) {
+      allOk = false
+      requiresHitlAssistance = true
+    }
+
+    results.push({
+      projectId: proj.projectId,
+      rootDir: cleanRoot,
+      generatorExecuted: proj.standardGeneratorCmd,
+      compileCommand: proj.buildCmd,
+      ok: execRes.ok,
+      usedTether: true,
+      requiresHitlAssistance: !execRes.ok,
+      output: execRes.output,
+      exitCode: execRes.exitCode,
+    })
+  }
+
+  return {
+    ok: allOk,
+    requiresHitlAssistance,
+    browserOnlyRelaxationNotice: visualNotices.length > 0 ? visualNotices.join('\n\n') : null,
+    projects: results,
   }
 }

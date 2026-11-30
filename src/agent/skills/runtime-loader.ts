@@ -333,12 +333,32 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
             properties: {
               setupCmd: { type: 'string', description: 'Comando o script batch para inicializar dependencias en Windows.' },
               setupSh: { type: 'string', description: 'Comando o script bash para inicializar dependencias en Unix.' },
+              buildCmd: { type: 'string', description: 'Comando obligatorio de compilación/typecheck en Windows (ej. pnpm run build, npx tsc --noEmit, go build ./..., dotnet build).' },
+              buildSh: { type: 'string', description: 'Comando obligatorio de compilación/typecheck en Unix.' },
               startCmd: { type: 'string', description: 'Comando o script batch para arrancar la aplicación en Windows.' },
               startSh: { type: 'string', description: 'Comando o script bash para arrancar la aplicación en Unix.' },
               testCmd: { type: 'string', description: 'Comando para ejecutar pruebas en Windows.' },
               testSh: { type: 'string', description: 'Comando para ejecutar pruebas en Unix.' },
+              coverageCmd: { type: 'string', description: 'Comando para ejecutar pruebas con reporte de cobertura por fichero (ej. pnpm vitest run --coverage).' },
+              coverageSh: { type: 'string', description: 'Comando de cobertura por fichero en Unix.' },
             },
             description: 'Scripts de ciclo de vida del proyecto.',
+          },
+          standardGeneratorCmd: {
+            type: 'string',
+            description: 'Comando del generador estándar de estructura oficial de la tecnología si existe (ej. pnpm create vite . --template react-ts, dotnet new webapi, go mod init app, cargo init).',
+          },
+          projectRootDir: {
+            type: 'string',
+            description: 'Carpeta raíz relativa del proyecto en entornos multi-proyecto (ej. ".", "apps/web", "services/api").',
+          },
+          projectId: {
+            type: 'string',
+            description: 'Identificador único del proyecto en entornos multi-proyecto.',
+          },
+          browserOnlyCompatible: {
+            type: 'boolean',
+            description: 'True solo para stacks muy simples estrictamente compatibles con navegador sin toolchain nativo.',
           },
           testing: {
             type: 'object',

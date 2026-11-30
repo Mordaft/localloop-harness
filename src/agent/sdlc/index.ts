@@ -23,6 +23,7 @@ export {
 export {
   buildUniversalScaffold,
   materializeUniversalScaffold,
+  executeMultiProjectScaffolding,
   registerScaffoldPresetProvider,
   assembleScaffoldDefinition,
   resolveValidationCommand,
@@ -30,7 +31,39 @@ export {
   ScaffoldAssistanceRequiredError,
   type ScaffoldPresetProvider,
   type BuildScaffoldParams,
+  type MultiProjectScaffoldExecutionItem,
+  type MultiProjectScaffoldResult,
 } from './scaffold/scaffold-engine'
+
+// Guardrails estrictos SDLC (ACL por rol/ruta, validador de salida 0-código y cobertura DDD por fichero)
+export {
+  ROLE_GUARDRAIL_POLICIES,
+  SPEC_ALLOWED_FENCE_LANGUAGES,
+  normalizeGuardrailPath,
+  resolveLocalloopDocPath,
+  isSourceCodeFilePath,
+  isAutomatedTestFilePath,
+  getRoleGuardrailPolicy,
+  evaluateFileWritePolicy,
+  validateLlmOutputForRole,
+  validateTechnicalSpecCompleteness,
+  COVERAGE_TARGET_PERCENT,
+  COVERAGE_HARD_FLOOR_PERCENT,
+  parseLcovCoverage,
+  parseCoverageSummaryJson,
+  parseTextTableCoverage,
+  parseCoverageOutput,
+  evaluatePerFileCoverage,
+  type WriteScopeKind,
+  type RoleGuardrailPolicy,
+  type FileWritePolicyCheckParams,
+  type FileWritePolicyResult,
+  type OutputGuardrailViolation,
+  type OutputGuardrailResult,
+  type FileCoverageEntry,
+  type CoverageWaiverApproval,
+  type CoverageGateEvaluation,
+} from './guardrails'
 
 // Planificador topológico Fin-Inicio
 export { node_component_scheduler } from './scheduler/component-scheduler'

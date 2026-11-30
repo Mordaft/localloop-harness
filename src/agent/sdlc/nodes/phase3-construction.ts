@@ -453,10 +453,11 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
       ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente mediante "fs_write_file" (o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`). Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos.`
-      : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`):
-1. **Construcción Directa**: Consultar search_web_guidance / read_web_guidance_doc si aplica (máximo 1 consulta) y escribir directamente los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
+      : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`) — GUARDRAIL DDD Y PRUEBAS OBLIGATORIAS:
+1. **Construcción Directa DDD**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Escribe los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
 2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
-${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando los contratos aprobados y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, métodos y modelos de datos acordados.'}`,
+3. **Pruebas Automatizadas Obligatorias y Cobertura**: NO puedes omitir las pruebas automatizadas. Objetivo obligatorio: cobertura >85% de líneas en CADA fichero (entre 75% y 85% solo con justificación de complejidad para aprobación HITL; <75% es fallo bloqueante).
+${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando el Diseño Externo y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, entidades DDD y modelos de datos acordados.'}`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: implTools.map((t) => t.function.name),
     componentId: compId,

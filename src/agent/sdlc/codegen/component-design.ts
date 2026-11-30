@@ -53,7 +53,53 @@ export function generateComponentDesign(
     contracts: [
       {
         name: `I${pascalId}Service`,
-        schema: `export interface ${pascalId}Item {\n  id: string;\n  title: string;\n  payload: Record<string, unknown>;\n  createdAt: string;\n}\n\nexport interface ${pascalId}Input {\n  action: string;\n  payload: Record<string, unknown>;\n}\n\nexport interface ${pascalId}Output {\n  success: boolean;\n  executedAt: string;\n  resultData?: unknown;\n  items?: ${pascalId}Item[];\n}\n\nexport interface I${pascalId}Service {\n  execute(input: ${pascalId}Input): ${pascalId}Output;\n  listItems(): ${pascalId}Item[];\n  getState(): { status: string; count: number; lastUpdatedAt: string | null };\n  mount?(container: HTMLElement): void;\n}`,
+        schema: `openapi: "3.1.0"
+info:
+  title: "${comp.name} (${comp.id}) Interface Contract"
+  version: "1.0.0"
+x-localloop-component:
+  id: "${comp.id}"
+  interfaceName: "I${pascalId}Service"
+  standard: "${standard}"
+components:
+  schemas:
+    ${pascalId}Item:
+      type: object
+      required: [id, title, payload, createdAt]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        payload: { type: object, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
+    ${pascalId}Input:
+      type: object
+      required: [action, payload]
+      properties:
+        action: { type: string }
+        payload: { type: object, additionalProperties: true }
+    ${pascalId}Output:
+      type: object
+      required: [success, executedAt]
+      properties:
+        success: { type: boolean }
+        executedAt: { type: string, format: date-time }
+        resultData: {}
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/${pascalId}Item" }
+x-operations:
+  execute:
+    input: "${pascalId}Input"
+    output: "${pascalId}Output"
+  listItems:
+    output: "${pascalId}Item[]"
+  getState:
+    output:
+      type: object
+      properties:
+        status: { type: string }
+        count: { type: integer }
+        lastUpdatedAt: { type: string, nullable: true }`,
       },
     ],
     tradeOffAnalysis: isTransition

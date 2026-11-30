@@ -28,6 +28,8 @@ import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
+import { resolveLocalloopDocPath } from '../guardrails'
+import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import {
   buildUniversalScaffold,
   cleanupObsoleteScaffoldFiles,
@@ -297,7 +299,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       .map((c) => {
         const prop = designs[c.id]?.[0]
         const schemas = prop?.contracts.map((ct: { name: string; schema: string }) => ct.schema).join('\n\n') || ''
-        return `##### Componente \`${c.id}\` (${c.name})\n* **Enfoque:** ${prop?.approachName || 'Modular'}\n* **Trade-offs:** ${prop?.tradeOffAnalysis || 'Equilibrio entre extensibilidad y simplicidad'}\n\`\`\`typescript\n${schemas}\n\`\`\``
+        return `##### Componente \`${c.id}\` (${c.name})\n* **Enfoque:** ${prop?.approachName || 'Modular'}\n* **Trade-offs:** ${prop?.tradeOffAnalysis || 'Equilibrio entre extensibilidad y simplicidad'}\n\`\`\`yaml\n${schemas}\n\`\`\``
       })
       .join('\n\n')
 
@@ -350,7 +352,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `IMPORTANTE: Tu entrega principal y obligatoria es el informe completo en Markdown (secciones 0 a 5) junto con la invocación formal de propose_project_scaffold definiendo el stack, runtime, manifiestos, estructura y ciclo de vida que decidas. Detalla con máximo rigor el WBS, los componentes, la topología visual en bloque Mermaid (\`\`\`mermaid\ngraph TD\n...\`\`\`), los contratos e interfaces en el lenguaje del stack elegido y el marco tecnológico propuesto. NUNCA sustituyas la redacción del informe técnico por llamadas a herramientas, ya que el usuario necesita leer la propuesta completa para validarla y aprobarla.`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente en esta fase. Tu entrega principal y obligatoria es el documento de Arquitectura de Solución en Markdown (secciones 0 a 5) junto con la invocación formal de propose_project_scaffold y create_components_dag. Incluye obligatoriamente: (1) documentación descriptiva clara del funcionamiento, (2) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones entre componentes / DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), (3) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (4) definición del proyecto o proyectos en entornos multi-proyecto junto con el generador estándar de cada tecnología (\`standardGeneratorCmd\`) y comando de compilación (\`buildCmd\`).`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
@@ -768,8 +770,16 @@ Redacta la Propuesta de Solución Técnica completa en Markdown para aprobación
       proposalWithScaffoldSummary.includes('Pausa de Fase 1') ||
       proposalWithScaffoldSummary.includes('Iteración con el Usuario (Fase 1')
         ? proposalWithScaffoldSummary
-        : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia):** Revisa la propuesta técnica y los archivos consolidados en el panel «Archivos». Responde en el chat aprobando la propuesta o indicando tus ajustes de arquitectura/stack.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para iniciar la construcción autónoma de componentes.`,
+        : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Aprobación de Arquitectura):** Revisa la Arquitectura de Solución (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones críticas"* para acelerar el resto del flujo.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para pasar al Diseño Técnico y Scaffolding.`,
     thought: combinedThought,
+  }
+
+  // Persistir documento revisable de Arquitectura de Solución bajo .localloop/
+  try {
+    const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
+    await writeWorkspaceFileDirect(archDocPath, proposalWithScaffoldSummary)
+  } catch (archWriteErr) {
+    trace(`[SDLCGraph] Aviso guardando documento de arquitectura en .localloop/: ${archWriteErr}`)
   }
 
   if (state.sessionId) {
@@ -834,6 +844,9 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
     ''
 
   const userDecisionSummary = lastUserText.trim() || 'Aprobación de la propuesta de solución técnica estándar'
+  const requestedCriticalOnlyHitl =
+    /solo\s+detener|decisiones?\s+cr[ií]ticas?|critical_only|reducir\s+asistencia/i.test(userDecisionSummary)
+  const resolvedHitlMode = requestedCriticalOnlyHitl ? 'critical_only' : (state.hitlMode || 'full')
   const updatedComponents: Record<string, ComponentNode> = { ...state.componentsGraph }
   let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
   let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
@@ -1250,6 +1263,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     declaredDependencies,
     declaredDevDependencies,
     globalPhase1Anchor,
+    hitlMode: resolvedHitlMode,
     ...(scaffoldLearnedGuardrails.length > 0 ? { learnedGuardrails: scaffoldLearnedGuardrails } : {}),
     phase1FrameworkAgreed: true,
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
