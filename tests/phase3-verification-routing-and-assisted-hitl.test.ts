@@ -319,10 +319,10 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
       'UNIT_TESTING',
       'c7 debe quedar en UNIT_TESTING esperando asistencia HITL (no FAILED ni cortado en END)',
     )
-    assert.strictEqual(
-      pausedAtC7.componentsGraph['c8']?.status,
-      'BLOCKED',
-      'c8..c12 deben seguir BLOCKED pero conservados en el grafo esperando a c7',
+    assert(
+      pausedAtC7.componentsGraph['c8']?.status === 'DESIGN_APPROVED' ||
+        pausedAtC7.componentsGraph['c8']?.status === 'BLOCKED',
+      `c8..c12 deben esperar sin construir a que c7 sea VERIFIED (estado actual: ${pausedAtC7.componentsGraph['c8']?.status})`,
     )
     assert(pausedAtC7.pendingAssistedExecution, 'pendingAssistedExecution debe estar activo para c7')
     assert.strictEqual(pausedAtC7.pendingAssistedExecution.componentId, 'c7')

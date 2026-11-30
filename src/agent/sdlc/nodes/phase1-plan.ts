@@ -969,7 +969,8 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     }
   }
 
-  // Si el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico), no exigir manifiestos ni bloquear Fase 1
+  // Si el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico), no exigir manifiestos ni bloquear Fase 1,
+  // pero SÍ congelar el GlobalPhase1Anchor para que Fase 2 (Diseño Técnico y Gatekeeper) y Fase 2.5 dispongan del ancla arquitectónica.
   if (!scaffold) {
     const deferredFrameworkConfig: ProjectFrameworkConfig = {
       framework: state.frameworkConfig?.framework || state.marketArchStandard || 'Arquitectura aprobada en Fase 1',
@@ -978,13 +979,51 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
       setupScriptsGenerated: false,
       startScriptsGenerated: false,
     }
+    const placeholderScaffoldForAnchor: UniversalProjectScaffold = {
+      runtime: state.frameworkConfig?.runtime || 'deferred_to_phase2_5',
+      archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
+      frameworkTitle: deferredFrameworkConfig.framework,
+      hasUI: Boolean(state.frameworkConfig?.hasUI),
+      componentDirectory: 'src/components',
+      serviceDirectory: 'src/services',
+      testDirectory: 'tests',
+      fileExtension: '',
+      manifestFiles: [],
+      configFiles: [],
+      skeletonFiles: [],
+      dependencies: { runtime: declaredDependencies, devOrTest: declaredDevDependencies },
+      testing: { unitTestRunner: 'tbd_phase2_5', unitTestDir: 'tests', e2eTestRunner: 'tbd_phase2_5', e2eTestDir: 'tests' },
+      lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+    }
+    const deferredGlobalPhase1Anchor = buildGlobalPhase1Anchor({
+      proposalDraft: state.phase1ProposalDraft,
+      userHitlDirectives: userDecisionSummary,
+      frameworkConfig: deferredFrameworkConfig,
+      scaffold: placeholderScaffoldForAnchor,
+      componentsGraph: updatedComponents,
+      declaredDependencies,
+      declaredDevDependencies,
+      technicalDesigns: state.technicalDesigns,
+    })
+    try {
+      await upsertScopedEngramArtifact({
+        sessionId: state.sessionId,
+        scope: 'global',
+        artifactType: 'phase1_design_anchor',
+        title: `Arquitectura de Solución Aprobada (Fase 1): ${deferredFrameworkConfig.framework}`,
+        payload: deferredGlobalPhase1Anchor,
+        tags: ['phase:1_STRATEGY_AND_PLAN', 'global_anchor', 'approved_architecture'],
+      })
+    } catch {
+      // ignore
+    }
     const deferredConfirmContent =
       llmConfirm.content && llmConfirm.content.trim().length > 0
         ? llmConfirm.content
         : `### ✅ Fase 1: Arquitectura de Solución Aprobada\n\n` +
           `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
           `La Arquitectura de Solución ha sido aprobada (modo HITL: \`${resolvedHitlMode}\`). ` +
-          `Avanzando a **Fase 2 (Diseño Técnico y Diseño Externo)**; el scaffolding multi-proyecto con generadores estándar se ejecutará al cerrar el diseño.`
+          `Avanzando a **Fase 2 (Diseño Técnico y Diseño Externo)**; el scaffolding multi-proyecto con generadores estándar se ejecutará en **Fase 2.5** tras cerrar todos los diseños técnicos.`
     const deferredConfirmMsg = {
       role: 'assistant' as const,
       content: deferredConfirmContent,
@@ -1000,10 +1039,12 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     )
     return {
       frameworkConfig: deferredFrameworkConfig,
+      globalPhase1Anchor: deferredGlobalPhase1Anchor,
       declaredDependencies,
       declaredDevDependencies,
       hitlMode: resolvedHitlMode,
       phase1FrameworkAgreed: true,
+      phase2ScaffoldingCompleted: false,
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
       componentsGraph: updatedComponents,
       phaseEphemeralContext: {},

@@ -9,7 +9,11 @@ import {
   executeMultiProjectScaffolding,
   resolveValidationCommand,
   assembleScaffoldDefinition,
+  node_component_scheduler,
+  node_phase2_5_scaffolding,
 } from '../src/agent/sdlc'
+import { extractAndPersistGatekeeperGuardrails } from '../src/agent/context/error-learning'
+import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { executeFileSystemTool } from '../src/fs/fs-tools'
 import { FsWriteMode } from '../src/enums'
 import { streamChatCompletion } from '../src/llm/llm-client'
@@ -334,6 +338,63 @@ end_of_record
   await emitSDLCProgress(dedupSessionId, { role: 'assistant', content: samePhase1Content }, 'Fase 1', '1_STRATEGY_AND_PLAN')
   const storedDedupMsgs = (await listSessionMessages(dedupSessionId)).filter((m) => m.content === samePhase1Content)
   assert.strictEqual(storedDedupMsgs.length, 1, 'emitSDLCProgress no debe duplicar la pastilla de Fase 1 en almacenamiento')
+
+  // 8. Regresión: Hallazgos del Gatekeeper se persisten en Lecciones Aprendidas (LearnedGuardrails)
+  const gkGuardrails = await extractAndPersistGatekeeperGuardrails({
+    componentId: 'comp_core',
+    gatekeeperMarkdown: `### Dictamen Gatekeeper
+#### Defectos y Hallazgos
+- Defecto estructural: definir carpetas DDD explícitas (domain/application/infrastructure) antes de codificar.
+- Directriz operativa: todas las interfaces externas deben declararse en OpenAPI YAML sin código fuente.`,
+    debtMitigationPlan: 'Retirar adaptador legacy al completar migración.',
+  })
+  assert.ok(gkGuardrails.length >= 2, 'El Gatekeeper debe extraer hallazgos y directrices como LearnedGuardrails')
+  assert.ok(
+    gkGuardrails.some((g) => g.rule.includes('[Gatekeeper comp_core]') && g.rule.includes('DDD')),
+    'Los hallazgos del Gatekeeper deben quedar indexados para alinear diseños posteriores',
+  )
+
+  // 9. Regresión: Desacoplamiento Oleada Diseño (Fase 2) -> Puerta Scaffolding (Fase 2.5) -> Oleada Construcción (Fase 3)
+  const waveStateBase = {
+    componentsGraph: {
+      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
+      comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'BLOCKED' },
+    },
+    phase2ScaffoldingCompleted: false,
+  } as unknown as SDLCStateType
+
+  // Mientras comp_b no esté en DESIGN_APPROVED, scheduler despacha comp_b a Fase 2 (Diseño)
+  const stepDesignB = await node_component_scheduler(waveStateBase)
+  assert.strictEqual(stepDesignB.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe completar Fase 2 de comp_b antes de Fase 2.5 y Fase 3')
+  assert.strictEqual(stepDesignB.activeComponentId, 'comp_b')
+
+  // Una vez comp_a y comp_b están en DESIGN_APPROVED y phase2ScaffoldingCompleted=false -> despacha Fase 2.5 Scaffolding
+  const waveAllDesigned = {
+    ...waveStateBase,
+    componentsGraph: {
+      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
+      comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'DESIGN_APPROVED' },
+    },
+    phase2ScaffoldingCompleted: false,
+  } as unknown as SDLCStateType
+  const stepScaffold = await node_component_scheduler(waveAllDesigned)
+  assert.strictEqual(stepScaffold.currentPhase, '2_5_PROJECT_SCAFFOLDING', 'Al cerrar todos los Diseños Técnicos debe disparar Fase 2.5 Scaffolding')
+  assert.strictEqual(stepScaffold.activeComponentId, null)
+
+  // Tras completar Fase 2.5 Scaffolding -> despacha comp_a a Fase 3 (respetando Fin-Inicio: comp_b espera a que comp_a sea VERIFIED)
+  const afterScaffold = await node_phase2_5_scaffolding({
+    ...waveAllDesigned,
+    messages: [],
+    projects: [],
+  } as unknown as SDLCStateType)
+  assert.strictEqual(afterScaffold.phase2ScaffoldingCompleted, true, 'Fase 2.5 debe marcar phase2ScaffoldingCompleted=true')
+
+  const stepBuildA = await node_component_scheduler({
+    ...waveAllDesigned,
+    ...afterScaffold,
+  } as unknown as SDLCStateType)
+  assert.strictEqual(stepBuildA.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras Scaffolding debe iniciar Fase 3')
+  assert.strictEqual(stepBuildA.activeComponentId, 'comp_a', 'Debe despachar comp_a primero (Fin-Inicio)')
 
   console.log('✓ Todas las pruebas de Guardrails Estrictos SDLC pasaron exitosamente.')
 }

@@ -28,6 +28,7 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
 /**
  * NODO 2.1: Diseño Técnico por Componente
@@ -512,12 +513,23 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     trace(`[SDLCGraph] Aviso actualizando component_scaffold_contract en Engram: ${engramErr}`)
   }
 
+  // Extraer hallazgos y directrices operativas del Gatekeeper como Lecciones Aprendidas (LearnedGuardrails)
+  // para que el resto de Diseños Técnicos, el Scaffolding (Fase 2.5) y la Construcción (Fase 3) se alineen automáticamente.
+  const gatekeeperGuardrails = await extractAndPersistGatekeeperGuardrails({
+    sessionId: state.sessionId,
+    componentId: compId,
+    gatekeeperMarkdown: llmGatekeeper.content,
+    feedback: decision.feedback,
+    debtMitigationPlan: debtRecord?.mitigationPlan,
+  }).catch(() => [])
+
   return {
     componentsGraph: compGraph,
     gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: decision },
     technicalDebtList: debtRecord ? [...state.technicalDebtList, debtRecord] : state.technicalDebtList,
-    activeSkill: 'Component_Implementer',
-    currentPhase: '3_COMPONENT_CONSTRUCTION',
+    ...(gatekeeperGuardrails.length > 0 ? { learnedGuardrails: gatekeeperGuardrails } : {}),
+    activeSkill: isCrossComponentRemediation ? 'Component_Implementer' : 'ComponentTechnical_Designer',
+    currentPhase: isCrossComponentRemediation ? '3_COMPONENT_CONSTRUCTION' : '2_TECHNICAL_DESIGN_GATE',
     phaseEphemeralContext:
       isCrossComponentRemediation && existingPhase4Remedy
         ? {

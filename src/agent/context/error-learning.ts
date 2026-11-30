@@ -243,3 +243,88 @@ export async function recordAndPersistLearnedGuardrail(params: {
   }
   return guardrail
 }
+
+/**
+ * Extrae hallazgos, defectos y directrices operativas del informe del Gatekeeper de Arquitectura (Fase 2)
+ * y los persiste como Lecciones Aprendidas (`LearnedGuardrail`) para que el resto de Diseños Técnicos,
+ * el Scaffolding (Fase 2.5) y la Construcción (Fase 3) se alineen automáticamente.
+ */
+export async function extractAndPersistGatekeeperGuardrails(params: {
+  sessionId?: number
+  componentId: string
+  gatekeeperMarkdown: string
+  feedback?: string
+  debtMitigationPlan?: string
+  store?: MemoryStore
+}): Promise<LearnedGuardrail[]> {
+  const findings: string[] = []
+  const lines = (params.gatekeeperMarkdown || '').split(/\r?\n/)
+  let inFindingsSection = false
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (/^#{1,6}\s+/.test(line)) {
+      inFindingsSection = /defect|hallazg|recomend|directri|operar|accion|riesg|inciden|observaci|mejora|requisit|alinea/i.test(
+        line,
+      )
+      continue
+    }
+    const bulletMatch = line.match(/^(?:[-*+]|\d+[.)])\s+(.+)/)
+    if (bulletMatch?.[1]) {
+      const candidate = bulletMatch[1]
+        .replace(/\*\*/g, '')
+        .replace(/`/g, '')
+        .trim()
+      const isActionableFinding =
+        inFindingsSection ||
+        /\b(defecto|hallazgo|debe|obligatorio|evitar|alinear|corregir|validar|asegurar|no\s+debe|requiere|mitigaci[oó]n|est[aá]ndar|interfaz|contrato|estructura)\b/i.test(
+          candidate,
+        )
+      if (isActionableFinding && candidate.length >= 18 && candidate.length <= 280) {
+        findings.push(candidate)
+      }
+    }
+  }
+
+  if (params.debtMitigationPlan && params.debtMitigationPlan.trim().length >= 15) {
+    findings.push(`Mitigación de deuda técnica (${params.componentId}): ${params.debtMitigationPlan.trim()}`)
+  }
+
+  // Deduplicar y acotar a los 4 hallazgos más relevantes por dictamen de Gatekeeper
+  const uniqueFindings: string[] = []
+  const seenKeys = new Set<string>()
+  for (const f of findings) {
+    const k = f.toLowerCase().replace(/\s+/g, ' ').slice(0, 90)
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k)
+      uniqueFindings.push(f)
+    }
+    if (uniqueFindings.length >= 4) break
+  }
+
+  const persisted: LearnedGuardrail[] = []
+  for (const finding of uniqueFindings) {
+    const rule = `[Gatekeeper ${params.componentId}] ${finding.slice(0, 220)}`
+    const guardrail: LearnedGuardrail = {
+      id: `gr_gatekeeper_${hashCodeSlice(`${params.componentId}::${rule.toLowerCase()}`)}`,
+      scope: 'global',
+      category: 'CONTRACT',
+      rule,
+      evidenceRef: `Gatekeeper Fase 2 (${params.componentId})`,
+      createdAt: new Date().toISOString(),
+    }
+    try {
+      await saveLearnedGuardrailArtifact({
+        guardrail,
+        sessionId: params.sessionId,
+        store: params.store,
+      })
+    } catch {
+      // No bloquear flujo por error de almacenamiento
+    }
+    persisted.push(guardrail)
+  }
+
+  return persisted
+}

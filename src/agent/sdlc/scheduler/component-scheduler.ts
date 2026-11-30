@@ -85,9 +85,11 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
   // Detección de ciclos en el grafo
   const cyclicNodes = findCycleComponents(graph, findComp)
 
-  let nextComponentId: string | null = null
+  let nextDesignComponentId: string | null = null
+  let nextBuildComponentId: string | null = null
 
-  // 1. Evaluar dependencias y desbloquear componentes cuyas dependencias válidas estén todas en VERIFIED
+  // 1. Evaluar dependencias, detectar ciclos/referencias inválidas y clasificar componentes
+  //    en Oleada de Diseño (Fase 2) vs Oleada de Construcción (Fase 3 tras Fase 2.5 Scaffolding)
   for (const compId of Object.keys(graph)) {
     const comp = graph[compId]
     const cleanDeps = (comp.dependsOn || [])
@@ -111,36 +113,73 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
       continue
     }
 
-    if (comp.status === 'BLOCKED') {
+    // Oleada 1 (Diseño Técnico Fase 2): cualquier componente aún no diseñado (READY o BLOCKED)
+    // cuyas dependencias ya hayan cerrado su Diseño Técnico (DESIGN_APPROVED o VERIFIED)
+    if (comp.status === 'READY' || comp.status === 'BLOCKED') {
+      const allDepsDesigned =
+        cleanDeps.length === 0 ||
+        cleanDeps.every((depRef) => {
+          const depComp = findComp(depRef)
+          return depComp ? depComp.status === 'DESIGN_APPROVED' || depComp.status === 'VERIFIED' : false
+        })
+      if (allDepsDesigned && !nextDesignComponentId) {
+        nextDesignComponentId = comp.id
+      }
+    }
+
+    // Oleada 3 (Construcción Fase 3): componente con Diseño Aprobado (DESIGN_APPROVED)
+    // cuyas dependencias Fin-Inicio estén todas en estado VERIFIED
+    if (comp.status === 'DESIGN_APPROVED') {
       const allDepsVerified =
         cleanDeps.length === 0 ||
         cleanDeps.every((depRef) => {
           const depComp = findComp(depRef)
           return depComp ? depComp.status === 'VERIFIED' : false
         })
-
-      if (allDepsVerified) {
-        comp.status = 'READY'
-        trace(
-          `[SDLCGraph] Componente ${compId} desbloqueado a estado READY (todas las dependencias Fin-Inicio satisfechas).`,
-        )
+      if (allDepsVerified && !nextBuildComponentId) {
+        nextBuildComponentId = comp.id
       }
-    }
-
-    if (comp.status === 'READY' && !nextComponentId) {
-      nextComponentId = comp.id
     }
   }
 
-  // 2. Si hay un componente listo para abordar
-  if (nextComponentId) {
-    graph[nextComponentId].status = 'IN_DESIGN'
-    trace(`[SDLCGraph] Scheduler despachando siguiente componente: ${nextComponentId} (IN_DESIGN).`)
+  // 2A. OLEADA DE DISEÑO (Fase 2): cerrar todos los Diseños Técnicos y Gatekeeper antes de Scaffolding y Fase 3
+  if (nextDesignComponentId) {
+    graph[nextDesignComponentId].status = 'IN_DESIGN'
+    trace(
+      `[SDLCGraph] Scheduler (Oleada Diseño Fase 2) despachando componente: ${nextDesignComponentId} (IN_DESIGN).`,
+    )
     return {
       componentsGraph: graph,
-      activeComponentId: nextComponentId,
+      activeComponentId: nextDesignComponentId,
       activeSkill: 'ComponentTechnical_Designer',
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
+  // 2B. PUERTA DE SCAFFOLDING (Fase 2.5): una vez cerrados los Diseños Técnicos, ejecutar Scaffolding ANTES de Fase 3
+  const hasDesignApprovedPendingBuild = Object.values(graph).some((c) => c.status === 'DESIGN_APPROVED')
+  if (hasDesignApprovedPendingBuild && !state.phase2ScaffoldingCompleted) {
+    trace(
+      '[SDLCGraph] Todos los Diseños Técnicos cerrados. Despachando Fase 2.5 (Scaffolding Multi-Proyecto y Compilación Base)...',
+    )
+    return {
+      componentsGraph: graph,
+      activeComponentId: null,
+      activeSkill: 'Project_Scaffolder',
+      currentPhase: '2_5_PROJECT_SCAFFOLDING',
+    }
+  }
+
+  // 2C. OLEADA DE CONSTRUCCIÓN (Fase 3): tras Scaffolding verificado, despachar componentes Fin-Inicio a desarrollo DDD
+  if (nextBuildComponentId) {
+    trace(
+      `[SDLCGraph] Scheduler (Oleada Construcción Fase 3) despachando componente: ${nextBuildComponentId} (DESIGN_APPROVED -> IN_BUILD).`,
+    )
+    return {
+      componentsGraph: graph,
+      activeComponentId: nextBuildComponentId,
+      activeSkill: 'Component_Implementer',
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
     }
   }
 
@@ -157,7 +196,7 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
   }
 
   // 4. Bloqueo estricto del DAG: no se salta el DAG con rescate automático
-  if (!nextComponentId && !allVerified && Object.keys(graph).length > 0) {
+  if (!nextDesignComponentId && !nextBuildComponentId && !allVerified && Object.keys(graph).length > 0) {
     trace(
       '[SDLCGraph] Scheduler: Grafo sin componentes elegibles para despachar. Se respeta la topología estricta del DAG sin rescate automático.',
       {

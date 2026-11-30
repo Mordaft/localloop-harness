@@ -117,6 +117,8 @@ export {
   node_phase2_gatekeeper,
 } from './nodes/phase2-design'
 
+export { node_phase2_5_scaffolding } from './nodes/phase2-5-scaffolding'
+
 export {
   node_phase3_implement_component,
   node_phase3_unit_tests,

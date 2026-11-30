@@ -136,6 +136,11 @@ const NODE_METADATA: Record<
     defaultKind: 'planned',
     isComponentScoped: true,
   },
+  phase2_5_scaffolding: {
+    label: 'Scaffolding Multi-Proyecto y Compilación',
+    phase: '2_5_PROJECT_SCAFFOLDING',
+    defaultKind: 'planned',
+  },
   phase3_implement_component: {
     label: 'Construcción de Código',
     phase: '3_COMPONENT_CONSTRUCTION',
