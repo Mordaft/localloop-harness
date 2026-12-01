@@ -975,6 +975,66 @@ export function renderFormattedMarkdown(raw: string): string {
   return html
 }
 
+export function isFormalPhase0DefinitionMessage(content: string): boolean {
+  return /definici[oó]n formal de fase 0/i.test(content)
+}
+
+/**
+ * Filtra mensajes plantilla, deduplica mensajes repetidos del asistente y garantiza que
+ * "Definición Formal de Fase 0" del usuario no se pinte duplicada en el detalle de la sesión
+ * (conservando la última definición formal enviada, que es la definitiva).
+ */
+export function filterVisibleSessionMessages(messages: StoredChatMessage[]): StoredChatMessage[] {
+  let lastFormalPhase0UserIdx = -1
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m.role === 'user' && isFormalPhase0DefinitionMessage(m.content)) {
+      lastFormalPhase0UserIdx = i
+    }
+  }
+
+  const seenAssistantContents = new Set<string>()
+  const result: StoredChatMessage[] = []
+  let lastKeptUserNorm = ''
+
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    const trimmed = m.content.trim()
+    if (!trimmed || trimmed === 'Definición y elaboración de software con SDLC Graph') {
+      continue
+    }
+
+    const normKey = trimmed.replace(/\s+/g, ' ')
+
+    if (m.role === 'assistant') {
+      if (seenAssistantContents.has(normKey)) {
+        continue
+      }
+      seenAssistantContents.add(normKey)
+      lastKeptUserNorm = ''
+      result.push(m)
+      continue
+    }
+
+    if (m.role === 'user') {
+      if (isFormalPhase0DefinitionMessage(trimmed) && i !== lastFormalPhase0UserIdx) {
+        continue
+      }
+      if (normKey === lastKeptUserNorm) {
+        continue
+      }
+      lastKeptUserNorm = normKey
+      result.push(m)
+      continue
+    }
+
+    lastKeptUserNorm = ''
+    result.push(m)
+  }
+
+  return result
+}
+
 export function renderMessageItem(msg: StoredChatMessage): string {
   if (msg.role === 'user') {
     return `
@@ -1710,22 +1770,8 @@ async function renderWorkspaceScreenImpl(
   }).catch(() => null)
   const effectiveCurrentPhase = timelineModel?.currentPhase || session.currentPhase
 
-  // Filtrar mensajes plantilla y deduplicar mensajes idénticos consecutivos/repetidos del asistente
-  const seenAssistantContents = new Set<string>()
-  const visibleMessages = messages.filter((m) => {
-    const trimmed = m.content.trim()
-    if (!trimmed || trimmed === 'Definición y elaboración de software con SDLC Graph') {
-      return false
-    }
-    if (m.role === 'assistant') {
-      const normKey = trimmed.replace(/\s+/g, ' ')
-      if (seenAssistantContents.has(normKey)) {
-        return false
-      }
-      seenAssistantContents.add(normKey)
-    }
-    return true
-  })
+  // Filtrar mensajes plantilla y deduplicar mensajes repetidos (asistente y Definición Formal de Fase 0)
+  const visibleMessages = filterVisibleSessionMessages(messages)
 
   // Identificar si estamos en una fase Human-in-the-Loop sincronizado con session.currentPhase
   const lastMessage = messages[messages.length - 1]?.content ?? ''
@@ -3051,7 +3097,20 @@ async function renderWorkspaceScreenImpl(
   })
 
   // Función común de envío de Fase 0 (Formulario o Markdown)
+  let isSubmittingPhase0 = false
   const submitPhase0 = async () => {
+    if (isSubmittingPhase0 || isSessionRunning(sessionId)) {
+      return
+    }
+    isSubmittingPhase0 = true
+    try {
+      await submitPhase0Impl()
+    } finally {
+      isSubmittingPhase0 = false
+    }
+  }
+
+  const submitPhase0Impl = async () => {
     let activeDir = getWorkspaceDirectoryHandle()
     let activePath = session.workspacePath || getActiveWorkspacePath()
     if (!activeDir || !activePath) {

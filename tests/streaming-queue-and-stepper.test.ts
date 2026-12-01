@@ -1,6 +1,7 @@
 import assert from 'node:assert'
 import {
   computeSdlcPhasesState,
+  filterVisibleSessionMessages,
   renderLifecycleStepperHtml,
   renderMessageItem,
   updateHeaderStatusInDom,
@@ -328,6 +329,76 @@ async function testTokenAccumulation() {
   const afterSecond = await getSessionById(sessionId)
   assert.strictEqual(afterSecond?.tokensUsed, 2150, 'Debe acumular 2150 tokens totales')
 }
+
+// 14. Prueba de deduplicación de "Definición Formal de Fase 0" en el detalle de sesión
+const duplicatedPhase0Messages: StoredChatMessage[] = [
+  {
+    sessionId: 99,
+    role: 'user',
+    content: 'Definición y elaboración de software con SDLC Graph',
+    createdAt: '2026-01-01T10:00:00.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'user',
+    content: '## Definición Formal de Fase 0 (3 Pasos Completados)\n\n### 1. Necesidades de Negocio\n* Iniciativa: Borrador',
+    createdAt: '2026-01-01T10:01:00.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'assistant',
+    content: '### Fase 0: Descubrimiento y Calibración de Rigor\n\nPara garantizar que el desarrollo cumpla...',
+    createdAt: '2026-01-01T10:01:05.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'user',
+    content: '## Definición Formal de Fase 0 (3 Pasos Completados)\n\n### 1. Necesidades de Negocio\n* Iniciativa: Definitiva',
+    createdAt: '2026-01-01T10:02:00.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'assistant',
+    content: '### Fase 1: Estrategia y Planificación',
+    createdAt: '2026-01-01T10:03:00.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'user',
+    content: 'Confirmo el marco de referencia.',
+    createdAt: '2026-01-01T10:04:00.000Z',
+  },
+  {
+    sessionId: 99,
+    role: 'user',
+    content: 'Confirmo el marco de referencia.',
+    createdAt: '2026-01-01T10:04:01.000Z',
+  },
+]
+
+const filteredPhase0Msgs = filterVisibleSessionMessages(duplicatedPhase0Messages)
+const formalPhase0Matches = filteredPhase0Msgs.filter(
+  (m) => m.role === 'user' && m.content.includes('Definición Formal de Fase 0'),
+)
+assert.strictEqual(
+  formalPhase0Matches.length,
+  1,
+  'No debe pintar repeticiones de "Definición Formal de Fase 0" en el detalle de sesión',
+)
+assert(
+  formalPhase0Matches[0].content.includes('Iniciativa: Definitiva'),
+  'Debe conservar la última Definición Formal de Fase 0 enviada por el usuario',
+)
+assert.strictEqual(
+  filteredPhase0Msgs[0].role,
+  'assistant',
+  'El mensaje de calibración de Fase 0 debe aparecer antes de la Definición Formal de Fase 0 definitiva',
+)
+assert.strictEqual(
+  filteredPhase0Msgs.filter((m) => m.content === 'Confirmo el marco de referencia.').length,
+  1,
+  'Debe deduplicar mensajes de usuario idénticos consecutivos',
+)
 
 testTokenAccumulation().then(() => {
   console.log('✅ Todas las pruebas de Stepper Dinámico, Resiliencia de Iteraciones y Telemetría de Tokens pasaron exitosamente.')

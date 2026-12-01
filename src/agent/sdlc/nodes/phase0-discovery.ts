@@ -13,7 +13,41 @@ import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { isAbsoluteOsPath, isTetherServer } from '../../../mcp/mcp-client'
 import { messageContentToString } from '../../../llm/llm-client'
 import { buildGlobalPhase0Anchor } from '../../context/context-assembler'
-import type { BusinessUseCase, SDLCStateType } from '../../sdlc-state'
+import type { BusinessUseCase, Phase0ThreeStepData, SDLCStateType } from '../../sdlc-state'
+
+function deriveUseCasesFromPhase0Data(phase0Data: Phase0ThreeStepData): BusinessUseCase[] {
+  const needs = phase0Data.step1.needsList || []
+  if (needs.length > 0) {
+    return needs.map((n, idx) => ({
+      id: `UC-00${idx + 1}`,
+      title: `${phase0Data.step1.featureTitle} — ${n.description.slice(0, 70)}`,
+      actor: 'Usuario / Operador',
+      happyPath: [
+        `El usuario inicia la operación en ${phase0Data.step1.featureTitle}`,
+        `El sistema ejecuta: ${n.description}`,
+        `El resultado se valida y presenta cumpliendo: ${n.expectedImpact || 'objetivo de negocio'}`,
+      ],
+      exceptions: ['Datos de entrada incompletos o inválidos'],
+      expectedBusinessOutcome: n.expectedImpact || phase0Data.step1.rawBusinessLanguageText,
+      acceptanceCriteriaGherkin: `Given ${phase0Data.step1.featureTitle} inicializado, When se ejecuta "${n.description}", Then se obtiene "${n.expectedImpact || 'resultado verificado'}".`,
+    }))
+  }
+  return [
+    {
+      id: 'UC-001',
+      title: phase0Data.step1.featureTitle || 'Caso de Uso Principal de Negocio',
+      actor: 'Usuario Final',
+      happyPath: [
+        'El usuario inicia la aplicación',
+        `Se procesa la necesidad: ${phase0Data.step1.rawBusinessLanguageText}`,
+        'El resultado es confirmado y renderizado',
+      ],
+      exceptions: ['Fallo de validación de entrada'],
+      expectedBusinessOutcome: phase0Data.step1.rawBusinessLanguageText,
+      acceptanceCriteriaGherkin: `Given el sistema activo, When el usuario utiliza ${phase0Data.step1.featureTitle}, Then se cumple el flujo principal sin errores.`,
+    },
+  ]
+}
 
 export class CriticalWorkspacePathError extends Error {
   public readonly details: {
@@ -154,8 +188,23 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   ]).finally(() => {
     if (mcpTimeoutId) clearTimeout(mcpTimeoutId)
   })
-  const hasUseCases = state.useCases && state.useCases.length > 0
-  const hasStandard = Boolean(state.marketArchStandard && state.marketArchStandard.trim().length > 0)
+  const hasStructuredPhase0Data = Boolean(
+    state.phase0Data?.step1 &&
+      (state.phase0Data.step1.featureTitle?.trim() || state.phase0Data.step1.rawBusinessLanguageText?.trim()),
+  )
+  const resolvedUseCases =
+    state.useCases && state.useCases.length > 0
+      ? state.useCases
+      : hasStructuredPhase0Data && state.phase0Data
+        ? deriveUseCasesFromPhase0Data(state.phase0Data)
+        : []
+  const resolvedStandard =
+    state.marketArchStandard?.trim() ||
+    state.phase0Data?.step2?.marketStandard?.trim() ||
+    (hasStructuredPhase0Data ? 'C4_AND_CLEAN_ARCHITECTURE' : '')
+
+  const hasUseCases = resolvedUseCases.length > 0
+  const hasStandard = Boolean(resolvedStandard)
 
   const initialGlobalLessons =
     state.initialGlobalLessons && state.initialGlobalLessons.length > 0
@@ -166,6 +215,8 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   if (hasUseCases && hasStandard) {
     const globalPhase0Anchor = buildGlobalPhase0Anchor({
       ...state,
+      useCases: resolvedUseCases,
+      marketArchStandard: resolvedStandard,
       ...(designDoc ? { designDocument: designDoc } : {}),
     })
     try {
@@ -189,8 +240,8 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
           artifactTitle: 'Especificación Inicial de Negocio y Casos de Uso',
           artifactType: 'project_discovery',
           payload: {
-            useCases: state.useCases,
-            standard: state.marketArchStandard,
+            useCases: resolvedUseCases,
+            standard: resolvedStandard,
             phase0Data: state.phase0Data,
             designDocument: designDoc,
           },
@@ -202,7 +253,11 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
     }
     return {
       discoveryInputValid: true,
+      discoveryCompleted: true,
+      useCases: resolvedUseCases,
+      marketArchStandard: resolvedStandard,
       currentPhase: '1_STRATEGY_AND_PLAN',
+      activeSkill: 'GovernanceProject_Planner',
       workspacePath: resolvedWsPath,
       initialGlobalLessons,
       globalPhase0Anchor,
@@ -361,37 +416,7 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
   let useCases = state.useCases
   if (!useCases || useCases.length === 0) {
     if (phase0Data?.step1) {
-      const needs = phase0Data.step1.needsList || []
-      useCases =
-        needs.length > 0
-          ? needs.map((n, idx) => ({
-              id: `UC-00${idx + 1}`,
-              title: `${phase0Data!.step1.featureTitle} — ${n.description.slice(0, 70)}`,
-              actor: 'Usuario / Operador',
-              happyPath: [
-                `El usuario inicia la operación en ${phase0Data!.step1.featureTitle}`,
-                `El sistema ejecuta: ${n.description}`,
-                `El resultado se valida y presenta cumpliendo: ${n.expectedImpact || 'objetivo de negocio'}`,
-              ],
-              exceptions: ['Datos de entrada incompletos o inválidos'],
-              expectedBusinessOutcome: n.expectedImpact || phase0Data!.step1.rawBusinessLanguageText,
-              acceptanceCriteriaGherkin: `Given ${phase0Data!.step1.featureTitle} inicializado, When se ejecuta "${n.description}", Then se obtiene "${n.expectedImpact || 'resultado verificado'}".`,
-            }))
-          : [
-              {
-                id: 'UC-001',
-                title: phase0Data.step1.featureTitle || 'Caso de Uso Principal de Negocio',
-                actor: 'Usuario Final',
-                happyPath: [
-                  'El usuario inicia la aplicación',
-                  `Se procesa la necesidad: ${phase0Data.step1.rawBusinessLanguageText}`,
-                  'El resultado es confirmado y renderizado',
-                ],
-                exceptions: ['Fallo de validación de entrada'],
-                expectedBusinessOutcome: phase0Data.step1.rawBusinessLanguageText,
-                acceptanceCriteriaGherkin: `Given el sistema activo, When el usuario utiliza ${phase0Data.step1.featureTitle}, Then se cumple el flujo principal sin errores.`,
-              },
-            ]
+      useCases = deriveUseCasesFromPhase0Data(phase0Data)
     } else {
       const defaultUseCase: BusinessUseCase = {
         id: 'UC-001',
