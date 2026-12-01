@@ -7,10 +7,12 @@ import {
   parseCoverageOutput,
   evaluatePerFileCoverage,
   executeMultiProjectScaffolding,
+  buildWbsDirectoryCreateCommand,
+  buildStructureVerificationCommand,
   resolveValidationCommand,
   assembleScaffoldDefinition,
   node_component_scheduler,
-  node_phase2_5_scaffolding,
+  node_phase1_5_scaffolding,
 } from '../src/agent/sdlc'
 import { extractAndPersistGatekeeperGuardrails } from '../src/agent/context/error-learning'
 import { ROLE_CAPABILITY_MATRIX } from '../src/mcp/mcp-client'
@@ -204,9 +206,11 @@ sequenceDiagram
     },
   })
   assert.strictEqual(multiProjRes.ok, true, 'Scaffolding multi-proyecto con compilación en verde debe pasar')
-  assert.strictEqual(executedCmds.length, 2)
-  assert.ok(executedCmds[0].includes('cd apps/web && pnpm create vite'))
-  assert.ok(executedCmds[1].includes('cd services/api && go mod init'))
+  assert.ok(executedCmds.length >= 2, 'Debe ejecutar comandos por cada proyecto')
+  assert.ok(executedCmds.some((c) => /apps[\\/]web/.test(c) && c.includes('pnpm create vite')))
+  assert.ok(executedCmds.some((c) => /apps[\\/]web/.test(c) && c.includes('pnpm run build')))
+  assert.ok(executedCmds.some((c) => /services[\\/]api/.test(c) && c.includes('go mod init')))
+  assert.ok(executedCmds.some((c) => /services[\\/]api/.test(c) && c.includes('go build ./...')))
 
   // Sin Tether: proyecto nativo exige HITL; proyecto browser-only relaja con aviso visual
   const noTetherNative = await executeMultiProjectScaffolding({
@@ -356,51 +360,58 @@ end_of_record
     'Los hallazgos del Gatekeeper deben quedar indexados para alinear diseños posteriores',
   )
 
-  // 9. Regresión: Desacoplamiento Oleada Diseño (Fase 2) -> Puerta Scaffolding (Fase 2.5) -> Oleada Construcción (Fase 3)
-  const waveStateBase = {
+  // 9. Regresión: Adelanto de Scaffolding a Fase 1.5 (Fase 1 -> Fase 1.5 Scaffolding -> Oleada Diseño Fase 2 -> Oleada Construcción Fase 3)
+  const wavePreScaffold = {
+    componentsGraph: {
+      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'READY' },
+      comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'BLOCKED' },
+    },
+    phase1_5ScaffoldingCompleted: false,
+  } as unknown as SDLCStateType
+
+  // Con phase1_5ScaffoldingCompleted=false, el scheduler DEBE despachar Fase 1.5 ANTES de Fase 2 (Diseño Técnico)
+  const stepScaffold = await node_component_scheduler(wavePreScaffold)
+  assert.strictEqual(
+    stepScaffold.currentPhase,
+    '1_5_PROJECT_SCAFFOLDING',
+    'Antes de iniciar Fase 2 (Diseño Técnico) debe disparar Fase 1.5 Scaffolding',
+  )
+  assert.strictEqual(stepScaffold.activeComponentId, null)
+
+  // Tras completar Fase 1.5 Scaffolding -> avanza a Fase 2 (Diseño Técnico)
+  const afterScaffold = await node_phase1_5_scaffolding({
+    ...wavePreScaffold,
+    messages: [],
+    projects: [],
+  } as unknown as SDLCStateType)
+  assert.strictEqual(afterScaffold.phase1_5ScaffoldingCompleted, true, 'Fase 1.5 debe marcar phase1_5ScaffoldingCompleted=true')
+  assert.strictEqual(afterScaffold.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Fase 1.5 completada debe dar paso a Fase 2 (Diseño Técnico)')
+
+  // Oleada Diseño Fase 2: despacha comp_a, luego comp_b antes de iniciar Fase 3
+  const stepDesignB = await node_component_scheduler({
     componentsGraph: {
       comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
       comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'BLOCKED' },
     },
-    phase2ScaffoldingCompleted: false,
-  } as unknown as SDLCStateType
-
-  // Mientras comp_b no esté en DESIGN_APPROVED, scheduler despacha comp_b a Fase 2 (Diseño)
-  const stepDesignB = await node_component_scheduler(waveStateBase)
-  assert.strictEqual(stepDesignB.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe completar Fase 2 de comp_b antes de Fase 2.5 y Fase 3')
+    phase1_5ScaffoldingCompleted: true,
+  } as unknown as SDLCStateType)
+  assert.strictEqual(stepDesignB.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe completar Fase 2 de comp_b antes de Fase 3')
   assert.strictEqual(stepDesignB.activeComponentId, 'comp_b')
 
-  // Una vez comp_a y comp_b están en DESIGN_APPROVED y phase2ScaffoldingCompleted=false -> despacha Fase 2.5 Scaffolding
-  const waveAllDesigned = {
-    ...waveStateBase,
+  // Una vez todos los Diseños Técnicos están en DESIGN_APPROVED -> pasa directo a Oleada Construcción Fase 3 (sin Fase 2.5 intermedia)
+  const stepBuildA = await node_component_scheduler({
     componentsGraph: {
       comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
       comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'DESIGN_APPROVED' },
     },
-    phase2ScaffoldingCompleted: false,
-  } as unknown as SDLCStateType
-  const stepScaffold = await node_component_scheduler(waveAllDesigned)
-  assert.strictEqual(stepScaffold.currentPhase, '2_5_PROJECT_SCAFFOLDING', 'Al cerrar todos los Diseños Técnicos debe disparar Fase 2.5 Scaffolding')
-  assert.strictEqual(stepScaffold.activeComponentId, null)
-
-  // Tras completar Fase 2.5 Scaffolding -> despacha comp_a a Fase 3 (respetando Fin-Inicio: comp_b espera a que comp_a sea VERIFIED)
-  const afterScaffold = await node_phase2_5_scaffolding({
-    ...waveAllDesigned,
-    messages: [],
-    projects: [],
+    phase1_5ScaffoldingCompleted: true,
   } as unknown as SDLCStateType)
-  assert.strictEqual(afterScaffold.phase2ScaffoldingCompleted, true, 'Fase 2.5 debe marcar phase2ScaffoldingCompleted=true')
-
-  const stepBuildA = await node_component_scheduler({
-    ...waveAllDesigned,
-    ...afterScaffold,
-  } as unknown as SDLCStateType)
-  assert.strictEqual(stepBuildA.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras Scaffolding debe iniciar Fase 3')
+  assert.strictEqual(stepBuildA.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras cerrar todos los Diseños Técnicos debe iniciar Fase 3 directamente')
   assert.strictEqual(stepBuildA.activeComponentId, 'comp_a', 'Debe despachar comp_a primero (Fin-Inicio)')
 
   // 10. Regresión: Project_Scaffolder registrado en ROLE_CAPABILITY_MATRIX (recibe Tether CLI y Context7),
-  //     resolveValidationCommand encadena standardGeneratorCmd && setupCmd && buildCmd,
-  //     y Gate estricto bloquea paso a Fase 3 si falla scaffolding sin Tether en stack nativo
+  //     comandos CLI de carpetas WBS + verificación de estructura + build básico por proyecto,
+  //     y Gate estricto bloquea paso a Fase 2 si falla scaffolding/estructura/build o falta Tether en stack nativo
   const scaffolderProfile = ROLE_CAPABILITY_MATRIX.find((r) => r.roleId === 'Project_Scaffolder')
   assert.ok(scaffolderProfile, 'Project_Scaffolder debe estar registrado en ROLE_CAPABILITY_MATRIX')
   assert.ok(
@@ -412,8 +423,90 @@ end_of_record
     `resolveValidationCommand debe encadenar standardGeneratorCmd && setupCmd && buildCmd (obtenido: ${resolvedCmd})`,
   )
 
-  const blockedScaffoldRes = await node_phase2_5_scaffolding({
-    ...waveAllDesigned,
+  // Verificar generación de comandos CLI de estructura WBS y verificación de existencia
+  const wbsDirCmd = buildWbsDirectoryCreateCommand(['src/domain', 'src/application', 'tests/unit'], false)
+  assert.ok(
+    wbsDirCmd.includes('mkdir -p') && wbsDirCmd.includes('src/domain') && wbsDirCmd.includes('src/application'),
+    `Debe generar comando CLI de creación de carpetas WBS (obtenido: ${wbsDirCmd})`,
+  )
+  const verifyStructCmd = buildStructureVerificationCommand(['src/domain'], ['package.json'], false)
+  assert.ok(
+    verifyStructCmd.includes('test -e "src/domain"') && verifyStructCmd.includes('test -e "package.json"'),
+    `Debe generar comando CLI de verificación de estructura esperada (obtenido: ${verifyStructCmd})`,
+  )
+
+  // Verificar ejecución proyecto por proyecto: generador automático -> carpetas WBS CLI -> verificación estructura -> build básico
+  const executedCommandsLog: Array<{ cmd: string; cwd?: string }> = []
+  const multiProjectOk = await executeMultiProjectScaffolding({
+    projects: [
+      {
+        projectId: 'frontend-web',
+        name: 'Frontend Web',
+        rootDir: 'apps/web',
+        frameworkTitle: 'Vite + React',
+        standardGeneratorCmd: 'pnpm create vite . --template react-ts',
+        wbsDirectories: ['src/domain', 'src/features/dashboard'],
+        expectedFiles: ['package.json'],
+        setupCmd: 'pnpm install',
+        buildCmd: 'pnpm run build',
+      },
+      {
+        projectId: 'backend-api',
+        name: 'Backend API',
+        rootDir: 'services/api',
+        frameworkTitle: 'Go 1.22',
+        standardGeneratorCmd: 'go mod init example.com/api',
+        wbsDirectories: ['cmd/server', 'internal/domain'],
+        expectedFiles: ['go.mod'],
+        buildCmd: 'go build ./...',
+      },
+    ],
+    executeCommand: async (cmd, cwd) => {
+      executedCommandsLog.push({ cmd, cwd })
+      return { ok: true, output: `OK: ${cmd}`, exitCode: 0 }
+    },
+  })
+  assert.strictEqual(multiProjectOk.ok, true, 'Scaffolding proyecto por proyecto debe aprobar cuando generador, estructura WBS y build básico pasan')
+  assert.strictEqual(multiProjectOk.projects.length, 2, 'Debe procesar ambos proyectos de forma individual')
+  assert.ok(
+    multiProjectOk.projects.every((p) => p.structureVerified && p.buildVerified),
+    'Cada proyecto debe registrar structureVerified=true y buildVerified=true',
+  )
+  assert.ok(
+    executedCommandsLog.some((c) => c.cwd === 'apps/web' && c.cmd.includes('pnpm create vite') && /src[\\/]domain/.test(c.cmd)),
+    'Debe ejecutar generador automático y creación de carpetas WBS en apps/web',
+  )
+  assert.ok(
+    executedCommandsLog.some((c) => c.cwd === 'services/api' && c.cmd.includes('go mod init') && /internal[\\/]domain/.test(c.cmd)),
+    'Debe ejecutar generador automático y creación de carpetas WBS en services/api',
+  )
+
+  // Verificar bloqueo si falla la verificación de estructura esperada (aunque el generador haya corrido)
+  const missingStructureRes = await executeMultiProjectScaffolding({
+    projects: [
+      {
+        projectId: 'backend-api',
+        name: 'Backend API',
+        rootDir: 'services/api',
+        frameworkTitle: 'Go 1.22',
+        standardGeneratorCmd: 'go mod init example.com/api',
+        wbsDirectories: ['internal/domain'],
+        expectedFiles: ['go.mod'],
+        buildCmd: 'go build ./...',
+      },
+    ],
+    executeCommand: async (cmd) => {
+      if (cmd.includes('MISSING_STRUCTURE')) {
+        return { ok: false, output: 'MISSING_STRUCTURE: internal/domain', exitCode: 1 }
+      }
+      return { ok: true, output: 'OK', exitCode: 0 }
+    },
+  })
+  assert.strictEqual(missingStructureRes.ok, false, 'Fase 1.5 NO debe aprobar si falla la verificación de existencia de la estructura esperada')
+  assert.strictEqual(missingStructureRes.projects[0]?.structureVerified, false)
+
+  const blockedScaffoldRes = await node_phase1_5_scaffolding({
+    ...wavePreScaffold,
     messages: [],
     projects: [
       {
@@ -425,23 +518,29 @@ end_of_record
         frameworkTitle: 'Go 1.22',
         hasUI: false,
         standardGeneratorCmd: 'go mod init example.com/api',
+        wbsDirectories: ['cmd/server', 'internal/domain'],
+        expectedFiles: ['go.mod'],
         buildCmd: 'go build ./...',
         browserOnlyCompatible: false,
       },
     ],
   } as unknown as SDLCStateType)
   assert.strictEqual(
-    blockedScaffoldRes.phase2ScaffoldingCompleted,
+    blockedScaffoldRes.phase1_5ScaffoldingCompleted,
     false,
-    'Gate Fase 2.5 NO debe marcar phase2ScaffoldingCompleted=true si falla o falta Tether en stack nativo',
+    'Gate Fase 1.5 NO debe marcar phase1_5ScaffoldingCompleted=true si falla o falta Tether en stack nativo',
   )
   assert.ok(
     blockedScaffoldRes.pendingAssistedExecution,
-    'Gate Fase 2.5 debe solicitar asistencia HITL cuando no se puede compilar el artefacto vacío',
+    'Gate Fase 1.5 debe solicitar asistencia HITL cuando Tether no está configurado o no se puede compilar el artefacto vacío',
   )
   assert.ok(
-    getVirtualFile('.localloop/doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
-    'Fase 2.5 debe persistir evidencia revisable en .localloop/doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+    getVirtualFile('.localloop/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
+    'Fase 1.5 debe persistir evidencia consolidada revisable en .localloop/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+  )
+  assert.ok(
+    getVirtualFile('.localloop/backend-go/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
+    'Fase 1.5 debe persistir evidencia individual por proyecto en .localloop/backend-go/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
   )
 
   console.log('✓ Todas las pruebas de Guardrails Estrictos SDLC pasaron exitosamente.')

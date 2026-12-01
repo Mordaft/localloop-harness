@@ -2392,10 +2392,13 @@ export async function node_phase3_assisted_execution(
   state: SDLCStateType,
 ): Promise<Partial<SDLCStateType>> {
   const pending = state.pendingAssistedExecution
+  const isPhase1_5ScaffoldingHitl =
+    pending?.phase === '1_5_PROJECT_SCAFFOLDING' ||
+    (!pending?.componentId && !state.activeComponentId && !state.phase1_5ScaffoldingCompleted)
   const compId = pending?.componentId || state.activeComponentId
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
 
-  if (!compId || !state.componentsGraph[compId]) {
+  if (!isPhase1_5ScaffoldingHitl && (!compId || !state.componentsGraph[compId])) {
     return {
       pendingAssistedExecution: null,
       assistedExecutionResponse: null,
@@ -2403,6 +2406,10 @@ export async function node_phase3_assisted_execution(
       currentPhase: '3_COMPONENT_CONSTRUCTION',
     }
   }
+
+  const targetPhase = isPhase1_5ScaffoldingHitl ? '1_5_PROJECT_SCAFFOLDING' : '3_COMPONENT_CONSTRUCTION'
+  const targetSkill = isPhase1_5ScaffoldingHitl ? 'Project_Scaffolder' : 'UnitTest_Engineer'
+  const targetLabel = isPhase1_5ScaffoldingHitl ? 'Fase 1.5 (Scaffolding)' : compId!
 
   let response: AssistedExecutionResponse | null = state.assistedExecutionResponse
   if (!response && pending) {
@@ -2417,15 +2424,15 @@ export async function node_phase3_assisted_execution(
   if (!response || !response.confirmed) {
     if (state.sessionId) {
       await updateSessionMetrics(state.sessionId, {
-        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        currentPhase: targetPhase,
         status: SessionStatus.WAITING_APPROVAL,
       }).catch(() => {})
     }
     return {
       pendingAssistedExecution: pending,
       assistedExecutionResponse: null,
-      activeComponentId: compId,
-      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      activeComponentId: isPhase1_5ScaffoldingHitl ? null : compId,
+      currentPhase: targetPhase,
     }
   }
 
@@ -2433,7 +2440,7 @@ export async function node_phase3_assisted_execution(
   if (response.mode === 'tether_connected') {
     const authContext: McpAuthConnectContext = {
       agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
-      agentName: 'LocalLoop (UnitTest_Engineer)',
+      agentName: isPhase1_5ScaffoldingHitl ? 'LocalLoop (Project_Scaffolder)' : 'LocalLoop (UnitTest_Engineer)',
       workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
       sessionId: state.sessionId ? String(state.sessionId) : undefined,
       forceReconnect: true,
@@ -2449,7 +2456,7 @@ export async function node_phase3_assisted_execution(
       const stillDisconnectedMsg = {
         role: 'assistant' as const,
         content:
-          `### ⚠️ Tether MCP Aún No Detectado para \`${compId}\`\n\n` +
+          `### ⚠️ Tether MCP Aún No Detectado para \`${targetLabel}\`\n\n` +
           `Se intentó reconectar con el daemon de **Tether MCP**, pero sigue sin responder o sin autorización activa.\n\n` +
           `* Verifica en **Configuración → Ecosistema MCP (Tether)** que el servidor esté conectado y autorizado (\`/auth/connect\`), o bien\n` +
           `* Utiliza la opción de **Ejecución Manual Asistida** ejecutando \`${pending?.command || 'npm test'}\` y pegando la salida en el formulario inferior.`,
@@ -2457,21 +2464,21 @@ export async function node_phase3_assisted_execution(
       }
       if (state.sessionId) {
         await updateSessionMetrics(state.sessionId, {
-          currentPhase: '3_COMPONENT_CONSTRUCTION',
+          currentPhase: targetPhase,
           status: SessionStatus.WAITING_APPROVAL,
         }).catch(() => {})
       }
       await emitSDLCProgress(
         state.sessionId,
         stillDisconnectedMsg,
-        `Tether MCP no detectado aún; esperando conexión o salida manual para ${compId}`,
-        '3_COMPONENT_CONSTRUCTION',
+        `Tether MCP no detectado aún; esperando conexión o salida manual para ${targetLabel}`,
+        targetPhase,
       )
       return {
         pendingAssistedExecution: pending,
         assistedExecutionResponse: null,
-        activeComponentId: compId,
-        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        activeComponentId: isPhase1_5ScaffoldingHitl ? null : compId,
+        currentPhase: targetPhase,
         messages: [...state.messages, stillDisconnectedMsg],
       }
     }
@@ -2481,24 +2488,24 @@ export async function node_phase3_assisted_execution(
         sessionId: state.sessionId,
         role: 'tool',
         toolName: cliTool.qualifiedName,
-        content: `[Tether MCP Conectado] Conexión verificada (${cliTool.qualifiedName}). Reanudando validación unitaria automática de ${compId}...`,
+        content: `[Tether MCP Conectado] Conexión verificada (${cliTool.qualifiedName}). Reanudando validación automática de ${targetLabel}...`,
       }).catch(() => {})
       callbacks?.onStepUpdate?.(state.sessionId)
     }
 
     return {
       pendingAssistedExecution: null,
-      assistedExecutionResponse: response,
-      activeComponentId: compId,
-      activeSkill: 'UnitTest_Engineer',
-      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      assistedExecutionResponse: isPhase1_5ScaffoldingHitl ? null : response,
+      activeComponentId: isPhase1_5ScaffoldingHitl ? null : compId,
+      activeSkill: targetSkill,
+      currentPhase: targetPhase,
     }
   }
 
   // Caso B: El usuario confirmó la ejecución manual y proporcionó la salida -> registrar traza como herramienta `assisted_cli_execution`
   trace('tool.execute.complete', {
     toolName: 'assisted_cli_execution',
-    componentId: compId,
+    componentId: isPhase1_5ScaffoldingHitl ? undefined : compId,
     command: response.command,
     exitCode: response.exitCode,
     outputLength: response.output.length,
@@ -2509,7 +2516,7 @@ export async function node_phase3_assisted_execution(
       sessionId: state.sessionId,
       role: 'tool',
       toolName: 'assisted_cli_execution',
-      content: `[Ejecución Manual Asistida HITL — ${compId}] Comando confirmado: "${response.command}" | Código de salida: ${response.exitCode}\n\n${response.output.slice(0, 3000)}`,
+      content: `[Ejecución Manual Asistida HITL — ${targetLabel}] Comando confirmado: "${response.command}" | Código de salida: ${response.exitCode}\n\n${response.output.slice(0, 3000)}`,
     }).catch(() => {})
     callbacks?.onStepUpdate?.(state.sessionId)
   }
@@ -2517,8 +2524,8 @@ export async function node_phase3_assisted_execution(
   return {
     pendingAssistedExecution: null,
     assistedExecutionResponse: response,
-    activeComponentId: compId,
-    activeSkill: 'UnitTest_Engineer',
-    currentPhase: '3_COMPONENT_CONSTRUCTION',
+    activeComponentId: isPhase1_5ScaffoldingHitl ? null : compId,
+    activeSkill: targetSkill,
+    currentPhase: targetPhase,
   }
 }

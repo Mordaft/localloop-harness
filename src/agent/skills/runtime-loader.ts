@@ -346,7 +346,17 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
           },
           standardGeneratorCmd: {
             type: 'string',
-            description: 'Comando del generador estándar de estructura oficial de la tecnología si existe (ej. pnpm create vite . --template react-ts, dotnet new webapi, go mod init app, cargo init).',
+            description: 'Comando del generador automático oficial específico de la tecnología (ej. pnpm create vite . --template react-ts, dotnet new webapi, go mod init app, cargo init). Prioritario en Fase 1.5 vía Tether.',
+          },
+          wbsDirectories: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Carpetas iniciales derivadas del WBS y módulos identificados en el entregable de Fase 1 (ej. ["src/domain", "src/application", "src/infrastructure", "tests"]) para crearlas mediante comando CLI.',
+          },
+          expectedFiles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Rutas relativas mínimas esperadas tras ejecutar el generador automático para verificar existencia antes de cerrar Fase 1.5.',
           },
           projectRootDir: {
             type: 'string',

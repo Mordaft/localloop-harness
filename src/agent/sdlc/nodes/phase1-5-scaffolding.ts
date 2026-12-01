@@ -5,13 +5,14 @@ import { assemblePhaseContext, buildComponentScaffoldContract } from '../../cont
 import { saveSdlcPhaseArtifact, upsertScopedEngramArtifact } from '../../../memory/engram-memory'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { SessionStatus } from '../../../enums'
-import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import { readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { findCliExecutionTool, isTetherAvailable } from '../../../mcp/mcp-client'
 import type {
   AssistedExecutionRequest,
   ComponentNode,
   LearnedGuardrail,
   ProjectFrameworkConfig,
+  ProjectWorkspaceSpec,
   SDLCStateType,
   UniversalProjectScaffold,
 } from '../../sdlc-state'
@@ -19,7 +20,9 @@ import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { resolveLocalloopDocPath } from '../guardrails'
 import {
+  buildStructureVerificationCommand,
   buildUniversalScaffold,
+  buildWbsDirectoryCreateCommand,
   executeMultiProjectScaffolding,
   extractExplicitScaffoldToolPayloadFromText,
   materializeUniversalScaffold,
@@ -28,39 +31,72 @@ import {
 } from '../scaffold/scaffold-engine'
 
 /**
- * Persiste el informe de evidencias de Fase 2.5 bajo `.localloop/[proyecto/]doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`.
+ * Persiste el informe de evidencias de Fase 1.5 bajo `.localloop/[proyecto/]doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`.
  */
 async function persistScaffoldingEvidenceDoc(
   content: string,
   projectId?: string,
 ): Promise<string> {
   const evidencePath = resolveLocalloopDocPath(
-    'doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+    'doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
     projectId,
   )
   try {
     await writeWorkspaceFileDirect(evidencePath, content)
   } catch (err) {
-    trace(`[SDLCGraph] Aviso guardando evidencia de Fase 2.5 (${evidencePath}): ${err}`)
+    trace(`[SDLCGraph] Aviso guardando evidencia de Fase 1.5 (${evidencePath}): ${err}`)
   }
   return evidencePath
 }
 
 /**
- * NODO 2.5: Scaffolding Multi-Proyecto con Generadores Estándar y Compilación Obligatoria
+ * Recupera el entregable de Fase 1 (`ARQUITECTURA_SOLUCION.md` o `phase1ProposalDraft`)
+ * para alimentar el scaffolding por proyecto en Fase 1.5.
+ */
+async function loadPhase1DeliverableSummary(state: SDLCStateType): Promise<string> {
+  const fromDraft = state.phase1ProposalDraft?.trim()
+  if (fromDraft && fromDraft.length > 0) {
+    return fromDraft.slice(0, 6000)
+  }
+  const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
+  try {
+    const file = await readWorkspaceFile(archDocPath)
+    if (file?.content && file.content.trim().length > 0) {
+      return file.content.trim().slice(0, 6000)
+    }
+  } catch {
+    // El fichero puede no existir en entornos de test aislados
+  }
+  if (state.globalPhase1Anchor) {
+    const overview = state.globalPhase1Anchor.architectureOverview || ''
+    const fw = state.globalPhase1Anchor.stackAndConventions?.framework || ''
+    const directives = state.globalPhase1Anchor.userHitlDirectives || ''
+    return [overview, fw ? `Framework: ${fw}` : '', directives ? `Directrices HITL: ${directives}` : '']
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 6000)
+  }
+  return ''
+}
+
+/**
+ * NODO 1.5: Scaffolding por Proyecto a partir del Entregable de Fase 1
  *
- * Flujo verificable en 4 pasos (tras cerrar los Diseños Técnicos y Gatekeeper de Fase 2):
- * 1. Análisis del Generador Estándar (inspeccionando el host vía Tether + Context7).
- * 2. Ejecución del generador estándar en cada carpeta de proyecto para crear el artefacto vacío oficial.
- * 3. Compilación verificada del artefacto vacío (exitCode === 0) vía Tether CLI.
- * 4. Persistencia de evidencias en `.localloop/[proyecto/]doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`
- *    y Gate estricto: NUNCA pasa a Fase 3 si el artefacto vacío no se generó y compiló sin errores
+ * Se ejecuta inmediatamente tras la aprobación de Fase 1 (Arquitectura de Solución)
+ * y ANTES de iniciar Fase 2 (Diseño Técnico y Diseño Externo).
+ *
+ * Se aplica de forma individual proyecto por proyecto definido en Fase 1:
+ * 1. Prioriza el generador automático oficial específico de la tecnología seleccionada (requiere Tether configurado).
+ * 2. Crea mediante comando CLI la estructura inicial de carpetas derivada del WBS y módulos identificados en Fase 1.
+ * 3. Verifica que la estructura esperada existe físicamente y que la construcción básica se ejecuta sin errores (exitCode === 0).
+ * 4. Persiste evidencias en `.localloop/[proyecto/]doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`
+ *    y aplica Gate estricto: NUNCA pasa a Fase 2 si la estructura esperada no existe o la construcción básica falla
  *    (salvo relajación explícita browser-only con aviso visual o ciclo HITL resuelto).
  */
-export async function node_phase2_5_scaffolding(
+export async function node_phase1_5_scaffolding(
   state: SDLCStateType,
 ): Promise<Partial<SDLCStateType>> {
-  trace('[SDLCGraph] Ejecutando Fase 2.5: Análisis de Generador Estándar, Scaffolding y Compilación Base...')
+  trace('[SDLCGraph] Ejecutando Fase 1.5: Scaffolding por Proyecto (Generador Automático, Estructura WBS y Build Base)...')
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
   const updatedComponents: Record<string, ComponentNode> = {}
   for (const [id, comp] of Object.entries(state.componentsGraph || {})) {
@@ -82,7 +118,7 @@ export async function node_phase2_5_scaffolding(
   }).catch(() => null)
   const hasTetherNow = Boolean(mcpReport && isTetherAvailable(mcpReport) && findCliExecutionTool(mcpReport))
 
-  // Si el usuario acaba de responder al ciclo HITL asistido para Fase 2.5 con salida exitosa, cerrar Fase 2.5
+  // Si el usuario acaba de responder al ciclo HITL asistido para Fase 1.5 con salida exitosa, cerrar Fase 1.5 y pasar a Fase 2
   if (
     state.assistedExecutionResponse &&
     state.assistedExecutionResponse.confirmed &&
@@ -91,42 +127,42 @@ export async function node_phase2_5_scaffolding(
   ) {
     const manualOut = state.assistedExecutionResponse.output || 'Validación manual HITL completada con exitCode=0.'
     const manualEvidence =
-      `# Fase 2.5: Evidencia de Scaffolding (Asistencia HITL Confirmada)\n\n` +
+      `# Fase 1.5: Evidencia de Scaffolding (Asistencia HITL Confirmada)\n\n` +
       `- **Comando ejecutado:** \`${state.assistedExecutionResponse.command}\`\n` +
       `- **Modo:** \`${state.assistedExecutionResponse.mode}\`\n` +
       `- **Exit Code:** \`0\`\n\n` +
-      `## Salida de Compilación del Artefacto Vacío\n\`\`\`\n${manualOut.slice(0, 2500)}\n\`\`\`\n`
+      `## Salida de Verificación de Estructura y Construcción Básica\n\`\`\`\n${manualOut.slice(0, 2500)}\n\`\`\`\n`
     const evidencePath = await persistScaffoldingEvidenceDoc(manualEvidence)
     const resumedMsg = {
       role: 'assistant' as const,
       content:
-        `### 🏗️ Fase 2.5: Scaffolding Validado tras Asistencia HITL\n\n` +
+        `### 🏗️ Fase 1.5: Scaffolding Validado tras Asistencia HITL\n\n` +
         `* **Comando verificado:** \`${state.assistedExecutionResponse.command}\` (\`exitCode: 0\`)\n` +
         `* **Evidencia guardada:** \`${evidencePath}\`\n\n` +
-        `> 🚀 Estructura base compilada sin errores. Iniciando **Fase 3 (Desarrollo DDD y Pruebas Automatizadas)**.`,
-      thought: 'Scaffolding base confirmado tras ciclo HITL.',
+        `> 🚀 Estructura esperada verificada y construcción básica sin errores. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)**.`,
+      thought: 'Scaffolding base confirmado tras ciclo HITL. Dando paso a Fase 2.',
     }
     await emitSDLCProgress(
       state.sessionId,
       resumedMsg,
-      'Scaffolding validado vía HITL. Iniciando Fase 3...',
-      '2_5_PROJECT_SCAFFOLDING',
+      'Scaffolding validado vía HITL. Iniciando Fase 2 (Diseño Técnico)...',
+      '1_5_PROJECT_SCAFFOLDING',
       undefined,
-      'Fase 2.5: Scaffolding Estándar',
+      'Fase 1.5: Scaffolding por Proyecto',
     )
     return {
-      phase2ScaffoldingCompleted: true,
+      phase1_5ScaffoldingCompleted: true,
       pendingAssistedExecution: null,
       assistedExecutionResponse: null,
-      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
       activeComponentId: null,
-      activeSkill: 'Component_Implementer',
+      activeSkill: 'ComponentTechnical_Designer',
       componentsGraph: updatedComponents,
       messages: [...state.messages, resumedMsg],
     }
   }
 
-  // 1. Flujo Multi-Proyecto explícito (`state.projects.length > 0`)
+  // 1. Flujo explícito proyecto por proyecto (`state.projects.length > 0`)
   if (state.projects && state.projects.length > 0) {
     const multiRes = await executeMultiProjectScaffolding({
       projects: state.projects,
@@ -136,18 +172,48 @@ export async function node_phase2_5_scaffolding(
     if (multiRes.browserOnlyRelaxationNotice) {
       browserOnlyNotice = multiRes.browserOnlyRelaxationNotice
     }
+
+    // Persistir evidencia individual por cada proyecto definido en Fase 1
+    for (const projRes of multiRes.projects) {
+      const perProjectMd =
+        `# Fase 1.5: Evidencia de Scaffolding — Proyecto \`${projRes.projectId}\`\n\n` +
+        `- **Carpeta Raíz:** \`${projRes.rootDir}\`\n` +
+        `- **Generador Automático:** \`${projRes.generatorExecuted || 'No especificado'}\`\n` +
+        (projRes.wbsDirectoryCommand ? `- **Comando Estructura WBS:** \`${projRes.wbsDirectoryCommand}\`\n` : '') +
+        (projRes.structureVerificationCommand ? `- **Verificación de Estructura:** \`${projRes.structureVerificationCommand}\`\n` : '') +
+        `- **Construcción Básica:** \`${projRes.compileCommand || 'N/A'}\`\n` +
+        `- **Estructura Verificada:** ${projRes.structureVerified ? '✅ Sí' : '❌ No'}\n` +
+        `- **Build Básico Sin Errores:** ${projRes.buildVerified ? '✅ Sí' : '❌ No'}\n` +
+        `- **Tether CLI:** ${projRes.usedTether ? 'Sí' : projRes.relaxedBrowserOnly ? 'Relajado (Browser-Only)' : 'No configurado'}\n\n` +
+        `## Salida de Ejecución\n\`\`\`\n${projRes.output.slice(0, 2000)}\n\`\`\`\n`
+      await persistScaffoldingEvidenceDoc(perProjectMd, projRes.projectId)
+    }
+
+    const updatedProjects: ProjectWorkspaceSpec[] = state.projects.map((p) => {
+      const res = multiRes.projects.find((r) => r.projectId === p.projectId)
+      return res
+        ? {
+            ...p,
+            scaffoldValidated: res.ok,
+            scaffoldValidationOutput: res.output.slice(0, 1000),
+          }
+        : p
+    })
+
     const multiSummary = multiRes.projects
       .map(
         (p) =>
-          `- **\`${p.projectId}\`** (\`${p.rootDir}\`): ${p.ok ? '✅ Generado y compilado sin errores' : '❌ Bloqueado (requiere Tether o HITL)'}` +
+          `- **\`${p.projectId}\`** (\`${p.rootDir}\`): ${p.ok ? '✅ Estructura verificada y build básico sin errores' : '❌ Bloqueado (requiere Tether configurado o HITL)'}` +
           `${p.generatorExecuted ? ` | Generador: \`${p.generatorExecuted}\`` : ''}` +
+          `${p.wbsDirectoryCommand ? ` | WBS CLI: ✅` : ''}` +
           `${p.compileCommand ? ` | Build: \`${p.compileCommand}\`` : ''}` +
+          ` | Estructura: ${p.structureVerified ? '✅' : '❌'}` +
           ` | Tether: ${p.usedTether ? 'Sí' : p.relaxedBrowserOnly ? 'Relajado (Browser-Only)' : 'No'}`,
       )
       .join('\n')
 
     const evidenceMd =
-      `# Fase 2.5: Evidencia de Scaffolding Multi-Proyecto\n\n` +
+      `# Fase 1.5: Evidencia de Scaffolding por Proyecto (Resumen Consolidado)\n\n` +
       `${multiSummary}\n\n` +
       (browserOnlyNotice ? `${browserOnlyNotice}\n\n` : '') +
       multiRes.projects
@@ -157,42 +223,55 @@ export async function node_phase2_5_scaffolding(
 
     if (!multiRes.ok) {
       const failedProj = multiRes.projects.find((p) => !p.ok)
+      const hitlCmd =
+        [
+          failedProj?.generatorExecuted,
+          failedProj?.wbsDirectoryCommand,
+          failedProj?.structureVerificationCommand,
+          failedProj?.compileCommand,
+        ]
+          .filter(Boolean)
+          .join(' && ') || 'build'
       const hitlReq: AssistedExecutionRequest = {
         requestId: `scaffold_hitl_${Date.now().toString(36)}`,
-        phase: '2_5_PROJECT_SCAFFOLDING',
-        command: [failedProj?.generatorExecuted, failedProj?.compileCommand].filter(Boolean).join(' && ') || 'build',
-        reason: failedProj?.output || 'Fallo al generar o compilar el artefacto vacío en Fase 2.5.',
-        expectedOutcome: 'Estructura estándar generada y artefacto vacío compilado con exitCode=0.',
+        phase: '1_5_PROJECT_SCAFFOLDING',
+        command: hitlCmd,
+        reason:
+          failedProj?.output ||
+          'Fallo al ejecutar el generador automático, verificar la estructura WBS o ejecutar la construcción básica en Fase 1.5.',
+        expectedOutcome:
+          'Generador automático ejecutado, estructura WBS existente verificada y construcción básica en verde (exitCode=0).',
         requestedAt: new Date().toISOString(),
       }
       if (state.sessionId) {
         await updateSessionMetrics(state.sessionId, {
-          currentPhase: '2_5_PROJECT_SCAFFOLDING',
+          currentPhase: '1_5_PROJECT_SCAFFOLDING',
           status: SessionStatus.WAITING_APPROVAL,
         }).catch(() => {})
       }
       const blockedMsg = {
         role: 'assistant' as const,
         content:
-          `### ⚠️ Fase 2.5: Scaffolding Multi-Proyecto Detenido (Gate de Compilación)\n\n` +
+          `### ⚠️ Fase 1.5: Scaffolding por Proyecto Detenido (Gate de Estructura y Build)\n\n` +
           `${multiSummary}\n\n` +
           `* **Evidencia:** \`${evidencePath}\`\n` +
-          `> 🛑 **Guardrail de Compilación:** No se puede iniciar Fase 3 hasta que todos los proyectos generen su artefacto vacío y compilen sin errores. Conecta Tether CLI o ejecuta el comando solicitado y aporta su salida en el ciclo HITL.`,
-        thought: 'Bloqueando paso a Fase 3 por fallo de scaffolding/compilación en Fase 2.5.',
+          `> 🛑 **Guardrail de Fase 1.5:** No se iniciará la **Fase 2 (Diseño Técnico)** hasta que cada proyecto genere su estructura base, exista la estructura WBS esperada y compile sin errores. Configura y conecta **Tether CLI** o ejecuta el comando solicitado y aporta su salida en el ciclo HITL.`,
+        thought: 'Bloqueando paso a Fase 2 por fallo de scaffolding/estructura/build en Fase 1.5.',
       }
       await emitSDLCProgress(
         state.sessionId,
         blockedMsg,
-        'Fase 2.5 detenida: esperando Tether o asistencia HITL para compilar el artefacto vacío...',
-        '2_5_PROJECT_SCAFFOLDING',
+        'Fase 1.5 detenida: esperando Tether configurado o asistencia HITL para verificar estructura y build...',
+        '1_5_PROJECT_SCAFFOLDING',
         undefined,
-        'Fase 2.5: Scaffolding (HITL Requerido)',
+        'Fase 1.5: Scaffolding (HITL Requerido)',
       )
       return {
-        phase2ScaffoldingCompleted: false,
+        projects: updatedProjects,
+        phase1_5ScaffoldingCompleted: false,
         pendingAssistedExecution: hitlReq,
         browserOnlyRelaxationNotice: browserOnlyNotice,
-        currentPhase: '2_5_PROJECT_SCAFFOLDING',
+        currentPhase: '1_5_PROJECT_SCAFFOLDING',
         activeComponentId: null,
         activeSkill: 'Project_Scaffolder',
         componentsGraph: updatedComponents,
@@ -203,28 +282,29 @@ export async function node_phase2_5_scaffolding(
     const multiMsg = {
       role: 'assistant' as const,
       content:
-        `### 🏗️ Fase 2.5: Scaffolding Multi-Proyecto y Compilación Verificada\n\n` +
+        `### 🏗️ Fase 1.5: Scaffolding por Proyecto Verificado (Estructura WBS y Build Base)\n\n` +
         `${multiSummary}\n` +
         `* **Evidencia revisable:** \`${evidencePath}\`\n` +
         (browserOnlyNotice ? `\n${browserOnlyNotice}\n` : '') +
-        `\n> 🚀 Todos los artefactos vacíos compilan sin errores. Iniciando **Fase 3 (Desarrollo DDD y Pruebas Automatizadas)**.`,
-      thought: 'Scaffolding multi-proyecto validado en verde.',
+        `\n> 🚀 Todos los proyectos tienen su estructura esperada verificada y su construcción básica sin errores. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)**.`,
+      thought: 'Scaffolding proyecto por proyecto validado en verde. Avanzando a Fase 2.',
     }
     await emitSDLCProgress(
       state.sessionId,
       multiMsg,
-      'Scaffolding Multi-Proyecto verificado. Iniciando Fase 3...',
-      '2_5_PROJECT_SCAFFOLDING',
+      'Scaffolding por proyecto verificado. Iniciando Fase 2 (Diseño Técnico)...',
+      '1_5_PROJECT_SCAFFOLDING',
       undefined,
-      'Fase 2.5: Scaffolding Multi-Proyecto',
+      'Fase 1.5: Scaffolding por Proyecto',
     )
     return {
-      phase2ScaffoldingCompleted: true,
+      projects: updatedProjects,
+      phase1_5ScaffoldingCompleted: true,
       pendingAssistedExecution: null,
       browserOnlyRelaxationNotice: browserOnlyNotice,
-      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
       activeComponentId: null,
-      activeSkill: 'Component_Implementer',
+      activeSkill: 'ComponentTechnical_Designer',
       componentsGraph: updatedComponents,
       messages: [...state.messages, multiMsg],
     }
@@ -239,25 +319,27 @@ export async function node_phase2_5_scaffolding(
       }).catch(() => {})
     }
     const evidenceMd =
-      `# Fase 2.5: Evidencia de Scaffolding Base Consolidado\n\n` +
+      `# Fase 1.5: Evidencia de Scaffolding Base Consolidado\n\n` +
       `- **Stack:** \`${effectiveScaffold.frameworkTitle}\` (\`${effectiveScaffold.runtime}\` / \`${effectiveScaffold.archetype}\`)\n` +
-      `- **Generador Estándar:** \`${effectiveScaffold.standardGeneratorCmd || 'Manifiestos declarativos base'}\`\n` +
+      `- **Generador Automático:** \`${effectiveScaffold.standardGeneratorCmd || 'Manifiestos declarativos base'}\`\n` +
       `- **Manifiestos:** ${effectiveScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')}\n` +
-      `- **Validación:** ${effectiveScaffold.validationResult?.ok ? '✅ Compilado' : '✅ Consolidado'}\n`
+      `- **Validación:** ${effectiveScaffold.validationResult?.ok ? '✅ Estructura y build verificados' : '✅ Consolidado'}\n`
     await persistScaffoldingEvidenceDoc(evidenceMd, effectiveScaffold.projectId)
     return {
-      phase2ScaffoldingCompleted: true,
+      phase1_5ScaffoldingCompleted: true,
       pendingAssistedExecution: null,
-      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
       activeComponentId: null,
-      activeSkill: 'Component_Implementer',
+      activeSkill: 'ComponentTechnical_Designer',
       componentsGraph: updatedComponents,
     }
   }
 
-  // 3. Flujo principal post-Diseño Técnico:
-  //    Paso 1: `Project_Scaffolder` analiza el entorno vía Tether + Context7, elige el generador estándar
-  //    e invoca `propose_project_scaffold` con `standardGeneratorCmd`, `setupCmd`, `buildCmd`, `testCmd`, `coverageCmd`.
+  // 3. Flujo principal post-Fase 1 (a partir del entregable de Fase 1):
+  //    Paso 1: `Project_Scaffolder` lee el entregable de Fase 1 (`ARQUITECTURA_SOLUCION.md` / `phase1ProposalDraft`),
+  //    verifica el host vía Tether + Context7, elige prioritariamente el generador automático de la tecnología,
+  //    extrae la estructura de carpetas WBS para crearla por CLI e invoca `propose_project_scaffold`.
+  const phase1Deliverable = await loadPhase1DeliverableSummary(state)
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'Project_Scaffolder',
@@ -270,33 +352,31 @@ export async function node_phase2_5_scaffolding(
       : []),
   ]
 
-  const specsSummary = Object.values(state.technicalSpecArtifacts || {})
-    .map(
-      (s) =>
-        `- Componente \`${s.componentId}\` (spec: \`${s.specFilePath}\`): ficheros [${s.fileInventory.map((f) => f.path).join(', ')}]`,
-    )
+  const componentsSummary = Object.values(updatedComponents)
+    .map((c) => `- \`${c.id}\` (${c.name}): ${c.description}`)
     .join('\n')
 
   const scaffolderAssembled = assemblePhaseContext({
     state,
-    sdlcPhase: '2_5_PROJECT_SCAFFOLDING',
+    sdlcPhase: '1_5_PROJECT_SCAFFOLDING',
     roleId: 'Project_Scaffolder',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `FASE 2.5 (ANÁLISIS DE GENERADOR ESTÁNDAR, SCAFFOLDING Y COMPILACIÓN DE ARTEFACTO VACÍO): ` +
-      `Todos los Diseños Técnicos y dictámenes del Gatekeeper están cerrados. ` +
-      `1. Si dispones de Tether CLI, inspecciona el entorno del host (ej. versiones de node/pnpm/dotnet/go/cargo/python) para confirmar qué generador estándar oficial puede ejecutarse. ` +
-      `2. Analiza y justifica qué generador estándar se usará para crear el artefacto vacío base de cada tecnología (ej. \`pnpm create vite . --template vanilla-ts\`, \`dotnet new webapi\`, \`go mod init\`, \`cargo init\`, \`uv init\`). ` +
-      `3. Invoca OBLIGATORIAMENTE \`propose_project_scaffold\` especificando \`runtime\`, \`archetype\`, \`hasUI\`, \`frameworkTitle\`, \`standardGeneratorCmd\`, \`manifestFiles\`, \`configFiles\`, \`skeletonFiles\` (solo entrypoint vacío sin lógica de negocio), \`browserOnlyCompatible\` y \`lifecycle\` (\`setupCmd\`, \`buildCmd\`, \`testCmd\`, \`coverageCmd\`).`,
+      `FASE 1.5 (SCAFFOLDING POR PROYECTO A PARTIR DEL ENTREGABLE DE FASE 1): ` +
+      `La Arquitectura de Solución de Fase 1 ha sido aprobada y contiene los requisitos funcionales/no funcionales, los módulos del WBS y la estructura de carpetas prevista. ` +
+      `1. PRIORIDAD ABSOLUTA: utiliza un generador automático oficial específico de la tecnología seleccionada (ej. \`pnpm create vite . --template react-ts\`, \`dotnet new webapi\`, \`go mod init\`, \`cargo init\`, \`uv init\`). Para ello Tether CLI debe estar bien configurado; si dispones de Tether CLI, inspecciona primero el entorno del host. ` +
+      `2. Extrae del entregable de Fase 1 la estructura inicial de carpetas adaptada al WBS y declárala en \`wbsDirectories\` para que se cree mediante comando de línea y se verifique su existencia física junto con \`expectedFiles\`. ` +
+      `3. Invoca OBLIGATORIAMENTE \`propose_project_scaffold\` especificando \`runtime\`, \`archetype\`, \`hasUI\`, \`frameworkTitle\`, \`standardGeneratorCmd\`, \`wbsDirectories\`, \`expectedFiles\`, \`manifestFiles\`, \`configFiles\`, \`skeletonFiles\` (solo entrypoint mínimo sin lógica de negocio), \`browserOnlyCompatible\` y \`lifecycle\` (\`setupCmd\`, \`buildCmd\`, \`testCmd\`, \`coverageCmd\`). ` +
+      `La fase SOLO termina cuando se verifica que la estructura esperada existe y la construcción básica se ejecuta sin errores.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: scaffolderTools.map((t) => t.function.name),
-    ephemeralTaskPrompt: `Especificaciones Técnicas cerradas en Fase 2:\n${specsSummary || Object.values(updatedComponents).map((c) => `- ${c.id}: ${c.name}`).join('\n')}\n\nEstado Tether CLI detectado: ${hasTetherNow ? 'ACTIVO (puedes verificar el host y ejecutar el generador estándar vía Tether)' : 'NO DETECTADO (define el generador y comandos; se solicitará HITL salvo stack browser-only)'}.\n\nAnaliza qué generador estándar aplica para crear el artefacto vacío sin errores e invoca obligatoriamente "propose_project_scaffold".`,
+    ephemeralTaskPrompt: `Entregable de Fase 1 (Arquitectura de Solución y WBS):\n${phase1Deliverable || 'No disponible en texto; usar los componentes del DAG.'}\n\nMódulos/Componentes del DAG (Fase 1):\n${componentsSummary || '- Proyecto principal'}\n\nEstado Tether CLI detectado: ${hasTetherNow ? 'ACTIVO Y CONFIGURADO (puedes verificar el host, ejecutar el generador automático, crear carpetas WBS y validar el build básico vía Tether)' : 'NO DETECTADO (Tether es obligatorio para ejecutar el generador automático y verificar estructura + build; define el generador, wbsDirectories y comandos para solicitar HITL salvo stack estrictamente browser-only)'}.\n\nAnaliza qué generador automático oficial aplica, qué carpetas WBS deben crearse por CLI e invoca obligatoriamente "propose_project_scaffold".`,
   })
 
   const llmScaffold = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 2.5: Análisis de Generador y Scaffolding — [Skill: ${resolvedSkill.skill.name}]`,
-    sdlcPhase: '2_5_PROJECT_SCAFFOLDING',
+    phaseName: `Fase 1.5: Generador Automático, Estructura WBS y Build Base — [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '1_5_PROJECT_SCAFFOLDING',
     roleId: 'Project_Scaffolder',
     maxToolIterations: 5,
     assembledContext: scaffolderAssembled,
@@ -304,8 +384,8 @@ export async function node_phase2_5_scaffolding(
     userPrompt: scaffolderAssembled.userPrompt,
     tools: scaffolderTools,
     defaultFallback: () => ({
-      content: 'Scaffolding base preparado conforme a las especificaciones técnicas de Fase 2.',
-      thought: 'Consolidando estructura base del proyecto para habilitar la Fase 3 de desarrollo DDD...',
+      content: 'Scaffolding base preparado conforme al entregable de Arquitectura y WBS de Fase 1.',
+      thought: 'Consolidando estructura base del proyecto y carpetas WBS antes de iniciar Fase 2 (Diseño Técnico)...',
     }),
   })
 
@@ -317,25 +397,25 @@ export async function node_phase2_5_scaffolding(
     rawProposed = extractExplicitScaffoldToolPayloadFromText(llmScaffold.content) ?? undefined
   }
 
-  // Si estamos ante un LLM vivo que redactó el análisis de generador pero omitió invocar `propose_project_scaffold`,
-  // realizar un turno focalizado obligatorio (`toolChoice: 'required'`) para formalizar la especificación de scaffolding.
+  // Si un LLM vivo redactó el análisis pero omitió invocar `propose_project_scaffold`,
+  // realizar un turno focalizado obligatorio (`toolChoice: 'required'`) para formalizar el scaffolding.
   if (!rawProposed && !llmScaffold.usedFallback && proposeSpec) {
     trace('[SDLCGraph] Project_Scaffolder analizó el generador pero no invocó propose_project_scaffold. Solicitando formalización obligatoria...')
     const formalizeAssembled = assemblePhaseContext({
       state,
-      sdlcPhase: '2_5_PROJECT_SCAFFOLDING',
+      sdlcPhase: '1_5_PROJECT_SCAFFOLDING',
       roleId: 'Project_Scaffolder',
       rolePrologue: resolvedSkill.rolePrologue,
       roleAddendum:
-        'Invoca OBLIGATORIAMENTE la herramienta "propose_project_scaffold" traduciendo fielmente el generador estándar, manifiestos, estructura y comando de compilación (`buildCmd`) que acabas de analizar.',
+        'Invoca OBLIGATORIAMENTE la herramienta "propose_project_scaffold" traduciendo fielmente el generador automático, las carpetas WBS (`wbsDirectories`), los ficheros esperados (`expectedFiles`), manifiestos y comando de construcción básica (`buildCmd`) que acabas de analizar.',
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: ['propose_project_scaffold'],
-      ephemeralTaskPrompt: `Tu análisis de generador estándar:\n${llmScaffold.content.slice(0, 4500)}\n\nInvoca ahora obligatoriamente "propose_project_scaffold".`,
+      ephemeralTaskPrompt: `Tu análisis de generador automático y estructura WBS:\n${llmScaffold.content.slice(0, 4500)}\n\nInvoca ahora obligatoriamente "propose_project_scaffold".`,
     })
     const formalizeRes = await streamLlmPhase({
       sessionId: state.sessionId,
-      phaseName: 'Fase 2.5: Formalización de Generador y Scaffolding',
-      sdlcPhase: '2_5_PROJECT_SCAFFOLDING',
+      phaseName: 'Fase 1.5: Formalización de Generador Automático y Estructura WBS',
+      sdlcPhase: '1_5_PROJECT_SCAFFOLDING',
       roleId: 'Project_Scaffolder',
       maxToolIterations: 2,
       assembledContext: formalizeAssembled,
@@ -353,7 +433,7 @@ export async function node_phase2_5_scaffolding(
     }
   }
 
-  // Paso 2 y 3: Ejecutar generador estándar + materialización + compilación verificada del artefacto vacío vía Tether
+  // Paso 2 y 3: Ejecutar generador automático + creación WBS CLI + verificación de estructura + build básico vía Tether
   let scaffoldError: string | null = null
   let requiresHitlGate = false
   let executedValidationCmd = ''
@@ -379,7 +459,7 @@ export async function node_phase2_5_scaffolding(
 
       // Si no hubo Tether CLI en modo live:
       // - Si el stack es browserOnlyCompatible: emitir aviso visual explícito de relajación.
-      // - Si NO es browserOnlyCompatible: bloquear en ciclo HITL (Tether es obligatorio para compilar el artefacto vacío).
+      // - Si NO es browserOnlyCompatible: bloquear en ciclo HITL (Tether bien configurado es obligatorio).
       const wasStaticOnly = Boolean(
         !hasTetherNow &&
           effectiveScaffold.validationResult?.output?.includes('sin Tether CLI'),
@@ -393,8 +473,8 @@ export async function node_phase2_5_scaffolding(
         } else {
           requiresHitlGate = true
           scaffoldError =
-            `Tether CLI no está conectado para ejecutar el generador estándar y compilar el artefacto vacío (\`${executedValidationCmd}\`). ` +
-            `Conecta Tether MCP o ejecuta el comando manualmente y confirma la salida en el ciclo HITL.`
+            `Tether CLI no está configurado o conectado para ejecutar el generador automático, crear la estructura WBS y verificar la construcción básica (\`${executedValidationCmd}\`). ` +
+            `Configura Tether MCP o ejecuta el comando manualmente y confirma la salida en el ciclo HITL.`
         }
       }
     } catch (err) {
@@ -407,25 +487,38 @@ export async function node_phase2_5_scaffolding(
         requiresHitlGate = !llmScaffold.usedFallback
         scaffoldError = err instanceof Error ? err.message : String(err)
       }
-      trace(`[SDLCGraph] Bloqueo en Fase 2.5 Scaffolding: ${scaffoldError}`)
+      trace(`[SDLCGraph] Bloqueo en Fase 1.5 Scaffolding: ${scaffoldError}`)
     }
   } else if (!llmScaffold.usedFallback) {
     requiresHitlGate = true
     scaffoldError =
-      'El agente Project_Scaffolder no emitió una definición formal de generador estándar y compilación (`propose_project_scaffold`).'
+      'El agente Project_Scaffolder no emitió una definición formal de generador automático, estructura WBS y construcción básica (`propose_project_scaffold`).'
   }
 
-  // Paso 4: Construir y persistir evidencia revisable en `.localloop/[proyecto/]doc/fase-2-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`
+  // Paso 4: Construir y persistir evidencia revisable en `.localloop/[proyecto/]doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md`
   const analysisExcerpt = llmScaffold.content?.trim()
-    ? `## 1. Análisis de Generador Estándar y Entorno\n${llmScaffold.content.trim().slice(0, 3000)}\n\n`
+    ? `## 1. Análisis de Generador Automático, Estructura WBS y Entorno\n${llmScaffold.content.trim().slice(0, 3000)}\n\n`
     : ''
+  const wbsDirCmdPreview = effectiveScaffold?.wbsDirectories?.length
+    ? buildWbsDirectoryCreateCommand(effectiveScaffold.wbsDirectories)
+    : ''
+  const verifyStructPreview =
+    effectiveScaffold?.wbsDirectories?.length || effectiveScaffold?.expectedFiles?.length
+      ? buildStructureVerificationCommand(
+          effectiveScaffold.wbsDirectories,
+          effectiveScaffold.expectedFiles || effectiveScaffold.manifestFiles.map((m) => m.path),
+        )
+      : ''
+
   const validationDetails = effectiveScaffold
-    ? `## 2. Configuración y Compilación del Artefacto Vacío\n` +
+    ? `## 2. Verificación de Estructura Esperada y Construcción Básica\n` +
       `- **Stack:** \`${effectiveScaffold.frameworkTitle}\` (\`${effectiveScaffold.runtime}\` / \`${effectiveScaffold.archetype}\`)\n` +
-      `- **Generador Estándar:** \`${effectiveScaffold.standardGeneratorCmd || 'No especificado (manifiestos base)'}\`\n` +
-      `- **Comando de Validación / Build:** \`${executedValidationCmd || resolveValidationCommand(effectiveScaffold)}\`\n` +
-      `- **Tether CLI Activo:** ${hasTetherNow ? 'Sí' : 'No'}\n` +
-      `- **Resultado de Compilación:** ${requiresHitlGate ? '❌ Pendiente / Bloqueado (HITL requerido)' : '✅ Artefacto vacío generado y compilado sin errores'}\n` +
+      `- **Generador Automático:** \`${effectiveScaffold.standardGeneratorCmd || 'No especificado (manifiestos base)'}\`\n` +
+      (wbsDirCmdPreview ? `- **Comando Carpetas WBS (CLI):** \`${wbsDirCmdPreview}\`\n` : '') +
+      (verifyStructPreview ? `- **Verificación de Estructura:** \`${verifyStructPreview}\`\n` : '') +
+      `- **Comando de Validación / Build Básico:** \`${executedValidationCmd || resolveValidationCommand(effectiveScaffold)}\`\n` +
+      `- **Tether CLI Configurado y Activo:** ${hasTetherNow ? 'Sí' : 'No'}\n` +
+      `- **Resultado Final:** ${requiresHitlGate ? '❌ Pendiente / Bloqueado (HITL requerido)' : '✅ Estructura esperada verificada y construcción básica sin errores'}\n` +
       `- **Directorios Canónicos:** Componentes \`${effectiveScaffold.componentDirectory}/\`, Servicios \`${effectiveScaffold.serviceDirectory}/\`, Tests \`${effectiveScaffold.testDirectory}/\`\n` +
       `- **Manifiestos:** ${effectiveScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')}\n` +
       (effectiveScaffold.validationResult?.output
@@ -434,7 +527,7 @@ export async function node_phase2_5_scaffolding(
     : `## 2. Incidencia Detectada\n${scaffoldError || 'Sin propuesta de scaffolding formal.'}\n`
 
   const evidenceDocContent =
-    `# Fase 2.5: Evidencia de Scaffolding y Compilación de Artefacto Vacío\n\n` +
+    `# Fase 1.5: Evidencia de Scaffolding, Estructura WBS y Construcción Básica\n\n` +
     analysisExcerpt +
     validationDetails +
     (browserOnlyNotice ? `\n${browserOnlyNotice}\n` : '')
@@ -448,8 +541,8 @@ export async function node_phase2_5_scaffolding(
     try {
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
-        phaseName: '2_5_PROJECT_SCAFFOLDING',
-        artifactTitle: 'Evidencia de Generador Estándar y Compilación de Artefacto Vacío',
+        phaseName: '1_5_PROJECT_SCAFFOLDING',
+        artifactTitle: 'Evidencia de Generador Automático, Estructura WBS y Build Base',
         artifactType: 'project_scaffolding',
         payload: {
           evidencePath,
@@ -459,67 +552,71 @@ export async function node_phase2_5_scaffolding(
           executedValidationCmd,
           scaffold: effectiveScaffold,
         },
-        tags: ['phase:2_5_PROJECT_SCAFFOLDING', 'scaffolding', 'empty_artifact_build'],
+        tags: ['phase:1_5_PROJECT_SCAFFOLDING', 'scaffolding', 'wbs_structure', 'basic_build'],
       })
     } catch {
       // ignore
     }
   }
 
-  // GATE ESTRICTO: Si la generación o compilación del artefacto vacío falló (o falta Tether en stack no browser-only),
-  // NO marcar `phase2ScaffoldingCompleted: true` ni pasar a Fase 3; pausar en ciclo HITL.
+  // GATE ESTRICTO: Si la estructura esperada no se verifica o la construcción básica falla (o falta Tether en stack no browser-only),
+  // NO marcar `phase1_5ScaffoldingCompleted: true` ni pasar a Fase 2; pausar en ciclo HITL.
   if (requiresHitlGate) {
     const requestedCmd =
       executedValidationCmd ||
       (effectiveScaffold ? resolveValidationCommand(effectiveScaffold) : 'pnpm install && pnpm run build')
     const hitlReq: AssistedExecutionRequest = {
       requestId: `scaffold_hitl_${Date.now().toString(36)}`,
-      phase: '2_5_PROJECT_SCAFFOLDING',
+      phase: '1_5_PROJECT_SCAFFOLDING',
       command: requestedCmd,
-      reason: scaffoldError || 'Se requiere Tether CLI o confirmación manual para compilar el artefacto vacío.',
-      expectedOutcome: 'Generador estándar ejecutado y compilación del artefacto vacío en verde (exitCode=0).',
+      reason:
+        scaffoldError ||
+        'Se requiere Tether CLI bien configurado o confirmación manual para verificar la estructura esperada y la construcción básica.',
+      expectedOutcome:
+        'Generador automático ejecutado, estructura WBS verificada y construcción básica en verde (exitCode=0).',
       requestedAt: new Date().toISOString(),
     }
     if (state.sessionId) {
       await updateSessionMetrics(state.sessionId, {
-        currentPhase: '2_5_PROJECT_SCAFFOLDING',
+        currentPhase: '1_5_PROJECT_SCAFFOLDING',
         status: SessionStatus.WAITING_APPROVAL,
       }).catch(() => {})
     }
     const blockedMsg = {
       role: 'assistant' as const,
       content:
-        `### ⚠️ Fase 2.5: Scaffolding Bloqueado — Compilación del Artefacto Vacío Requerida (HITL)\n\n` +
+        `### ⚠️ Fase 1.5: Scaffolding Bloqueado — Verificación de Estructura y Build Requerida (HITL)\n\n` +
         `${analysisExcerpt ? `${analysisExcerpt}\n` : ''}` +
         `* **Motivo del bloqueo:** ${scaffoldError}\n` +
         `* **Comando requerido:** \`${requestedCmd}\`\n` +
         `* **Evidencia guardada:** \`${evidencePath}\`\n\n` +
-        `> 🛑 **Guardrail de Compilación:** No se iniciará la **Fase 3 (Codificación)** hasta que la estructura base estándar se genere y compile sin errores. Conecta Tether CLI o ejecuta el comando y confirma la salida en el ciclo HITL.`,
-      thought: 'Deteniendo avance a Fase 3 hasta verificar compilación en verde del artefacto vacío.',
+        `> 🛑 **Guardrail de Fase 1.5:** No se iniciará la **Fase 2 (Diseño Técnico)** hasta verificar que la estructura esperada existe y que la construcción básica se ejecuta sin errores. Configura y conecta **Tether CLI** o ejecuta el comando y confirma la salida en el ciclo HITL.`,
+      thought: 'Deteniendo avance a Fase 2 hasta verificar existencia de estructura y construcción básica en verde.',
     }
     await emitSDLCProgress(
       state.sessionId,
       blockedMsg,
-      'Fase 2.5 detenida: esperando Tether o asistencia HITL para compilar el artefacto vacío...',
-      '2_5_PROJECT_SCAFFOLDING',
+      'Fase 1.5 detenida: esperando Tether configurado o asistencia HITL para verificar estructura y build...',
+      '1_5_PROJECT_SCAFFOLDING',
       llmScaffold.tokenUsage,
-      'Fase 2.5: Scaffolding (HITL Requerido)',
+      'Fase 1.5: Scaffolding (HITL Requerido)',
     )
     return {
       ...(effectiveScaffold ? { projectScaffold: effectiveScaffold } : {}),
       ...(scaffoldGuardrails.length > 0 ? { learnedGuardrails: scaffoldGuardrails } : {}),
-      phase2ScaffoldingCompleted: false,
+      phase1_5ScaffoldingCompleted: false,
       pendingAssistedExecution: hitlReq,
       browserOnlyRelaxationNotice: browserOnlyNotice,
       componentsGraph: updatedComponents,
-      currentPhase: '2_5_PROJECT_SCAFFOLDING',
+      currentPhase: '1_5_PROJECT_SCAFFOLDING',
       activeComponentId: null,
       activeSkill: 'Project_Scaffolder',
       messages: [...state.messages, blockedMsg],
     }
   }
 
-  // Alinear las rutas destino de todos los componentes con la estructura estándar creada por el scaffolding
+  // Alinear las rutas destino de todos los componentes con la estructura real creada en Fase 1.5
+  // para que Fase 2 (Diseño Técnico) trabaje sobre la estructura ya existente y verificada
   let updatedFrameworkConfig: ProjectFrameworkConfig | undefined = state.frameworkConfig ?? undefined
   if (effectiveScaffold) {
     const cleanExt = (effectiveScaffold.fileExtension || '').replace(/^\./, '').trim()
@@ -538,7 +635,7 @@ export async function node_phase2_5_scaffolding(
       try {
         const contract = buildComponentScaffoldContract({
           component: comp,
-          phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+          phaseOrigin: '1_STRATEGY_AND_PLAN',
           scaffold: effectiveScaffold,
           frameworkConfig: updatedFrameworkConfig,
           declaredDependencies: state.declaredDependencies,
@@ -549,9 +646,9 @@ export async function node_phase2_5_scaffolding(
           sessionId: state.sessionId,
           scope: `component_${comp.id}`,
           artifactType: 'component_scaffold_contract',
-          title: `Scaffolding Consolidado (Fase 2.5): ${comp.name} (${comp.id})`,
+          title: `Scaffolding Consolidado (Fase 1.5): ${comp.name} (${comp.id})`,
           payload: contract,
-          tags: [`comp:${comp.id}`, 'scaffold_constraints', 'phase:2_5_PROJECT_SCAFFOLDING'],
+          tags: [`comp:${comp.id}`, 'scaffold_constraints', 'phase:1_5_PROJECT_SCAFFOLDING'],
         })
       } catch {
         // ignore
@@ -580,40 +677,43 @@ export async function node_phase2_5_scaffolding(
   const scaffoldSummaryMsg = {
     role: 'assistant' as const,
     content: effectiveScaffold
-      ? `### 🏗️ Fase 2.5: Scaffolding Estándar y Compilación de Artefacto Vacío Verificada\n\n` +
+      ? `### 🏗️ Fase 1.5: Scaffolding Verificado (Estructura WBS y Construcción Básica)\n\n` +
         `${analysisExcerpt ? `${analysisExcerpt}\n` : ''}` +
         `* **Stack:** \`${effectiveScaffold.frameworkTitle}\` (\`${effectiveScaffold.runtime}\` / \`${effectiveScaffold.archetype}\`)\n` +
-        `* **Generador Estándar:** \`${effectiveScaffold.standardGeneratorCmd || 'Manifiestos base de la tecnología'}\`\n` +
-        `* **Compilación Verificada:** \`${executedValidationCmd || resolveValidationCommand(effectiveScaffold)}\` (${hasTetherNow ? '✅ Tether CLI exitCode=0' : browserOnlyNotice ? '⚠️ Relajado Browser-Only' : '✅ Verificado'})\n` +
+        `* **Generador Automático:** \`${effectiveScaffold.standardGeneratorCmd || 'Manifiestos base de la tecnología'}\`\n` +
+        (effectiveScaffold.wbsDirectories?.length
+          ? `* **Carpetas WBS Creadas por CLI:** ${effectiveScaffold.wbsDirectories.map((d) => `\`${d}\``).join(', ')}\n`
+          : '') +
+        `* **Construcción Básica Verificada:** \`${executedValidationCmd || resolveValidationCommand(effectiveScaffold)}\` (${hasTetherNow ? '✅ Tether CLI exitCode=0' : browserOnlyNotice ? '⚠️ Relajado Browser-Only' : '✅ Verificado'})\n` +
         `* **Estructura Canónica:** Componentes \`${effectiveScaffold.componentDirectory}/\`, Servicios \`${effectiveScaffold.serviceDirectory}/\`, Tests \`${effectiveScaffold.testDirectory}/\`\n` +
         `* **Evidencia revisable:** \`${evidencePath}\`\n` +
         (browserOnlyNotice ? `\n${browserOnlyNotice}\n` : '') +
-        `\n> 🚀 Artefacto vacío generado y compilado sin errores. Iniciando **Fase 3 (Desarrollo DDD y Pruebas Automatizadas)**.`
-      : `### 🏗️ Fase 2.5: Estructura Base Lista para Desarrollo\n\n` +
-        `Todos los Diseños Técnicos de Fase 2 han sido aprobados por el Gatekeeper. Evidencia registrada en \`${evidencePath}\`. Iniciando **Fase 3 (Desarrollo DDD y Pruebas Automatizadas)**.`,
-    thought: llmScaffold.thought || 'Scaffolding post-Diseño Técnico verificado en verde.',
+        `\n> 🚀 Estructura esperada verificada y construcción básica sin errores. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)**.`
+      : `### 🏗️ Fase 1.5: Estructura Base Lista para Diseño Técnico\n\n` +
+        `Estructura inicial verificada a partir del entregable de Fase 1. Evidencia registrada en \`${evidencePath}\`. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)**.`,
+    thought: llmScaffold.thought || 'Scaffolding post-Fase 1 verificado en verde. Avanzando a Fase 2.',
   }
 
   await emitSDLCProgress(
     state.sessionId,
     scaffoldSummaryMsg,
-    'Scaffolding verificado. Iniciando Fase 3 (Desarrollo DDD)...',
-    '2_5_PROJECT_SCAFFOLDING',
+    'Scaffolding verificado. Iniciando Fase 2 (Diseño Técnico)...',
+    '1_5_PROJECT_SCAFFOLDING',
     llmScaffold.tokenUsage,
-    'Fase 2.5: Scaffolding Estándar',
+    'Fase 1.5: Scaffolding por Proyecto',
   )
 
   return {
     ...(effectiveScaffold ? { projectScaffold: effectiveScaffold } : {}),
     ...(updatedFrameworkConfig ? { frameworkConfig: updatedFrameworkConfig } : {}),
     ...(scaffoldGuardrails.length > 0 ? { learnedGuardrails: scaffoldGuardrails } : {}),
-    phase2ScaffoldingCompleted: true,
+    phase1_5ScaffoldingCompleted: true,
     pendingAssistedExecution: null,
     browserOnlyRelaxationNotice: browserOnlyNotice,
     componentsGraph: updatedComponents,
-    currentPhase: '3_COMPONENT_CONSTRUCTION',
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
     activeComponentId: null,
-    activeSkill: 'Component_Implementer',
+    activeSkill: 'ComponentTechnical_Designer',
     messages: [...state.messages, scaffoldSummaryMsg],
   }
 }

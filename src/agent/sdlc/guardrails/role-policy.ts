@@ -220,7 +220,7 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: false,
     allowedFenceLanguages: ALL_CODE_FENCE_LANGUAGES,
     description:
-      'Fase 2.5 Scaffolding Multi-Proyecto: generadores estándar, manifiestos, configs y compilación verificada sin lógica de negocio.',
+      'Fase 1.5 Scaffolding por Proyecto: generadores automáticos de la tecnología vía Tether, estructura de carpetas WBS por CLI, verificación de existencia y build básico sin errores.',
   },
   Component_Implementer: {
     roleId: 'Component_Implementer',
@@ -301,8 +301,8 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
 const PHASE_FALLBACK_SCOPE: Partial<Record<SdlcPhase, WriteScopeKind>> = {
   '0_DISCOVERY_RIGOR': 'NONE',
   '1_STRATEGY_AND_PLAN': 'LOCALLOOP_ARCH_DOCS',
+  '1_5_PROJECT_SCAFFOLDING': 'SCAFFOLD_PROJECT_BASE',
   '2_TECHNICAL_DESIGN_GATE': 'LOCALLOOP_TECH_SPECS',
-  '2_5_PROJECT_SCAFFOLDING': 'SCAFFOLD_PROJECT_BASE',
   '3_COMPONENT_CONSTRUCTION': 'DEVELOPER_CODE_AND_TESTS',
   '4_E2E_BUSINESS_AUDIT': 'LOCALLOOP_AUDIT_ONLY',
   '5_STRATEGIC_RESILIENCE': 'NONE',
@@ -441,7 +441,7 @@ export function evaluateFileWritePolicy(params: FileWritePolicyCheckParams): Fil
         allowed: false,
         normalizedPath,
         policyApplied: scope,
-        reason: `Guardrail Fase 2.5 (Scaffolding): solo se permiten manifiestos, configuraciones, scripts de ciclo de vida y puntos de entrada mínimos compilables (ruta rechazada: "${normalizedPath}").`,
+        reason: `Guardrail Fase 1.5 (Scaffolding): solo se permiten manifiestos, configuraciones, scripts de ciclo de vida y puntos de entrada mínimos compilables (ruta rechazada: "${normalizedPath}").`,
       }
     }
     return { allowed: true, normalizedPath, policyApplied: scope }

@@ -121,7 +121,7 @@ export function validateLlmOutputForRole(params: {
     return { ok: true, violations: [] }
   }
 
-  // En Fase 2.5 Scaffolding el flujo trabaja con manifiestos/configs y comandos estructurados
+  // En Fase 1.5 Scaffolding el flujo trabaja con manifiestos/configs y comandos estructurados
   if (policy.writeScope === 'SCAFFOLD_PROJECT_BASE') {
     return { ok: true, violations: [] }
   }

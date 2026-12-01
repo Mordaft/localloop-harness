@@ -270,7 +270,7 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
     const planRes = await node_phase1_strategy_and_plan(baseState)
     assert.strictEqual(planRes.currentPhase, '1_STRATEGY_AND_PLAN', 'Fase 1 debe pausar en HITL 1 tras redactar la arquitectura')
     assert.strictEqual(planRes.phase1FrameworkAgreed, false)
-    assert.strictEqual(planRes.projectScaffold, undefined, 'Fase 1 NO debe materializar scaffolding físico (diferido a Fase 2.5 post-Diseño Técnico)')
+    assert.strictEqual(planRes.projectScaffold, undefined, 'Fase 1 NO debe materializar scaffolding físico (se ejecuta en Fase 1.5 tras aprobar Fase 1)')
     assert.strictEqual(getVirtualFile('mix.exs'), undefined, 'Fase 1 no debe escribir manifiestos de código en el workspace')
     assert.ok(
       getVirtualFile('.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md'),
@@ -288,8 +288,8 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
       'La pastilla persistida debe preservar íntegra la propuesta redactada por el LLM (incluso con encabezados ##)',
     )
     assert.ok(
-      phase1AssistantMsg.content.includes('Fase 2.5'),
-      'La pastilla de Fase 1 debe indicar que el scaffolding se ejecutará en Fase 2.5 tras cerrar el Diseño Técnico',
+      phase1AssistantMsg.content.includes('Fase 1.5'),
+      'La pastilla de Fase 1 debe indicar que el scaffolding se ejecutará en Fase 1.5 inmediatamente tras aprobar Fase 1',
     )
 
     // Simular respuesta HITL del usuario aprobando la arquitectura y activando modo "solo detener en caso de decisiones críticas"
@@ -304,7 +304,8 @@ He analizado los requerimientos y propongo la siguiente solución técnica:
 
     const confirmRes = await node_phase1_confirm_framework(confirmState)
     assert.strictEqual(confirmRes.phase1FrameworkAgreed, true)
-    assert.strictEqual(confirmRes.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Tras aprobar Fase 1 debe avanzar a Fase 2 (Diseño Técnico)')
+    assert.strictEqual(confirmRes.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Si el LLM ya validó el scaffolding en HITL Fase 1 avanza a Fase 2 (Diseño Técnico)')
+    assert.strictEqual(confirmRes.phase1_5ScaffoldingCompleted, true)
     assert.strictEqual(confirmRes.hitlMode, 'critical_only', 'Debe activar hitlMode=critical_only si el usuario lo solicita')
     assert.strictEqual(getVirtualFile('package.json'), undefined, 'NO debe contaminarse con package.json en Fase 1')
 

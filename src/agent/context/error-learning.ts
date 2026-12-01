@@ -247,7 +247,7 @@ export async function recordAndPersistLearnedGuardrail(params: {
 /**
  * Extrae hallazgos, defectos y directrices operativas del informe del Gatekeeper de Arquitectura (Fase 2)
  * y los persiste como Lecciones Aprendidas (`LearnedGuardrail`) para que el resto de Diseños Técnicos,
- * el Scaffolding (Fase 2.5) y la Construcción (Fase 3) se alineen automáticamente.
+ * el Scaffolding (Fase 1.5) y la Construcción (Fase 3) se alineen automáticamente.
  */
 export async function extractAndPersistGatekeeperGuardrails(params: {
   sessionId?: number

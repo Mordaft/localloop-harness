@@ -514,7 +514,7 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
   }
 
   // Extraer hallazgos y directrices operativas del Gatekeeper como Lecciones Aprendidas (LearnedGuardrails)
-  // para que el resto de Diseños Técnicos, el Scaffolding (Fase 2.5) y la Construcción (Fase 3) se alineen automáticamente.
+  // para que el resto de Diseños Técnicos y la Construcción (Fase 3) se alineen automáticamente.
   const gatekeeperGuardrails = await extractAndPersistGatekeeperGuardrails({
     sessionId: state.sessionId,
     componentId: compId,

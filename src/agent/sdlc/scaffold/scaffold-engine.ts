@@ -358,6 +358,20 @@ export function assembleScaffoldDefinition(
     ...(typeof proposal.standardGeneratorCmd === 'string' && proposal.standardGeneratorCmd.trim()
       ? { standardGeneratorCmd: proposal.standardGeneratorCmd.trim() }
       : {}),
+    ...(Array.isArray(proposal.wbsDirectories) && proposal.wbsDirectories.length > 0
+      ? {
+        wbsDirectories: proposal.wbsDirectories
+          .map((d) => sanitizeWorkspacePath(typeof d === 'string' ? d : ''))
+          .filter((d): d is string => Boolean(d)),
+      }
+      : {}),
+    ...(Array.isArray(proposal.expectedFiles) && proposal.expectedFiles.length > 0
+      ? {
+        expectedFiles: proposal.expectedFiles
+          .map((f) => sanitizeWorkspacePath(typeof f === 'string' ? f : ''))
+          .filter((f): f is string => Boolean(f)),
+      }
+      : {}),
     ...(typeof proposal.projectRootDir === 'string' && proposal.projectRootDir.trim()
       ? { projectRootDir: proposal.projectRootDir.trim() }
       : {}),
@@ -430,6 +444,71 @@ function cleanAndFilterValidationCommand(rawCmd: string): string {
   return ''
 }
 
+function sanitizeCliRelativePath(raw: string): string | null {
+  const clean = sanitizeWorkspacePath(raw)
+  if (!clean || clean === '.' || clean.includes('..') || /["'`$;|&<>]/.test(clean)) {
+    return null
+  }
+  return clean
+}
+
+/**
+ * Construye un comando CLI idempotente para crear la estructura inicial de carpetas
+ * derivada del WBS y los módulos identificados en el entregable de Fase 1.
+ */
+export function buildWbsDirectoryCreateCommand(
+  directories: string[] | undefined,
+  isWin: boolean = isWindowsPlatform(),
+): string {
+  const uniqueDirs = Array.from(
+    new Set(
+      (directories || [])
+        .map((d) => sanitizeCliRelativePath(d))
+        .filter((d): d is string => Boolean(d)),
+    ),
+  )
+  if (uniqueDirs.length === 0) return ''
+  if (isWin) {
+    return uniqueDirs
+      .map((dir) => {
+        const winDir = dir.replace(/\//g, '\\')
+        return `if not exist "${winDir}" mkdir "${winDir}"`
+      })
+      .join(' && ')
+  }
+  return `mkdir -p ${uniqueDirs.map((dir) => `"${dir}"`).join(' ')}`
+}
+
+/**
+ * Construye un comando CLI determinista que verifica que la estructura esperada
+ * (carpetas WBS y ficheros/manifiestos mínimos) existe físicamente en el proyecto.
+ */
+export function buildStructureVerificationCommand(
+  directories: string[] | undefined,
+  expectedFiles: string[] | undefined,
+  isWin: boolean = isWindowsPlatform(),
+): string {
+  const expectedPaths = Array.from(
+    new Set(
+      [...(directories || []), ...(expectedFiles || [])]
+        .map((p) => sanitizeCliRelativePath(p))
+        .filter((p): p is string => Boolean(p)),
+    ),
+  )
+  if (expectedPaths.length === 0) return ''
+  if (isWin) {
+    return expectedPaths
+      .map((p) => {
+        const winPath = p.replace(/\//g, '\\')
+        return `(if not exist "${winPath}" (echo MISSING_STRUCTURE: ${p} & exit /b 1))`
+      })
+      .join(' && ')
+  }
+  return expectedPaths
+    .map((p) => `(test -e "${p}" || (echo "MISSING_STRUCTURE: ${p}" && exit 1))`)
+    .join(' && ')
+}
+
 /**
  * Resuelve el comando de validación para el scaffolding según el sistema operativo o comando personalizado.
  */
@@ -443,6 +522,16 @@ export function resolveValidationCommand(
   }
   const isWin = isWindowsPlatform()
   const rawGenCmd = scaffold.standardGeneratorCmd?.trim() || ''
+  const wbsDirCmd = buildWbsDirectoryCreateCommand(scaffold.wbsDirectories, isWin)
+  const expectedFiles =
+    scaffold.expectedFiles && scaffold.expectedFiles.length > 0
+      ? scaffold.expectedFiles
+      : (scaffold.manifestFiles || []).map((m) => m.path)
+  const verifyStructureCmd =
+    (scaffold.wbsDirectories && scaffold.wbsDirectories.length > 0) ||
+      (scaffold.expectedFiles && scaffold.expectedFiles.length > 0)
+      ? buildStructureVerificationCommand(scaffold.wbsDirectories, expectedFiles, isWin)
+      : ''
   const rawSetupCmd = isWin ? scaffold.lifecycle.setupCmd : scaffold.lifecycle.setupSh
   const rawBuildCmd = isWin
     ? (scaffold.lifecycle.buildCmd || scaffold.lifecycle.buildSh)
@@ -466,6 +555,8 @@ export function resolveValidationCommand(
     }
   }
   pushUniqueCmd(cleanedGen)
+  pushUniqueCmd(wbsDirCmd)
+  pushUniqueCmd(verifyStructureCmd)
   pushUniqueCmd(cleanedSetup)
   pushUniqueCmd(cleanedBuild)
 
@@ -606,19 +697,19 @@ async function runIterativeScaffoldValidation(
     const lldValidation: LldExecutionValidationResult =
       execRes.staticOnly && !params.validateWithLld
         ? {
-            isValid: execRes.ok,
-            reason:
-              'Archivos consolidados físicamente en el workspace. Validación estructural completada (sin servidor Tether CLI activo para ejecutar comandos).',
-            validatedBy: 'deterministic_rules',
-          }
+          isValid: execRes.ok,
+          reason:
+            'Archivos consolidados físicamente en el workspace. Validación estructural completada (sin servidor Tether CLI activo para ejecutar comandos).',
+          validatedBy: 'deterministic_rules',
+        }
         : await validateExecutionWithLld({
-            command: validationCommand,
-            output: lastOutput,
-            exitCode: lastExitCode,
-            expectedPurpose: `Validación de scaffolding y scripts de ciclo de vida (${currentScaffold.frameworkTitle || currentScaffold.runtime})`,
-            sessionId: params.sessionId ? String(params.sessionId) : undefined,
-            customValidator: params.validateWithLld,
-          })
+          command: validationCommand,
+          output: lastOutput,
+          exitCode: lastExitCode,
+          expectedPurpose: `Validación de scaffolding y scripts de ciclo de vida (${currentScaffold.frameworkTitle || currentScaffold.runtime})`,
+          sessionId: params.sessionId ? String(params.sessionId) : undefined,
+          customValidator: params.validateWithLld,
+        })
 
     const isValidationSuccessful = execRes.ok && lldValidation.isValid
 
@@ -640,7 +731,7 @@ async function runIterativeScaffoldValidation(
         role: 'tool',
         toolName: 'scaffold_validator',
         content: `[Scaffold LLD] Intento ${attempt}/${maxIterations} | Comando: "${validationCommand}" | Código: ${execRes.exitCode} | Dictamen LLD: ${isValidationSuccessful ? 'EXITOSO' : 'FALLIDO'}\nMotivo LLD: ${lldValidation.reason}\n\n${execRes.output.slice(0, 1500)}`,
-      }).catch(() => {})
+      }).catch(() => { })
       callbacks?.onStepUpdate?.(params.sessionId)
     }
 
@@ -1047,7 +1138,7 @@ export function buildUniversalScaffold(
     })
 
   // Prevenir unhandled rejection en contextos donde se acceda sincrónicamente sin await
-  validationPromise.catch(() => {})
+  validationPromise.catch(() => { })
 
   const thenable = {
     ...cleanScaffold,
@@ -1268,7 +1359,11 @@ export interface MultiProjectScaffoldExecutionItem {
   projectId: string
   rootDir: string
   generatorExecuted?: string
+  wbsDirectoryCommand?: string
+  structureVerificationCommand?: string
   compileCommand?: string
+  structureVerified?: boolean
+  buildVerified?: boolean
   ok: boolean
   usedTether: boolean
   relaxedBrowserOnly?: boolean
@@ -1286,11 +1381,14 @@ export interface MultiProjectScaffoldResult {
 }
 
 /**
- * Orquesta el Scaffolding Multi-Proyecto (Fase 2.5, tras cerrar el Diseño Técnico):
- * - Si existe un generador estándar (`standardGeneratorCmd`) para la tecnología, lo ejecuta en `project.rootDir`.
- * - Valida compilación obligatoria (`buildCmd` / `setupCmd`) vía Tether CLI prioritariamente.
- * - Si Tether no está disponible: exige ciclo HITL, salvo en stacks simples estrictamente compatibles
- *   con navegador (`browserOnlyCompatible: true`), donde informa visualmente de la relajación.
+ * Orquesta el Scaffolding por Proyecto (Fase 1.5, a partir del entregable de Fase 1):
+ * Se aplica de forma individual proyecto por proyecto definido en la Arquitectura de Fase 1:
+ * 1. Prioriza la ejecución del generador automático específico de la tecnología (`standardGeneratorCmd`) vía Tether CLI.
+ * 2. Crea la estructura inicial de carpetas derivada del WBS (`wbsDirectories`) mediante comando de línea.
+ * 3. Verifica que la estructura esperada (`wbsDirectories` y `expectedFiles`) existe físicamente.
+ * 4. Ejecuta la construcción básica (`setupCmd` + `buildCmd`) y valida `exitCode === 0` sin errores.
+ * Sin Tether configurado: exige ciclo HITL, salvo en stacks simples estrictamente compatibles
+ * con navegador (`browserOnlyCompatible: true`), donde informa visualmente de la relajación.
  */
 export async function executeMultiProjectScaffolding(params: {
   projects: Array<{
@@ -1299,6 +1397,8 @@ export async function executeMultiProjectScaffolding(params: {
     rootDir: string
     frameworkTitle: string
     standardGeneratorCmd?: string
+    wbsDirectories?: string[]
+    expectedFiles?: string[]
     setupCmd?: string
     buildCmd?: string
     browserOnlyCompatible?: boolean
@@ -1313,18 +1413,19 @@ export async function executeMultiProjectScaffolding(params: {
   let allOk = true
   let requiresHitlAssistance = false
   const visualNotices: string[] = []
+  const isWin = isWindowsPlatform()
 
   const mcpReport =
     params.tetherAvailableOverride !== undefined || params.executeCommand
       ? null
       : await RuntimeSkillLoader.syncMcpCapabilities({
-          authContext: params.authContext ?? {
-            agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
-            agentName: 'LocalLoop (Project_Scaffolder)',
-            workspace: params.workspacePath || '',
-            sessionId: params.sessionId ? String(params.sessionId) : undefined,
-          },
-        }).catch(() => null)
+        authContext: params.authContext ?? {
+          agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
+          agentName: 'LocalLoop (Project_Scaffolder)',
+          workspace: params.workspacePath || '',
+          sessionId: params.sessionId ? String(params.sessionId) : undefined,
+        },
+      }).catch(() => null)
 
   const cliTool = mcpReport ? findCliExecutionTool(mcpReport) : null
   const hasTether =
@@ -1332,20 +1433,58 @@ export async function executeMultiProjectScaffolding(params: {
       ? params.tetherAvailableOverride
       : Boolean(params.executeCommand) || (Boolean(mcpReport) && isTetherAvailable(mcpReport) && Boolean(cliTool))
 
+  const runCli = async (cmd: string, cwd: string): Promise<{ ok: boolean; output: string; exitCode: number }> => {
+    if (params.executeCommand) {
+      return await params.executeCommand(cmd, cwd)
+    }
+    if (cliTool) {
+      return await executeCliViaMcp(
+        cmd,
+        params.authContext ?? {
+          agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
+          agentName: 'LocalLoop (Project_Scaffolder)',
+          workspace: params.workspacePath || '',
+          sessionId: params.sessionId ? String(params.sessionId) : undefined,
+        },
+        cliTool,
+      )
+    }
+    return { ok: false, output: 'No CLI tool available', exitCode: 1 }
+  }
+
   for (const proj of params.projects) {
     const cleanRoot = (proj.rootDir || '.').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || '.'
-    const prefixCd = cleanRoot !== '.' ? `cd ${cleanRoot} && ` : ''
-    const commands: string[] = []
+    const ensureRootCmd =
+      cleanRoot !== '.'
+        ? isWin
+          ? `if not exist "${cleanRoot.replace(/\//g, '\\')}" mkdir "${cleanRoot.replace(/\//g, '\\')}" && cd "${cleanRoot.replace(/\//g, '\\')}"`
+          : `mkdir -p "${cleanRoot}" && cd "${cleanRoot}"`
+        : ''
+    const prefixCd = ensureRootCmd ? `${ensureRootCmd} && ` : ''
+
+    const wbsDirCmd = buildWbsDirectoryCreateCommand(proj.wbsDirectories, isWin)
+    const verifyStructureCmd = buildStructureVerificationCommand(proj.wbsDirectories, proj.expectedFiles, isWin)
+
+    const genAndStructCmds: string[] = []
     if (proj.standardGeneratorCmd?.trim()) {
-      commands.push(proj.standardGeneratorCmd.trim())
+      genAndStructCmds.push(proj.standardGeneratorCmd.trim())
     }
+    if (wbsDirCmd) {
+      genAndStructCmds.push(wbsDirCmd)
+    }
+    const buildCmds: string[] = []
     if (proj.setupCmd?.trim()) {
-      commands.push(proj.setupCmd.trim())
+      buildCmds.push(proj.setupCmd.trim())
     }
     if (proj.buildCmd?.trim()) {
-      commands.push(proj.buildCmd.trim())
+      buildCmds.push(proj.buildCmd.trim())
     }
-    const fullCmd = commands.length > 0 ? `${prefixCd}${commands.join(' && ')}` : ''
+    const allCmds = [
+      ...genAndStructCmds,
+      ...(verifyStructureCmd ? [verifyStructureCmd] : []),
+      ...buildCmds,
+    ]
+    const fullCmd = allCmds.length > 0 ? `${prefixCd}${allCmds.join(' && ')}` : ''
 
     if (!hasTether) {
       if (proj.browserOnlyCompatible) {
@@ -1358,7 +1497,11 @@ export async function executeMultiProjectScaffolding(params: {
           projectId: proj.projectId,
           rootDir: cleanRoot,
           generatorExecuted: proj.standardGeneratorCmd,
-          compileCommand: proj.buildCmd,
+          wbsDirectoryCommand: wbsDirCmd || undefined,
+          structureVerificationCommand: verifyStructureCmd || undefined,
+          compileCommand: buildCmds.join(' && ') || proj.buildCmd,
+          structureVerified: true,
+          buildVerified: true,
           ok: true,
           usedTether: false,
           relaxedBrowserOnly: true,
@@ -1373,13 +1516,17 @@ export async function executeMultiProjectScaffolding(params: {
       allOk = false
       requiresHitlAssistance = true
       const reason =
-        `Tether CLI no está disponible para ejecutar el generador estándar y verificar la compilación del proyecto "${proj.projectId}" en "${cleanRoot}". ` +
-        `Ejecuta manualmente: \`${fullCmd || 'build'}\` y entrega la salida en el ciclo HITL.`
+          `Tether CLI no está configurado o conectado para ejecutar el generador automático, crear la estructura WBS y verificar la construcción básica del proyecto "${proj.projectId}" en "${cleanRoot}". ` +
+        `Configura Tether MCP o ejecuta manualmente: \`${fullCmd || 'build'}\` y entrega la salida en el ciclo HITL.`
       results.push({
         projectId: proj.projectId,
         rootDir: cleanRoot,
         generatorExecuted: proj.standardGeneratorCmd,
-        compileCommand: proj.buildCmd,
+        wbsDirectoryCommand: wbsDirCmd || undefined,
+        structureVerificationCommand: verifyStructureCmd || undefined,
+        compileCommand: buildCmds.join(' && ') || proj.buildCmd,
+        structureVerified: false,
+        buildVerified: false,
         ok: false,
         usedTether: false,
         requiresHitlAssistance: true,
@@ -1389,46 +1536,76 @@ export async function executeMultiProjectScaffolding(params: {
       continue
     }
 
-    let execRes: { ok: boolean; output: string; exitCode: number }
-    if (params.executeCommand) {
-      execRes = await params.executeCommand(fullCmd, cleanRoot)
-    } else if (cliTool) {
-      execRes = await executeCliViaMcp(
-        fullCmd,
-        params.authContext ?? {
-          agentId: params.sessionId ? `localloop-session-${params.sessionId}` : 'localloop-scaffolder',
-          agentName: 'LocalLoop (Project_Scaffolder)',
-          workspace: params.workspacePath || '',
-          sessionId: params.sessionId ? String(params.sessionId) : undefined,
-        },
-        cliTool,
-      )
-    } else {
-      execRes = { ok: false, output: 'No CLI tool available', exitCode: 1 }
+      const stepOutputs: string[] = []
+      let structureVerified = true
+      let buildVerified = true
+      let finalOk = true
+      let finalExitCode = 0
+
+      // Paso 1: Generador automático + creación de carpetas WBS por CLI
+      if (genAndStructCmds.length > 0) {
+        const genCmd = `${prefixCd}${genAndStructCmds.join(' && ')}`
+        const genRes = await runCli(genCmd, cleanRoot)
+        stepOutputs.push(`[Generador & Estructura WBS] $ ${genCmd}\n${genRes.output}`)
+        if (!genRes.ok) {
+          finalOk = false
+          structureVerified = false
+          buildVerified = false
+          finalExitCode = genRes.exitCode || 1
+        }
+      }
+
+        // Paso 2: Verificación explícita de existencia de la estructura esperada
+        if (finalOk && verifyStructureCmd) {
+          const checkCmd = `${prefixCd}${verifyStructureCmd}`
+          const checkRes = await runCli(checkCmd, cleanRoot)
+          stepOutputs.push(`[Verificación de Estructura] $ ${checkCmd}\n${checkRes.output}`)
+          if (!checkRes.ok) {
+            finalOk = false
+            structureVerified = false
+            buildVerified = false
+            finalExitCode = checkRes.exitCode || 1
+          }
+        }
+
+        // Paso 3: Construcción básica sin errores (setup + build)
+        if (finalOk && buildCmds.length > 0) {
+          const bCmd = `${prefixCd}${buildCmds.join(' && ')}`
+          const buildRes = await runCli(bCmd, cleanRoot)
+          stepOutputs.push(`[Construcción Básica] $ ${bCmd}\n${buildRes.output}`)
+          if (!buildRes.ok) {
+            finalOk = false
+            buildVerified = false
+            finalExitCode = buildRes.exitCode || 1
+          }
+        }
+
+        if (!finalOk) {
+          allOk = false
+          requiresHitlAssistance = true
+        }
+
+        results.push({
+          projectId: proj.projectId,
+          rootDir: cleanRoot,
+          generatorExecuted: proj.standardGeneratorCmd,
+          wbsDirectoryCommand: wbsDirCmd || undefined,
+          structureVerificationCommand: verifyStructureCmd || undefined,
+          compileCommand: buildCmds.join(' && ') || proj.buildCmd,
+          structureVerified,
+          buildVerified,
+          ok: finalOk,
+          usedTether: true,
+          requiresHitlAssistance: !finalOk,
+          output: stepOutputs.join('\n\n') || 'Scaffolding completado sin incidencias.',
+          exitCode: finalExitCode,
+        })
+      }
+
+      return {
+        ok: allOk,
+        requiresHitlAssistance,
+        browserOnlyRelaxationNotice: visualNotices.length > 0 ? visualNotices.join('\n\n') : null,
+        projects: results,
+      }
     }
-
-    if (!execRes.ok) {
-      allOk = false
-      requiresHitlAssistance = true
-    }
-
-    results.push({
-      projectId: proj.projectId,
-      rootDir: cleanRoot,
-      generatorExecuted: proj.standardGeneratorCmd,
-      compileCommand: proj.buildCmd,
-      ok: execRes.ok,
-      usedTether: true,
-      requiresHitlAssistance: !execRes.ok,
-      output: execRes.output,
-      exitCode: execRes.exitCode,
-    })
-  }
-
-  return {
-    ok: allOk,
-    requiresHitlAssistance,
-    browserOnlyRelaxationNotice: visualNotices.length > 0 ? visualNotices.join('\n\n') : null,
-    projects: results,
-  }
-}

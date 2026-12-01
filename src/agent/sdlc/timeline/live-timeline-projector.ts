@@ -119,6 +119,11 @@ const NODE_METADATA: Record<
     phase: '1_STRATEGY_AND_PLAN',
     defaultKind: 'hitl',
   },
+  phase1_5_scaffolding: {
+    label: 'Scaffolding por Proyecto (WBS y Build Base)',
+    phase: '1_5_PROJECT_SCAFFOLDING',
+    defaultKind: 'planned',
+  },
   component_scheduler: {
     label: 'Planificador DAG Fin-Inicio',
     phase: '2_TECHNICAL_DESIGN_GATE',
@@ -135,11 +140,6 @@ const NODE_METADATA: Record<
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
     isComponentScoped: true,
-  },
-  phase2_5_scaffolding: {
-    label: 'Scaffolding Multi-Proyecto y Compilación',
-    phase: '2_5_PROJECT_SCAFFOLDING',
-    defaultKind: 'planned',
   },
   phase3_implement_component: {
     label: 'Construcción de Código',
@@ -409,7 +409,7 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           if (effectiveCompId) {
             return e.componentId === effectiveCompId
           }
-          return e.phase === '2_5_PROJECT_SCAFFOLDING' || e.phase === '3_COMPONENT_CONSTRUCTION'
+          return e.phase === '1_5_PROJECT_SCAFFOLDING' || e.phase === '3_COMPONENT_CONSTRUCTION'
         }
         if (
           nodeName === 'phase4_business_decision' &&
@@ -601,8 +601,9 @@ export function buildLiveSdlcTimeline(
         .some((later) => (later.iteration || 1) === entryIter && later.status !== 'waiting')
     }
 
-    if (entry.phase === '2_5_PROJECT_SCAFFOLDING' || entry.phase === '3_COMPONENT_CONSTRUCTION') {
+    if (entry.phase === '1_5_PROJECT_SCAFFOLDING' || entry.phase === '3_COMPONENT_CONSTRUCTION') {
       if (
+        (entry.phase === '1_5_PROJECT_SCAFFOLDING' && currentPhase === '2_TECHNICAL_DESIGN_GATE') ||
         currentPhase === '4_E2E_BUSINESS_AUDIT' ||
         currentPhase === '5_STRATEGIC_RESILIENCE' ||
         currentPhase === '6_DOCUMENTATION_PROJECTION' ||
@@ -621,7 +622,7 @@ export function buildLiveSdlcTimeline(
           (nextNodes.includes('phase3_assisted_execution') && activeComponentId === entry.componentId)
         return !isStillPendingForComp
       }
-      if (safeState.phase2ScaffoldingCompleted) return true
+      if (safeState.phase1_5ScaffoldingCompleted) return true
       const hasLater = rawEntries.slice(idx + 1).some((later) => later.status !== 'waiting')
       if (hasLater) return true
       return !safeState.pendingAssistedExecution && !nextNodes.includes('phase3_assisted_execution')
@@ -842,16 +843,44 @@ export function buildLiveSdlcTimeline(
           : 'planned'
       addPhaseLane(
         `iter${iter}:phase1`,
-        'Fase 1 · Estrategia, DAG & Scaffolding',
+        'Fase 1 · Estrategia, DAG & Arquitectura',
         safeState.projectScaffold?.frameworkTitle
           ? `Stack: ${safeState.projectScaffold.frameworkTitle}`
-          : 'Plan WBS, dependencias Fin-Inicio y scaffolding inicial',
+          : 'Plan WBS, dependencias Fin-Inicio y arquitectura de solución',
         '1_STRATEGY_AND_PLAN',
         p1Entries,
         p1Status,
         1,
         6,
       )
+
+      // Fase 1.5: Scaffolding por Proyecto (entre Fase 1 y Fase 2)
+      const p15Entries = iterEntries.filter((e) => e.phase === '1_5_PROJECT_SCAFFOLDING')
+      if (
+        p15Entries.length > 0 ||
+        currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
+        safeState.phase1_5ScaffoldingCompleted
+      ) {
+        const p15Status: SdlcActivityStatus = safeState.phase1_5ScaffoldingCompleted
+          ? 'completed'
+          : currentPhase === '1_5_PROJECT_SCAFFOLDING'
+            ? safeState.pendingAssistedExecution || nextNodes.includes('phase3_assisted_execution')
+              ? 'waiting'
+              : 'running'
+            : 'planned'
+        addPhaseLane(
+          `iter${iter}:phase1_5`,
+          'Fase 1.5 · Scaffolding por Proyecto (WBS y Build Base)',
+          safeState.projects && safeState.projects.length > 0
+            ? `${safeState.projects.length} proyecto(s): generador automático, carpetas WBS y build básico`
+            : 'Generador automático, estructura WBS por CLI y verificación de build base',
+          '1_5_PROJECT_SCAFFOLDING',
+          p15Entries,
+          p15Status,
+          2,
+          7,
+        )
+      }
     } else {
       // Iteración >= 2: Pastilla puente de origen RCA
       const triggerRca = rcaHistory[iter - 2] ?? safeState.rcaDiagnosis

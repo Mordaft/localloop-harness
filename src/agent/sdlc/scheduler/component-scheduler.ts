@@ -89,7 +89,7 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
   let nextBuildComponentId: string | null = null
 
   // 1. Evaluar dependencias, detectar ciclos/referencias inválidas y clasificar componentes
-  //    en Oleada de Diseño (Fase 2) vs Oleada de Construcción (Fase 3 tras Fase 2.5 Scaffolding)
+  //    en Oleada de Diseño (Fase 2, tras Fase 1.5 Scaffolding) vs Oleada de Construcción (Fase 3)
   for (const compId of Object.keys(graph)) {
     const comp = graph[compId]
     const cleanDeps = (comp.dependsOn || [])
@@ -142,7 +142,24 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     }
   }
 
-  // 2A. OLEADA DE DISEÑO (Fase 2): cerrar todos los Diseños Técnicos y Gatekeeper antes de Scaffolding y Fase 3
+  // 2.0 PUERTA DE SCAFFOLDING (Fase 1.5): tras aprobar Fase 1 y ANTES de iniciar Diseños Técnicos (Fase 2),
+  //     garantizar que la estructura esperada existe y que la construcción básica compila sin errores.
+  if (state.phase1_5ScaffoldingCompleted === false && Object.keys(graph).length > 0) {
+    const hasPendingWork = Object.values(graph).some((c) => c.status !== 'VERIFIED')
+    if (hasPendingWork) {
+      trace(
+        '[SDLCGraph] Fase 1.5 pendiente. Despachando Fase 1.5 (Scaffolding por Proyecto, Estructura WBS y Build Base) antes de Fase 2...',
+      )
+      return {
+        componentsGraph: graph,
+        activeComponentId: null,
+        activeSkill: 'Project_Scaffolder',
+        currentPhase: '1_5_PROJECT_SCAFFOLDING',
+      }
+    }
+  }
+
+  // 2A. OLEADA DE DISEÑO (Fase 2): cerrar todos los Diseños Técnicos y Gatekeeper antes de Fase 3
   if (nextDesignComponentId) {
     graph[nextDesignComponentId].status = 'IN_DESIGN'
     trace(
@@ -156,21 +173,7 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     }
   }
 
-  // 2B. PUERTA DE SCAFFOLDING (Fase 2.5): una vez cerrados los Diseños Técnicos, ejecutar Scaffolding ANTES de Fase 3
-  const hasDesignApprovedPendingBuild = Object.values(graph).some((c) => c.status === 'DESIGN_APPROVED')
-  if (hasDesignApprovedPendingBuild && !state.phase2ScaffoldingCompleted) {
-    trace(
-      '[SDLCGraph] Todos los Diseños Técnicos cerrados. Despachando Fase 2.5 (Scaffolding Multi-Proyecto y Compilación Base)...',
-    )
-    return {
-      componentsGraph: graph,
-      activeComponentId: null,
-      activeSkill: 'Project_Scaffolder',
-      currentPhase: '2_5_PROJECT_SCAFFOLDING',
-    }
-  }
-
-  // 2C. OLEADA DE CONSTRUCCIÓN (Fase 3): tras Scaffolding verificado, despachar componentes Fin-Inicio a desarrollo DDD
+  // 2B. OLEADA DE CONSTRUCCIÓN (Fase 3): tras cerrar todos los Diseños Técnicos, despachar componentes Fin-Inicio a desarrollo DDD
   if (nextBuildComponentId) {
     trace(
       `[SDLCGraph] Scheduler (Oleada Construcción Fase 3) despachando componente: ${nextBuildComponentId} (DESIGN_APPROVED -> IN_BUILD).`,

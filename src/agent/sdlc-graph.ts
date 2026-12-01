@@ -11,10 +11,10 @@ import {
   node_phase0_process_discovery,
   node_phase1_strategy_and_plan,
   node_phase1_confirm_framework,
+  node_phase1_5_scaffolding,
   node_component_scheduler,
   node_phase2_technical_design,
   node_phase2_gatekeeper,
-  node_phase2_5_scaffolding,
   node_phase3_implement_component,
   node_phase3_unit_tests,
   node_phase3_assisted_execution,
@@ -40,13 +40,15 @@ const workflow = new StateGraph(SDLCState)
   .addNode('phase1_strategy_and_plan', withActivityTimeline('phase1_strategy_and_plan', node_phase1_strategy_and_plan))
   .addNode('phase1_confirm_framework', withActivityTimeline('phase1_confirm_framework', node_phase1_confirm_framework))
 
+  // Nodo Fase 1.5: Scaffolding por Proyecto (Generador Automático, Estructura WBS y Build Base)
+  .addNode('phase1_5_scaffolding', withActivityTimeline('phase1_5_scaffolding', node_phase1_5_scaffolding))
+
   // Despachador de Componentes (Fin-Inicio)
   .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
 
-  // Nodos Fase 2, Fase 2.5 (Scaffolding) y Fase 3 (Construcción y Pruebas por Componente)
+  // Nodos Fase 2 (Diseño Técnico) y Fase 3 (Construcción y Pruebas por Componente)
   .addNode('phase2_technical_design', withActivityTimeline('phase2_technical_design', node_phase2_technical_design))
   .addNode('phase2_gatekeeper', withActivityTimeline('phase2_gatekeeper', node_phase2_gatekeeper))
-  .addNode('phase2_5_scaffolding', withActivityTimeline('phase2_5_scaffolding', node_phase2_5_scaffolding))
   .addNode('phase3_implement_component', withActivityTimeline('phase3_implement_component', node_phase3_implement_component))
   .addNode('phase3_unit_tests', withActivityTimeline('phase3_unit_tests', node_phase3_unit_tests))
   .addNode('phase3_assisted_execution', withActivityTimeline('phase3_assisted_execution', node_phase3_assisted_execution))
@@ -73,19 +75,31 @@ const workflow = new StateGraph(SDLCState)
   .addEdge('phase0_ask_discovery', 'phase0_process_discovery')
   .addEdge('phase0_process_discovery', 'phase1_strategy_and_plan')
   .addConditionalEdges('phase1_strategy_and_plan', (state) => {
-    return state.phase1FrameworkAgreed ? 'component_scheduler' : 'phase1_confirm_framework'
+    if (!state.phase1FrameworkAgreed) {
+      return 'phase1_confirm_framework'
+    }
+    return state.phase1_5ScaffoldingCompleted ? 'component_scheduler' : 'phase1_5_scaffolding'
   })
   .addConditionalEdges('phase1_confirm_framework', (state) => {
-    return state.phase1FrameworkAgreed ? 'component_scheduler' : 'phase1_confirm_framework'
+    if (!state.phase1FrameworkAgreed) {
+      return 'phase1_confirm_framework'
+    }
+    return state.phase1_5ScaffoldingCompleted ? 'component_scheduler' : 'phase1_5_scaffolding'
+  })
+  .addConditionalEdges('phase1_5_scaffolding', (state) => {
+    if (state.pendingAssistedExecution) {
+      return 'phase3_assisted_execution'
+    }
+    return 'component_scheduler'
   })
 
-  // Enrutamiento del Scheduler de Componentes (Oleada Diseño Fase 2 -> Fase 2.5 Scaffolding -> Oleada Construcción Fase 3 -> Fase 4)
+  // Enrutamiento del Scheduler de Componentes (Fase 1.5 Scaffolding -> Oleada Diseño Fase 2 -> Oleada Construcción Fase 3 -> Fase 4)
   .addConditionalEdges('component_scheduler', (state) => {
+    if (state.currentPhase === '1_5_PROJECT_SCAFFOLDING') {
+      return 'phase1_5_scaffolding'
+    }
     if (state.currentPhase === '4_E2E_BUSINESS_AUDIT') {
       return 'phase4_e2e_runner'
-    }
-    if (state.currentPhase === '2_5_PROJECT_SCAFFOLDING') {
-      return 'phase2_5_scaffolding'
     }
     if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && state.activeComponentId) {
       return 'phase3_implement_component'
@@ -105,19 +119,13 @@ const workflow = new StateGraph(SDLCState)
   })
 
   // Fase 2 (Diseño Técnico + Gatekeeper) desacoplada de Fase 3:
-  // Al aprobar diseño vuelve a component_scheduler para cerrar todos los diseños del incremento antes de Fase 2.5 Scaffolding
-  // (salvo en remediación transversal Modo 2 donde el scaffolding ya existe y pasa directo a Fase 3).
+  // Al aprobar diseño vuelve a component_scheduler para cerrar todos los diseños del incremento antes de Fase 3
+  // (salvo en remediación transversal Modo 2 donde pasa directo a Fase 3).
   .addEdge('phase2_technical_design', 'phase2_gatekeeper')
   .addConditionalEdges('phase2_gatekeeper', (state) => {
     const activeComp = state.activeComponentId ? state.componentsGraph?.[state.activeComponentId] : undefined
     if (activeComp?.remediationScope === 'cross_component_integration') {
       return 'phase3_implement_component'
-    }
-    return 'component_scheduler'
-  })
-  .addConditionalEdges('phase2_5_scaffolding', (state) => {
-    if (state.pendingAssistedExecution) {
-      return 'phase3_assisted_execution'
     }
     return 'component_scheduler'
   })
@@ -142,14 +150,14 @@ const workflow = new StateGraph(SDLCState)
     if (state.pendingAssistedExecution) {
       return 'phase3_assisted_execution'
     }
-    if (!state.phase2ScaffoldingCompleted && !state.activeComponentId) {
-      return 'phase2_5_scaffolding'
-    }
-    if (state.activeComponentId) {
-      return 'phase3_unit_tests'
-    }
-    return 'component_scheduler'
-  })
+      if (!state.phase1_5ScaffoldingCompleted && !state.activeComponentId) {
+        return 'phase1_5_scaffolding'
+      }
+      if (state.activeComponentId) {
+        return 'phase3_unit_tests'
+      }
+      return 'component_scheduler'
+    })
 
   // Flujo Fase 4 (E2E & HITL)
   .addEdge('phase4_e2e_runner', 'phase4_business_compile')

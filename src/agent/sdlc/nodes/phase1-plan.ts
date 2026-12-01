@@ -229,7 +229,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     }
   }
 
-  // Si el marco de referencia y propuesta técnica ya fueron aprobados previamente, avanzamos directamente al bucle de componentes
+  // Si el marco de referencia y propuesta técnica ya fueron aprobados previamente, avanzamos a Fase 1.5 (o Fase 2 si ya se completó)
   if (state.phase1FrameworkAgreed) {
     return {
       componentsGraph,
@@ -237,7 +237,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       technicalDesigns: initialTechnicalDesigns,
       gatekeeperDecisions: initialGatekeeperDecisions,
       technicalDebtList: initialDebtList,
-      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      currentPhase: state.phase1_5ScaffoldingCompleted ? '2_TECHNICAL_DESIGN_GATE' : '1_5_PROJECT_SCAFFOLDING',
     }
   }
 
@@ -352,26 +352,26 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores estándar se ejecuta en Fase 2.5 tras cerrar el Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS, (2) arquitectura de solución, topología de proyecto(s) y stack tecnológico con generadores estándar previstos para Fase 2.5, (3) diseño arquitectónico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automáticos y creación de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS con los módulos a desarrollar, (2) arquitectura de solución, topología de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnológico con el generador automático oficial previsto para Fase 1.5 (vía Tether), (3) diseño arquitectónico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
 ${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura de solución.\n` : ''}
 Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin código fuente) para aprobación del usuario incluyendo obligatoriamente:
-1. **Evaluación de Requerimientos y Plan de Hitos (WBS):** análisis profundo de los requisitos funcionales, no funcionales, riesgos arquitectónicos y criterios de calidad.
-2. **Arquitectura de Solución y Topología de Proyectos:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas), el stack tecnológico seleccionado y el generador estándar que se usará en Fase 2.5.
+1. **Evaluación de Requerimientos y Plan de Hitos (WBS):** análisis profundo de los requisitos funcionales, no funcionales, módulos a desarrollar, riesgos arquitectónicos y criterios de calidad.
+2. **Arquitectura de Solución, Topología de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raíz), especifica para cada proyecto el stack tecnológico seleccionado, el generador automático oficial que se ejecutará en **Fase 1.5** (vía Tether) y la estructura inicial de carpetas adaptada al WBS que se creará por comando de línea.
 3. **Diseño Arquitectónico por Componente:** responsabilidades exactas, límites de dominio (DDD), relaciones con otros componentes, análisis de trade-offs y estrategia de evolución.
 4. **Diagramas de Secuencia y Grafo de Dependencias Fin-Inicio (DAG):**
    - Un diagrama \`\`\`mermaid\nsequenceDiagram\n...\`\`\` explicando el orden de actividades y flujos clave.
    - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs únicos y dependencias Fin-Inicio (puedes acompañarlo con \`create_components_dag\` sin omitir el diagrama ni la descripción).
 5. **Interfaces y Contratos Estándar (YAML / JSON — 0 código):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
-6. **Solicitud explícita de aprobación al usuario (HITL Fase 1):** pide confirmación para pasar a Fase 2 (Diseño Técnico y Diseño Externo), recordando que puede indicar *"solo detener en caso de decisiones críticas"* para acelerar el ciclo.`,
+    6. ** Solicitud explícita de aprobación al usuario(HITL Fase 1):** pide confirmación para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador Automático y Build Base) ** y posteriormente a Fase 2(Diseño Técnico y Diseño Externo), recordando que puede indicar * "solo detener en caso de decisiones críticas" * para acelerar el ciclo.`,
   })
 
   const llmPlan = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG — [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG —[Skill: ${ resolvedSkill.skill.name }]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     maxToolIterations: 5,
@@ -529,7 +529,7 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
   }
 
   // Fase 1 (Arquitectura de Solución — 0 líneas de código):
-  // El scaffolding físico con generadores estándar se difiere a Fase 2.5 (post-Diseño Técnico).
+  // El scaffolding físico con generadores automáticos se ejecuta en Fase 1.5 (tras aprobar Fase 1, antes de Fase 2).
   // Solo si se suministró explícitamente una propuesta de scaffolding válida o un preset de test,
   // se procesa de forma opcional; nunca invalida la Fase 1 por ausencia de manifiestos.
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
@@ -559,11 +559,11 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
       if (err instanceof ScaffoldAssistanceRequiredError) {
         scaffoldRequiresAssistance = true
         assistancePreservedScaffold = err.scaffold
-        scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos. Se requiere asistencia del usuario: ${err.message}`
-        trace(`[SDLCGraph] Asistencia requerida en scaffolding: ${scaffoldViabilityFailure}`)
+        scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos.Se requiere asistencia del usuario: ${ err.message }`
+        trace(`[SDLCGraph] Asistencia requerida en scaffolding: ${ scaffoldViabilityFailure }`)
       } else {
-        // En Fase 1 el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico); no invalidar la arquitectura
-        trace(`[SDLCGraph] Scaffolding diferido a Fase 2.5 (post-Diseño Técnico): ${err instanceof Error ? err.message : String(err)}`)
+        // En Fase 1 el scaffolding se ejecuta en Fase 1.5 (post-aprobación Fase 1); no invalidar la arquitectura
+        trace(`[SDLCGraph] Scaffolding diferido a Fase 1.5(post - aprobación Fase 1): ${ err instanceof Error ? err.message : String(err) }`)
       }
     }
   }
@@ -596,164 +596,77 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
           ...assistancePreservedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
           ...assistancePreservedScaffold.configFiles.map((c) => `\`${c.path}\``),
           ...assistancePreservedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
-          '`setup.cmd`',
-          '`setup.sh`',
-          '`start.cmd`',
-          '`start.sh`',
+    '`setup.cmd`',
+    '`setup.sh`',
+    '`start.cmd`',
+    '`start.sh`',
         ]
       : []
 
-    const proposalContentToPersist =
-      isAssistanceRequired && assistancePreservedScaffold && !effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
-        ? `${effectiveProposalContent}\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD — Pendiente de Validación)\n` +
-          `* **Stack / Marco Tecnológico:** \`${assistancePreservedScaffold.frameworkTitle}\` (Runtime: \`${assistancePreservedScaffold.runtime}\`, Arquetipo: \`${assistancePreservedScaffold.archetype}\`${assistancePreservedScaffold.packageManager ? `, Gestor: \`${assistancePreservedScaffold.packageManager}\`` : ''})\n` +
-          `* **Archivos Consolidados (${preservedFilePaths.length}):** ${preservedFilePaths.join(', ')}\n` +
-          `* **Estado:** ⚠️ Pausado esperando asistencia manual del usuario para completar la validación.`
-        : effectiveProposalContent
+  const proposalContentToPersist =
+    isAssistanceRequired && assistancePreservedScaffold && !effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
+      ? `${effectiveProposalContent}\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD — Pendiente de Validación)\n` +
+      `* **Stack / Marco Tecnológico:** \`${assistancePreservedScaffold.frameworkTitle}\` (Runtime: \`${assistancePreservedScaffold.runtime}\`, Arquetipo: \`${assistancePreservedScaffold.archetype}\`${assistancePreservedScaffold.packageManager ? `, Gestor: \`${assistancePreservedScaffold.packageManager}\`` : ''})\n` +
+      `* **Archivos Consolidados (${preservedFilePaths.length}):** ${preservedFilePaths.join(', ')}\n` +
+      `* **Estado:** ⚠️ Pausado esperando asistencia manual del usuario para completar la validación.`
+      : effectiveProposalContent
 
-    const failureContent = isAssistanceRequired
-      ? `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-      `El proceso iterativo del LLD ha consolidado los archivos del scaffolding en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
-      `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
-      `> ✅ **Definición y Scaffolding Conservados:** Toda la arquitectura propuesta (${assistancePreservedScaffold?.frameworkTitle || 'stack definido por el LLD'}) y los archivos copiados en tu workspace se mantienen intactos. **No se reiniciará la Fase 1.**\n\n` +
-      `💬 **Solicitud de Asistencia al Usuario:** Soluciona el bloqueo en tu entorno local (p. ej. aprobando builds con \`pnpm approve-builds\`, instalando dependencias del sistema o ajustando archivos locales) y responde aquí en el chat o pulsa **Revalidar Scaffolding y Continuar** para reanudar exactamente desde este punto.`
-      : `### ❌ Detención Inmediata del SDLC — Viabilidad del Proyecto Invalidada\n\n` +
-      `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
-      `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
-      `**Regla de Integridad de LocalLoop:** Sin una arquitectura y ciclo de vida formalmente especificados por el modelo, **la viabilidad del proyecto queda completamente invalidada**. El flujo se detiene inmediatamente para evitar construir componentes sobre asunciones o marcos no fundamentados.\n\n` +
-      `Por favor, verifica la disponibilidad del modelo o reformula los requerimientos funcionales de la iniciativa para reintentar la planificación técnica.`
+  const failureContent = isAssistanceRequired
+    ? `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
+    `El proceso iterativo del LLD ha consolidado los archivos del scaffolding en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
+    `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
+    `> ✅ **Definición y Scaffolding Conservados:** Toda la arquitectura propuesta (${assistancePreservedScaffold?.frameworkTitle || 'stack definido por el LLD'}) y los archivos copiados en tu workspace se mantienen intactos. **No se reiniciará la Fase 1.**\n\n` +
+    `💬 **Solicitud de Asistencia al Usuario:** Soluciona el bloqueo en tu entorno local (p. ej. aprobando builds con \`pnpm approve-builds\`, instalando dependencias del sistema o ajustando archivos locales) y responde aquí en el chat o pulsa **Revalidar Scaffolding y Continuar** para reanudar exactamente desde este punto.`
+    : `### ❌ Detención Inmediata del SDLC — Viabilidad del Proyecto Invalidada\n\n` +
+    `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
+    `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
+    `**Regla de Integridad de LocalLoop:** Sin una arquitectura y ciclo de vida formalmente especificados por el modelo, **la viabilidad del proyecto queda completamente invalidada**. El flujo se detiene inmediatamente para evitar construir componentes sobre asunciones o marcos no fundamentados.\n\n` +
+    `Por favor, verifica la disponibilidad del modelo o reformula los requerimientos funcionales de la iniciativa para reintentar la planificación técnica.`
 
-    const proposalMsg = {
-      role: 'assistant' as const,
-      content: proposalContentToPersist,
-      thought: combinedThought,
-    }
-
-    const failureMsg = {
-      role: 'assistant' as const,
-      content: failureContent,
-      thought: isAssistanceRequired
-        ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; preservando scaffolding en el estado y esperando asistencia del usuario (HITL).'
-        : 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
-    }
-
-    if (state.sessionId) {
-      try {
-        await updateSessionMetrics(state.sessionId, {
-          currentPhase: '1_STRATEGY_AND_PLAN',
-          status: isAssistanceRequired ? SessionStatus.WAITING_APPROVAL : SessionStatus.ERROR,
-        })
-      } catch {
-        // ignore
-      }
-    }
-
-    // Preservar siempre la propuesta redactada por el LLM en el historial para que no desaparezca de la vista
-    if (proposalContentToPersist.trim()) {
-      await emitSDLCProgress(
-        state.sessionId,
-        proposalMsg,
-        'Fase 1: Propuesta Técnica y Scaffolding Consolidado',
-        '1_STRATEGY_AND_PLAN',
-        combinedTokenUsage,
-        'Fase 1: Propuesta de Solución Técnica y Scaffolding',
-      )
-    }
-
-    await emitSDLCProgress(
-      state.sessionId,
-      failureMsg,
-      isAssistanceRequired
-        ? 'Validación de Scaffolding: Esperando Asistencia del Usuario'
-        : 'Fase 1: Viabilidad Técnica Invalidada (Flujo Detenido)',
-      '1_STRATEGY_AND_PLAN',
-    )
-
-    return {
-      componentsGraph,
-      projectPlan,
-      technicalDesigns: initialTechnicalDesigns,
-      gatekeeperDecisions: initialGatekeeperDecisions,
-      technicalDebtList: initialDebtList,
-      currentPhase: '1_STRATEGY_AND_PLAN',
-      phase1FrameworkAgreed: false,
-      phase1ProposalDraft: proposalContentToPersist,
-      declaredDependencies,
-      declaredDevDependencies,
-      projectScaffold: isAssistanceRequired ? assistancePreservedScaffold : undefined,
-      ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
-      messages: proposalContentToPersist.trim()
-        ? [...state.messages, proposalMsg, failureMsg]
-        : [...state.messages, failureMsg],
-    }
-  }
-
-  // Construir bloque verificable de resumen (scaffolding consolidado si existe, o aviso de diferimiento a Fase 2.5)
-  const consolidatedFilePaths = proposedScaffold
-    ? [
-        ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
-        ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
-        ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
-        '`setup.cmd`',
-        '`setup.sh`',
-        '`start.cmd`',
-        '`start.sh`',
-      ]
-    : []
-  const validationNote = proposedScaffold?.validationResult
-    ? `${proposedScaffold.validationResult.ok ? '✅ Validado' : '⚠️ Con incidencias'} (${proposedScaffold.validationResult.attempts} intento(s)${proposedScaffold.validationResult.validationCommand ? ` — comando: \`${proposedScaffold.validationResult.validationCommand}\`` : ''})`
-    : '✅ Consolidado en workspace'
-
-  const scaffoldConsolidatedSection = proposedScaffold
-    ? `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
-      `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
-      `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
-      `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
-      `* **Validación del Scaffolding:** ${validationNote}`
-    : `\n\n---\n### 📐 Fase 1: Arquitectura de Solución (0 líneas de código)\n` +
-      `* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
-      `* **Scaffolding Multi-Proyecto:** Se ejecutará en **Fase 2.5** (tras cerrar el Diseño Técnico y Diseño Externo) usando los generadores estándar de cada tecnología y validación obligatoria de compilación vía Tether/HITL.`
-
-  const proposalWithScaffoldSummary = effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
-    ? effectiveProposalContent
-    : `${effectiveProposalContent}${scaffoldConsolidatedSection}`
-
-  const phase1Msg = {
+  const proposalMsg = {
     role: 'assistant' as const,
-    content:
-      proposalWithScaffoldSummary.includes('Pausa de Fase 1') ||
-      proposalWithScaffoldSummary.includes('Iteración con el Usuario (Fase 1')
-        ? proposalWithScaffoldSummary
-        : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Aprobación de Arquitectura):** Revisa la Arquitectura de Solución (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones críticas"* para acelerar el resto del flujo.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para pasar al Diseño Técnico y Scaffolding.`,
+    content: proposalContentToPersist,
     thought: combinedThought,
   }
 
-  // Persistir documento revisable de Arquitectura de Solución bajo .localloop/
-  try {
-    const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
-    await writeWorkspaceFileDirect(archDocPath, proposalWithScaffoldSummary)
-  } catch (archWriteErr) {
-    trace(`[SDLCGraph] Aviso guardando documento de arquitectura en .localloop/: ${archWriteErr}`)
+  const failureMsg = {
+    role: 'assistant' as const,
+    content: failureContent,
+    thought: isAssistanceRequired
+      ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; preservando scaffolding en el estado y esperando asistencia del usuario (HITL).'
+      : 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
   }
 
   if (state.sessionId) {
     try {
       await updateSessionMetrics(state.sessionId, {
         currentPhase: '1_STRATEGY_AND_PLAN',
-        status: SessionStatus.WAITING_APPROVAL,
+        status: isAssistanceRequired ? SessionStatus.WAITING_APPROVAL : SessionStatus.ERROR,
       })
     } catch {
       // ignore
     }
   }
 
+  // Preservar siempre la propuesta redactada por el LLM en el historial para que no desaparezca de la vista
+  if (proposalContentToPersist.trim()) {
+    await emitSDLCProgress(
+      state.sessionId,
+      proposalMsg,
+      'Fase 1: Propuesta Técnica y Scaffolding Consolidado',
+      '1_STRATEGY_AND_PLAN',
+      combinedTokenUsage,
+      'Fase 1: Propuesta de Solución Técnica y Scaffolding',
+    )
+  }
+
   await emitSDLCProgress(
     state.sessionId,
-    phase1Msg,
-    'Propuesta de Solución Técnica y Scaffolding Consolidado (Esperando Aprobación HITL)',
+    failureMsg,
+    isAssistanceRequired
+      ? 'Validación de Scaffolding: Esperando Asistencia del Usuario'
+      : 'Fase 1: Viabilidad Técnica Invalidada (Flujo Detenido)',
     '1_STRATEGY_AND_PLAN',
-    combinedTokenUsage,
-    'Fase 1: Propuesta de Solución Técnica y Scaffolding',
   )
 
   return {
@@ -764,14 +677,101 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
     technicalDebtList: initialDebtList,
     currentPhase: '1_STRATEGY_AND_PLAN',
     phase1FrameworkAgreed: false,
-    phase1ProposalDraft: proposalWithScaffoldSummary,
-    projectScaffold: proposedScaffold,
+    phase1ProposalDraft: proposalContentToPersist,
     declaredDependencies,
     declaredDevDependencies,
+    projectScaffold: isAssistanceRequired ? assistancePreservedScaffold : undefined,
     ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
-    phaseEphemeralContext: {},
-    messages: [...state.messages, phase1Msg],
+    messages: proposalContentToPersist.trim()
+      ? [...state.messages, proposalMsg, failureMsg]
+      : [...state.messages, failureMsg],
   }
+}
+
+// Construir bloque verificable de resumen (scaffolding consolidado si existe, o aviso de ejecución en Fase 1.5)
+const consolidatedFilePaths = proposedScaffold
+  ? [
+    ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
+    ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
+    ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
+    '`setup.cmd`',
+    '`setup.sh`',
+    '`start.cmd`',
+    '`start.sh`',
+  ]
+  : []
+const validationNote = proposedScaffold?.validationResult
+  ? `${proposedScaffold.validationResult.ok ? '✅ Validado' : '⚠️ Con incidencias'} (${proposedScaffold.validationResult.attempts} intento(s)${proposedScaffold.validationResult.validationCommand ? ` — comando: \`${proposedScaffold.validationResult.validationCommand}\`` : ''})`
+  : '✅ Consolidado en workspace'
+
+const scaffoldConsolidatedSection = proposedScaffold
+  ? `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
+  `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
+  `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
+  `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
+  `* **Validación del Scaffolding:** ${validationNote}`
+  : `\n\n---\n### 📐 Fase 1: Arquitectura de Solución (0 líneas de código)\n` +
+  `* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
+    `* **Scaffolding por Proyecto:** Se ejecutará en **Fase 1.5** (inmediatamente tras aprobar Fase 1, antes del Diseño Técnico) proyecto por proyecto usando el generador automático oficial, creando las carpetas WBS por CLI y verificando estructura + build básico vía Tether/HITL.`
+
+const proposalWithScaffoldSummary = effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
+  ? effectiveProposalContent
+  : `${effectiveProposalContent}${scaffoldConsolidatedSection}`
+
+const phase1Msg = {
+  role: 'assistant' as const,
+  content:
+    proposalWithScaffoldSummary.includes('Pausa de Fase 1') ||
+      proposalWithScaffoldSummary.includes('Iteración con el Usuario (Fase 1')
+      ? proposalWithScaffoldSummary
+      : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Aprobación de Arquitectura):** Revisa la Arquitectura de Solución (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones críticas"* para acelerar el resto del flujo.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para pasar al Diseño Técnico y Scaffolding.`,
+  thought: combinedThought,
+}
+
+// Persistir documento revisable de Arquitectura de Solución bajo .localloop/
+try {
+  const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
+  await writeWorkspaceFileDirect(archDocPath, proposalWithScaffoldSummary)
+} catch (archWriteErr) {
+  trace(`[SDLCGraph] Aviso guardando documento de arquitectura en .localloop/: ${archWriteErr}`)
+}
+
+if (state.sessionId) {
+  try {
+    await updateSessionMetrics(state.sessionId, {
+      currentPhase: '1_STRATEGY_AND_PLAN',
+      status: SessionStatus.WAITING_APPROVAL,
+    })
+  } catch {
+    // ignore
+  }
+}
+
+await emitSDLCProgress(
+  state.sessionId,
+  phase1Msg,
+  'Propuesta de Solución Técnica y Scaffolding Consolidado (Esperando Aprobación HITL)',
+  '1_STRATEGY_AND_PLAN',
+  combinedTokenUsage,
+  'Fase 1: Propuesta de Solución Técnica y Scaffolding',
+)
+
+return {
+  componentsGraph,
+  projectPlan,
+  technicalDesigns: initialTechnicalDesigns,
+  gatekeeperDecisions: initialGatekeeperDecisions,
+  technicalDebtList: initialDebtList,
+  currentPhase: '1_STRATEGY_AND_PLAN',
+  phase1FrameworkAgreed: false,
+  phase1ProposalDraft: proposalWithScaffoldSummary,
+  projectScaffold: proposedScaffold,
+  declaredDependencies,
+  declaredDevDependencies,
+  ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
+  phaseEphemeralContext: {},
+  messages: [...state.messages, phase1Msg],
+}
 }
 
 /**
@@ -810,9 +810,9 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
 
   const isAssistanceRecovery = Boolean(
     scaffold &&
-      scaffold.validationResult &&
-      !scaffold.validationResult.ok &&
-      scaffold.validationResult.requiresUserAssistance,
+    scaffold.validationResult &&
+    !scaffold.validationResult.ok &&
+    scaffold.validationResult.requiresUserAssistance,
   )
 
   let syncedDiskFiles: string[] = []
@@ -972,18 +972,18 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     }
   }
 
-  // Si el scaffolding está diferido a Fase 2.5 (post-Diseño Técnico), no exigir manifiestos ni bloquear Fase 1,
-  // pero SÍ congelar el GlobalPhase1Anchor para que Fase 2 (Diseño Técnico y Gatekeeper) y Fase 2.5 dispongan del ancla arquitectónica.
+  // Si el scaffolding se ejecuta en Fase 1.5 (inmediatamente tras aprobar Fase 1, antes de Fase 2),
+  // no exigir manifiestos ni bloquear Fase 1, pero SÍ congelar el GlobalPhase1Anchor para que Fase 1.5 y Fase 2 dispongan del ancla arquitectónica.
   if (!scaffold) {
     const deferredFrameworkConfig: ProjectFrameworkConfig = {
       framework: state.frameworkConfig?.framework || state.marketArchStandard || 'Arquitectura aprobada en Fase 1',
       projectStructureSummary:
-        'Arquitectura de Solución aprobada en Fase 1 (0 líneas de código). El scaffolding con generadores estándar y compilación obligatoria se ejecutará en Fase 2.5 tras cerrar el Diseño Técnico.',
+      'Arquitectura de Solución aprobada en Fase 1 (0 líneas de código). El scaffolding proyecto por proyecto con generadores automáticos, carpetas WBS por CLI y verificación de build básico se ejecutará en Fase 1.5 antes del Diseño Técnico.',
       setupScriptsGenerated: false,
       startScriptsGenerated: false,
     }
     const placeholderScaffoldForAnchor: UniversalProjectScaffold = {
-      runtime: state.frameworkConfig?.runtime || 'deferred_to_phase2_5',
+      runtime: state.frameworkConfig?.runtime || 'deferred_to_phase1_5',
       archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
       frameworkTitle: deferredFrameworkConfig.framework,
       hasUI: Boolean(state.frameworkConfig?.hasUI),
@@ -995,7 +995,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
       configFiles: [],
       skeletonFiles: [],
       dependencies: { runtime: declaredDependencies, devOrTest: declaredDevDependencies },
-      testing: { unitTestRunner: 'tbd_phase2_5', unitTestDir: 'tests', e2eTestRunner: 'tbd_phase2_5', e2eTestDir: 'tests' },
+      testing: { unitTestRunner: 'tbd_phase1_5', unitTestDir: 'tests', e2eTestRunner: 'tbd_phase1_5', e2eTestDir: 'tests' },
       lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
     }
     const deferredGlobalPhase1Anchor = buildGlobalPhase1Anchor({
@@ -1024,9 +1024,9 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
       llmConfirm.content && llmConfirm.content.trim().length > 0
         ? llmConfirm.content
         : `### ✅ Fase 1: Arquitectura de Solución Aprobada\n\n` +
-          `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
-          `La Arquitectura de Solución ha sido aprobada (modo HITL: \`${resolvedHitlMode}\`). ` +
-          `Avanzando a **Fase 2 (Diseño Técnico y Diseño Externo)**; el scaffolding multi-proyecto con generadores estándar se ejecutará en **Fase 2.5** tras cerrar todos los diseños técnicos.`
+        `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
+        `La Arquitectura de Solución ha sido aprobada (modo HITL: \`${resolvedHitlMode}\`). ` +
+          `Avanzando a **Fase 1.5 (Scaffolding por Proyecto)** para ejecutar el generador automático, crear la estructura de carpetas WBS por CLI y verificar la construcción básica antes de **Fase 2 (Diseño Técnico)**.`
     const deferredConfirmMsg = {
       role: 'assistant' as const,
       content: deferredConfirmContent,
@@ -1035,7 +1035,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     await emitSDLCProgress(
       state.sessionId,
       deferredConfirmMsg,
-      'Arquitectura de Solución aprobada. Iniciando Fase 2 (Diseño Técnico)...',
+      'Arquitectura de Solución aprobada. Iniciando Fase 1.5 (Scaffolding por Proyecto)...',
       '1_STRATEGY_AND_PLAN',
       llmConfirm.tokenUsage,
       'Fase 1: Arquitectura Aprobada',
@@ -1047,8 +1047,9 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
       declaredDevDependencies,
       hitlMode: resolvedHitlMode,
       phase1FrameworkAgreed: true,
-      phase2ScaffoldingCompleted: false,
-      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phase1_5ScaffoldingCompleted: false,
+      currentPhase: '1_5_PROJECT_SCAFFOLDING',
+      activeSkill: 'Project_Scaffolder',
       componentsGraph: updatedComponents,
       phaseEphemeralContext: {},
       messages: [...state.messages, deferredConfirmMsg],
@@ -1299,6 +1300,7 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
     hitlMode: resolvedHitlMode,
     ...(scaffoldLearnedGuardrails.length > 0 ? { learnedGuardrails: scaffoldLearnedGuardrails } : {}),
     phase1FrameworkAgreed: true,
+    phase1_5ScaffoldingCompleted: true,
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
     componentsGraph: updatedComponents,
     phaseEphemeralContext: {},

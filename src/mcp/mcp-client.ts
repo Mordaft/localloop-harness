@@ -354,7 +354,7 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
   },
   {
     roleId: 'Project_Scaffolder',
-    description: 'Fase 2.5 - Ingeniero de Scaffolding Multi-Proyecto (Generadores Estándar y Compilación Base)',
+    description: 'Fase 1.5 - Ingeniero de Scaffolding por Proyecto (Generadores Automáticos, Estructura WBS y Build Base)',
     primaryCategories: [
       'CLI_EXECUTION_AND_BUILD',
       'FILESYSTEM_AND_WORKSPACE',

@@ -146,6 +146,32 @@ export function resolveStalledSdlcRecovery(
     }
   }
 
+  if (phase === '1_5_PROJECT_SCAFFOLDING') {
+    if (storedValues.pendingAssistedExecution && updatePayload.assistedExecutionResponse) {
+      return {
+        asNode: 'phase3_assisted_execution',
+        patch: {
+          ...updatePayload,
+          pendingAssistedExecution: null,
+          activeComponentId: null,
+          currentPhase: '1_5_PROJECT_SCAFFOLDING',
+        },
+        description: 'Reanudando Fase 1.5 (Scaffolding por Proyecto) tras asistencia HITL / Tether.',
+      }
+    }
+    return {
+      asNode: 'phase1_confirm_framework',
+      patch: {
+        ...updatePayload,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: false,
+        pendingAssistedExecution: null,
+        activeComponentId: null,
+      },
+      description: 'Reanudando Fase 1.5 (Scaffolding por Proyecto) desde el entregable de Fase 1.',
+    }
+  }
+
   if (phase === '2_TECHNICAL_DESIGN_GATE' || phase === '3_COMPONENT_CONSTRUCTION') {
     if (storedValues.pendingAssistedExecution && updatePayload.assistedExecutionResponse) {
       return {
@@ -187,6 +213,7 @@ export function resolveStalledSdlcRecovery(
       patch: {
         ...updatePayload,
         phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
         componentsGraph: recoveredGraph,
         componentRepairCounts: repairCounts,
         activeComponentId: null,

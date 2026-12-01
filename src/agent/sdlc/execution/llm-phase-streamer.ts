@@ -84,7 +84,7 @@ export const PHASE_DEFAULT_ROLE_MAP: Partial<Record<SdlcPhase, string>> = {
   '0_DISCOVERY_RIGOR': 'ProjectRigor_Interviewer',
   '1_STRATEGY_AND_PLAN': 'GovernanceProject_Planner',
   '2_TECHNICAL_DESIGN_GATE': 'ComponentTechnical_Designer',
-  '2_5_PROJECT_SCAFFOLDING': 'Project_Scaffolder',
+  '1_5_PROJECT_SCAFFOLDING': 'Project_Scaffolder',
   '3_COMPONENT_CONSTRUCTION': 'Component_Implementer',
   '4_E2E_BUSINESS_AUDIT': 'E2EAutomation_Runner',
   '5_STRATEGIC_RESILIENCE': 'RootCause_Analyzer',
@@ -426,12 +426,12 @@ export async function streamLlmPhase(params: {
     const userContent: MessageContent =
       params.images && params.images.length > 0
         ? [
-            { type: 'text', text: userPrompt },
-            ...params.images.map((img) => ({
-              type: 'image_url' as const,
-              image_url: { url: img.dataUrl, detail: img.detail ?? 'auto' },
-            })),
-          ]
+          { type: 'text', text: userPrompt },
+          ...params.images.map((img) => ({
+            type: 'image_url' as const,
+            image_url: { url: img.dataUrl, detail: img.detail ?? 'auto' },
+          })),
+        ]
         : userPrompt
 
     const conversationMessages: ChatMessage[] = [
@@ -516,8 +516,8 @@ export async function streamLlmPhase(params: {
       if (response.thoughtBuffer.trim().length > 0) {
         accumulatedThought = accumulatedThought
           ? (accumulatedThought.includes(response.thoughtBuffer.trim())
-              ? accumulatedThought
-              : `${accumulatedThought}\n\n${response.thoughtBuffer.trim()}`)
+            ? accumulatedThought
+            : `${accumulatedThought}\n\n${response.thoughtBuffer.trim()}`)
           : response.thoughtBuffer.trim()
       }
 
@@ -654,14 +654,14 @@ export async function streamLlmPhase(params: {
               : Array.isArray(tc.args.subtareas)
                 ? tc.args.subtareas
                 : [
-                    {
-                      id: 'subtask_1',
-                      description: String(tc.args.taskDescription ?? tc.args.workGoal ?? 'Subtarea de componente'),
-                      acceptanceTest: String(tc.args.acceptanceTest ?? 'Verificar contrato del componente'),
-                      targetPath: String(tc.args.targetPath ?? 'src/components/module.ts'),
-                      skill: (tc.args.skill as AgentSkillName) ?? 'skill_coder',
-                    },
-                  ]
+                  {
+                    id: 'subtask_1',
+                    description: String(tc.args.taskDescription ?? tc.args.workGoal ?? 'Subtarea de componente'),
+                    acceptanceTest: String(tc.args.acceptanceTest ?? 'Verificar contrato del componente'),
+                    targetPath: String(tc.args.targetPath ?? 'src/components/module.ts'),
+                    skill: (tc.args.skill as AgentSkillName) ?? 'skill_coder',
+                  },
+                ]
 
             const normalizedTasks: ScopeTaskDefinition[] = rawTasks.flatMap(
               (item, idx): ScopeTaskDefinition[] => {
@@ -873,7 +873,7 @@ export async function streamLlmPhase(params: {
             toolName: tc.name,
             toolCallId: tc.id,
             content: sanitizedOutput.slice(0, 2000),
-          }).catch(() => {})
+          }).catch(() => { })
           callbacks?.onStepUpdate?.(sessionId)
         }
       }

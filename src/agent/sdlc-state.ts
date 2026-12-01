@@ -26,8 +26,8 @@ export type {
 export type SdlcPhase =
   | '0_DISCOVERY_RIGOR'
   | '1_STRATEGY_AND_PLAN'
+  | '1_5_PROJECT_SCAFFOLDING'
   | '2_TECHNICAL_DESIGN_GATE'
-  | '2_5_PROJECT_SCAFFOLDING'
   | '3_COMPONENT_CONSTRUCTION'
   | '4_E2E_BUSINESS_AUDIT'
   | '5_STRATEGIC_RESILIENCE'
@@ -53,6 +53,10 @@ export interface ProjectWorkspaceSpec {
   packageManager?: string
   /** Generador estándar de estructura para la tecnología (ej. 'pnpm create vite . --template react-ts', 'dotnet new webapi', 'go mod init ...') */
   standardGeneratorCmd?: string
+  /** Carpetas iniciales del WBS/módulos derivadas del entregable de Fase 1 que deben crearse por comando CLI */
+  wbsDirectories?: string[]
+  /** Ficheros o rutas mínimas esperadas tras ejecutar el generador y crear la estructura WBS */
+  expectedFiles?: string[]
   setupCmd?: string
   buildCmd?: string
   testCmd?: string
@@ -293,6 +297,10 @@ export interface UniversalProjectScaffold {
   }
   /** Generador oficial de estructura de proyecto si existe para la tecnología (ej. pnpm create vite, dotnet new, cargo init) */
   standardGeneratorCmd?: string
+  /** Carpetas iniciales del WBS/módulos derivadas del entregable de Fase 1 para crear por comando CLI */
+  wbsDirectories?: string[]
+  /** Ficheros o rutas mínimas esperadas para verificar que la estructura generada existe */
+  expectedFiles?: string[]
   /** Carpeta raíz relativa del proyecto en entornos multi-proyecto (default '.') */
   projectRootDir?: string
   /** Identificador del proyecto en entornos multi-proyecto */
@@ -487,7 +495,7 @@ export const SDLCState = Annotation.Root({
     reducer: (_, next) => next,
     default: () => false,
   }),
-  phase2ScaffoldingCompleted: Annotation<boolean>({
+  phase1_5ScaffoldingCompleted: Annotation<boolean>({
     reducer: (_, next) => next,
     default: () => false,
   }),
