@@ -387,11 +387,55 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           : {}),
       }
 
+      const resolvedPriorWaiting: SdlcActivityEntry[] = []
+      const shouldResolvePhaseWaiting = (e: SdlcActivityEntry): boolean => {
+        if (e.status !== 'waiting') return false
+        if (nodeName === 'phase0_process_discovery' && e.phase === '0_DISCOVERY_RIGOR') {
+          return true
+        }
+        if (
+          nodeName === 'phase1_confirm_framework' &&
+          Boolean(result.phase1FrameworkAgreed) &&
+          e.phase === '1_STRATEGY_AND_PLAN' &&
+          (e.iteration || 1) === currentIteration
+        ) {
+          return true
+        }
+        if (
+          nodeName === 'phase3_assisted_execution' &&
+          !result.pendingAssistedExecution &&
+          (e.iteration || 1) === currentIteration
+        ) {
+          if (effectiveCompId) {
+            return e.componentId === effectiveCompId
+          }
+          return e.phase === '2_5_PROJECT_SCAFFOLDING' || e.phase === '3_COMPONENT_CONSTRUCTION'
+        }
+        if (
+          nodeName === 'phase4_business_decision' &&
+          result.currentPhase !== '4_E2E_BUSINESS_AUDIT' &&
+          e.phase === '4_E2E_BUSINESS_AUDIT' &&
+          (e.iteration || 1) === currentIteration
+        ) {
+          return true
+        }
+        return false
+      }
+
+      for (const prev of existingTimeline) {
+        if (shouldResolvePhaseWaiting(prev)) {
+          resolvedPriorWaiting.push({
+            ...prev,
+            status: 'completed',
+          })
+        }
+      }
+
       const extraEntries = Array.isArray(result.activityTimeline) ? result.activityTimeline : []
       return {
         ...result,
         ...(nextIteration > currentIteration ? { iterationNumber: nextIteration } : {}),
-        activityTimeline: [...extraEntries, entry],
+        activityTimeline: [...resolvedPriorWaiting, ...extraEntries, entry],
       }
     } catch (err) {
       // No interferimos con el manejo de errores del grafo, pero dejamos traza temporal limpia si se re-lanza
@@ -530,6 +574,82 @@ export function buildLiveSdlcTimeline(
     })
   }
 
+  const maxIterFromRaw = rawEntries.reduce((acc, e) => Math.max(acc, e.iteration || 1), 1)
+  const effectiveMaxIter = Math.max(maxIterFromRaw, safeState.iterationNumber || 1)
+
+  // Normalizar entradas HITL históricas que quedaron con status 'waiting' cuando ya fueron respondidas
+  // o cuando el flujo ya avanzó a una actividad/fase/iteración posterior.
+  const isWaitingEntryResolved = (entry: SdlcActivityEntry, idx: number): boolean => {
+    if (entry.status !== 'waiting') return false
+    const entryIter = entry.iteration || 1
+    if (entryIter < effectiveMaxIter) return true
+
+    if (entry.phase === '0_DISCOVERY_RIGOR') {
+      if (safeState.discoveryCompleted || currentPhase !== '0_DISCOVERY_RIGOR') return true
+      return rawEntries.slice(idx + 1).some((later) => later.status !== 'waiting')
+    }
+
+    if (entry.phase === '1_STRATEGY_AND_PLAN') {
+      if (
+        safeState.phase1FrameworkAgreed ||
+        (currentPhase !== '0_DISCOVERY_RIGOR' && currentPhase !== '1_STRATEGY_AND_PLAN')
+      ) {
+        return true
+      }
+      return rawEntries
+        .slice(idx + 1)
+        .some((later) => (later.iteration || 1) === entryIter && later.status !== 'waiting')
+    }
+
+    if (entry.phase === '2_5_PROJECT_SCAFFOLDING' || entry.phase === '3_COMPONENT_CONSTRUCTION') {
+      if (
+        currentPhase === '4_E2E_BUSINESS_AUDIT' ||
+        currentPhase === '5_STRATEGIC_RESILIENCE' ||
+        currentPhase === '6_DOCUMENTATION_PROJECTION' ||
+        currentPhase === 'COMPLETED'
+      ) {
+        return true
+      }
+      if (entry.componentId) {
+        if (safeState.componentsGraph?.[entry.componentId]?.status === 'VERIFIED') return true
+        const hasLaterForComp = rawEntries
+          .slice(idx + 1)
+          .some((later) => later.componentId === entry.componentId && later.status !== 'waiting')
+        if (hasLaterForComp) return true
+        const isStillPendingForComp =
+          safeState.pendingAssistedExecution?.componentId === entry.componentId ||
+          (nextNodes.includes('phase3_assisted_execution') && activeComponentId === entry.componentId)
+        return !isStillPendingForComp
+      }
+      if (safeState.phase2ScaffoldingCompleted) return true
+      const hasLater = rawEntries.slice(idx + 1).some((later) => later.status !== 'waiting')
+      if (hasLater) return true
+      return !safeState.pendingAssistedExecution && !nextNodes.includes('phase3_assisted_execution')
+    }
+
+    if (entry.phase === '4_E2E_BUSINESS_AUDIT') {
+      if (
+        Boolean(safeState.businessApproval) ||
+        currentPhase === '5_STRATEGIC_RESILIENCE' ||
+        currentPhase === '6_DOCUMENTATION_PROJECTION' ||
+        currentPhase === 'COMPLETED'
+      ) {
+        return true
+      }
+      return rawEntries
+        .slice(idx + 1)
+        .some((later) => (later.iteration || 1) === entryIter && later.status !== 'waiting')
+    }
+
+    return rawEntries.slice(idx + 1).some((later) => later.status !== 'waiting')
+  }
+
+  for (let i = 0; i < rawEntries.length; i++) {
+    if (isWaitingEntryResolved(rawEntries[i], i)) {
+      rawEntries[i] = { ...rawEntries[i], status: 'completed' }
+    }
+  }
+
   // Determinar componentes planificados (DAG real de Fase 1 o borrador de Paso 3 de Fase 0)
   const realComponents = Object.values(safeState.componentsGraph || {})
   const phase0DraftComponents: ComponentNode[] =
@@ -640,7 +760,7 @@ export function buildLiveSdlcTimeline(
           ? plannedFallbackStatus
           : entries.some((e) => e.status === 'running')
             ? 'running'
-            : entries.some((e) => e.status === 'waiting')
+            : entries[entries.length - 1]?.status === 'waiting'
               ? 'waiting'
               : entries.some((e) => e.status === 'failed') &&
                   entries[entries.length - 1]?.status === 'failed'

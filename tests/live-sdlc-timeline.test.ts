@@ -351,6 +351,118 @@ async function runLiveSdlcTimelineTests(): Promise<void> {
   assert(legacyTimeline.summary.completedActivities >= 1, 'Debe reconstruir actividad completada desde progressEvents')
   console.log('✓ Compatibilidad retroactiva verificada.')
 
+  // ---------------------------------------------------------------------------
+  // Test 6: Transición de estado HITL (no quedarse en 'waiting' tras contestar)
+  // ---------------------------------------------------------------------------
+  console.log('[Test 6] Verificando que al responder un flujo HITL el estado pasa de waiting a completed...')
+  const phase1StillWaiting = buildLiveSdlcTimeline(
+    {
+      currentPhase: '1_STRATEGY_AND_PLAN',
+      discoveryCompleted: true,
+      phase1FrameworkAgreed: false,
+      activityTimeline: [
+        {
+          id: 'phase1_strategy_and_plan::iter1::a1',
+          nodeName: 'phase1_strategy_and_plan',
+          label: 'Plan WBS, DAG y Scaffolding',
+          phase: '1_STRATEGY_AND_PLAN',
+          iteration: 1,
+          kind: 'planned',
+          status: 'waiting',
+          startedAt: new Date(t0).toISOString(),
+          endedAt: new Date(t0 + 5_000).toISOString(),
+          durationMs: 5_000,
+        },
+      ],
+    },
+    ['phase1_confirm_framework'],
+    { nowMs: t0 + 10_000 },
+  )
+  const p1LaneWaiting = phase1StillWaiting.iterations[0].lanes.find((l) => l.phase === '1_STRATEGY_AND_PLAN')
+  assert.strictEqual(p1LaneWaiting?.status, 'waiting', 'Mientras el usuario no responde Fase 1 debe permanecer en waiting')
+
+  // Escenario de sesión ya persistida donde phase1_strategy_and_plan quedó 'waiting' pero el usuario ya confirmó y Fase 2 está en curso
+  const phase1Answered = buildLiveSdlcTimeline(
+    {
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      discoveryCompleted: true,
+      phase1FrameworkAgreed: true,
+      activeComponentId: 'comp_ui',
+      componentsGraph: {
+        comp_ui: { id: 'comp_ui', name: 'UI', description: 'UI', dependsOn: [], status: 'IN_DESIGN' },
+      },
+      activityTimeline: [
+        {
+          id: 'phase1_strategy_and_plan::iter1::a1',
+          nodeName: 'phase1_strategy_and_plan',
+          label: 'Plan WBS, DAG y Scaffolding',
+          phase: '1_STRATEGY_AND_PLAN',
+          iteration: 1,
+          kind: 'planned',
+          status: 'waiting',
+          startedAt: new Date(t0).toISOString(),
+          endedAt: new Date(t0 + 5_000).toISOString(),
+          durationMs: 5_000,
+        },
+        {
+          id: 'phase1_confirm_framework::iter1::a1',
+          nodeName: 'phase1_confirm_framework',
+          label: 'Confirmación Marco y Scaffolding (HITL)',
+          phase: '1_STRATEGY_AND_PLAN',
+          iteration: 1,
+          kind: 'hitl',
+          status: 'completed',
+          startedAt: new Date(t0 + 6_000).toISOString(),
+          endedAt: new Date(t0 + 7_000).toISOString(),
+          durationMs: 1_000,
+        },
+      ],
+    },
+    [],
+    { nowMs: t0 + 20_000 },
+  )
+  const p1LaneAnswered = phase1Answered.iterations[0].lanes.find((l) => l.phase === '1_STRATEGY_AND_PLAN')
+  assert.strictEqual(
+    p1LaneAnswered?.status,
+    'completed',
+    'Tras contestar HITL de Fase 1, la fase debe pasar a completed y no quedarse en waiting',
+  )
+  assert.strictEqual(
+    phase1Answered.summary.waitingActivities,
+    0,
+    'No deben quedar actividades en waiting tras responder HITL de Fase 1',
+  )
+
+  // Verificar que withActivityTimeline también cierra entradas previas en waiting al completar phase1_confirm_framework
+  const wrappedConfirm = withActivityTimeline('phase1_confirm_framework', async () => ({
+    phase1FrameworkAgreed: true,
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+  }))
+  const confirmOut = await wrappedConfirm({
+    iterationNumber: 1,
+    activityTimeline: [
+      {
+        id: 'phase1_strategy_and_plan::iter1::a1',
+        nodeName: 'phase1_strategy_and_plan',
+        label: 'Plan WBS, DAG y Scaffolding',
+        phase: '1_STRATEGY_AND_PLAN',
+        iteration: 1,
+        kind: 'planned',
+        status: 'waiting',
+        startedAt: new Date(t0).toISOString(),
+        endedAt: new Date(t0 + 5_000).toISOString(),
+        durationMs: 5_000,
+      },
+    ],
+  } as unknown as SDLCStateType)
+  const updatedPrevWaiting = confirmOut.activityTimeline?.find((e) => e.id === 'phase1_strategy_and_plan::iter1::a1')
+  assert.strictEqual(
+    updatedPrevWaiting?.status,
+    'completed',
+    'withActivityTimeline debe actualizar la entrada previa en waiting a completed al confirmar HITL',
+  )
+  console.log('✓ Transición de estado HITL (waiting -> completed) verificada.')
+
   console.log('\n=== ¡Todas las pruebas del Mapa Vivo & Timeline SDLC pasaron con éxito! ===')
 }
 
