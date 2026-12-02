@@ -209,7 +209,7 @@ function ensureSolutionProjects(
 }
 
 /**
- * NODO 1: Estrategia, Fundamentos & PlanificaciÃ³n con Dependencias Fin-Inicio
+ * NODO 1: Estrategia, Fundamentos & Planificación con Dependencias Fin-Inicio
  * Mapea la necesidad con componentes y genera el DAG con dependencias estrictas.
  */
 export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
@@ -242,27 +242,27 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         }
       }
     } else {
-      // Ejemplo de descomposiciÃ³n canÃ³nica: Core -> Service -> UI/Integration
+      // Ejemplo de descomposición canónica: Core -> Service -> UI/Integration
       componentsGraph['comp_core'] = {
         id: 'comp_core',
-        name: 'MÃ³dulo Core / Dominio',
+        name: 'Módulo Core / Dominio',
         description: 'Entidades y contratos centrales de negocio.',
         targetState: 'DESIRED',
-        dependsOn: [], // RaÃ­z: no depende de nadie
+        dependsOn: [], // Raíz: no depende de nadie
         status: 'READY',
       }
       componentsGraph['comp_service'] = {
         id: 'comp_service',
-        name: 'Servicio de AplicaciÃ³n & OrquestaciÃ³n',
-        description: 'LÃ³gica de orquestaciÃ³n de casos de uso.',
+        name: 'Servicio de Aplicación & Orquestación',
+        description: 'Lógica de orquestación de casos de uso.',
         targetState: 'DESIRED',
         dependsOn: ['comp_core'], // Fin-Inicio: solo inicia tras verificar comp_core
         status: 'BLOCKED',
       }
       componentsGraph['comp_integration'] = {
         id: 'comp_integration',
-        name: 'Adaptador de IntegraciÃ³n / Interfaz',
-        description: 'ExposiciÃ³n externa y manejo de eventos.',
+        name: 'Adaptador de Integración / Interfaz',
+        description: 'Exposición externa y manejo de eventos.',
         targetState: 'TRANSITION',
         dependsOn: ['comp_service'], // Fin-Inicio: solo inicia tras verificar comp_service
         status: 'BLOCKED',
@@ -272,12 +272,12 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
 
   const projectPlan = {
     milestones: [
-      { id: 'M1', target: 'DefiniciÃ³n de Arquitectura & Dependencias', completed: true },
-      { id: 'M2', target: 'IngenierÃ­a de Componentes y Tests Unitarios', completed: false },
-      { id: 'M3', target: 'VerificaciÃ³n E2E y AprobaciÃ³n Formal de Negocio', completed: false },
+      { id: 'M1', target: 'Definición de Arquitectura & Dependencias', completed: true },
+      { id: 'M2', target: 'Ingeniería de Componentes y Tests Unitarios', completed: false },
+      { id: 'M3', target: 'Verificación E2E y Aprobación Formal de Negocio', completed: false },
     ],
     backlog: state.projectPlan?.backlog || [
-      { id: 'BL-1', title: 'ImplementaciÃ³n de Funcionalidad Base', priority: 1, status: 'IN_PROGRESS' },
+      { id: 'BL-1', title: 'Implementación de Funcionalidad Base', priority: 1, status: 'IN_PROGRESS' },
     ],
   }
 
@@ -312,7 +312,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     }
   }
 
-  // Elaborar la Propuesta de SoluciÃ³n TÃ©cnica inicial por componente (contratos, trade-offs, deuda tÃ©cnica y modo de construcciÃ³n)
+  // Elaborar la Propuesta de Solución Técnica inicial por componente (contratos, trade-offs, deuda técnica y modo de construcción)
   const initialTechnicalDesigns: Record<string, TechnicalDesignProposal[]> = {
     ...(state.technicalDesigns || {}),
   }
@@ -349,11 +349,11 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         debtRecord = {
           id: `DEBT-${comp.id.toUpperCase()}`,
           componentId: comp.id,
-          title: `Deuda TÃ©cnica Transicional de Convivencia: ${comp.name}`,
+          title: `Deuda Técnica Transicional de Convivencia: ${comp.name}`,
           description:
-            'Fachada temporal de adaptaciÃ³n para convivencia gradual con sistemas existentes.',
+            'Fachada temporal de adaptación para convivencia gradual con sistemas existentes.',
           riskLevel: 'MEDIO',
-          mitigationPlan: `Desacoplar progresivamente y retirar ${comp.id} al completar la transiciÃ³n.`,
+          mitigationPlan: `Desacoplar progresivamente y retirar ${comp.id} al completar la transición.`,
           syncedToMcp: Boolean(state.mcpServerConfig?.connected),
           createdAt: new Date().toISOString(),
         }
@@ -366,14 +366,14 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         status: isTransition ? 'APPROVED_WITH_DEBT' : 'APPROVED',
         chosenApproachName: chosen.approachName,
         feedback: isTransition
-          ? 'Propuesta tÃ©cnica con registro de deuda tÃ©cnica por componente de transiciÃ³n.'
-          : `Propuesta tÃ©cnica alineada con ${state.marketArchStandard}.`,
+          ? 'Propuesta técnica con registro de deuda técnica por componente de transición.'
+          : `Propuesta técnica alineada con ${state.marketArchStandard}.`,
         debtRecord,
       }
     }
   }
 
-  // Si el marco de referencia y propuesta tÃ©cnica ya fueron aprobados previamente, avanzamos a Fase 1.5 (o Fase 2 si ya se completÃ³)
+  // Si el marco de referencia y propuesta técnica ya fueron aprobados previamente, avanzamos a Fase 1.5 (o Fase 2 si ya se completó)
   if (state.phase1FrameworkAgreed) {
     return {
       componentsGraph,
@@ -392,7 +392,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
   const initiativeNarrative =
     state.phase0Data?.step1?.rawBusinessLanguageText ||
     state.useCases?.[0]?.expectedBusinessOutcome ||
-    'EspecificaciÃ³n funcional capturada en Fase 0.'
+    'Especificación funcional capturada en Fase 0.'
   const capturedNeedsMd =
     state.phase0Data?.step1?.needsList && state.phase0Data.step1.needsList.length > 0
       ? state.phase0Data.step1.needsList
@@ -407,7 +407,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     designs: Record<string, TechnicalDesignProposal[]> = initialTechnicalDesigns,
     resolvedScaffold?: UniversalProjectScaffold,
   ) => {
-    const presetTitle = resolvedScaffold?.frameworkTitle || 'A determinar por el Arquitecto TÃ©cnico (LLD)'
+    const presetTitle = resolvedScaffold?.frameworkTitle || 'A determinar por el Arquitecto Técnico (LLD)'
     const presetManifests =
       resolvedScaffold && resolvedScaffold.manifestFiles.length > 0
         ? resolvedScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')
@@ -419,22 +419,22 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         const contractSummary =
           prop?.contracts
             .map((ct: { name: string; schema: string }) => `\`${ct.name}\``)
-            .join(', ') || 'Contrato estÃ¡ndar'
+            .join(', ') || 'Contrato estándar'
         const requiresDecomp =
           c.dependsOn.length > 0 ||
           c.description.length > 90 ||
           /ui|interfaz|portal|motor|engine|service|orquest/i.test(`${c.name} ${c.description}`)
         const buildStrategy = requiresDecomp
-          ? 'DescomposiciÃ³n previa en subtareas verificables (`plan_and_delegate_tasks`)'
-          : 'ConstrucciÃ³n directa atÃ³mica (`fs_write_file` + test unitario)'
+          ? 'Descomposición previa en subtareas verificables (`plan_and_delegate_tasks`)'
+          : 'Construcción directa atómica (`fs_write_file` + test unitario)'
         return (
           `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${c.dependsOn.length > 0
             ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
-            : 'Ninguno (Componente RaÃ­z)'
+            : 'Ninguno (Componente Raíz)'
           }\n` +
           `  > *Responsabilidad:* ${c.description}\n` +
-          `  > *Enfoque TÃ©cnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
-          `  > *Estrategia de ConstrucciÃ³n:* ${buildStrategy}`
+          `  > *Enfoque Técnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
+          `  > *Estrategia de Construcción:* ${buildStrategy}`
         )
       })
       .join('\n')
@@ -448,39 +448,39 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       .join('\n\n')
 
     return (
-      `### ðŸ“‹ Fase 1: EvaluaciÃ³n de Requerimientos y Propuesta de SoluciÃ³n TÃ©cnica (DAG Fin-Inicio)\n\n` +
-      `He procesado tu definiciÃ³n de la **Fase 0** para **${initiativeTitle}** y he diseÃ±ado la **Propuesta de SoluciÃ³n TÃ©cnica** que servirÃ¡ de base para el bucle iterativo de construcciÃ³n:\n\n` +
-      `#### 0. SÃ­ntesis de tu DefiniciÃ³n y Requerimientos Capturados (Fase 0)\n` +
+      `### 📋 Fase 1: Evaluación de Requerimientos y Propuesta de Solución Técnica (DAG Fin-Inicio)\n\n` +
+      `He procesado tu definición de la **Fase 0** para **${initiativeTitle}** y he diseñado la **Propuesta de Solución Técnica** que servirá de base para el bucle iterativo de construcción:\n\n` +
+      `#### 0. Síntesis de tu Definición y Requerimientos Capturados (Fase 0)\n` +
       `* **Iniciativa:** ${initiativeTitle}\n` +
       `* **Narrativa / Objetivo:** ${initiativeNarrative}\n` +
       `* **Requerimientos de Negocio Incorporados:**\n${capturedNeedsMd}\n\n` +
       `#### 1. Plan de Hitos de Negocio (WBS)\n` +
-      `* **Hito 1 (DiseÃ±o de SoluciÃ³n TÃ©cnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
-      `* **Hito 2 (Bucle Iterativo de ConstrucciÃ³n de Componentes):** ConstrucciÃ³n por componente (directa o mediante descomposiciÃ³n previa en subtareas) y validaciÃ³n unitaria en Sandbox.\n` +
-      `* **Hito 3 (TransiciÃ³n & AuditorÃ­a E2E):** Convivencia con sistemas existentes, verificaciÃ³n E2E y auditorÃ­a de resultados de negocio.\n\n` +
-      `#### 2. DiseÃ±o de Componentes, Estrategia de ConstrucciÃ³n y Dependencias Fin-Inicio (DAG)\n` +
+      `* **Hito 1 (Diseño de Solución Técnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
+      `* **Hito 2 (Bucle Iterativo de Construcción de Componentes):** Construcción por componente (directa o mediante descomposición previa en subtareas) y validación unitaria en Sandbox.\n` +
+      `* **Hito 3 (Transición & Auditoría E2E):** Convivencia con sistemas existentes, verificación E2E y auditoría de resultados de negocio.\n\n` +
+      `#### 2. Diseño de Componentes, Estrategia de Construcción y Dependencias Fin-Inicio (DAG)\n` +
       `${cList}\n\n` +
-      `#### 3. TopologÃ­a Visual del Grafo (Diagrama Mermaid)\n` +
+      `#### 3. Topología Visual del Grafo (Diagrama Mermaid)\n` +
       `${generateMermaidDag(comps)}\n\n` +
-      `#### 4. Contratos TÃ©cnicos Base Propuestos\n` +
+      `#### 4. Contratos Técnicos Base Propuestos\n` +
       `${cMarkdown}\n\n` +
       `#### 5. Marco de Referencia del Desarrollo y Estructura Propuesta\n` +
-      `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estÃ¡ndar:\n` +
+      `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estándar:\n` +
       `* **Framework / Stack sugerido:** \`${presetTitle}\`\n` +
       `* **Manifiestos y scripts previstos:** ${presetManifests}\n\n` +
-      `ðŸ’¬ **IteraciÃ³n con el Usuario (Fase 1 - Marco de Referencia y AprobaciÃ³n de Propuesta TÃ©cnica):**\n` +
-      `Por favor, revisa esta **Propuesta de SoluciÃ³n TÃ©cnica** e indÃ­came en el chat si la apruebas o si deseas ajustar algÃºn componente, contrato o el marco tecnolÃ³gico.\n` +
-      `Con tu aprobaciÃ³n:\n` +
-      `1. GenerarÃ© los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raÃ­z del workspace.\n` +
-      `2. Entraremos en el **bucle autÃ³nomo de construcciÃ³n de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la soluciÃ³n integrable.\n\n` +
-      `> âš™ï¸ **Pausa de Fase 1 (HITL):** Esperando tu aprobaciÃ³n o ajustes de la propuesta tÃ©cnica en el chat para formalizar el setup e iniciar el bucle de construcciÃ³n.`
+      `💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia y Aprobación de Propuesta Técnica):**\n` +
+      `Por favor, revisa esta **Propuesta de Solución Técnica** e indícame en el chat si la apruebas o si deseas ajustar algún componente, contrato o el marco tecnológico.\n` +
+      `Con tu aprobación:\n` +
+      `1. Generaré los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raíz del workspace.\n` +
+      `2. Entraremos en el **bucle autónomo de construcción de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la solución integrable.\n\n` +
+      `> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu aprobación o ajustes de la propuesta técnica en el chat para formalizar el setup e iniciar el bucle de construcción.`
     )
   }
 
   const fallbackPlan = () => ({
     content: generateProposalMarkdown(),
     thought:
-      'Evaluando requerimientos tÃ©cnicos junto a los componentes de alto nivel, diseÃ±ando contratos de soluciÃ³n tÃ©cnica y preparando propuesta para aprobaciÃ³n HITL...',
+      'Evaluando requerimientos técnicos junto a los componentes de alto nivel, diseñando contratos de solución técnica y preparando propuesta para aprobación HITL...',
   })
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
@@ -496,26 +496,26 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÃ“N â€” 0 LÃNEAS DE CÃ“DIGO Y SIN SCAFFOLDING FÃSICO): EstÃ¡ TERMINANTEMENTE PROHIBIDO emitir cÃ³digo fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automÃ¡ticos y creaciÃ³n de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del DiseÃ±o TÃ©cnico). Tu entrega principal y obligatoria es un documento de Arquitectura de SoluciÃ³n EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirÃ¡ como base fundamental de todo el proyecto. NUNCA sustituyas la redacciÃ³n del anÃ¡lisis arquitectÃ³nico completo por llamadas a herramientas. Incluye obligatoriamente: (1) anÃ¡lisis detallado de requerimientos funcionales/no funcionales y WBS con los mÃ³dulos a desarrollar, (2) arquitectura de soluciÃ³n, topologÃ­a de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnolÃ³gico con el generador automÃ¡tico oficial previsto para Fase 1.5 (vÃ­a Tether), (3) diseÃ±o arquitectÃ³nico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json segÃºn estÃ¡ndares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automáticos y creación de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS con los módulos a desarrollar, (2) arquitectura de solución, topología de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnológico con el generador automático oficial previsto para Fase 1.5 (vía Tether), (3) diseño arquitectónico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
-${designDoc ? `\nNota Visual: Se adjunta el documento grÃ¡fico conceptual (${designDoc.name}, ${designDoc.mimeType}). Ãšsalo para dimensionar la interfaz, los componentes visuales y la arquitectura de soluciÃ³n.\n` : ''}
-Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin cÃ³digo fuente) para aprobaciÃ³n del usuario incluyendo obligatoriamente:
-1. **EvaluaciÃ³n de Requerimientos y Plan de Hitos (WBS):** anÃ¡lisis profundo de los requisitos funcionales, no funcionales, mÃ³dulos a desarrollar, riesgos arquitectÃ³nicos y criterios de calidad.
-2. **Arquitectura de SoluciÃ³n, TopologÃ­a de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raÃ­z), especifica para cada proyecto el stack tecnolÃ³gico seleccionado, el generador automÃ¡tico oficial que se ejecutarÃ¡ en **Fase 1.5** (vÃ­a Tether) y la estructura inicial de carpetas adaptada al WBS que se crearÃ¡ por comando de lÃ­nea.
-3. **DiseÃ±o ArquitectÃ³nico por Componente:** responsabilidades exactas, lÃ­mites de dominio (DDD), relaciones con otros componentes, anÃ¡lisis de trade-offs y estrategia de evoluciÃ³n.
+${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura de solución.\n` : ''}
+Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin código fuente) para aprobación del usuario incluyendo obligatoriamente:
+1. **Evaluación de Requerimientos y Plan de Hitos (WBS):** análisis profundo de los requisitos funcionales, no funcionales, módulos a desarrollar, riesgos arquitectónicos y criterios de calidad.
+2. **Arquitectura de Solución, Topología de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raíz), especifica para cada proyecto el stack tecnológico seleccionado, el generador automático oficial que se ejecutará en **Fase 1.5** (vía Tether) y la estructura inicial de carpetas adaptada al WBS que se creará por comando de línea.
+3. **Diseño Arquitectónico por Componente:** responsabilidades exactas, límites de dominio (DDD), relaciones con otros componentes, análisis de trade-offs y estrategia de evolución.
 4. **Diagramas de Secuencia y Grafo de Dependencias Fin-Inicio (DAG):**
    - Un diagrama \`\`\`mermaid\nsequenceDiagram\n...\`\`\` explicando el orden de actividades y flujos clave.
-   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs Ãºnicos y dependencias Fin-Inicio (puedes acompaÃ±arlo con \`create_components_dag\` sin omitir el diagrama ni la descripciÃ³n).
-5. **Interfaces y Contratos EstÃ¡ndar (YAML / JSON â€” 0 cÃ³digo):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
-    6. ** Solicitud explÃ­cita de aprobaciÃ³n al usuario(HITL Fase 1):** pide confirmaciÃ³n para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador AutomÃ¡tico y Build Base) ** y posteriormente a Fase 2(DiseÃ±o TÃ©cnico y DiseÃ±o Externo), recordando que puede indicar * "solo detener en caso de decisiones crÃ­ticas" * para acelerar el ciclo.`,
+   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs únicos y dependencias Fin-Inicio (puedes acompañarlo con \`create_components_dag\` sin omitir el diagrama ni la descripción).
+5. **Interfaces y Contratos Estándar (YAML / JSON — 0 código):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
+    6. ** Solicitud explícita de aprobación al usuario(HITL Fase 1):** pide confirmación para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador Automático y Build Base) ** y posteriormente a Fase 2(Diseño Técnico y Diseño Externo), recordando que puede indicar * "solo detener en caso de decisiones críticas" * para acelerar el ciclo.`,
   })
 
   const llmPlan = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 1: Propuesta de SoluciÃ³n TÃ©cnica y DAG â€”[Skill: ${ resolvedSkill.skill.name }]`,
+    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG —[Skill: ${ resolvedSkill.skill.name }]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     maxToolIterations: 5,
@@ -551,7 +551,7 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
     } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
       const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
       if (validComps.length > 0) {
-        // Purgar los componentes canÃ³nicos de plantilla inicial si el modelo proporciona componentes especÃ­ficos
+        // Purgar los componentes canónicos de plantilla inicial si el modelo proporciona componentes específicos
         const hasNonCanonical = validComps.some(
           (c: any) => !['comp_core', 'comp_service', 'comp_integration'].includes(String(c.id).trim()),
         )
@@ -628,7 +628,7 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
     }
   }
 
-  // Respaldo de componentes: si el LLM no ejecutÃ³ create_components_dag pero detallÃ³ el DAG en Mermaid o texto
+  // Respaldo de componentes: si el LLM no ejecutó create_components_dag pero detalló el DAG en Mermaid o texto
   const calledCreateDag = llmPlan.toolCalls.some(
     (tc) => tc.name === 'create_components_dag' && Array.isArray(tc.args.components) && tc.args.components.length > 0,
   )
@@ -672,8 +672,8 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
     }
   }
 
-  // Fase 1 (Arquitectura de SoluciÃ³n â€” 0 lÃ­neas de cÃ³digo y 0 scaffolding fÃ­sico):
-  // Fase 1.5 es el Ãºnico responsable de materializar el scaffolding de los 1..N proyectos declarados.
+  // Fase 1 (Arquitectura de Solución — 0 líneas de código y 0 scaffolding físico):
+  // Fase 1.5 es el único responsable de materializar el scaffolding de los 1..N proyectos declarados.
   // Sanitizar cualquier fragmento residual de <tool_call>, <function=...>, <parameter=...> del texto del LLM
   const sanitizedPlanContent = llmPlan.content
     ? llmPlan.content
@@ -716,12 +716,12 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
   const combinedTokenUsage = llmPlan.tokenUsage
 
   const projectsSummarySection =
-    `\n\n---\n### ðŸ“ Fase 1: Arquitectura de SoluciÃ³n y Encargo de Proyectos (${solutionProjects.length})\n` +
+    `\n\n---\n### 📐 Fase 1: Arquitectura de Solución y Encargo de Proyectos (${solutionProjects.length})\n` +
     solutionProjects
-      .map((p) => `- **${p.name}** (\`${p.projectId}\`) â†’ carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\``)
+      .map((p) => `- **${p.name}** (\`${p.projectId}\`) → carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\``)
       .join('\n') +
     `\n* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
-    `* **Scaffolding (Fase 1.5):** Se ejecutarÃ¡ tras tu aprobaciÃ³n proyecto por proyecto vÃ­a Tether CLI + HITL.`
+    `* **Scaffolding (Fase 1.5):** Se ejecutará tras tu aprobación proyecto por proyecto vía Tether CLI + HITL.`
 
   const proposalWithSummary = `${effectiveProposalContent}${projectsSummarySection}`
 
@@ -729,13 +729,13 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
     role: 'assistant' as const,
     content:
       proposalWithSummary.includes('Pausa de Fase 1') ||
-        proposalWithSummary.includes('IteraciÃ³n con el Usuario (Fase 1')
+        proposalWithSummary.includes('Iteración con el Usuario (Fase 1')
         ? proposalWithSummary
-        : `${proposalWithSummary}\n\n---\nðŸ’¬ **IteraciÃ³n con el Usuario (Fase 1 - AprobaciÃ³n de Arquitectura):** Revisa la Arquitectura de SoluciÃ³n y la lista de proyectos (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones crÃ­ticas"* para acelerar el resto del flujo.\n> âš™ï¸ **Pausa de Fase 1 (HITL):** Esperando tu confirmaciÃ³n para iniciar **Fase 1.5 (Scaffolding por Proyecto)**.`,
+        : `${proposalWithSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Aprobación de Arquitectura):** Revisa la Arquitectura de Solución y la lista de proyectos (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones críticas"* para acelerar el resto del flujo.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para iniciar **Fase 1.5 (Scaffolding por Proyecto)**.`,
     thought: combinedThought,
   }
 
-  // Persistir documento revisable de Arquitectura de SoluciÃ³n bajo .localloop/
+  // Persistir documento revisable de Arquitectura de Solución bajo .localloop/
   try {
     const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
     await writeWorkspaceFileDirect(archDocPath, proposalWithSummary)
@@ -757,10 +757,10 @@ Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin
   await emitSDLCProgress(
     state.sessionId,
     phase1Msg,
-    'Propuesta de SoluciÃ³n TÃ©cnica y Proyectos (Esperando AprobaciÃ³n HITL)',
+    'Propuesta de Solución Técnica y Proyectos (Esperando Aprobación HITL)',
     '1_STRATEGY_AND_PLAN',
     combinedTokenUsage,
-    'Fase 1: Propuesta de SoluciÃ³n TÃ©cnica',
+    'Fase 1: Propuesta de Solución Técnica',
   )
 
   return {
