@@ -196,6 +196,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
               properties: {
                 id: { type: 'string' },
                 name: { type: 'string' },
+                projectId: { type: 'string', description: 'Identificador del proyecto al que pertenece el componente.' },
                 dependsOn: { type: 'array', items: { type: 'string' } },
               },
               required: ['id', 'name', 'dependsOn'],
@@ -203,6 +204,43 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
           },
         },
         required: ['components'],
+      },
+    },
+  })
+
+  map.set('declare_solution_projects', {
+    type: 'function',
+    function: {
+      name: 'declare_solution_projects',
+      description:
+        'Declara la lista explícita de 1 a N proyectos que componen la solución aprobada en Fase 1 para que Fase 1.5 materialice el scaffolding de cada uno dentro de su carpeta raíz.',
+      parameters: {
+        type: 'object',
+        properties: {
+          projects: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                projectId: { type: 'string', description: 'Identificador único del proyecto (ej. "web", "api", "app").' },
+                name: { type: 'string', description: 'Nombre descriptivo del proyecto.' },
+                rootDir: { type: 'string', description: 'Carpeta raíz relativa al workspace donde se creará el proyecto (ej. "apps/web", "services/api", "mi-app").' },
+                frameworkTitle: { type: 'string', description: 'Stack / framework elegido (ej. "React + Vite + TypeScript", "Go + Gin", ".NET 8 Web API").' },
+                runtime: { type: 'string', description: 'Runtime principal (ej. "node", "go", "python", "csharp", "rust").' },
+                archetype: { type: 'string', description: 'Arquetipo (ej. "WEB_APP", "API_SERVICE", "CLI_TOOL", "WORKER_SERVICE").' },
+                hasUI: { type: 'boolean', description: 'Indica si el proyecto tiene interfaz gráfica.' },
+                packageManager: { type: 'string', description: 'Gestor de paquetes cuando aplica (ej. "pnpm", "npm", "uv", "dotnet", "cargo").' },
+                standardGeneratorCmd: { type: 'string', description: 'Sugerencia opcional de generador oficial no interactivo para Fase 1.5.' },
+                suggestedStructure: { type: 'string', description: 'Estructura de carpetas adicional sugerida por la arquitectura de Fase 1 para crear dentro de rootDir.' },
+                componentIds: { type: 'array', items: { type: 'string' }, description: 'IDs de los componentes del DAG asignados a este proyecto.' },
+                buildCmd: { type: 'string', description: 'Comando de build básico del proyecto.' },
+                testCmd: { type: 'string', description: 'Comando de pruebas unitarias del proyecto.' },
+              },
+              required: ['projectId', 'name', 'rootDir', 'frameworkTitle'],
+            },
+          },
+        },
+        required: ['projects'],
       },
     },
   })
@@ -365,10 +403,6 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
           projectId: {
             type: 'string',
             description: 'Identificador único del proyecto en entornos multi-proyecto.',
-          },
-          browserOnlyCompatible: {
-            type: 'boolean',
-            description: 'True solo para stacks muy simples estrictamente compatibles con navegador sin toolchain nativo.',
           },
           testing: {
             type: 'object',

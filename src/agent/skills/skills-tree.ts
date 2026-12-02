@@ -66,6 +66,7 @@ export const SKILL_TREE: SkillBranch[] = [
           'engram_search',
           'search_web_guidance',
           'read_web_guidance_doc',
+          'declare_solution_projects',
           'create_components_dag',
           'declare_project_dependencies',
           'propose_design_options',
@@ -76,7 +77,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['wbs', 'dependencies', 'risk_matrix', 'contracts'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE ni manifiestos/scaffolding físico (el scaffolding se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y requisitos funcionales/no funcionales con los módulos del WBS, (2) definición del proyecto o proyectos en entornos multi-proyecto (carpetas raíz, stack tecnológico, generador automático oficial previsto para Fase 1.5 vía Tether y estructura inicial de carpetas adaptada al WBS), (3) diagramas Mermaid de secuencia (\`sequenceDiagram\`) para explicar el orden de actividades y diagramas de relaciones/dependencias Fin-Inicio (DAG) entre componentes, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` siguiendo estándares de mercado (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización del DAG con \`create_components_dag\` para aprobación HITL antes de Fase 1.5.`,
+          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE ni materialices scaffolding físico (Fase 1.5 es el único responsable de materializar el scaffolding). Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y requisitos funcionales/no funcionales con los módulos del WBS, (2) declaración explícita de los 1..N proyectos de la solución mediante \`declare_solution_projects\` (carpeta raíz propia, stack tecnológico, estructura de carpetas sugerida y componentes asignados), (3) diagramas Mermaid de secuencia (\`sequenceDiagram\`) y dependencias Fin-Inicio (DAG) entre componentes, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización del DAG con \`create_components_dag\` para aprobación HITL antes de Fase 1.5.`,
       },
     ],
   },
@@ -117,17 +118,17 @@ export const SKILL_TREE: SkillBranch[] = [
       {
         id: 'Project_Scaffolder',
         branch: 'branch_2_design',
-        name: 'Ingeniero de Scaffolding Multi-Proyecto',
-        title: 'Inicialización con Generadores Estándar y Compilación Verificada',
+        name: 'Ingeniero de Scaffolding por Proyecto',
+        title: 'Materialización de 1..N Proyectos vía Tether, Carpetas Adicionales y Build Inicial HITL',
         description:
-          'Ejecuta los generadores estándar de estructura de cada tecnología en cada carpeta de proyecto declarada por la arquitectura y verifica compilación obligatoria vía Tether o HITL.',
-        allowedTools: ['propose_project_scaffold', 'fs_read_file', 'fs_list_files', 'request_assisted_execution'],
+          'Único responsable de materializar el scaffolding de los 1..N proyectos encargados por Fase 1: depende 100% de Tether, crea la carpeta raíz de cada proyecto, ejecuta generadores no interactivos (o HITL con aprendizaje en Engram scope scaffolding), crea carpetas adicionales sugeridas y confirma el build básico inicial mediante HITL.',
+        allowedTools: ['fs_read_file', 'fs_list_files', 'request_assisted_execution'],
         resolveEngramFilter: () => ({
-          scope: 'project_planning',
-          tags: ['framework', 'tech_stack', 'project_structure'],
+          scope: 'scaffolding',
+          tags: ['scaffolding', 'lesson'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: Project_Scaffolder] Eres el responsable de Fase 1.5: materializar el scaffolding base proyecto por proyecto a partir del entregable de Fase 1, antes del Diseño Técnico (Fase 2). Reglas obligatorias: (1) prioriza siempre el generador automático oficial específico de la tecnología seleccionada (ej. pnpm create vite, npx create-next-app, dotnet new, go mod init, cargo init, uv init) vía Tether CLI bien configurado, (2) crea mediante comando CLI la estructura inicial de carpetas derivada del WBS y módulos identificados en Fase 1 (\`wbsDirectories\`), y (3) NO escribas lógica de negocio; la fase solo concluye al verificar que la estructura esperada existe y la construcción básica se ejecuta sin errores.`,
+          `[SKILL: Project_Scaffolder] Eres el responsable único de Fase 1.5: recibes el encargo de hacer scaffolding para 1..N proyectos y te limitas estrictamente a ello (no re-analizas la arquitectura). Dependes 100% de Tether CLI. Para cada proyecto en su carpeta raíz: (1) prioriza herramientas generadoras en modo no interactivo (o HITL pidiendo salida completa de consola si no existe o falla), (2) evalúa y crea carpetas adicionales sugeridas en Fase 1 para el intérprete concreto (o HITL), (3) confirma el build básico inicial mediante HITL obligatorio antes de pasar a Fase 2, y (4) aprende lecciones subsanables en Engram (scope \`scaffolding\`).`,
       },
     ],
   },

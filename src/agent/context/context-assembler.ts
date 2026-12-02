@@ -24,14 +24,14 @@ import type {
 export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP — GUARDRAILS ESTRICTOS SDLC]
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
    - Fase 1 (Arquitectura de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente. Entrega únicamente documentación descriptiva clara, diagramas Mermaid (\`sequenceDiagram\`, relaciones entre componentes, DAG), proyectos a crear, estructura inicial de carpetas adaptada al WBS e interfaces anotadas en JSON o YAML según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).
-   - Fase 1.5 (Scaffolding por Proyecto): Se aplica proyecto por proyecto a partir del entregable de Fase 1. Usa de forma prioritaria el generador automático específico de la tecnología (requiere Tether bien configurado), crea por comando CLI la estructura de carpetas WBS y solo concluye al verificar que la estructura esperada existe y la construcción básica se ejecuta sin errores (o HITL si falta Tether).
-   - Fase 2 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
-   - Fase 3 (Desarrollo DDD y Pruebas): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas. Enfoque DDD obligatorio, nunca se omiten pruebas y se exige cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%).
+   - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), y (C) build básico inicial mediante HITL obligatorio analizando la salida completa antes de pasar a Fase 2. Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
+   - Fase 2 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
+   - Fase 3 (Desarrollo DDD y Pruebas): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas, con visibilidad acotada a la carpeta de cada proyecto. Enfoque DDD obligatorio, nunca se omiten pruebas y se exige cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%).
    - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
 2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
 3. Persistencia Controlada en Workspace: Toda escritura con \`fs_write_file\` está sujeta a la política de rutas de tu rol/fase. La documentación de LocalLoop se almacena bajo \`.localloop/[proyecto(opcional)]/doc/...\`.
 4. Disciplina de Turno: Tu identidad operativa, herramientas autorizadas y objetivo específico se definen exclusivamente en el prólogo de rol del mensaje de turno. No arrastres instrucciones de fases anteriores.
-5. Verificación Adaptativa y Reconducción de Caminos (Tether Prioritario / HITL): Tether CLI es la herramienta prioritaria de compilación, generación de scaffolding y cobertura. Sin Tether, acude a ejecución asistida HITL (\`request_assisted_execution\`), salvo en stacks simples estrictamente compatibles con navegador informando visualmente de dicha relajación.`
+5. Verificación Adaptativa y Reconducción de Caminos (Tether Prioritario / HITL): Tether CLI es obligatorio en Fase 1.5 y prioritario para compilación y cobertura. Cuando un comando no es automatizable o falla, se acude a ejecución asistida HITL (\`request_assisted_execution\`) solicitando la salida completa de consola para su análisis.`
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0
@@ -610,6 +610,8 @@ export interface AssemblePhaseContextParams {
   componentId?: string
   /** Bloque [U3] determinista recuperado de Engram (scaffolding por componente o Atlas E2E) */
   engramSliceMarkdown?: string
+  /** Contenido variable recuperado de Engram (scope: scaffolding) en cada ejecución de Fase 1.5 */
+  scaffoldingLessonsMarkdown?: string
   /** Apartado especial de Ingeniería de Contexto para reconducción de validación hacia caminos alternativos */
   verificationRouting?: VerificationRoutingContext
   /** Bloque [U4] tarea efímera del nodo actual */
@@ -651,9 +653,15 @@ export function assemblePhaseContext(params: AssemblePhaseContextParams): Assemb
     componentId: params.componentId,
   })
 
-  // [U3] Slice determinista de Engram + Apartado especial de Reconducción de Verificación
+  // [U3] Slice determinista de Engram + Lecciones variables de Scaffolding + Reconducción de Verificación
   const routingMd = buildVerificationRoutingMarkdown(params.verificationRouting)
-  const u3 = [params.engramSliceMarkdown?.trim() || '', routingMd.trim()].filter(Boolean).join('\n\n')
+  const u3 = [
+    params.engramSliceMarkdown?.trim() || '',
+    params.scaffoldingLessonsMarkdown?.trim() || '',
+    routingMd.trim(),
+  ]
+    .filter(Boolean)
+    .join('\n\n')
 
   // [U4] Tarea efímera del turno + RepairAttemptLedger (si aplica)
   const taskParts = [

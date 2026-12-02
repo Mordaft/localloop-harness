@@ -35,6 +35,7 @@ import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleThe
 import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
 import {
   formatManualExecutionSubmissionPrompt,
+  PHASE1_DIRECT_APPROVAL_MARKER,
   TETHER_CONNECTED_RETRY_MARKER,
 } from '../agent/sdlc'
 import { renderMermaidInDom } from '../mermaid'
@@ -1275,9 +1276,16 @@ export function computeSdlcPhasesState(params: {
           lastMsg.includes('Fase 4: Solicitud de Aprobación Formal') ||
           lastMsg.includes('Aprobación Formal de Negocio'))))
 
+  const isPhase1_5WaitingStep =
+    !running &&
+    !isPhase4Waiting &&
+    sessionStatus === SessionStatus.WAITING_APPROVAL &&
+    currentPhase === '1_5_PROJECT_SCAFFOLDING'
+
   const isPhase1Waiting =
     !running &&
     !isPhase4Waiting &&
+    !isPhase1_5WaitingStep &&
     sessionStatus === SessionStatus.WAITING_APPROVAL &&
     (activePhase === 1 ||
       (explicitPhaseNum < 0 &&
@@ -1291,6 +1299,7 @@ export function computeSdlcPhasesState(params: {
     !isPhase1Waiting &&
     sessionStatus === SessionStatus.WAITING_APPROVAL &&
     (activePhase === 3 ||
+      isPhase1_5WaitingStep ||
       lastMsg.includes('Asistencia Requerida en Verificación Unitaria') ||
       lastMsg.includes('Tether MCP Aún No Detectado'))
 
@@ -1784,9 +1793,19 @@ async function renderWorkspaceScreenImpl(
         (lastMessage.includes('Fase 4: Solicitud de Aprobación Formal de Negocio') ||
           lastMessage.includes('Aprobación Formal de Negocio'))))
 
+  const isPhase1_5Waiting =
+    !running &&
+    !isPhase4Waiting &&
+    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    (effectiveCurrentPhase === '1_5_PROJECT_SCAFFOLDING' ||
+      session.currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
+      lastMessage.includes('Fase 1.5 —') ||
+      lastMessage.includes('Fase 1.5: Tether CLI Requerido'))
+
   const isPhase1Waiting =
     !running &&
     !isPhase4Waiting &&
+    !isPhase1_5Waiting &&
     effectiveStatus !== SessionStatus.ERROR &&
     (session.currentPhase === '1_STRATEGY_AND_PLAN' ||
       (!session.currentPhase &&
@@ -1806,10 +1825,15 @@ async function renderWorkspaceScreenImpl(
     !running &&
     !isPhase4Waiting &&
     !isPhase1Waiting &&
+    !isPhase1_5Waiting &&
     effectiveStatus === SessionStatus.WAITING_APPROVAL &&
     (session.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
       lastMessage.includes('Asistencia Requerida en Verificación Unitaria') ||
       lastMessage.includes('Tether MCP Aún No Detectado'))
+
+  const isAssistedHitlWaiting = isPhase1_5Waiting || isPhase3Waiting
+  const isPhase1_5TetherOnly =
+    isPhase1_5Waiting && lastMessage.includes('Tether CLI Requerido')
 
   const latestPhase3AssistMsg =
     [...messages]
@@ -1817,11 +1841,14 @@ async function renderWorkspaceScreenImpl(
       .find(
         (m) =>
           m.role === 'assistant' &&
-          m.content.includes('Asistencia Requerida en Verificación Unitaria'),
+          (m.content.includes('Asistencia Requerida en Verificación Unitaria') ||
+            m.content.includes('Fase 1.5 —') ||
+            m.content.includes('Fase 1.5: Tether CLI Requerido')),
       )?.content ?? lastMessage
   const phase3RequestedCmd =
-    latestPhase3AssistMsg.match(/\*\s*\*\*Comando Solicitado:\*\*\s*`([^`]+)`/i)?.[1]?.trim() ||
-    'npx tsc --noEmit'
+    latestPhase3AssistMsg.match(/\*\s*\*\*Comando(?:\s+(?:Solicitado|ejecutado|intentado))?(?:\s*\([^)]+\))?:\*\*\s*`([^`]+)`/i)?.[1]?.trim() ||
+    latestPhase3AssistMsg.match(/```(?:powershell|bash|cmd|sh|shell)?\s*\n([^\n`]+)/i)?.[1]?.trim() ||
+    (isPhase1_5Waiting ? '' : 'npx tsc --noEmit')
   const phase3RequestedCompId =
     latestPhase3AssistMsg
       .match(/\*\s*\*\*Componente en Verificación:\*\*\s*`([^`]+)`/i)?.[1]
@@ -1830,7 +1857,7 @@ async function renderWorkspaceScreenImpl(
   const isPhase0Waiting =
     !running &&
     !isPhase4Waiting &&
-    !isPhase3Waiting &&
+    !isAssistedHitlWaiting &&
     !isPhase1Waiting &&
     (effectiveCurrentPhase === '0_DISCOVERY_RIGOR' ||
       (!effectiveCurrentPhase &&
@@ -2381,14 +2408,14 @@ async function renderWorkspaceScreenImpl(
                         ${heroIcon('chat-bubble-left-right', 'h-5 w-5')}
                       </div>
                       <div class="space-y-1">
-                        <h3 class="font-display text-sm font-bold text-text-primary">Marco de Referencia del Desarrollo (Fase 1 - HITL)</h3>
+                        <h3 class="font-display text-sm font-bold text-text-primary">Arquitectura de Solución y Proyectos (Fase 1 - HITL)</h3>
                         <p class="text-xs text-text-muted">
-                          Revisa la propuesta técnica del agente (WBS, grafo DAG y framework). Responde en el chat inferior indicando si estás de acuerdo, qué ajustes de arquitectura/componentes deseas o qué tecnología/framework prefieres (ej. <em>HTML5 + TypeScript + Tailwind</em>, <em>Angular con Material</em>, <em>React con Vite</em>, etc.).
+                          Revisa la propuesta de arquitectura y la lista de proyectos. Pulsa el botón de aprobación para iniciar directamente la <strong>Fase 1.5 (Scaffolding)</strong>, o escribe en el chat inferior únicamente si deseas solicitar ajustes antes de aprobar.
                         </p>
                       </div>
                     </div>
                     <div class="rounded-xl border border-border-default bg-bg-app p-3 text-xs text-text-secondary">
-                      <p>💡 <em>El agente ya ha consolidado los archivos base del scaffolding en tu workspace (puedes inspeccionarlos en el panel <strong>Archivos</strong> y revisar la propuesta arriba). Si apruebas, iniciará la construcción autónoma de los componentes; si pides ajustes de arquitectura o tecnología en el chat, actualizará y revalidará el scaffolding antes de construir.</em></p>
+                      <p>💡 <em>Al aprobar, la <strong>Fase 1.5</strong> creará la carpeta de cada proyecto vía Tether CLI, ejecutará los generadores y validará el build inicial antes de comenzar el Diseño Técnico (Fase 2).</em></p>
                     </div>
                     <div class="flex items-center justify-between pt-1">
                       <button id="hitl-phase1-reset-btn" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
@@ -2396,7 +2423,7 @@ async function renderWorkspaceScreenImpl(
                         <span>${i18n.common.restartFromScratch}</span>
                       </button>
                       <button id="hitl-phase1-approve-btn" type="button" class="inline-flex items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition shadow-sm">
-                        <span>&gt; Aprobar Propuesta Técnica e Iniciar Construcción</span>
+                        <span>&gt; Aprobar Arquitectura e Iniciar Fase 1.5 (Scaffolding)</span>
                       </button>
                     </div>
                   </div>
@@ -2404,8 +2431,8 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
-            <!-- WIDGET INTERACTIVO HITL FASE 3: EJECUCIÓN MANUAL ASISTIDA O CONEXIÓN TETHER MCP -->
-            ${isPhase3Waiting
+            <!-- WIDGET INTERACTIVO HITL FASE 1.5 / FASE 3: EJECUCIÓN MANUAL ASISTIDA O CONEXIÓN TETHER MCP -->
+            ${isAssistedHitlWaiting
       ? `
                   <div id="hitl-phase3-card" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
                     <div class="flex items-start gap-3">
@@ -2414,23 +2441,32 @@ async function renderWorkspaceScreenImpl(
                       </div>
                       <div class="space-y-1">
                         <h3 class="font-display text-sm font-bold text-text-primary">
-                          Asistencia en Verificación Unitaria${phase3RequestedCompId ? ` — <code>${escapeHtml(phase3RequestedCompId)}</code>` : ''} (Fase 3 - HITL)
+                          ${isPhase1_5Waiting
+                            ? isPhase1_5TetherOnly
+                              ? 'Tether CLI Requerido (Fase 1.5 - HITL)'
+                              : 'Scaffolding Asistido — Ejecución Manual y Salida de Consola (Fase 1.5 - HITL)'
+                            : `Asistencia en Verificación Unitaria${phase3RequestedCompId ? ` — <code>${escapeHtml(phase3RequestedCompId)}</code>` : ''} (Fase 3 - HITL)`}
                         </h3>
                         <p class="text-xs text-text-muted">
-                          La prueba unitaria por el método por defecto en el <strong>Sandbox del Navegador</strong> no es viable para este código TypeScript/modular y se ha confirmado que <strong>Tether MCP no está activo</strong>. Conecta Tether como método alternativo o confirma la ejecución manual aportando su salida.
+                          ${isPhase1_5Waiting
+                            ? isPhase1_5TetherOnly
+                              ? 'Fase 1.5 depende al 100% de <strong>Tether CLI</strong>. Conecta y autoriza Tether MCP en Configuración y pulsa <strong>Reanudar con Tether MCP</strong>.'
+                              : 'Ejecuta el comando en tu terminal dentro de la carpeta del proyecto indicada arriba y <strong>pega aquí toda la salida generada en consola</strong>. El agente la analizará para dar por OK el paso y guardar lecciones aprendidas en Engram.'
+                            : 'La prueba unitaria por el método por defecto en el <strong>Sandbox del Navegador</strong> no es viable para este código TypeScript/modular y se ha confirmado que <strong>Tether MCP no está activo</strong>. Conecta Tether como método alternativo o confirma la ejecución manual aportando su salida.'}
                         </p>
                       </div>
                     </div>
 
-                    <!-- Opción 1: Conectar Tether MCP -->
+                    ${!isPhase1_5Waiting || isPhase1_5TetherOnly
+                      ? `<!-- Opción 1: Conectar Tether MCP -->
                     <div class="rounded-xl border border-border-default bg-bg-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div class="space-y-0.5">
                         <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
                           ${heroIcon('bolt', 'h-4 w-4 text-primary')}
-                          <span>Opción 1 — Conectar Tether MCP (Método Alternativo Automático)</span>
+                          <span>${isPhase1_5TetherOnly ? 'Conectar Tether MCP (Obligatorio en Fase 1.5)' : 'Opción 1 — Conectar Tether MCP (Método Alternativo Automático)'}</span>
                         </div>
                         <p class="text-[11px] text-text-muted">
-                          Autoriza Tether en Configuración para ejecutar automáticamente este componente y los restantes del grafo.
+                          Autoriza Tether en Configuración y pulsa reanudar para continuar la ejecución automática.
                         </p>
                       </div>
                       <div class="flex items-center gap-2 shrink-0">
@@ -2442,22 +2478,24 @@ async function renderWorkspaceScreenImpl(
                           <span>⚡ Reanudar con Tether MCP</span>
                         </button>
                       </div>
-                    </div>
+                    </div>`
+                      : ''}
 
-                    <!-- Opción 2: Ejecución Manual Asistida (Herramienta HITL) -->
+                    ${!isPhase1_5TetherOnly
+                      ? `<!-- Opción 2: Ejecución Manual Asistida (Herramienta HITL) -->
                     <div class="rounded-xl border border-amber-500/30 bg-bg-card p-4 space-y-3">
                       <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
                         ${heroIcon('wrench-screwdriver', 'h-4 w-4 text-amber-400')}
-                        <span>Opción 2 — Ejecución Manual Asistida (Herramienta HITL Equivalente a Tether)</span>
+                        <span>${isPhase1_5Waiting ? 'Ejecución Manual Asistida (HITL) — Pega la Salida Completa de Consola' : 'Opción 2 — Ejecución Manual Asistida (Herramienta HITL Equivalente a Tether)'}</span>
                       </div>
 
                       <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
                         <div class="md:col-span-2 space-y-1">
                           <label for="hitl-phase3-cmd-input" class="block text-[11px] font-semibold text-text-secondary">
-                            Comando solicitado para ejecutar en tu terminal local
+                            Comando ejecutado en tu terminal local
                           </label>
                           <div class="flex items-center gap-1.5">
-                            <input id="hitl-phase3-cmd-input" type="text" value="${escapeHtml(phase3RequestedCmd)}" class="flex-1 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-primary" />
+                            <input id="hitl-phase3-cmd-input" type="text" value="${escapeHtml(phase3RequestedCmd)}" placeholder="Introduce el comando ejecutado..." class="flex-1 rounded-lg border border-border-default bg-bg-app px-3 py-1.5 font-mono text-xs text-text-primary outline-none focus:border-primary" />
                             <button id="hitl-phase3-copy-cmd-btn" type="button" class="rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-[11px] font-semibold text-text-secondary hover:bg-bg-elevated hover:text-text-primary transition">
                               Copiar
                             </button>
@@ -2477,14 +2515,14 @@ async function renderWorkspaceScreenImpl(
 
                       <div class="space-y-1">
                         <label for="hitl-phase3-output-textarea" class="block text-[11px] font-semibold text-text-secondary">
-                          Salida obtenida en consola (stdout / stderr)
+                          Salida completa obtenida en consola (stdout / stderr)
                         </label>
-                        <textarea id="hitl-phase3-output-textarea" rows="5" placeholder="Pega aquí la salida completa de la ejecución en tu terminal (ej. resumen PASS de Vitest/tsc o traza del error para que el agente lo repare)..." class="w-full rounded-xl border border-border-default bg-bg-app p-3 font-mono text-xs text-text-primary outline-none focus:border-primary leading-relaxed"></textarea>
+                        <textarea id="hitl-phase3-output-textarea" rows="6" placeholder="${isPhase1_5Waiting ? 'Pega aquí TODA la salida generada en la línea de comandos para que el agente la analice, valide el paso y registre las lecciones aprendidas en Engram...' : 'Pega aquí la salida completa de la ejecución en tu terminal (ej. resumen PASS de Vitest/tsc o traza del error para que el agente lo repare)...'}" class="w-full rounded-xl border border-border-default bg-bg-app p-3 font-mono text-xs text-text-primary outline-none focus:border-primary leading-relaxed"></textarea>
                       </div>
 
                       <label for="hitl-phase3-confirm-check" class="flex items-center gap-2 text-xs text-text-secondary cursor-pointer select-none">
                         <input id="hitl-phase3-confirm-check" type="checkbox" checked class="rounded border-border-default text-primary focus:ring-primary" />
-                        <span>Confirmo haber ejecutado el comando solicitado en el workspace local y adjunto su salida real.</span>
+                        <span>Confirmo haber ejecutado el comando en la carpeta del proyecto y adjunto su salida completa.</span>
                       </label>
 
                       <p id="hitl-phase3-error-msg" role="alert" class="hidden text-xs font-semibold text-red-400"></p>
@@ -2498,7 +2536,8 @@ async function renderWorkspaceScreenImpl(
                           <span>&gt; Confirmar Ejecución Manual y Enviar Salida</span>
                         </button>
                       </div>
-                    </div>
+                    </div>`
+                      : ''}
                   </div>
                 `
       : ''
@@ -3443,7 +3482,7 @@ async function renderWorkspaceScreenImpl(
         ? customText
         : isScaffoldAssistanceWaiting
           ? 'He resuelto el bloqueo manualmente en el entorno local. Revalida el scaffolding existente preservando la definición y continúa con la construcción.'
-          : 'Aprobada la propuesta de solución técnica y el marco de referencia propuesto. Proceder con el setup y la construcción.',
+          : PHASE1_DIRECT_APPROVAL_MARKER,
     )
     await renderWorkspaceScreen(root, sessionId, rerender)
   })

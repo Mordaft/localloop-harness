@@ -112,6 +112,7 @@ export {
 export {
   node_phase1_strategy_and_plan,
   node_phase1_confirm_framework,
+  PHASE1_DIRECT_APPROVAL_MARKER,
 } from './nodes/phase1-plan'
 
 export {
@@ -119,7 +120,36 @@ export {
   node_phase2_gatekeeper,
 } from './nodes/phase2-design'
 
-export { node_phase1_5_scaffolding } from './nodes/phase1-5-scaffolding'
+export {
+  node_phase1_5_scaffolding,
+  runPhase1_5Scaffolding,
+  type Phase1_5Dependencies,
+} from './nodes/phase1-5-scaffolding'
+
+export {
+  detectHostInterpreter,
+  normalizeProjectRootDir,
+  buildCreateProjectDirCommand,
+  wrapCommandInProjectDir,
+  planBaseScaffoldWithLlm,
+  planExtraDirsWithLlm,
+  planInitialBuildHitlWithLlm,
+  analyzeCommandOutputWithLlm,
+  extractAndPersistScaffoldingLesson,
+  type BaseScaffoldPlan,
+  type ExtraDirsPlan,
+  type InitialBuildHitlPlan,
+  type CliOutputAnalysis,
+} from './scaffold/phase1-5-runner'
+
+export {
+  SCAFFOLDING_LESSONS_SCOPE,
+  SCAFFOLDING_LESSON_ARTIFACT_TYPE,
+  saveScaffoldingLesson,
+  loadScaffoldingLessons,
+  formatScaffoldingLessonsForContext,
+  type ScaffoldingLesson,
+} from './scaffold/scaffolding-lessons'
 
 export {
   node_phase3_implement_component,

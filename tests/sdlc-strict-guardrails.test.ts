@@ -222,30 +222,25 @@ sequenceDiagram
         rootDir: 'services/api',
         frameworkTitle: 'Go 1.22',
         buildCmd: 'go build ./...',
-        browserOnlyCompatible: false,
       },
     ],
   })
   assert.strictEqual(noTetherNative.ok, false)
-  assert.strictEqual(noTetherNative.requiresHitlAssistance, true, 'Sin Tether en proyecto nativo debe exigir ciclo HITL')
+  assert.strictEqual(noTetherNative.requiresHitlAssistance, true, 'Sin Tether debe exigir ciclo HITL (dependencia 100% Tether)')
 
-  const noTetherBrowser = await executeMultiProjectScaffolding({
+  const noTetherSimpleWeb = await executeMultiProjectScaffolding({
     tetherAvailableOverride: false,
     projects: [
       {
         projectId: 'simple-widget',
         name: 'Widget HTML',
-        rootDir: '.',
+        rootDir: 'simple-widget',
         frameworkTitle: 'Vanilla HTML/JS',
-        browserOnlyCompatible: true,
       },
     ],
   })
-  assert.strictEqual(noTetherBrowser.ok, true)
-  assert.ok(
-    noTetherBrowser.browserOnlyRelaxationNotice?.includes('Aviso Visual'),
-    'Relajación browser-only sin Tether debe emitir aviso visual explícito',
-  )
+  assert.strictEqual(noTetherSimpleWeb.ok, false, 'Sin Tether también bloquea en proyectos web (sin excepción browser-only)')
+  assert.strictEqual(noTetherSimpleWeb.requiresHitlAssistance, true)
 
   // 5. Guardrail DDD de Cobertura por Fichero (>85% PASS, 75-85% HITL Waiver, <75% HARD FAIL)
   const lcovSample = `
@@ -378,14 +373,15 @@ end_of_record
   )
   assert.strictEqual(stepScaffold.activeComponentId, null)
 
-  // Tras completar Fase 1.5 Scaffolding -> avanza a Fase 2 (Diseño Técnico)
-  const afterScaffold = await node_phase1_5_scaffolding({
+  // Sin Tether activo, Fase 1.5 DEBE detenerse en HITL de prerequisito (dependencia 100% Tether)
+  const withoutTether = await node_phase1_5_scaffolding({
     ...wavePreScaffold,
     messages: [],
     projects: [],
   } as unknown as SDLCStateType)
-  assert.strictEqual(afterScaffold.phase1_5ScaffoldingCompleted, true, 'Fase 1.5 debe marcar phase1_5ScaffoldingCompleted=true')
-  assert.strictEqual(afterScaffold.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Fase 1.5 completada debe dar paso a Fase 2 (Diseño Técnico)')
+  assert.strictEqual(withoutTether.phase1_5ScaffoldingCompleted, false, 'Sin Tether, Fase 1.5 no puede completarse')
+  assert.strictEqual(withoutTether.currentPhase, '1_5_PROJECT_SCAFFOLDING', 'Sin Tether, Fase 1.5 debe permanecer en 1_5_PROJECT_SCAFFOLDING')
+  assert.ok(withoutTether.pendingAssistedExecution, 'Sin Tether, Fase 1.5 debe abrir pausa HITL solicitando conectar Tether')
 
   // Oleada Diseño Fase 2: despacha comp_a, luego comp_b antes de iniciar Fase 3
   const stepDesignB = await node_component_scheduler({
@@ -521,26 +517,27 @@ end_of_record
         wbsDirectories: ['cmd/server', 'internal/domain'],
         expectedFiles: ['go.mod'],
         buildCmd: 'go build ./...',
-        browserOnlyCompatible: false,
       },
     ],
   } as unknown as SDLCStateType)
   assert.strictEqual(
     blockedScaffoldRes.phase1_5ScaffoldingCompleted,
     false,
-    'Gate Fase 1.5 NO debe marcar phase1_5ScaffoldingCompleted=true si falla o falta Tether en stack nativo',
+    'Gate Fase 1.5 NO debe marcar phase1_5ScaffoldingCompleted=true si falta Tether',
   )
   assert.ok(
     blockedScaffoldRes.pendingAssistedExecution,
-    'Gate Fase 1.5 debe solicitar asistencia HITL cuando Tether no está configurado o no se puede compilar el artefacto vacío',
+    'Gate Fase 1.5 debe solicitar asistencia HITL cuando Tether no está configurado',
   )
-  assert.ok(
-    getVirtualFile('.localloop/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
-    'Fase 1.5 debe persistir evidencia consolidada revisable en .localloop/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+  assert.strictEqual(
+    blockedScaffoldRes.scaffoldingCursor?.step,
+    'tether_check',
+    'Sin Tether debe detenerse en el paso 0 (tether_check)',
   )
-  assert.ok(
-    getVirtualFile('.localloop/backend-go/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md'),
-    'Fase 1.5 debe persistir evidencia individual por proyecto en .localloop/backend-go/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
+  assert.strictEqual(
+    blockedScaffoldRes.scaffoldingCursor?.hitlTrigger,
+    'tether_missing',
+    'Sin Tether debe indicar hitlTrigger=tether_missing',
   )
 
   console.log('✓ Todas las pruebas de Guardrails Estrictos SDLC pasaron exitosamente.')

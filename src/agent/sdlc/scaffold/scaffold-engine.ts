@@ -378,9 +378,6 @@ export function assembleScaffoldDefinition(
     ...(typeof proposal.projectId === 'string' && proposal.projectId.trim()
       ? { projectId: proposal.projectId.trim() }
       : {}),
-    ...(typeof proposal.browserOnlyCompatible === 'boolean'
-      ? { browserOnlyCompatible: proposal.browserOnlyCompatible }
-      : {}),
   }
 }
 
@@ -1376,19 +1373,12 @@ export interface MultiProjectScaffoldExecutionItem {
 export interface MultiProjectScaffoldResult {
   ok: boolean
   requiresHitlAssistance: boolean
-  browserOnlyRelaxationNotice: string | null
   projects: MultiProjectScaffoldExecutionItem[]
 }
 
 /**
- * Orquesta el Scaffolding por Proyecto (Fase 1.5, a partir del entregable de Fase 1):
- * Se aplica de forma individual proyecto por proyecto definido en la Arquitectura de Fase 1:
- * 1. Prioriza la ejecución del generador automático específico de la tecnología (`standardGeneratorCmd`) vía Tether CLI.
- * 2. Crea la estructura inicial de carpetas derivada del WBS (`wbsDirectories`) mediante comando de línea.
- * 3. Verifica que la estructura esperada (`wbsDirectories` y `expectedFiles`) existe físicamente.
- * 4. Ejecuta la construcción básica (`setupCmd` + `buildCmd`) y valida `exitCode === 0` sin errores.
- * Sin Tether configurado: exige ciclo HITL, salvo en stacks simples estrictamente compatibles
- * con navegador (`browserOnlyCompatible: true`), donde informa visualmente de la relajación.
+ * Orquesta el Scaffolding por Proyecto (compatibilidad legacy):
+ * Sin Tether configurado exige ciclo HITL (sin relajaciones browser-only).
  */
 export async function executeMultiProjectScaffolding(params: {
   projects: Array<{
@@ -1401,7 +1391,6 @@ export async function executeMultiProjectScaffolding(params: {
     expectedFiles?: string[]
     setupCmd?: string
     buildCmd?: string
-    browserOnlyCompatible?: boolean
   }>
   sessionId?: number
   workspacePath?: string
@@ -1412,7 +1401,6 @@ export async function executeMultiProjectScaffolding(params: {
   const results: MultiProjectScaffoldExecutionItem[] = []
   let allOk = true
   let requiresHitlAssistance = false
-  const visualNotices: string[] = []
   const isWin = isWindowsPlatform()
 
   const mcpReport =
@@ -1487,32 +1475,6 @@ export async function executeMultiProjectScaffolding(params: {
     const fullCmd = allCmds.length > 0 ? `${prefixCd}${allCmds.join(' && ')}` : ''
 
     if (!hasTether) {
-      if (proj.browserOnlyCompatible) {
-        const notice =
-          `⚠️ **Aviso Visual (Relajación de Tether para Navegador):** El proyecto \`${proj.projectId}\` (${proj.frameworkTitle}) ` +
-          `es un stack simple estrictamente compatible con navegador. Al no estar conectado Tether CLI, se relaja la compilación nativa ` +
-          `en host y se valida en modo navegador.`
-        visualNotices.push(notice)
-        results.push({
-          projectId: proj.projectId,
-          rootDir: cleanRoot,
-          generatorExecuted: proj.standardGeneratorCmd,
-          wbsDirectoryCommand: wbsDirCmd || undefined,
-          structureVerificationCommand: verifyStructureCmd || undefined,
-          compileCommand: buildCmds.join(' && ') || proj.buildCmd,
-          structureVerified: true,
-          buildVerified: true,
-          ok: true,
-          usedTether: false,
-          relaxedBrowserOnly: true,
-          requiresHitlAssistance: false,
-          visualNotice: notice,
-          output: notice,
-          exitCode: 0,
-        })
-        continue
-      }
-
       allOk = false
       requiresHitlAssistance = true
       const reason =
@@ -1605,7 +1567,6 @@ export async function executeMultiProjectScaffolding(params: {
       return {
         ok: allOk,
         requiresHitlAssistance,
-        browserOnlyRelaxationNotice: visualNotices.length > 0 ? visualNotices.join('\n\n') : null,
         projects: results,
       }
     }

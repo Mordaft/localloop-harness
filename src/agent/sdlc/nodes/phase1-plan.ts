@@ -1,5 +1,4 @@
 import { trace } from '../../../diagnostics'
-import { getSessionCallbacks } from '../../agent-graph'
 import {
   getPersistentEngram,
   saveSdlcPhaseArtifact,
@@ -8,17 +7,16 @@ import {
 import { SessionStatus } from '../../../enums'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { generateMermaidDag } from '../../../mermaid'
-import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
-  buildComponentScaffoldContract,
   buildGlobalPhase1Anchor,
 } from '../../context/context-assembler'
 import type {
   ComponentNode,
   GatekeeperDecision,
-  LearnedGuardrail,
   ProjectFrameworkConfig,
+  ProjectWorkspaceSpec,
   SDLCStateType,
   TechnicalDebtRecord,
   TechnicalDesignProposal,
@@ -30,42 +28,188 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
-import {
-  buildUniversalScaffold,
-  cleanupObsoleteScaffoldFiles,
-  extractComponentsFromText,
-  extractExplicitScaffoldToolPayloadFromText,
-  materializeUniversalScaffold,
-  ScaffoldAssistanceRequiredError,
-  syncScaffoldFromWorkspaceDisk,
-} from '../scaffold/scaffold-engine'
+import { extractComponentsFromText } from '../scaffold/scaffold-engine'
+import { normalizeProjectRootDir } from '../scaffold/phase1-5-runner'
 
-/**
- * Determina el bundler exclusivamente a partir de los ficheros y dependencias
- * declarados por el LLD en el scaffolding (sin imponer ningún bundler por defecto).
- */
-function detectDeclaredBundler(scaffold: UniversalProjectScaffold): string {
-  const allPaths = [
-    ...scaffold.manifestFiles.map((m) => m.path.toLowerCase()),
-    ...scaffold.configFiles.map((c) => c.path.toLowerCase()),
-  ]
-  const allDepKeys = [
-    ...Object.keys(scaffold.dependencies?.runtime || {}),
-    ...Object.keys(scaffold.dependencies?.devOrTest || {}),
-  ].map((k) => k.toLowerCase())
+function parseDeclaredSolutionProjects(
+  rawProjects: unknown,
+  componentsGraph: Record<string, ComponentNode>,
+): ProjectWorkspaceSpec[] {
+  if (!Array.isArray(rawProjects)) return []
+  const allCompIds = Object.keys(componentsGraph)
+  const parsed: ProjectWorkspaceSpec[] = []
+  for (let i = 0; i < rawProjects.length; i++) {
+    const item = rawProjects[i] as Record<string, unknown> | null
+    if (!item || typeof item !== 'object') continue
+    const projectId = String(item.projectId || `project_${i + 1}`).trim()
+    if (!projectId) continue
+    const name = String(item.name || projectId).trim()
+    const rootDir = normalizeProjectRootDir(
+      typeof item.rootDir === 'string' ? item.rootDir : projectId,
+      projectId,
+    )
+    const frameworkTitle = String(item.frameworkTitle || item.stack || 'Proyecto Principal').trim()
+    const componentIds = Array.isArray(item.componentIds)
+      ? item.componentIds.map(String).filter(Boolean)
+      : rawProjects.length === 1
+        ? allCompIds
+        : []
+    parsed.push({
+      projectId,
+      name,
+      rootDir,
+      runtime: typeof item.runtime === 'string' && item.runtime.trim() ? item.runtime.trim() : 'generic',
+      archetype: typeof item.archetype === 'string' && item.archetype.trim() ? item.archetype.trim() : 'MODULAR_SOLUTION',
+      frameworkTitle,
+      hasUI: typeof item.hasUI === 'boolean' ? item.hasUI : false,
+      packageManager: typeof item.packageManager === 'string' && item.packageManager.trim() ? item.packageManager.trim() : undefined,
+      standardGeneratorCmd:
+        typeof item.standardGeneratorCmd === 'string' && item.standardGeneratorCmd.trim()
+          ? item.standardGeneratorCmd.trim()
+          : undefined,
+      suggestedStructure:
+        typeof item.suggestedStructure === 'string' && item.suggestedStructure.trim()
+          ? item.suggestedStructure.trim()
+          : undefined,
+      componentIds,
+      buildCmd: typeof item.buildCmd === 'string' && item.buildCmd.trim() ? item.buildCmd.trim() : undefined,
+      testCmd: typeof item.testCmd === 'string' && item.testCmd.trim() ? item.testCmd.trim() : undefined,
+    })
+  }
+  return parsed
+}
 
-  if (allPaths.some((p) => p.includes('vite.config')) || allDepKeys.includes('vite')) return 'vite'
-  if (allPaths.some((p) => p.includes('next.config')) || allDepKeys.includes('next')) return 'next'
-  if (allPaths.some((p) => p.includes('webpack.config')) || allDepKeys.includes('webpack')) return 'webpack'
-  if (allPaths.some((p) => p.includes('rspack.config')) || allDepKeys.includes('@rspack/core')) return 'rspack'
-  if (allPaths.some((p) => p.includes('rollup.config')) || allDepKeys.includes('rollup')) return 'rollup'
-  if (allDepKeys.includes('esbuild')) return 'esbuild'
-  if (allDepKeys.includes('parcel')) return 'parcel'
-  return 'none'
+/** Marcador determinista enviado por el botón de aprobación directa del HITL de Fase 1 */
+export const PHASE1_DIRECT_APPROVAL_MARKER = '[LOCALLOOP_PHASE1_APPROVE]'
+
+function extractExplicitProjectSlugFromText(...texts: Array<string | undefined | null>): string | null {
+  const combined = texts.filter(Boolean).join('\n')
+  if (!combined) return null
+  // Buscar patrones explícitos como: nombre del proyecto: `workboard-ai-app`, proyecto `workboard-ai-app`, rootDir: `apps/web`
+  const explicitMatch = combined.match(
+    /(?:nombre\s+del\s+proyecto|proyecto|paquete|package|carpeta\s+ra[ií]z|rootDir|directorio\s+ra[ií]z|repositorio)\s*[:=]\s*`?([a-z][a-z0-9]*(?:[-_][a-z0-9]+){1,4})`?/i,
+  )
+  if (explicitMatch?.[1] && explicitMatch[1].length <= 40) {
+    return explicitMatch[1].toLowerCase()
+  }
+  // Buscar slugs explícitos en backticks que parezcan nombres de app/proyecto (ej. `workboard-ai-app`)
+  const backtickMatches = combined.matchAll(/`([a-z][a-z0-9]+(?:-[a-z0-9]+){1,3})`/g)
+  for (const m of backtickMatches) {
+    const candidate = m[1]
+    if (
+      candidate.length >= 4 &&
+      candidate.length <= 36 &&
+      !candidate.startsWith('fase-') &&
+      !candidate.startsWith('data-') &&
+      !candidate.startsWith('vite-plugin') &&
+      !candidate.startsWith('aria-')
+    ) {
+      return candidate
+    }
+  }
+  return null
 }
 
 /**
- * NODO 1: Estrategia, Fundamentos & Planificación con Dependencias Fin-Inicio
+ * Si Fase 1 redactó `ARQUITECTURA_SOLUCION.md` pero agotó iteraciones de investigación sin invocar
+ * `declare_solution_projects`, realiza 1 única llamada focalizada (sin tools de investigación)
+ * para formalizar los 1..N proyectos con su `projectId` y `rootDir` corto real (ej. `workboard-ai-app`).
+ */
+async function formalizeSolutionProjectsWithLlm(params: {
+  state: SDLCStateType
+  architectureText: string
+  componentsGraph: Record<string, ComponentNode>
+}): Promise<ProjectWorkspaceSpec[]> {
+  const declareSpec = getAllMasterToolSpecs().get('declare_solution_projects')
+  if (!declareSpec) return []
+
+  const rawRequirements = params.state.phase0Data?.step1?.rawBusinessLanguageText || ''
+  const featureTitle = params.state.phase0Data?.step1?.featureTitle || ''
+  const compIds = Object.keys(params.componentsGraph)
+
+  const assembled = assemblePhaseContext({
+    state: params.state,
+    sdlcPhase: '1_STRATEGY_AND_PLAN',
+    roleId: 'GovernanceProject_Planner',
+    rolePrologue:
+      'Extrae únicamente la lista formal de 1..N proyectos de la Arquitectura de Solución invocando `declare_solution_projects`.',
+    roleAddendum:
+      'REGLA CRÍTICA DE NOMBRADO: `projectId` y `rootDir` DEBEN ser el nombre corto/slug real del proyecto indicado en los requisitos o arquitectura (ej. `workboard-ai-app`, `apps/web`, `services/api`), NUNCA la descripción larga de la iniciativa.',
+    allowedToolNames: ['declare_solution_projects'],
+    ephemeralTaskPrompt:
+      `Requisitos / Título Fase 0:\n${featureTitle}\n${rawRequirements.slice(0, 1500)}\n\n` +
+      `Componentes del DAG: ${compIds.join(', ') || 'ninguno'}\n\n` +
+      `Extracto de Arquitectura de Solución (Fase 1):\n${params.architectureText.slice(0, 4500)}\n\n` +
+      `Invoca ahora obligatoriamente "declare_solution_projects" con los 1..N proyectos (rootDir corto real, stack, suggestedStructure y componentIds).`,
+  })
+
+  const res = await streamLlmPhase({
+    sessionId: params.state.sessionId,
+    phaseName: 'Fase 1: Formalización de Proyectos para Fase 1.5',
+    sdlcPhase: '1_STRATEGY_AND_PLAN',
+    roleId: 'GovernanceProject_Planner',
+    maxToolIterations: 1,
+    assembledContext: assembled,
+    systemPrompt: assembled.systemPrompt,
+    userPrompt: assembled.userPrompt,
+    tools: [declareSpec],
+    toolChoice: 'required',
+    defaultFallback: () => ({ content: '', thought: '' }),
+  })
+
+  const tc = res.toolCalls.find((c) => c.name === 'declare_solution_projects')
+  if (tc && Array.isArray(tc.args?.projects)) {
+    return parseDeclaredSolutionProjects(tc.args.projects, params.componentsGraph)
+  }
+  return []
+}
+
+function ensureSolutionProjects(
+  candidateProjects: ProjectWorkspaceSpec[],
+  state: SDLCStateType,
+  componentsGraph: Record<string, ComponentNode>,
+  architectureText?: string,
+): ProjectWorkspaceSpec[] {
+  const detectedSlug =
+    extractExplicitProjectSlugFromText(
+      state.phase0Data?.step1?.rawBusinessLanguageText,
+      state.phase0Data?.step1?.featureTitle,
+      architectureText,
+      state.phase1ProposalDraft,
+    ) || 'app'
+
+  const base =
+    candidateProjects.length > 0
+      ? candidateProjects
+      : state.projects && state.projects.length > 0
+        ? state.projects
+        : [
+            {
+              projectId: detectedSlug,
+              name: detectedSlug,
+              rootDir: normalizeProjectRootDir(detectedSlug, detectedSlug),
+              runtime: state.frameworkConfig?.runtime || 'generic',
+              archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
+              frameworkTitle:
+                state.frameworkConfig?.framework || state.marketArchStandard || 'Proyecto Principal',
+              hasUI: Boolean(state.frameworkConfig?.hasUI),
+              componentIds: Object.keys(componentsGraph),
+            },
+          ]
+
+  return base.map((p, idx) => {
+    const projectId = (p.projectId || `project_${idx + 1}`).trim()
+    return {
+      ...p,
+      projectId,
+      name: (p.name || projectId).trim(),
+      rootDir: normalizeProjectRootDir(p.rootDir, projectId),
+    }
+  })
+}
+
+/**
+ * NODO 1: Estrategia, Fundamentos & PlanificaciÃ³n con Dependencias Fin-Inicio
  * Mapea la necesidad con componentes y genera el DAG con dependencias estrictas.
  */
 export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
@@ -98,27 +242,27 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         }
       }
     } else {
-      // Ejemplo de descomposición canónica: Core -> Service -> UI/Integration
+      // Ejemplo de descomposiciÃ³n canÃ³nica: Core -> Service -> UI/Integration
       componentsGraph['comp_core'] = {
         id: 'comp_core',
-        name: 'Módulo Core / Dominio',
+        name: 'MÃ³dulo Core / Dominio',
         description: 'Entidades y contratos centrales de negocio.',
         targetState: 'DESIRED',
-        dependsOn: [], // Raíz: no depende de nadie
+        dependsOn: [], // RaÃ­z: no depende de nadie
         status: 'READY',
       }
       componentsGraph['comp_service'] = {
         id: 'comp_service',
-        name: 'Servicio de Aplicación & Orquestación',
-        description: 'Lógica de orquestación de casos de uso.',
+        name: 'Servicio de AplicaciÃ³n & OrquestaciÃ³n',
+        description: 'LÃ³gica de orquestaciÃ³n de casos de uso.',
         targetState: 'DESIRED',
         dependsOn: ['comp_core'], // Fin-Inicio: solo inicia tras verificar comp_core
         status: 'BLOCKED',
       }
       componentsGraph['comp_integration'] = {
         id: 'comp_integration',
-        name: 'Adaptador de Integración / Interfaz',
-        description: 'Exposición externa y manejo de eventos.',
+        name: 'Adaptador de IntegraciÃ³n / Interfaz',
+        description: 'ExposiciÃ³n externa y manejo de eventos.',
         targetState: 'TRANSITION',
         dependsOn: ['comp_service'], // Fin-Inicio: solo inicia tras verificar comp_service
         status: 'BLOCKED',
@@ -128,12 +272,12 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
 
   const projectPlan = {
     milestones: [
-      { id: 'M1', target: 'Definición de Arquitectura & Dependencias', completed: true },
-      { id: 'M2', target: 'Ingeniería de Componentes y Tests Unitarios', completed: false },
-      { id: 'M3', target: 'Verificación E2E y Aprobación Formal de Negocio', completed: false },
+      { id: 'M1', target: 'DefiniciÃ³n de Arquitectura & Dependencias', completed: true },
+      { id: 'M2', target: 'IngenierÃ­a de Componentes y Tests Unitarios', completed: false },
+      { id: 'M3', target: 'VerificaciÃ³n E2E y AprobaciÃ³n Formal de Negocio', completed: false },
     ],
     backlog: state.projectPlan?.backlog || [
-      { id: 'BL-1', title: 'Implementación de Funcionalidad Base', priority: 1, status: 'IN_PROGRESS' },
+      { id: 'BL-1', title: 'ImplementaciÃ³n de Funcionalidad Base', priority: 1, status: 'IN_PROGRESS' },
     ],
   }
 
@@ -168,7 +312,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     }
   }
 
-  // Elaborar la Propuesta de Solución Técnica inicial por componente (contratos, trade-offs, deuda técnica y modo de construcción)
+  // Elaborar la Propuesta de SoluciÃ³n TÃ©cnica inicial por componente (contratos, trade-offs, deuda tÃ©cnica y modo de construcciÃ³n)
   const initialTechnicalDesigns: Record<string, TechnicalDesignProposal[]> = {
     ...(state.technicalDesigns || {}),
   }
@@ -205,11 +349,11 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         debtRecord = {
           id: `DEBT-${comp.id.toUpperCase()}`,
           componentId: comp.id,
-          title: `Deuda Técnica Transicional de Convivencia: ${comp.name}`,
+          title: `Deuda TÃ©cnica Transicional de Convivencia: ${comp.name}`,
           description:
-            'Fachada temporal de adaptación para convivencia gradual con sistemas existentes.',
+            'Fachada temporal de adaptaciÃ³n para convivencia gradual con sistemas existentes.',
           riskLevel: 'MEDIO',
-          mitigationPlan: `Desacoplar progresivamente y retirar ${comp.id} al completar la transición.`,
+          mitigationPlan: `Desacoplar progresivamente y retirar ${comp.id} al completar la transiciÃ³n.`,
           syncedToMcp: Boolean(state.mcpServerConfig?.connected),
           createdAt: new Date().toISOString(),
         }
@@ -222,14 +366,14 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         status: isTransition ? 'APPROVED_WITH_DEBT' : 'APPROVED',
         chosenApproachName: chosen.approachName,
         feedback: isTransition
-          ? 'Propuesta técnica con registro de deuda técnica por componente de transición.'
-          : `Propuesta técnica alineada con ${state.marketArchStandard}.`,
+          ? 'Propuesta tÃ©cnica con registro de deuda tÃ©cnica por componente de transiciÃ³n.'
+          : `Propuesta tÃ©cnica alineada con ${state.marketArchStandard}.`,
         debtRecord,
       }
     }
   }
 
-  // Si el marco de referencia y propuesta técnica ya fueron aprobados previamente, avanzamos a Fase 1.5 (o Fase 2 si ya se completó)
+  // Si el marco de referencia y propuesta tÃ©cnica ya fueron aprobados previamente, avanzamos a Fase 1.5 (o Fase 2 si ya se completÃ³)
   if (state.phase1FrameworkAgreed) {
     return {
       componentsGraph,
@@ -248,7 +392,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
   const initiativeNarrative =
     state.phase0Data?.step1?.rawBusinessLanguageText ||
     state.useCases?.[0]?.expectedBusinessOutcome ||
-    'Especificación funcional capturada en Fase 0.'
+    'EspecificaciÃ³n funcional capturada en Fase 0.'
   const capturedNeedsMd =
     state.phase0Data?.step1?.needsList && state.phase0Data.step1.needsList.length > 0
       ? state.phase0Data.step1.needsList
@@ -263,7 +407,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     designs: Record<string, TechnicalDesignProposal[]> = initialTechnicalDesigns,
     resolvedScaffold?: UniversalProjectScaffold,
   ) => {
-    const presetTitle = resolvedScaffold?.frameworkTitle || 'A determinar por el Arquitecto Técnico (LLD)'
+    const presetTitle = resolvedScaffold?.frameworkTitle || 'A determinar por el Arquitecto TÃ©cnico (LLD)'
     const presetManifests =
       resolvedScaffold && resolvedScaffold.manifestFiles.length > 0
         ? resolvedScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')
@@ -275,22 +419,22 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         const contractSummary =
           prop?.contracts
             .map((ct: { name: string; schema: string }) => `\`${ct.name}\``)
-            .join(', ') || 'Contrato estándar'
+            .join(', ') || 'Contrato estÃ¡ndar'
         const requiresDecomp =
           c.dependsOn.length > 0 ||
           c.description.length > 90 ||
           /ui|interfaz|portal|motor|engine|service|orquest/i.test(`${c.name} ${c.description}`)
         const buildStrategy = requiresDecomp
-          ? 'Descomposición previa en subtareas verificables (`plan_and_delegate_tasks`)'
-          : 'Construcción directa atómica (`fs_write_file` + test unitario)'
+          ? 'DescomposiciÃ³n previa en subtareas verificables (`plan_and_delegate_tasks`)'
+          : 'ConstrucciÃ³n directa atÃ³mica (`fs_write_file` + test unitario)'
         return (
           `* **\`${c.id}\`** (${c.name}): *Estado inicial:* \`${c.status}\` | *Depende de:* ${c.dependsOn.length > 0
             ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
-            : 'Ninguno (Componente Raíz)'
+            : 'Ninguno (Componente RaÃ­z)'
           }\n` +
           `  > *Responsabilidad:* ${c.description}\n` +
-          `  > *Enfoque Técnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
-          `  > *Estrategia de Construcción:* ${buildStrategy}`
+          `  > *Enfoque TÃ©cnico y Contratos:* ${prop?.approachName || 'Modular'} (${contractSummary})\n` +
+          `  > *Estrategia de ConstrucciÃ³n:* ${buildStrategy}`
         )
       })
       .join('\n')
@@ -304,39 +448,39 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
       .join('\n\n')
 
     return (
-      `### 📋 Fase 1: Evaluación de Requerimientos y Propuesta de Solución Técnica (DAG Fin-Inicio)\n\n` +
-      `He procesado tu definición de la **Fase 0** para **${initiativeTitle}** y he diseñado la **Propuesta de Solución Técnica** que servirá de base para el bucle iterativo de construcción:\n\n` +
-      `#### 0. Síntesis de tu Definición y Requerimientos Capturados (Fase 0)\n` +
+      `### ðŸ“‹ Fase 1: EvaluaciÃ³n de Requerimientos y Propuesta de SoluciÃ³n TÃ©cnica (DAG Fin-Inicio)\n\n` +
+      `He procesado tu definiciÃ³n de la **Fase 0** para **${initiativeTitle}** y he diseÃ±ado la **Propuesta de SoluciÃ³n TÃ©cnica** que servirÃ¡ de base para el bucle iterativo de construcciÃ³n:\n\n` +
+      `#### 0. SÃ­ntesis de tu DefiniciÃ³n y Requerimientos Capturados (Fase 0)\n` +
       `* **Iniciativa:** ${initiativeTitle}\n` +
       `* **Narrativa / Objetivo:** ${initiativeNarrative}\n` +
       `* **Requerimientos de Negocio Incorporados:**\n${capturedNeedsMd}\n\n` +
       `#### 1. Plan de Hitos de Negocio (WBS)\n` +
-      `* **Hito 1 (Diseño de Solución Técnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
-      `* **Hito 2 (Bucle Iterativo de Construcción de Componentes):** Construcción por componente (directa o mediante descomposición previa en subtareas) y validación unitaria en Sandbox.\n` +
-      `* **Hito 3 (Transición & Auditoría E2E):** Convivencia con sistemas existentes, verificación E2E y auditoría de resultados de negocio.\n\n` +
-      `#### 2. Diseño de Componentes, Estrategia de Construcción y Dependencias Fin-Inicio (DAG)\n` +
+      `* **Hito 1 (DiseÃ±o de SoluciÃ³n TÃ©cnica & Contratos):** Modelado de contratos de interfaz y arquitectura limpia conforme a \`${state.marketArchStandard}\`.\n` +
+      `* **Hito 2 (Bucle Iterativo de ConstrucciÃ³n de Componentes):** ConstrucciÃ³n por componente (directa o mediante descomposiciÃ³n previa en subtareas) y validaciÃ³n unitaria en Sandbox.\n` +
+      `* **Hito 3 (TransiciÃ³n & AuditorÃ­a E2E):** Convivencia con sistemas existentes, verificaciÃ³n E2E y auditorÃ­a de resultados de negocio.\n\n` +
+      `#### 2. DiseÃ±o de Componentes, Estrategia de ConstrucciÃ³n y Dependencias Fin-Inicio (DAG)\n` +
       `${cList}\n\n` +
-      `#### 3. Topología Visual del Grafo (Diagrama Mermaid)\n` +
+      `#### 3. TopologÃ­a Visual del Grafo (Diagrama Mermaid)\n` +
       `${generateMermaidDag(comps)}\n\n` +
-      `#### 4. Contratos Técnicos Base Propuestos\n` +
+      `#### 4. Contratos TÃ©cnicos Base Propuestos\n` +
       `${cMarkdown}\n\n` +
       `#### 5. Marco de Referencia del Desarrollo y Estructura Propuesta\n` +
-      `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estándar:\n` +
+      `Para enmarcar el desarrollo propongo el siguiente marco de trabajo estÃ¡ndar:\n` +
       `* **Framework / Stack sugerido:** \`${presetTitle}\`\n` +
       `* **Manifiestos y scripts previstos:** ${presetManifests}\n\n` +
-      `💬 **Iteración con el Usuario (Fase 1 - Marco de Referencia y Aprobación de Propuesta Técnica):**\n` +
-      `Por favor, revisa esta **Propuesta de Solución Técnica** e indícame en el chat si la apruebas o si deseas ajustar algún componente, contrato o el marco tecnológico.\n` +
-      `Con tu aprobación:\n` +
-      `1. Generaré los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raíz del workspace.\n` +
-      `2. Entraremos en el **bucle autónomo de construcción de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la solución integrable.\n\n` +
-      `> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu aprobación o ajustes de la propuesta técnica en el chat para formalizar el setup e iniciar el bucle de construcción.`
+      `ðŸ’¬ **IteraciÃ³n con el Usuario (Fase 1 - Marco de Referencia y AprobaciÃ³n de Propuesta TÃ©cnica):**\n` +
+      `Por favor, revisa esta **Propuesta de SoluciÃ³n TÃ©cnica** e indÃ­came en el chat si la apruebas o si deseas ajustar algÃºn componente, contrato o el marco tecnolÃ³gico.\n` +
+      `Con tu aprobaciÃ³n:\n` +
+      `1. GenerarÃ© los scripts de ciclo de vida (\`setup.cmd\` y \`setup.sh\`) y archivos base en la raÃ­z del workspace.\n` +
+      `2. Entraremos en el **bucle autÃ³nomo de construcciÃ³n de componentes** siguiendo el DAG Fin-Inicio sin interrupciones innecesarias hasta completar la soluciÃ³n integrable.\n\n` +
+      `> âš™ï¸ **Pausa de Fase 1 (HITL):** Esperando tu aprobaciÃ³n o ajustes de la propuesta tÃ©cnica en el chat para formalizar el setup e iniciar el bucle de construcciÃ³n.`
     )
   }
 
   const fallbackPlan = () => ({
     content: generateProposalMarkdown(),
     thought:
-      'Evaluando requerimientos técnicos junto a los componentes de alto nivel, diseñando contratos de solución técnica y preparando propuesta para aprobación HITL...',
+      'Evaluando requerimientos tÃ©cnicos junto a los componentes de alto nivel, diseÃ±ando contratos de soluciÃ³n tÃ©cnica y preparando propuesta para aprobaciÃ³n HITL...',
   })
 
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
@@ -352,26 +496,26 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automáticos y creación de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS con los módulos a desarrollar, (2) arquitectura de solución, topología de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnológico con el generador automático oficial previsto para Fase 1.5 (vía Tether), (3) diseño arquitectónico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÃ“N â€” 0 LÃNEAS DE CÃ“DIGO Y SIN SCAFFOLDING FÃSICO): EstÃ¡ TERMINANTEMENTE PROHIBIDO emitir cÃ³digo fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automÃ¡ticos y creaciÃ³n de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del DiseÃ±o TÃ©cnico). Tu entrega principal y obligatoria es un documento de Arquitectura de SoluciÃ³n EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirÃ¡ como base fundamental de todo el proyecto. NUNCA sustituyas la redacciÃ³n del anÃ¡lisis arquitectÃ³nico completo por llamadas a herramientas. Incluye obligatoriamente: (1) anÃ¡lisis detallado de requerimientos funcionales/no funcionales y WBS con los mÃ³dulos a desarrollar, (2) arquitectura de soluciÃ³n, topologÃ­a de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnolÃ³gico con el generador automÃ¡tico oficial previsto para Fase 1.5 (vÃ­a Tether), (3) diseÃ±o arquitectÃ³nico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json segÃºn estÃ¡ndares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
-${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo para dimensionar la interfaz, los componentes visuales y la arquitectura de solución.\n` : ''}
-Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin código fuente) para aprobación del usuario incluyendo obligatoriamente:
-1. **Evaluación de Requerimientos y Plan de Hitos (WBS):** análisis profundo de los requisitos funcionales, no funcionales, módulos a desarrollar, riesgos arquitectónicos y criterios de calidad.
-2. **Arquitectura de Solución, Topología de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raíz), especifica para cada proyecto el stack tecnológico seleccionado, el generador automático oficial que se ejecutará en **Fase 1.5** (vía Tether) y la estructura inicial de carpetas adaptada al WBS que se creará por comando de línea.
-3. **Diseño Arquitectónico por Componente:** responsabilidades exactas, límites de dominio (DDD), relaciones con otros componentes, análisis de trade-offs y estrategia de evolución.
+${designDoc ? `\nNota Visual: Se adjunta el documento grÃ¡fico conceptual (${designDoc.name}, ${designDoc.mimeType}). Ãšsalo para dimensionar la interfaz, los componentes visuales y la arquitectura de soluciÃ³n.\n` : ''}
+Redacta la **Arquitectura de SoluciÃ³n completa y detallada** en Markdown (sin cÃ³digo fuente) para aprobaciÃ³n del usuario incluyendo obligatoriamente:
+1. **EvaluaciÃ³n de Requerimientos y Plan de Hitos (WBS):** anÃ¡lisis profundo de los requisitos funcionales, no funcionales, mÃ³dulos a desarrollar, riesgos arquitectÃ³nicos y criterios de calidad.
+2. **Arquitectura de SoluciÃ³n, TopologÃ­a de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raÃ­z), especifica para cada proyecto el stack tecnolÃ³gico seleccionado, el generador automÃ¡tico oficial que se ejecutarÃ¡ en **Fase 1.5** (vÃ­a Tether) y la estructura inicial de carpetas adaptada al WBS que se crearÃ¡ por comando de lÃ­nea.
+3. **DiseÃ±o ArquitectÃ³nico por Componente:** responsabilidades exactas, lÃ­mites de dominio (DDD), relaciones con otros componentes, anÃ¡lisis de trade-offs y estrategia de evoluciÃ³n.
 4. **Diagramas de Secuencia y Grafo de Dependencias Fin-Inicio (DAG):**
    - Un diagrama \`\`\`mermaid\nsequenceDiagram\n...\`\`\` explicando el orden de actividades y flujos clave.
-   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs únicos y dependencias Fin-Inicio (puedes acompañarlo con \`create_components_dag\` sin omitir el diagrama ni la descripción).
-5. **Interfaces y Contratos Estándar (YAML / JSON — 0 código):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
-    6. ** Solicitud explícita de aprobación al usuario(HITL Fase 1):** pide confirmación para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador Automático y Build Base) ** y posteriormente a Fase 2(Diseño Técnico y Diseño Externo), recordando que puede indicar * "solo detener en caso de decisiones críticas" * para acelerar el ciclo.`,
+   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs Ãºnicos y dependencias Fin-Inicio (puedes acompaÃ±arlo con \`create_components_dag\` sin omitir el diagrama ni la descripciÃ³n).
+5. **Interfaces y Contratos EstÃ¡ndar (YAML / JSON â€” 0 cÃ³digo):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
+    6. ** Solicitud explÃ­cita de aprobaciÃ³n al usuario(HITL Fase 1):** pide confirmaciÃ³n para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador AutomÃ¡tico y Build Base) ** y posteriormente a Fase 2(DiseÃ±o TÃ©cnico y DiseÃ±o Externo), recordando que puede indicar * "solo detener en caso de decisiones crÃ­ticas" * para acelerar el ciclo.`,
   })
 
   const llmPlan = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 1: Propuesta de Solución Técnica y DAG —[Skill: ${ resolvedSkill.skill.name }]`,
+    phaseName: `Fase 1: Propuesta de SoluciÃ³n TÃ©cnica y DAG â€”[Skill: ${ resolvedSkill.skill.name }]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     maxToolIterations: 5,
@@ -386,7 +530,7 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
   // Procesar herramientas invocadas por el LLM
   let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
   let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
-  let rawProposedScaffold: Partial<UniversalProjectScaffold> | undefined = undefined
+  let declaredProjects: ProjectWorkspaceSpec[] = []
 
   for (const tc of llmPlan.toolCalls) {
     if (tc.name === 'declare_project_dependencies') {
@@ -402,12 +546,12 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
           ...(tc.args.devDependencies as Record<string, string>),
         }
       }
-    } else if (tc.name === 'propose_project_scaffold') {
-      rawProposedScaffold = tc.args as Record<string, any>
+    } else if (tc.name === 'declare_solution_projects' && Array.isArray(tc.args.projects)) {
+      declaredProjects = parseDeclaredSolutionProjects(tc.args.projects, componentsGraph)
     } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
       const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
       if (validComps.length > 0) {
-        // Purgar los componentes canónicos de plantilla inicial si el modelo proporciona componentes específicos
+        // Purgar los componentes canÃ³nicos de plantilla inicial si el modelo proporciona componentes especÃ­ficos
         const hasNonCanonical = validComps.some(
           (c: any) => !['comp_core', 'comp_service', 'comp_integration'].includes(String(c.id).trim()),
         )
@@ -434,6 +578,11 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
             id: cid,
             name: String(rc.name || componentsGraph[cid]?.name || cid),
             description: String(rc.description || componentsGraph[cid]?.description || ''),
+            ...(typeof rc.projectId === 'string' && rc.projectId.trim()
+              ? { projectId: rc.projectId.trim() }
+              : componentsGraph[cid]?.projectId
+                ? { projectId: componentsGraph[cid].projectId }
+                : {}),
             targetState: componentsGraph[cid]?.targetState || 'DESIRED',
             dependsOn: deps,
             status: deps.length > 0 ? 'BLOCKED' : 'READY',
@@ -479,7 +628,7 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
     }
   }
 
-  // Respaldo de componentes: si el LLM no ejecutó create_components_dag pero detalló el DAG en Mermaid o texto
+  // Respaldo de componentes: si el LLM no ejecutÃ³ create_components_dag pero detallÃ³ el DAG en Mermaid o texto
   const calledCreateDag = llmPlan.toolCalls.some(
     (tc) => tc.name === 'create_components_dag' && Array.isArray(tc.args.components) && tc.args.components.length > 0,
   )
@@ -523,51 +672,8 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
     }
   }
 
-  // Si el LLD no invocó la tool propose_project_scaffold pero incluyó su JSON explícito en el texto, extraerlo sin inferir nada
-  if (!rawProposedScaffold && llmPlan.content) {
-    rawProposedScaffold = extractExplicitScaffoldToolPayloadFromText(llmPlan.content) ?? undefined
-  }
-
-  // Fase 1 (Arquitectura de Solución — 0 líneas de código):
-  // El scaffolding físico con generadores automáticos se ejecuta en Fase 1.5 (tras aprobar Fase 1, antes de Fase 2).
-  // Solo si se suministró explícitamente una propuesta de scaffolding válida o un preset de test,
-  // se procesa de forma opcional; nunca invalida la Fase 1 por ausencia de manifiestos.
-  const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
-  const phase1LearnedGuardrails: LearnedGuardrail[] = []
-  let proposedScaffold: UniversalProjectScaffold | undefined = undefined
-  let assistancePreservedScaffold: UniversalProjectScaffold | undefined = undefined
-  let scaffoldViabilityFailure: string | null = null
-  let scaffoldRequiresAssistance = false
-
-  if (rawProposedScaffold || llmPlan.usedFallback) {
-    try {
-      proposedScaffold = await buildUniversalScaffold({
-        proposedScaffold: rawProposedScaffold,
-        declaredDependencies,
-        declaredDevDependencies,
-        initiativeTitle,
-        userText: initiativeNarrative,
-        contextInitiative: initiativeTitle,
-        sessionId: state.sessionId,
-        workspacePath: state.workspacePath,
-        onProposalCreated: callbacks?.onProposalCreated,
-        componentsGraph,
-        sdlcState: state,
-        onLearnedGuardrail: (g) => phase1LearnedGuardrails.push(g),
-      })
-    } catch (err) {
-      if (err instanceof ScaffoldAssistanceRequiredError) {
-        scaffoldRequiresAssistance = true
-        assistancePreservedScaffold = err.scaffold
-        scaffoldViabilityFailure = `Validación iterativa de scaffolding fallida tras 3 intentos.Se requiere asistencia del usuario: ${ err.message }`
-        trace(`[SDLCGraph] Asistencia requerida en scaffolding: ${ scaffoldViabilityFailure }`)
-      } else {
-        // En Fase 1 el scaffolding se ejecuta en Fase 1.5 (post-aprobación Fase 1); no invalidar la arquitectura
-        trace(`[SDLCGraph] Scaffolding diferido a Fase 1.5(post - aprobación Fase 1): ${ err instanceof Error ? err.message : String(err) }`)
-      }
-    }
-  }
-
+  // Fase 1 (Arquitectura de SoluciÃ³n â€” 0 lÃ­neas de cÃ³digo y 0 scaffolding fÃ­sico):
+  // Fase 1.5 es el Ãºnico responsable de materializar el scaffolding de los 1..N proyectos declarados.
   // Sanitizar cualquier fragmento residual de <tool_call>, <function=...>, <parameter=...> del texto del LLM
   const sanitizedPlanContent = llmPlan.content
     ? llmPlan.content
@@ -583,675 +689,282 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
 
   const effectiveProposalContent = isCompleteProposal
     ? sanitizedPlanContent
-    : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns, proposedScaffold ?? assistancePreservedScaffold)
+    : generateProposalMarkdown(componentsGraph, initialTechnicalDesigns)
+
+  // Si el LLM redactó la arquitectura pero agotó iteraciones sin llamar a `declare_solution_projects`,
+  // formalizar los 1..N proyectos con 1 sola llamada focalizada (sin tools de investigación)
+  // para garantizar que `projectId` y `rootDir` sean el nombre corto real (ej. `workboard-ai-app`).
+  if (declaredProjects.length === 0 && !llmPlan.usedFallback) {
+    const formalized = await formalizeSolutionProjectsWithLlm({
+      state,
+      architectureText: effectiveProposalContent,
+      componentsGraph,
+    })
+    if (formalized.length > 0) {
+      declaredProjects = formalized
+    }
+  }
+
+  const solutionProjects = ensureSolutionProjects(
+    declaredProjects,
+    state,
+    componentsGraph,
+    effectiveProposalContent,
+  )
 
   const combinedThought = llmPlan.thought?.trim() || undefined
   const combinedTokenUsage = llmPlan.tokenUsage
 
-  // Solo pausar por asistencia de scaffolding si explícitamente se ejecutó y agotó 3 intentos CLI
-  if (!proposedScaffold && scaffoldRequiresAssistance) {
-    const isAssistanceRequired = scaffoldRequiresAssistance || scaffoldViabilityFailure?.includes('asistencia del usuario')
-    const preservedFilePaths = assistancePreservedScaffold
-      ? [
-          ...assistancePreservedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
-          ...assistancePreservedScaffold.configFiles.map((c) => `\`${c.path}\``),
-          ...assistancePreservedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
-    '`setup.cmd`',
-    '`setup.sh`',
-    '`start.cmd`',
-    '`start.sh`',
-        ]
-      : []
+  const projectsSummarySection =
+    `\n\n---\n### ðŸ“ Fase 1: Arquitectura de SoluciÃ³n y Encargo de Proyectos (${solutionProjects.length})\n` +
+    solutionProjects
+      .map((p) => `- **${p.name}** (\`${p.projectId}\`) â†’ carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\``)
+      .join('\n') +
+    `\n* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
+    `* **Scaffolding (Fase 1.5):** Se ejecutarÃ¡ tras tu aprobaciÃ³n proyecto por proyecto vÃ­a Tether CLI + HITL.`
 
-  const proposalContentToPersist =
-    isAssistanceRequired && assistancePreservedScaffold && !effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
-      ? `${effectiveProposalContent}\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD — Pendiente de Validación)\n` +
-      `* **Stack / Marco Tecnológico:** \`${assistancePreservedScaffold.frameworkTitle}\` (Runtime: \`${assistancePreservedScaffold.runtime}\`, Arquetipo: \`${assistancePreservedScaffold.archetype}\`${assistancePreservedScaffold.packageManager ? `, Gestor: \`${assistancePreservedScaffold.packageManager}\`` : ''})\n` +
-      `* **Archivos Consolidados (${preservedFilePaths.length}):** ${preservedFilePaths.join(', ')}\n` +
-      `* **Estado:** ⚠️ Pausado esperando asistencia manual del usuario para completar la validación.`
-      : effectiveProposalContent
+  const proposalWithSummary = `${effectiveProposalContent}${projectsSummarySection}`
 
-  const failureContent = isAssistanceRequired
-    ? `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-    `El proceso iterativo del LLD ha consolidado los archivos del scaffolding en el workspace y ejecutado los comandos de validación durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
-    `> 🛑 **Detalle de la Validación:** ${scaffoldViabilityFailure}\n\n` +
-    `> ✅ **Definición y Scaffolding Conservados:** Toda la arquitectura propuesta (${assistancePreservedScaffold?.frameworkTitle || 'stack definido por el LLD'}) y los archivos copiados en tu workspace se mantienen intactos. **No se reiniciará la Fase 1.**\n\n` +
-    `💬 **Solicitud de Asistencia al Usuario:** Soluciona el bloqueo en tu entorno local (p. ej. aprobando builds con \`pnpm approve-builds\`, instalando dependencias del sistema o ajustando archivos locales) y responde aquí en el chat o pulsa **Revalidar Scaffolding y Continuar** para reanudar exactamente desde este punto.`
-    : `### ❌ Detención Inmediata del SDLC — Viabilidad del Proyecto Invalidada\n\n` +
-    `El Arquitecto de Solución Técnica (LLM) no ha podido detallar la propuesta formal de arquitectura y scaffolding para la iniciativa.\n\n` +
-    `> 🛑 **Motivo de Invalidación:** ${scaffoldViabilityFailure || 'La herramienta `propose_project_scaffold` no fue invocada con los manifiestos y estructura requeridos.'}\n\n` +
-    `**Regla de Integridad de LocalLoop:** Sin una arquitectura y ciclo de vida formalmente especificados por el modelo, **la viabilidad del proyecto queda completamente invalidada**. El flujo se detiene inmediatamente para evitar construir componentes sobre asunciones o marcos no fundamentados.\n\n` +
-    `Por favor, verifica la disponibilidad del modelo o reformula los requerimientos funcionales de la iniciativa para reintentar la planificación técnica.`
-
-  const proposalMsg = {
+  const phase1Msg = {
     role: 'assistant' as const,
-    content: proposalContentToPersist,
+    content:
+      proposalWithSummary.includes('Pausa de Fase 1') ||
+        proposalWithSummary.includes('IteraciÃ³n con el Usuario (Fase 1')
+        ? proposalWithSummary
+        : `${proposalWithSummary}\n\n---\nðŸ’¬ **IteraciÃ³n con el Usuario (Fase 1 - AprobaciÃ³n de Arquitectura):** Revisa la Arquitectura de SoluciÃ³n y la lista de proyectos (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones crÃ­ticas"* para acelerar el resto del flujo.\n> âš™ï¸ **Pausa de Fase 1 (HITL):** Esperando tu confirmaciÃ³n para iniciar **Fase 1.5 (Scaffolding por Proyecto)**.`,
     thought: combinedThought,
   }
 
-  const failureMsg = {
-    role: 'assistant' as const,
-    content: failureContent,
-    thought: isAssistanceRequired
-      ? 'Se completaron 3 intentos de validación del scaffolding sin éxito; preservando scaffolding en el estado y esperando asistencia del usuario (HITL).'
-      : 'Viabilidad técnica invalidada: no se definió la arquitectura y scaffolding formal requerido.',
+  // Persistir documento revisable de Arquitectura de SoluciÃ³n bajo .localloop/
+  try {
+    const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
+    await writeWorkspaceFileDirect(archDocPath, proposalWithSummary)
+  } catch (archWriteErr) {
+    trace(`[SDLCGraph] Aviso guardando documento de arquitectura en .localloop/: ${archWriteErr}`)
   }
 
   if (state.sessionId) {
     try {
       await updateSessionMetrics(state.sessionId, {
         currentPhase: '1_STRATEGY_AND_PLAN',
-        status: isAssistanceRequired ? SessionStatus.WAITING_APPROVAL : SessionStatus.ERROR,
+        status: SessionStatus.WAITING_APPROVAL,
       })
     } catch {
       // ignore
     }
   }
 
-  // Preservar siempre la propuesta redactada por el LLM en el historial para que no desaparezca de la vista
-  if (proposalContentToPersist.trim()) {
-    await emitSDLCProgress(
-      state.sessionId,
-      proposalMsg,
-      'Fase 1: Propuesta Técnica y Scaffolding Consolidado',
-      '1_STRATEGY_AND_PLAN',
-      combinedTokenUsage,
-      'Fase 1: Propuesta de Solución Técnica y Scaffolding',
-    )
-  }
-
   await emitSDLCProgress(
     state.sessionId,
-    failureMsg,
-    isAssistanceRequired
-      ? 'Validación de Scaffolding: Esperando Asistencia del Usuario'
-      : 'Fase 1: Viabilidad Técnica Invalidada (Flujo Detenido)',
+    phase1Msg,
+    'Propuesta de SoluciÃ³n TÃ©cnica y Proyectos (Esperando AprobaciÃ³n HITL)',
     '1_STRATEGY_AND_PLAN',
+    combinedTokenUsage,
+    'Fase 1: Propuesta de SoluciÃ³n TÃ©cnica',
   )
 
   return {
     componentsGraph,
+    projects: solutionProjects,
     projectPlan,
     technicalDesigns: initialTechnicalDesigns,
     gatekeeperDecisions: initialGatekeeperDecisions,
     technicalDebtList: initialDebtList,
     currentPhase: '1_STRATEGY_AND_PLAN',
     phase1FrameworkAgreed: false,
-    phase1ProposalDraft: proposalContentToPersist,
+    phase1_5ScaffoldingCompleted: false,
+    scaffoldingCursor: null,
+    phase1ProposalDraft: proposalWithSummary,
     declaredDependencies,
     declaredDevDependencies,
-    projectScaffold: isAssistanceRequired ? assistancePreservedScaffold : undefined,
-    ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
-    messages: proposalContentToPersist.trim()
-      ? [...state.messages, proposalMsg, failureMsg]
-      : [...state.messages, failureMsg],
+    phaseEphemeralContext: {},
+    messages: [...state.messages, phase1Msg],
   }
-}
-
-// Construir bloque verificable de resumen (scaffolding consolidado si existe, o aviso de ejecución en Fase 1.5)
-const consolidatedFilePaths = proposedScaffold
-  ? [
-    ...proposedScaffold.manifestFiles.map((m) => `\`${m.path}\``),
-    ...proposedScaffold.configFiles.map((c) => `\`${c.path}\``),
-    ...proposedScaffold.skeletonFiles.map((s) => `\`${s.path}\``),
-    '`setup.cmd`',
-    '`setup.sh`',
-    '`start.cmd`',
-    '`start.sh`',
-  ]
-  : []
-const validationNote = proposedScaffold?.validationResult
-  ? `${proposedScaffold.validationResult.ok ? '✅ Validado' : '⚠️ Con incidencias'} (${proposedScaffold.validationResult.attempts} intento(s)${proposedScaffold.validationResult.validationCommand ? ` — comando: \`${proposedScaffold.validationResult.validationCommand}\`` : ''})`
-  : '✅ Consolidado en workspace'
-
-const scaffoldConsolidatedSection = proposedScaffold
-  ? `\n\n---\n### 📦 Scaffolding Consolidado en el Workspace (LLD)\n` +
-  `* **Stack / Marco Tecnológico:** \`${proposedScaffold.frameworkTitle}\` (Runtime: \`${proposedScaffold.runtime}\`, Arquetipo: \`${proposedScaffold.archetype}\`${proposedScaffold.packageManager ? `, Gestor: \`${proposedScaffold.packageManager}\`` : ''})\n` +
-  `* **Directorios Canónicos:** Componentes \`${proposedScaffold.componentDirectory}/\`, Servicios \`${proposedScaffold.serviceDirectory}/\`, Tests \`${proposedScaffold.testDirectory}/\`\n` +
-  `* **Archivos Consolidados en Workspace (${consolidatedFilePaths.length}):** ${consolidatedFilePaths.join(', ')}\n` +
-  `* **Validación del Scaffolding:** ${validationNote}`
-  : `\n\n---\n### 📐 Fase 1: Arquitectura de Solución (0 líneas de código)\n` +
-  `* **Documento Revisable:** \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`\n` +
-    `* **Scaffolding por Proyecto:** Se ejecutará en **Fase 1.5** (inmediatamente tras aprobar Fase 1, antes del Diseño Técnico) proyecto por proyecto usando el generador automático oficial, creando las carpetas WBS por CLI y verificando estructura + build básico vía Tether/HITL.`
-
-const proposalWithScaffoldSummary = effectiveProposalContent.includes('Scaffolding Consolidado en el Workspace')
-  ? effectiveProposalContent
-  : `${effectiveProposalContent}${scaffoldConsolidatedSection}`
-
-const phase1Msg = {
-  role: 'assistant' as const,
-  content:
-    proposalWithScaffoldSummary.includes('Pausa de Fase 1') ||
-      proposalWithScaffoldSummary.includes('Iteración con el Usuario (Fase 1')
-      ? proposalWithScaffoldSummary
-      : `${proposalWithScaffoldSummary}\n\n---\n💬 **Iteración con el Usuario (Fase 1 - Aprobación de Arquitectura):** Revisa la Arquitectura de Solución (guardada en \`.localloop/doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md\`). Responde aprobando o indicando ajustes. Puedes indicar *"solo detener en caso de decisiones críticas"* para acelerar el resto del flujo.\n> ⚙️ **Pausa de Fase 1 (HITL):** Esperando tu confirmación para pasar al Diseño Técnico y Scaffolding.`,
-  thought: combinedThought,
-}
-
-// Persistir documento revisable de Arquitectura de Solución bajo .localloop/
-try {
-  const archDocPath = resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md')
-  await writeWorkspaceFileDirect(archDocPath, proposalWithScaffoldSummary)
-} catch (archWriteErr) {
-  trace(`[SDLCGraph] Aviso guardando documento de arquitectura en .localloop/: ${archWriteErr}`)
-}
-
-if (state.sessionId) {
-  try {
-    await updateSessionMetrics(state.sessionId, {
-      currentPhase: '1_STRATEGY_AND_PLAN',
-      status: SessionStatus.WAITING_APPROVAL,
-    })
-  } catch {
-    // ignore
-  }
-}
-
-await emitSDLCProgress(
-  state.sessionId,
-  phase1Msg,
-  'Propuesta de Solución Técnica y Scaffolding Consolidado (Esperando Aprobación HITL)',
-  '1_STRATEGY_AND_PLAN',
-  combinedTokenUsage,
-  'Fase 1: Propuesta de Solución Técnica y Scaffolding',
-)
-
-return {
-  componentsGraph,
-  projectPlan,
-  technicalDesigns: initialTechnicalDesigns,
-  gatekeeperDecisions: initialGatekeeperDecisions,
-  technicalDebtList: initialDebtList,
-  currentPhase: '1_STRATEGY_AND_PLAN',
-  phase1FrameworkAgreed: false,
-  phase1ProposalDraft: proposalWithScaffoldSummary,
-  projectScaffold: proposedScaffold,
-  declaredDependencies,
-  declaredDevDependencies,
-  ...(phase1LearnedGuardrails.length > 0 ? { learnedGuardrails: phase1LearnedGuardrails } : {}),
-  phaseEphemeralContext: {},
-  messages: [...state.messages, phase1Msg],
-}
 }
 
 /**
- * NODO 1.2: Confirmación del Marco de Referencia y Generación de Scripts de Setup (HITL 1.5)
- * Procesa la respuesta en conversación abierta del usuario, genera setup.cmd / setup.sh y archivos base,
- * e instruye a los agentes de Fase 2 y 3 sobre la ubicación canónica del código.
+ * NODO 1.2: Confirmación de Arquitectura de Solución y Encargo de Proyectos (HITL Fase 1)
+ *
+ * Fase 1 NO materializa ni valida scaffolding físico (responsabilidad única de Fase 1.5).
+ * Procesa la aprobación/ajustes del usuario, congela el GlobalPhase1Anchor en Engram y
+ * entrega la lista explícita de 1..N proyectos (`state.projects`) a Fase 1.5.
  */
 export async function node_phase1_confirm_framework(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
-  trace('[SDLCGraph] Confirmando marco de referencia del desarrollo y generando scripts de setup...')
-  const engram = await getPersistentEngram()
-  const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
+  trace('[SDLCGraph] Confirmando Arquitectura de Solución de Fase 1 y delegando scaffolding a Fase 1.5...')
 
-  // Recuperar la última respuesta del usuario en la conversación abierta
   const userMessages = state.messages.filter((m) => m.role === 'user')
   const lastUserText = messageContentToString(userMessages[userMessages.length - 1]?.content) || ''
 
-  const initiativeTitle =
-    state.phase0Data?.step1?.featureTitle ||
-    state.useCases?.[0]?.title ||
-    'LocalLoop Project'
-  const contextInitiative =
-    state.phase0Data?.step1?.rawBusinessLanguageText ||
-    state.useCases?.[0]?.expectedBusinessOutcome ||
-    ''
-
-  const userDecisionSummary = lastUserText.trim() || 'Aprobación de la propuesta de solución técnica estándar'
+  const isDirectButtonApproval = lastUserText.includes(PHASE1_DIRECT_APPROVAL_MARKER)
+  const cleanUserText = lastUserText.replace(PHASE1_DIRECT_APPROVAL_MARKER, '').trim()
+  const userDecisionSummary =
+    cleanUserText || 'Aprobación directa de la propuesta de arquitectura de solución'
   const requestedCriticalOnlyHitl =
     /solo\s+detener|decisiones?\s+cr[ií]ticas?|critical_only|reducir\s+asistencia/i.test(userDecisionSummary)
   const resolvedHitlMode = requestedCriticalOnlyHitl ? 'critical_only' : (state.hitlMode || 'full')
-  const updatedComponents: Record<string, ComponentNode> = { ...state.componentsGraph }
+
+  const updatedComponents: Record<string, ComponentNode> = {}
+  for (const [id, comp] of Object.entries(state.componentsGraph || {})) {
+    updatedComponents[id] = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
+  }
   let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
   let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
-  const previousScaffold = state.projectScaffold
-  let scaffold: Partial<UniversalProjectScaffold> | UniversalProjectScaffold | null = state.projectScaffold
-  const scaffoldLearnedGuardrails: LearnedGuardrail[] = []
+  let declaredProjects: ProjectWorkspaceSpec[] = []
+  let llmConfirmContent = ''
+  let llmConfirmThought: string | undefined =
+    'Aprobación de Fase 1 confirmada. Delegando el encargo de 1..N proyectos directamente a Fase 1.5...'
+  let llmConfirmTokenUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined
 
-  const isAssistanceRecovery = Boolean(
-    scaffold &&
-    scaffold.validationResult &&
-    !scaffold.validationResult.ok &&
-    scaffold.validationResult.requiresUserAssistance,
-  )
+  // Cortocircuito: si el usuario pulsó el botón de aprobación directa, NO volver a ejecutar el LLM de Fase 1.
+  // Si el usuario escribió ajustes en el chat, invocar SOLO las herramientas de formalización (sin Tether/Context7/web_guidance).
+  if (!isDirectButtonApproval && cleanUserText.length > 0) {
+    const resolvedSkill = RuntimeSkillLoader.resolveContext({
+      ...state,
+      activeSkill: 'GovernanceProject_Planner',
+    })
+    const formalizationToolNames = new Set([
+      'declare_solution_projects',
+      'create_components_dag',
+      'declare_project_dependencies',
+    ])
+    const confirmTools = resolvedSkill.tools.filter((t) =>
+      formalizationToolNames.has(t.function.name),
+    )
 
-  let syncedDiskFiles: string[] = []
-  if (isAssistanceRecovery && scaffold && 'manifestFiles' in scaffold && Array.isArray(scaffold.manifestFiles)) {
-    // Absorber cualquier modificación manual hecha por el usuario o por comandos externos (ej. `pnpm approve-builds` actualizando `package.json`)
-    const synced = await syncScaffoldFromWorkspaceDisk(scaffold as UniversalProjectScaffold)
-    scaffold = synced.scaffold
-    syncedDiskFiles = synced.syncedFiles
-  }
+    const currentProjectsSummary =
+      state.projects && state.projects.length > 0
+        ? state.projects
+            .map((p) => `- ${p.name} (${p.projectId}) -> carpeta "${p.rootDir}", stack: ${p.frameworkTitle}`)
+            .join('\n')
+        : '- Proyecto único por defecto'
 
-  // 1. Primero el LLD procesa la respuesta HITL del usuario:
-  //    - En recuperación tras asistencia manual: NO reinicia la definición de Fase 1; respeta el scaffolding existente salvo que el usuario pida explícitamente cambiar stack/comandos.
-  //    - En aprobación normal: si el usuario solicita cambiar tecnología/stack/dependencias/estructura, el LLD emite un nuevo `propose_project_scaffold`.
-  const resolvedSkill = RuntimeSkillLoader.resolveContext({
-    ...state,
-    activeSkill: 'GovernanceProject_Planner',
-  })
+    const confirmAssembled = assemblePhaseContext({
+      state,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      rolePrologue: resolvedSkill.rolePrologue,
+      roleAddendum:
+        `FASE 1 (AJUSTES HITL — SIN INVESTIGACIÓN NI SCAFFOLDING FÍSICO): Aplica únicamente los ajustes indicados por el usuario. ` +
+        `Usa \`declare_solution_projects\` (con \`projectId\` y \`rootDir\` cortos reales), \`create_components_dag\` o \`declare_project_dependencies\` si corresponde. ` +
+        `NO reescribas el documento completo de arquitectura: devuelve solo una confirmación breve de los cambios aplicados.`,
+      allowedToolNames: confirmTools.map((t) => t.function.name),
+      ephemeralTaskPrompt:
+        `Proyectos propuestos en Fase 1:\n${currentProjectsSummary}\n\n` +
+        `Componentes actuales del DAG:\n${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}\n\n` +
+        `Ajuste solicitado por el usuario:\n"${userDecisionSummary}"\n\n` +
+        `Aplica los ajustes con las herramientas disponibles y responde en máximo 5 líneas confirmando el paso a Fase 1.5.`,
+    })
 
-  const currentScaffoldSummary = scaffold
-    ? `- Marco Tecnológico Propuesto: ${scaffold.frameworkTitle || `${scaffold.runtime} (${scaffold.archetype})`}\n` +
-    `- Runtime: ${scaffold.runtime} | Arquetipo: ${scaffold.archetype} | UI: ${scaffold.hasUI ? 'Sí' : 'No'}${scaffold.packageManager ? ` | Gestor: ${scaffold.packageManager}` : ''}\n` +
-    `- Directorios: componentes=${scaffold.componentDirectory || 'N/D'}, servicios=${scaffold.serviceDirectory || 'N/D'}, tests=${scaffold.testDirectory || 'N/D'}\n` +
-    `- Manifiestos: ${(scaffold.manifestFiles || []).map((m) => m.path).join(', ')}\n` +
-    `- Comando setup: ${scaffold.lifecycle?.setupCmd || 'N/D'}` +
-    (syncedDiskFiles.length > 0 ? `\n- Cambios manuales detectados en disco y sincronizados: ${syncedDiskFiles.join(', ')}` : '')
-    : 'Ningún scaffolding previo definido (DEBE invocarse propose_project_scaffold).'
+    const llmConfirm = await streamLlmPhase({
+      sessionId: state.sessionId,
+      phaseName: `Fase 1: Aplicación de Ajustes HITL — [Skill: ${resolvedSkill.skill.name}]`,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      maxToolIterations: 1,
+      assembledContext: confirmAssembled,
+      systemPrompt: confirmAssembled.systemPrompt,
+      userPrompt: confirmAssembled.userPrompt,
+      tools: confirmTools,
+      defaultFallback: () => ({
+        content: '',
+        thought: 'Aplicando ajustes solicitados y delegando el encargo de proyectos a Fase 1.5...',
+      }),
+    })
 
-  const confirmAssembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    roleId: 'GovernanceProject_Planner',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: isAssistanceRecovery
-      ? `Reanudación tras Asistencia del Usuario en Validación de Scaffolding (Fase 1):
-El scaffolding ya está formalizado y consolidado en el workspace, pero se pausó porque falló la validación previa (${scaffold?.validationResult?.validationCommand || 'setup'}): ${scaffold?.validationResult?.error || 'error externo'}.
-Analiza la respuesta del usuario ("${userDecisionSummary}"):
-- Si el usuario indica que ya resolvió el problema manualmente en su entorno (ej. ejecutó \`pnpm approve-builds\`, instaló herramientas, corrigió permisos o editó archivos locales) SIN pedir cambiar el stack, **NO reinicies la definición de Fase 1 ni invoques \`propose_project_scaffold\`**: confirma brevemente la reanudación para revalidar el scaffolding existente preservando sus cambios locales.
-- SOLO si el usuario solicita explícitamente cambiar de stack, gestor de paquetes, dependencias, archivos o comandos del scaffolding, invoca \`propose_project_scaffold\` con la versión completa y actualizada.
-IMPORTANTE: No hagas nuevas preguntas ni vuelvas a redactar todo el plan desde cero.`
-      : `Cierre y Formalización HITL de Fase 1 (gobernado íntegramente por LLD):
-Analiza la respuesta exacta del usuario ("${userDecisionSummary}").
-- Si el usuario aprueba la propuesta actual sin cambios tecnológicos, confírmala y formaliza el paso a construcción autónoma.
-- Si el usuario solicita cambiar el stack, framework, lenguaje, gestor de paquetes, dependencias o estructura de carpetas, DEBES invocar "propose_project_scaffold" con el scaffolding completo y actualizado conforme a su decisión (y "create_components_dag" si cambian los componentes).
-IMPORTANTE: No hagas nuevas preguntas al usuario; aplica su directriz y da paso a la construcción autónoma.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-    ephemeralTaskPrompt: isAssistanceRecovery
-      ? `Respuesta del usuario tras resolver la asistencia manual en Fase 1: "${userDecisionSummary}"
+    llmConfirmContent = llmConfirm.content
+    llmConfirmThought = llmConfirm.thought || llmConfirmThought
+    llmConfirmTokenUsage = llmConfirm.tokenUsage
 
-Scaffolding existente preservado en el workspace:
-${currentScaffoldSummary}
-
-Fallo previo que solicitó asistencia:
-${scaffold?.validationResult?.error || 'Fallo de validación previo'}
-
-Componentes actuales del DAG:
-${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}
-
-Si el usuario solo confirmó que resolvió el problema externo/manual, redacta una confirmación breve de reanudación y revalidación SIN invocar propose_project_scaffold. Solo invoca propose_project_scaffold si el usuario pidió cambiar stack, gestor o archivos.`
-      : `Respuesta exacta del usuario en el HITL de Fase 1: "${userDecisionSummary}"
-
-Scaffolding propuesto actualmente:
-${currentScaffoldSummary}
-
-Componentes actuales del DAG:
-${Object.values(updatedComponents).map((c) => `- ${c.name} (${c.id}) [Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]`).join('\n')}
-
-Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaffold (y/o create_components_dag / declare_project_dependencies) si corresponde, y redacta el informe de formalización reflejando explícitamente su respuesta.`,
-  })
-
-  const llmConfirm = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: isAssistanceRecovery
-      ? `Fase 1: Reanudación y Revalidación de Scaffolding — [Skill: ${resolvedSkill.skill.name}]`
-      : `Fase 1: Marco de Referencia — [Skill: ${resolvedSkill.skill.name}]`,
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    roleId: 'GovernanceProject_Planner',
-    assembledContext: confirmAssembled,
-    systemPrompt: confirmAssembled.systemPrompt,
-    userPrompt: confirmAssembled.userPrompt,
-    tools: resolvedSkill.tools,
-    defaultFallback: () => ({
-      content: '',
-      thought: isAssistanceRecovery
-        ? 'Reanudando validación del scaffolding preservado tras la asistencia del usuario...'
-        : 'Formalizando marco de referencia con la respuesta del usuario, generando scripts setup.cmd / setup.sh y sincronizando estructura...',
-    }),
-  })
-
-  // Procesar decisiones emitidas por el LLD en respuesta al HITL
-  let lldProposedNewScaffold: Partial<UniversalProjectScaffold> | undefined
-  for (const tc of llmConfirm.toolCalls) {
-    if (tc.name === 'propose_project_scaffold' && tc.args && typeof tc.args === 'object') {
-      lldProposedNewScaffold = tc.args as Partial<UniversalProjectScaffold>
-    } else if (tc.name === 'declare_project_dependencies') {
-      if (tc.args.dependencies && typeof tc.args.dependencies === 'object') {
-        declaredDependencies = { ...declaredDependencies, ...(tc.args.dependencies as Record<string, string>) }
-      }
-      if (tc.args.devDependencies && typeof tc.args.devDependencies === 'object') {
-        declaredDevDependencies = { ...declaredDevDependencies, ...(tc.args.devDependencies as Record<string, string>) }
-      }
-    } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
-      for (const rawComp of tc.args.components) {
-        if (!rawComp || typeof rawComp !== 'object') continue
-        const rc = rawComp as Record<string, unknown>
-        const cid = String(rc.id || '').trim()
-        if (!cid) continue
-        const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
-        updatedComponents[cid] = {
-          id: cid,
-          name: String(rc.name || updatedComponents[cid]?.name || cid),
-          description: String(rc.description || updatedComponents[cid]?.description || ''),
-          targetState: updatedComponents[cid]?.targetState || 'DESIRED',
-          dependsOn: deps,
-          status: deps.length > 0 ? 'BLOCKED' : 'READY',
+    for (const tc of llmConfirm.toolCalls) {
+      if (tc.name === 'declare_solution_projects' && Array.isArray(tc.args.projects)) {
+        declaredProjects = parseDeclaredSolutionProjects(tc.args.projects, updatedComponents)
+      } else if (tc.name === 'declare_project_dependencies') {
+        if (tc.args.dependencies && typeof tc.args.dependencies === 'object') {
+          declaredDependencies = { ...declaredDependencies, ...(tc.args.dependencies as Record<string, string>) }
+        }
+        if (tc.args.devDependencies && typeof tc.args.devDependencies === 'object') {
+          declaredDevDependencies = { ...declaredDevDependencies, ...(tc.args.devDependencies as Record<string, string>) }
+        }
+      } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
+        for (const rawComp of tc.args.components) {
+          if (!rawComp || typeof rawComp !== 'object') continue
+          const rc = rawComp as Record<string, unknown>
+          const cid = String(rc.id || '').trim()
+          if (!cid) continue
+          const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
+          updatedComponents[cid] = {
+            id: cid,
+            name: String(rc.name || updatedComponents[cid]?.name || cid),
+            description: String(rc.description || updatedComponents[cid]?.description || ''),
+            ...(typeof rc.projectId === 'string' && rc.projectId.trim()
+              ? { projectId: rc.projectId.trim() }
+              : updatedComponents[cid]?.projectId
+                ? { projectId: updatedComponents[cid].projectId }
+                : {}),
+            targetState: updatedComponents[cid]?.targetState || 'DESIRED',
+            dependsOn: deps,
+            status: deps.length > 0 ? 'BLOCKED' : 'READY',
+          }
         }
       }
     }
   }
 
-  if (!lldProposedNewScaffold && llmConfirm.content) {
-    lldProposedNewScaffold = extractExplicitScaffoldToolPayloadFromText(llmConfirm.content) ?? undefined
-  }
-
-  if (lldProposedNewScaffold) {
-    const isFullReplacement = Boolean(
-      lldProposedNewScaffold.runtime &&
-      lldProposedNewScaffold.archetype &&
-      Array.isArray(lldProposedNewScaffold.manifestFiles) &&
-      lldProposedNewScaffold.manifestFiles.length > 0,
-    )
-    // Si es un reemplazo completo del LLD usarlo íntegro; si es un ajuste parcial, fusionarlo sobre el scaffold preservado
-    scaffold = isFullReplacement || !scaffold
-      ? { ...lldProposedNewScaffold, validationResult: undefined }
-      : { ...scaffold, ...lldProposedNewScaffold, validationResult: undefined }
-  } else if (llmConfirm.usedFallback && !isAssistanceRecovery && (lastUserText.trim() || !scaffold)) {
-    // Exclusivamente en modo offline de pruebas unitarias (sin LLM vivo) con fixture de test registrado
-    try {
-      const fixtureScaffold = await buildUniversalScaffold({
-        userText: lastUserText || contextInitiative,
-        contextInitiative,
-        initiativeTitle,
-        declaredDependencies,
-        declaredDevDependencies,
-        sessionId: state.sessionId,
-        workspacePath: state.workspacePath,
-        onProposalCreated: callbacks?.onProposalCreated,
-        componentsGraph: updatedComponents,
-        sdlcState: state,
-        onLearnedGuardrail: (g) => scaffoldLearnedGuardrails.push(g),
-      })
-      if (fixtureScaffold) {
-        scaffold = fixtureScaffold
-      }
-    } catch {
-      // Sin fixture registrado: mantener el scaffolding propuesto por el LLD
-    }
-  }
-
-  // Si el scaffolding se ejecuta en Fase 1.5 (inmediatamente tras aprobar Fase 1, antes de Fase 2),
-  // no exigir manifiestos ni bloquear Fase 1, pero SÍ congelar el GlobalPhase1Anchor para que Fase 1.5 y Fase 2 dispongan del ancla arquitectónica.
-  if (!scaffold) {
-    const deferredFrameworkConfig: ProjectFrameworkConfig = {
-      framework: state.frameworkConfig?.framework || state.marketArchStandard || 'Arquitectura aprobada en Fase 1',
-      projectStructureSummary:
-      'Arquitectura de Solución aprobada en Fase 1 (0 líneas de código). El scaffolding proyecto por proyecto con generadores automáticos, carpetas WBS por CLI y verificación de build básico se ejecutará en Fase 1.5 antes del Diseño Técnico.',
-      setupScriptsGenerated: false,
-      startScriptsGenerated: false,
-    }
-    const placeholderScaffoldForAnchor: UniversalProjectScaffold = {
-      runtime: state.frameworkConfig?.runtime || 'deferred_to_phase1_5',
-      archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
-      frameworkTitle: deferredFrameworkConfig.framework,
-      hasUI: Boolean(state.frameworkConfig?.hasUI),
-      componentDirectory: 'src/components',
-      serviceDirectory: 'src/services',
-      testDirectory: 'tests',
-      fileExtension: '',
-      manifestFiles: [],
-      configFiles: [],
-      skeletonFiles: [],
-      dependencies: { runtime: declaredDependencies, devOrTest: declaredDevDependencies },
-      testing: { unitTestRunner: 'tbd_phase1_5', unitTestDir: 'tests', e2eTestRunner: 'tbd_phase1_5', e2eTestDir: 'tests' },
-      lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
-    }
-    const deferredGlobalPhase1Anchor = buildGlobalPhase1Anchor({
-      proposalDraft: state.phase1ProposalDraft,
-      userHitlDirectives: userDecisionSummary,
-      frameworkConfig: deferredFrameworkConfig,
-      scaffold: placeholderScaffoldForAnchor,
-      componentsGraph: updatedComponents,
-      declaredDependencies,
-      declaredDevDependencies,
-      technicalDesigns: state.technicalDesigns,
-    })
-    try {
-      await upsertScopedEngramArtifact({
-        sessionId: state.sessionId,
-        scope: 'global',
-        artifactType: 'phase1_design_anchor',
-        title: `Arquitectura de Solución Aprobada (Fase 1): ${deferredFrameworkConfig.framework}`,
-        payload: deferredGlobalPhase1Anchor,
-        tags: ['phase:1_STRATEGY_AND_PLAN', 'global_anchor', 'approved_architecture'],
-      })
-    } catch {
-      // ignore
-    }
-    const deferredConfirmContent =
-      llmConfirm.content && llmConfirm.content.trim().length > 0
-        ? llmConfirm.content
-        : `### ✅ Fase 1: Arquitectura de Solución Aprobada\n\n` +
-        `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
-        `La Arquitectura de Solución ha sido aprobada (modo HITL: \`${resolvedHitlMode}\`). ` +
-          `Avanzando a **Fase 1.5 (Scaffolding por Proyecto)** para ejecutar el generador automático, crear la estructura de carpetas WBS por CLI y verificar la construcción básica antes de **Fase 2 (Diseño Técnico)**.`
-    const deferredConfirmMsg = {
-      role: 'assistant' as const,
-      content: deferredConfirmContent,
-      thought: llmConfirm.thought,
-    }
-    await emitSDLCProgress(
-      state.sessionId,
-      deferredConfirmMsg,
-      'Arquitectura de Solución aprobada. Iniciando Fase 1.5 (Scaffolding por Proyecto)...',
-      '1_STRATEGY_AND_PLAN',
-      llmConfirm.tokenUsage,
-      'Fase 1: Arquitectura Aprobada',
-    )
-    return {
-      frameworkConfig: deferredFrameworkConfig,
-      globalPhase1Anchor: deferredGlobalPhase1Anchor,
-      declaredDependencies,
-      declaredDevDependencies,
-      hitlMode: resolvedHitlMode,
-      phase1FrameworkAgreed: true,
-      phase1_5ScaffoldingCompleted: false,
-      currentPhase: '1_5_PROJECT_SCAFFOLDING',
-      activeSkill: 'Project_Scaffolder',
-      componentsGraph: updatedComponents,
-      phaseEphemeralContext: {},
-      messages: [...state.messages, deferredConfirmMsg],
-    }
-  }
-
-  // 2. Validación iterativa gobernada por LLD y materialización física del scaffolding en el workspace
-  let validatedScaffold: UniversalProjectScaffold
-  const needsValidation = !scaffold.validationResult || !scaffold.validationResult.ok
-  try {
-    if (needsValidation) {
-      validatedScaffold = await buildUniversalScaffold({
-        proposedScaffold: { ...scaffold, validationResult: undefined },
-        declaredDependencies,
-        declaredDevDependencies,
-        initiativeTitle,
-        userText: contextInitiative,
-        sessionId: state.sessionId,
-        workspacePath: state.workspacePath,
-        onProposalCreated: callbacks?.onProposalCreated,
-        componentsGraph: updatedComponents,
-        sdlcState: state,
-        preserveExistingDiskFilesOnFirstAttempt: isAssistanceRecovery && !lldProposedNewScaffold,
-        onLearnedGuardrail: (g) => scaffoldLearnedGuardrails.push(g),
-      })
-    } else {
-      validatedScaffold = scaffold as UniversalProjectScaffold
-      await materializeUniversalScaffold(validatedScaffold, {
-        sessionId: state.sessionId,
-        onProposalCreated: callbacks?.onProposalCreated,
-      })
-    }
-    if (previousScaffold && previousScaffold !== validatedScaffold && (!isAssistanceRecovery || Boolean(lldProposedNewScaffold))) {
-      await cleanupObsoleteScaffoldFiles(previousScaffold, validatedScaffold)
-    }
-  } catch (err) {
-    if (err instanceof ScaffoldAssistanceRequiredError) {
-      const preservedForRetry = err.scaffold || (scaffold as UniversalProjectScaffold)
-      const assistanceMsg = {
-        role: 'assistant' as const,
-        content:
-          `### ⚠️ Validación de Scaffolding: Se Requiere Asistencia del Usuario\n\n` +
-          `El proceso iterativo del LLD ha reintentado la validación del scaffolding (\`${preservedForRetry.frameworkTitle || preservedForRetry.runtime}\`) durante 3 iteraciones sin conseguir un resultado exitoso.\n\n` +
-          `> 🛑 **Detalle de la Validación:** ${err.message}\n\n` +
-          `> ✅ **Definición y Scaffolding Conservados:** Tu propuesta y los archivos en el workspace permanecen intactos. Soluciona el bloqueo manual en tu entorno y responde en el chat o pulsa **Revalidar Scaffolding y Continuar** para reintentar sin perder la definición.`,
-        thought:
-          'Se han completado 3 intentos de validación del scaffolding sin éxito. Preservando scaffolding y solicitando asistencia al usuario (HITL).',
-      }
-      if (state.sessionId) {
-        await updateSessionMetrics(state.sessionId, {
-          currentPhase: '1_STRATEGY_AND_PLAN',
-          status: SessionStatus.WAITING_APPROVAL,
-        }).catch(() => { })
-      }
-      await emitSDLCProgress(
-        state.sessionId,
-        assistanceMsg,
-        'Validación de Scaffolding: Esperando Asistencia del Usuario',
-        '1_STRATEGY_AND_PLAN',
-      )
-      return {
-        messages: [...state.messages, assistanceMsg],
-        currentPhase: '1_STRATEGY_AND_PLAN',
-        phase1FrameworkAgreed: false,
-        projectScaffold: preservedForRetry,
-        declaredDependencies,
-        declaredDevDependencies,
-        componentsGraph: updatedComponents,
-        ...(scaffoldLearnedGuardrails.length > 0 ? { learnedGuardrails: scaffoldLearnedGuardrails } : {}),
-      }
-    }
-    throw err
-  }
-
-  // 3. Registrar frameworkConfig en memoria persistente Engram
-  const detectedBundler = detectDeclaredBundler(validatedScaffold)
-  const frameworkConfig: ProjectFrameworkConfig = {
-    framework: validatedScaffold.frameworkTitle,
-    packageManager: validatedScaffold.packageManager,
-    bundler: detectedBundler,
-    testRunner: validatedScaffold.testing.unitTestRunner,
-    devCommand: validatedScaffold.lifecycle.startCmd,
-    buildCommand: validatedScaffold.lifecycle.setupCmd,
-    testCommand: validatedScaffold.lifecycle.testCmd,
-    projectStructureSummary:
-      `- Marco Tecnológico: \`${validatedScaffold.frameworkTitle}\` (Runtime: \`${validatedScaffold.runtime}\`, Arquetipo: \`${validatedScaffold.archetype}\`)\n` +
-      `- Directorio de componentes: \`${validatedScaffold.componentDirectory}/\`\n` +
-      `- Directorio de servicios: \`${validatedScaffold.serviceDirectory}/\`\n` +
-      `- Directorio de tests: \`${validatedScaffold.testDirectory}/\`\n` +
-      `- Manifiestos base: ${validatedScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')}\n` +
-      `- Scripts de ciclo de vida: \`setup.cmd\`, \`setup.sh\`, \`start.cmd\`, \`start.sh\``,
-    setupScriptsGenerated: true,
-    setupInstructions: `Para inicializar el proyecto en tu máquina local:
-1. Abre tu terminal en la raíz de la carpeta vinculada.
-2. En Windows ejecuta: \`setup.cmd\`
-3. En Linux/macOS ejecuta: \`chmod +x setup.sh && ./setup.sh\``,
-    startScriptsGenerated: false,
-    runtime: validatedScaffold.runtime,
-    archetype: validatedScaffold.archetype,
-    hasUI: validatedScaffold.hasUI,
-  }
-
-  await engram.save({
-    title: 'Marco de Referencia del Desarrollo y Estructura del Proyecto',
-    type: 'project_framework_and_structure',
-    project: 'localloop',
-    tags: ['framework', 'tech_stack', 'project_structure', 'setup_scripts'],
-    records: [
-      {
-        title: 'framework_config',
-        content: JSON.stringify(frameworkConfig, null, 2),
-      },
-      {
-        title: 'project_scaffold',
-        content: JSON.stringify(validatedScaffold, null, 2),
-      },
-    ],
-  })
-
-  // 4. Actualizar rutas en el grafo de componentes usando estrictamente los directorios y extensión definidos por el LLD
-  const cleanFileExt = (validatedScaffold.fileExtension || '').replace(/^\./, '').trim()
-  const extSuffix = cleanFileExt ? `.${cleanFileExt}` : ''
-  const baseDir = (validatedScaffold.componentDirectory || 'src').replace(/\/+$/, '')
-  const servDir = (validatedScaffold.serviceDirectory || baseDir).replace(/\/+$/, '')
-
-  for (const compId of Object.keys(updatedComponents)) {
-    const comp = updatedComponents[compId]
-    const isService = comp.id.includes('service') || comp.name.toLowerCase().includes('servicio')
-    const dir = isService ? servDir : baseDir
-    const prefix = dir && dir !== '.' ? `${dir}/` : ''
-    comp.targetPath = `${prefix}${comp.id}${extSuffix}`
-    comp.targetPaths = [comp.targetPath]
-  }
-
-  const compSummaryList =
-    Object.values(updatedComponents).length > 0
-      ? Object.values(updatedComponents)
-        .map(
-          (c) =>
-            `  - **\`${c.id}\`** (${c.name}): *Estado:* \`${c.status}\` | *Depende de:* ${c.dependsOn.length > 0 ? c.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguno (Raíz)'
-            }`,
-        )
-        .join('\n')
-      : '  - Ningún componente pendiente.'
-
-  const fallbackConfirmMarkdown =
-    `### 🛠️ Fase 1: Marco de Referencia Formalizado y Setup Inicial\n\n` +
-    `He procesado tu respuesta en el paso HITL y he formalizado el marco de desarrollo del proyecto:\n\n` +
-    `> 💬 **Tu Respuesta / Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
-    `* **Marco Tecnológico Acordado:** \`${validatedScaffold.frameworkTitle}\` (Runtime: \`${validatedScaffold.runtime}\`, Arquetipo: \`${validatedScaffold.archetype}\`)\n` +
-    `* **Gestor de Paquetes & Herramientas:** ${validatedScaffold.packageManager ? `\`${validatedScaffold.packageManager}\` (Bundler: \`${frameworkConfig.bundler}\`, Tests: \`${validatedScaffold.testing.unitTestRunner}\`)` : `Herramientas nativas de \`${validatedScaffold.runtime}\` (Tests: \`${validatedScaffold.testing.unitTestRunner}\`)`}\n` +
-    `* **Estructura Canónica del Proyecto:**\n` +
-    `  - Directorio de Componentes: \`${validatedScaffold.componentDirectory}/\`\n` +
-    `  - Directorio de Servicios y Lógica: \`${validatedScaffold.serviceDirectory}/\`\n` +
-    `  - Directorio de Tests: \`${validatedScaffold.testDirectory}/\`\n` +
-    `  - Manifiestos y Configuración: ${validatedScaffold.manifestFiles.map((m) => `\`${m.path}\``).join(', ')}${validatedScaffold.configFiles.length > 0 ? ', ' + validatedScaffold.configFiles.map((c) => `\`${c.path}\``).join(', ') : ''}\n\n` +
-    `#### 🧩 Componentes del DAG Formalizados para Construcción:\n` +
-    `${compSummaryList}\n\n` +
-    `#### 🚀 Scripts de Setup Generados en la Raíz del Workspace\n` +
-    `Se han creado los scripts de inicialización en la raíz de tu proyecto:\n` +
-    `* 🪟 **Windows:** \`setup.cmd\`\n` +
-    `* 🐧 **Linux / macOS:** \`setup.sh\`\n\n` +
-    `**Instrucciones de uso para el usuario:**\n` +
-    `1. Abre una terminal en la raíz de tu carpeta de workspace.\n` +
-    `2. Ejecuta según tu sistema operativo:\n` +
-    `   - En Windows: \`setup.cmd\`\n` +
-    `   - En Linux / macOS: \`chmod +x setup.sh && ./setup.sh\`\n` +
-    `3. El script creará la estructura de directorios y sincronizará las dependencias necesarias.\n\n` +
-    `> 📍 **Alineamiento de Agentes:** Los agentes de las siguientes fases (Fase 2 de Diseño Técnico y Fase 3 de Construcción) ejecutarán el bucle de construcción de forma autónoma respetando tu directriz y las carpetas fijadas.\n\n` +
-    `Procediendo con el despacho autónomo de componentes...`
-
-  const rawConfirmContent =
-    llmConfirm.content && llmConfirm.content.trim().length > 0
-      ? llmConfirm.content
-      : fallbackConfirmMarkdown
-
-  const finalConfirmContent =
-    rawConfirmContent.includes(userDecisionSummary.slice(0, 25)) || !lastUserText.trim()
-      ? rawConfirmContent
-      : `> 💬 **Respuesta del Usuario Aplicada (HITL Fase 1):** *"${userDecisionSummary}"*\n\n${rawConfirmContent}`
-
-  const confirmMsg = {
-    role: 'assistant' as const,
-    content: finalConfirmContent,
-    thought: llmConfirm.thought,
-  }
-
-  await emitSDLCProgress(
-    state.sessionId,
-    confirmMsg,
-    'Marco de Referencia y Scripts de Setup Formalizados',
-    '1_STRATEGY_AND_PLAN',
-    llmConfirm.tokenUsage,
-    'Fase 1: Marco de Referencia Formalizado',
+  const finalProjects = ensureSolutionProjects(
+    declaredProjects,
+    state,
+    updatedComponents,
+    state.phase1ProposalDraft || undefined,
   )
 
-  // 5. Congelar Ancla Global de Fase 1 (Diseño de Alto Nivel Aprobado) y persistir Scaffolding por Componente en Engram
+  // Asociar cada componente del DAG a su proyecto y carpeta raíz
+  const defaultProj = finalProjects[0]
+  for (const comp of Object.values(updatedComponents)) {
+    const owner =
+      finalProjects.find((p) => p.projectId === comp.projectId) ||
+      finalProjects.find((p) => p.componentIds?.includes(comp.id)) ||
+      defaultProj
+    comp.projectId = owner.projectId
+    comp.projectRootDir = owner.rootDir
+  }
+
+  const confirmedFrameworkConfig: ProjectFrameworkConfig = {
+    framework: defaultProj.frameworkTitle || state.frameworkConfig?.framework || state.marketArchStandard || 'Arquitectura aprobada en Fase 1',
+    packageManager: defaultProj.packageManager || state.frameworkConfig?.packageManager,
+    buildCommand: defaultProj.buildCmd || state.frameworkConfig?.buildCommand,
+    testCommand: defaultProj.testCmd || state.frameworkConfig?.testCommand,
+    runtime: defaultProj.runtime,
+    archetype: defaultProj.archetype,
+    hasUI: defaultProj.hasUI,
+    projectStructureSummary: finalProjects
+      .map((p) => `${p.name} (${p.projectId}): ./${p.rootDir} [${p.frameworkTitle}]`)
+      .join(' | '),
+    setupScriptsGenerated: false,
+    startScriptsGenerated: false,
+  }
+
+  const anchorScaffoldPlaceholder: UniversalProjectScaffold = {
+    runtime: defaultProj.runtime || 'generic',
+    archetype: defaultProj.archetype || 'MODULAR_SOLUTION',
+    frameworkTitle: confirmedFrameworkConfig.framework,
+    hasUI: Boolean(defaultProj.hasUI),
+    componentDirectory: `${defaultProj.rootDir}/src`,
+    serviceDirectory: `${defaultProj.rootDir}/src`,
+    testDirectory: `${defaultProj.rootDir}/tests`,
+    fileExtension: '',
+    manifestFiles: [],
+    configFiles: [],
+    skeletonFiles: [],
+    dependencies: { runtime: declaredDependencies, devOrTest: declaredDevDependencies },
+    testing: { unitTestRunner: 'tbd_phase1_5', unitTestDir: `${defaultProj.rootDir}/tests`, e2eTestRunner: 'tbd_phase1_5', e2eTestDir: `${defaultProj.rootDir}/tests` },
+    lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: defaultProj.testCmd || '', testSh: defaultProj.testCmd || '' },
+  }
+
   const globalPhase1Anchor = buildGlobalPhase1Anchor({
     proposalDraft: state.phase1ProposalDraft,
     userHitlDirectives: userDecisionSummary,
-    frameworkConfig,
-    scaffold: validatedScaffold,
+    frameworkConfig: confirmedFrameworkConfig,
+    scaffold: anchorScaffoldPlaceholder,
     componentsGraph: updatedComponents,
     declaredDependencies,
     declaredDevDependencies,
@@ -1263,45 +976,53 @@ Aplica cualquier ajuste solicitado por el usuario invocando propose_project_scaf
       sessionId: state.sessionId,
       scope: 'global',
       artifactType: 'phase1_design_anchor',
-      title: `Diseño Detallado de Alto Nivel Aprobado (Fase 1): ${frameworkConfig.framework}`,
+      title: `Arquitectura de Solución Aprobada (Fase 1): ${confirmedFrameworkConfig.framework}`,
       payload: globalPhase1Anchor,
-      tags: ['phase:1_STRATEGY_AND_PLAN', 'global_anchor', 'approved_design'],
+      tags: ['phase:1_STRATEGY_AND_PLAN', 'global_anchor', 'approved_architecture'],
     })
-
-    for (const comp of Object.values(updatedComponents)) {
-      const scaffoldContract = buildComponentScaffoldContract({
-        component: comp,
-        phaseOrigin: '1_STRATEGY_AND_PLAN',
-        scaffold: validatedScaffold,
-        frameworkConfig,
-        declaredDependencies,
-        chosenDesign: state.technicalDesigns?.[comp.id]?.[0],
-        gatekeeperDecision: state.gatekeeperDecisions?.[comp.id],
-      })
-      await upsertScopedEngramArtifact({
-        sessionId: state.sessionId,
-        scope: `component_${comp.id}`,
-        artifactType: 'component_scaffold_contract',
-        title: `Scaffolding y Restricciones (Fase 1): ${comp.name} (${comp.id})`,
-        payload: scaffoldContract,
-        tags: [`comp:${comp.id}`, 'scaffold_constraints', 'phase:1_STRATEGY_AND_PLAN'],
-      })
-    }
-  } catch (engramErr) {
-    trace(`[SDLCGraph] Aviso guardando ancla Fase 1 / scaffolding por componente en Engram: ${engramErr}`)
+  } catch {
+    // ignore
   }
 
+  const projectsListMd = finalProjects
+    .map((p) => `- **${p.name}** (\`${p.projectId}\`) → carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\``)
+    .join('\n')
+
+  const confirmContent =
+    llmConfirmContent && llmConfirmContent.trim().length > 0
+      ? llmConfirmContent
+      : `### ✅ Fase 1: Arquitectura de Solución Aprobada\n\n` +
+        `> 💬 **Directriz Aplicada:** *"${userDecisionSummary}"*\n\n` +
+        `**Encargo para Fase 1.5 (${finalProjects.length} proyecto(s)):**\n${projectsListMd}\n\n` +
+        `Avanzando a **Fase 1.5 (Scaffolding por Proyecto)** (modo HITL: \`${resolvedHitlMode}\`).`
+
+  const confirmMsg = {
+    role: 'assistant' as const,
+    content: confirmContent,
+    thought: llmConfirmThought,
+  }
+
+  await emitSDLCProgress(
+    state.sessionId,
+    confirmMsg,
+    'Arquitectura de Solución aprobada. Iniciando Fase 1.5 (Scaffolding por Proyecto)...',
+    '1_STRATEGY_AND_PLAN',
+    llmConfirmTokenUsage,
+    'Fase 1: Arquitectura Aprobada',
+  )
+
   return {
-    frameworkConfig,
-    projectScaffold: validatedScaffold,
+    projects: finalProjects,
+    frameworkConfig: confirmedFrameworkConfig,
+    globalPhase1Anchor,
     declaredDependencies,
     declaredDevDependencies,
-    globalPhase1Anchor,
     hitlMode: resolvedHitlMode,
-    ...(scaffoldLearnedGuardrails.length > 0 ? { learnedGuardrails: scaffoldLearnedGuardrails } : {}),
     phase1FrameworkAgreed: true,
-    phase1_5ScaffoldingCompleted: true,
-    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phase1_5ScaffoldingCompleted: false,
+    scaffoldingCursor: null,
+    currentPhase: '1_5_PROJECT_SCAFFOLDING',
+    activeSkill: 'Project_Scaffolder',
     componentsGraph: updatedComponents,
     phaseEphemeralContext: {},
     messages: [...state.messages, confirmMsg],

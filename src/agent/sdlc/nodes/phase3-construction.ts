@@ -278,7 +278,15 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
   const compGraph = { ...state.componentsGraph }
   compGraph[compId].status = 'IN_BUILD'
 
-  const compDir = sanitizeWorkspacePath(state.projectScaffold?.componentDirectory) || 'src/components'
+  const ownerProject =
+    state.projects?.find((p) => p.projectId === comp.projectId) ||
+    state.projects?.find((p) => p.componentIds?.includes(compId))
+  const projectRootDir = (comp.projectRootDir || ownerProject?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  const rawCompDir = sanitizeWorkspacePath(state.projectScaffold?.componentDirectory) || 'src/components'
+  const compDir =
+    projectRootDir && !rawCompDir.startsWith(`${projectRootDir}/`)
+      ? `${projectRootDir}/${rawCompDir}`
+      : rawCompDir
   const fileExt = state.projectScaffold?.fileExtension
     ? (state.projectScaffold.fileExtension.startsWith('.')
         ? state.projectScaffold.fileExtension
@@ -454,7 +462,7 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     roleAddendum: isCrossComponentRemediation
       ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente mediante "fs_write_file" (o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`). Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos.`
       : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`) — GUARDRAIL DDD Y PRUEBAS OBLIGATORIAS:
-1. **Construcción Directa DDD**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Escribe los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
+${projectRootDir ? `0. **Visibilidad Acotada al Proyecto**: Este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || projectRootDir}" dentro de \`${projectRootDir}/\`. TODOS los archivos que leas o escribas DEBEN permanecer dentro de \`${projectRootDir}/\` sin mezclar desarrollos de otros proyectos.\n` : ''}1. **Construcción Directa DDD**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Escribe los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
 2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
 3. **Pruebas Automatizadas Obligatorias y Cobertura**: NO puedes omitir las pruebas automatizadas. Objetivo obligatorio: cobertura >85% de líneas en CADA fichero (entre 75% y 85% solo con justificación de complejidad para aprobación HITL; <75% es fallo bloqueante).
 ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando el Diseño Externo y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, entidades DDD y modelos de datos acordados.'}`,

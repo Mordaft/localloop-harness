@@ -41,16 +41,41 @@ export type SdlcPhase =
  */
 export type HitlInterruptionMode = 'full' | 'critical_only'
 
+export type ShellInterpreter = 'bash' | 'cmd' | 'powershell'
+
+export type Phase1_5Step =
+  | 'tether_check'
+  | 'mkdir_root'
+  | 'base_scaffold'
+  | 'extra_dirs'
+  | 'initial_build'
+
+export interface ScaffoldingCursorState {
+  projectIndex: number
+  step: Phase1_5Step
+  interpreter?: ShellInterpreter
+  lastAttemptedCommand?: string
+  lastFailureOutput?: string
+  hitlTrigger?: 'tether_missing' | 'no_noninteractive_command' | 'tether_failed' | 'mandatory_initial_build'
+  lastHitlInstructions?: string
+}
+
 export interface ProjectWorkspaceSpec {
   projectId: string
   name: string
-  /** Carpeta raíz relativa al workspace (ej. '.' en mono-proyecto, 'apps/web', 'services/billing' en multi-proyecto) */
+  /** Carpeta raíz relativa al workspace (ej. 'mi-app', 'apps/web', 'services/billing') */
   rootDir: string
   runtime: string
   archetype: string
   frameworkTitle: string
   hasUI: boolean
   packageManager?: string
+  /** Estructura de carpetas sugerida en la arquitectura de Fase 1 (texto o lista) */
+  suggestedStructure?: string
+  /** IDs de los componentes del DAG asignados a este proyecto */
+  componentIds?: string[]
+  /** Intérprete de comandos detectado o utilizado en Tether para este proyecto */
+  interpreter?: ShellInterpreter
   /** Generador estándar de estructura para la tecnología (ej. 'pnpm create vite . --template react-ts', 'dotnet new webapi', 'go mod init ...') */
   standardGeneratorCmd?: string
   /** Carpetas iniciales del WBS/módulos derivadas del entregable de Fase 1 que deben crearse por comando CLI */
@@ -61,13 +86,14 @@ export interface ProjectWorkspaceSpec {
   buildCmd?: string
   testCmd?: string
   coverageCmd?: string
-  /** True únicamente para stacks simples 100% compatibles con navegador donde se puede relajar Tether con aviso visual */
-  browserOnlyCompatible?: boolean
   externalInterfaces?: Array<{
     name: string
     standard: 'openapi' | 'asyncapi' | 'json-schema' | 'graphql' | 'protobuf'
     specPath?: string
   }>
+  baseScaffoldValidated?: boolean
+  extraDirsValidated?: boolean
+  initialBuildValidated?: boolean
   scaffoldValidated?: boolean
   scaffoldValidationOutput?: string
 }
@@ -185,6 +211,8 @@ export interface ComponentNode {
   description: string
   /** Identificador de proyecto en entornos multi-proyecto (opcional en mono-proyecto) */
   projectId?: string
+  /** Carpeta raíz del proyecto dentro del workspace para acotar la visibilidad de Fase 2 y Fase 3 */
+  projectRootDir?: string
   /** Ruta del fichero revisable de especificación técnica en .localloop/[proyecto/]doc/fase-2-diseno-tecnico/ */
   specFilePath?: string
   /** Inventario cerrado de ficheros y funcionalidades derivadas del Diseño Técnico */
@@ -305,8 +333,6 @@ export interface UniversalProjectScaffold {
   projectRootDir?: string
   /** Identificador del proyecto en entornos multi-proyecto */
   projectId?: string
-  /** Solo true para stacks simples 100% compatibles con navegador */
-  browserOnlyCompatible?: boolean
   validationResult?: ScaffoldValidationResult
 }
 
@@ -499,7 +525,7 @@ export const SDLCState = Annotation.Root({
     reducer: (_, next) => next,
     default: () => false,
   }),
-  browserOnlyRelaxationNotice: Annotation<string | null>({
+  scaffoldingCursor: Annotation<ScaffoldingCursorState | null>({
     reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
   }),

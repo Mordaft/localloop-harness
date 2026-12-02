@@ -116,6 +116,14 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
         })
       : ''
 
+    const ownerProject =
+      state.projects?.find((p) => p.projectId === comp.projectId) ||
+      state.projects?.find((p) => p.componentIds?.includes(compId))
+    const scopedProjectRoot = (comp.projectRootDir || ownerProject?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const projectScopeInstruction = scopedProjectRoot
+      ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros, módulos y pruebas que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` sin mezclar desarrollos de otros proyectos.`
+      : ''
+
     const phase2DesignAssembled = assemblePhaseContext({
       state,
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
@@ -123,7 +131,7 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       rolePrologue: resolvedSkill.rolePrologue,
       roleAddendum: isCrossComponentRemediation
         ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 2): Esta iteración NO está limitada a un único componente. Tu único objetivo es analizar todos los errores detectados en el Gate de Producción de Fase 4, identificar qué contratos/archivos de distintos componentes han divergido y definir un plan quirúrgico coordinado de cambios por archivo sin preguntar al usuario.`
-        : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos SIN hacer preguntas al usuario ni pedir confirmación.`,
+        : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos SIN hacer preguntas al usuario ni pedir confirmación.${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
       componentId: compId,
@@ -195,8 +203,20 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
       .filter(Boolean)
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join('') || 'Component'
-  const baseDir = state.projectScaffold?.componentDirectory || 'src/components'
-  const testDir = state.projectScaffold?.testDirectory || 'tests'
+  const ownerProjectForPaths =
+    state.projects?.find((p) => p.projectId === comp.projectId) ||
+    state.projects?.find((p) => p.componentIds?.includes(compId))
+  const projectRootForPaths = (comp.projectRootDir || ownerProjectForPaths?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  const rawBaseDir = state.projectScaffold?.componentDirectory || 'src/components'
+  const rawTestDir = state.projectScaffold?.testDirectory || 'tests'
+  const baseDir =
+    projectRootForPaths && !rawBaseDir.startsWith(`${projectRootForPaths}/`)
+      ? `${projectRootForPaths}/${rawBaseDir}`
+      : rawBaseDir
+  const testDir =
+    projectRootForPaths && !rawTestDir.startsWith(`${projectRootForPaths}/`)
+      ? `${projectRootForPaths}/${rawTestDir}`
+      : rawTestDir
   const rawExt = state.projectScaffold?.fileExtension || 'ts'
   const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`
   const primaryPath = comp.targetPath || `${baseDir}/${compId}${ext}`
