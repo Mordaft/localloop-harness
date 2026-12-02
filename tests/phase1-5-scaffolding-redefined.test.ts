@@ -110,7 +110,7 @@ async function runTests() {
 
   // 3. Flujo completo multi-proyecto (2 proyectos) con fallo Tether -> HITL -> Aprendizaje Engram -> Build HITL obligatorio
   const memStore = new InMemoryEngramStore()
-  const executedCli: string[] = []
+  const executedCli: Array<{ cmd: string; shell?: string }> = []
   const lessonsSeenByLlm: string[] = []
   let baseAttemptCount = 0
 
@@ -119,8 +119,8 @@ async function runTests() {
     checkTether: async () => ({
       available: true,
       interpreter: 'powershell',
-      executeCli: async (cmd: string) => {
-        executedCli.push(cmd)
+      executeCli: async (cmd: string, shell?: string) => {
+        executedCli.push({ cmd, shell })
         // Simular fallo en el 1er intento del generador del proyecto 1 (por separador && en PowerShell)
         if (cmd.includes('pnpm create vite')) {
           baseAttemptCount++
@@ -273,6 +273,10 @@ async function runTests() {
   assert.ok(stepRes.componentsGraph?.comp_ui.targetPath?.startsWith('apps/web/'))
   assert.strictEqual(stepRes.componentsGraph?.comp_api.projectRootDir, 'services/api')
   assert.ok(stepRes.componentsGraph?.comp_api.targetPath?.startsWith('services/api/'))
+  assert.ok(
+    executedCli.length > 0 && executedCli.every((e) => e.shell === 'powershell'),
+    'Cada comando enviado a Tether debe pasar explícitamente el shell/intérprete correspondiente',
+  )
 
   console.log('✓ Test 2: Multi-proyecto, 1 intento Tether, HITL + aprendizaje Engram, build HITL obligatorio y visibilidad acotada verificados.')
 

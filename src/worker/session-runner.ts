@@ -139,10 +139,17 @@ export function resolveStalledSdlcRecovery(
         description: 'Reanudando despacho de componentes tras marco de Fase 1 acordado.',
       }
     }
+    if (storedValues.phase1ProposalDraft) {
+      return {
+        asNode: 'phase1_strategy_and_plan',
+        patch: { ...updatePayload, phase1FrameworkAgreed: false },
+        description: 'Procesando confirmación HITL de Fase 1 sin re-ejecutar el análisis arquitectónico.',
+      }
+    }
     return {
       asNode: 'phase0_process_discovery',
       patch: { ...updatePayload, discoveryInputValid: true, discoveryCompleted: true },
-      description: 'Reanudando Fase 1 (Estrategia, Plan WBS y Scaffolding).',
+      description: 'Reanudando Fase 1 (Estrategia y Plan WBS).',
     }
   }
 
@@ -432,7 +439,11 @@ export async function executeSessionTurn(
           messages: historyMessages,
         }
         const lowerPrompt = trimmedPrompt.toLowerCase()
-        if (pendingAssistedExec && currentPhase === '3_COMPONENT_CONSTRUCTION' && trimmedPrompt) {
+        if (
+          pendingAssistedExec &&
+          (currentPhase === '3_COMPONENT_CONSTRUCTION' || currentPhase === '1_5_PROJECT_SCAFFOLDING') &&
+          trimmedPrompt
+        ) {
           updatePayload.assistedExecutionResponse = parseAssistedExecutionUserResponse(
             trimmedPrompt,
             pendingAssistedExec,
@@ -602,7 +613,8 @@ export async function executeSessionTurn(
       } else if (finalState.currentPhase === '1_STRATEGY_AND_PLAN' && !finalState.phase1FrameworkAgreed) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (
-        finalState.currentPhase === '3_COMPONENT_CONSTRUCTION' &&
+        (finalState.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
+          finalState.currentPhase === '1_5_PROJECT_SCAFFOLDING') &&
         Boolean(finalState.pendingAssistedExecution)
       ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL

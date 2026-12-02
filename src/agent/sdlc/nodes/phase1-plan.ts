@@ -7,7 +7,7 @@ import {
 import { SessionStatus } from '../../../enums'
 import { updateSessionMetrics } from '../../../memory/app-db'
 import { generateMermaidDag } from '../../../mermaid'
-import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
+import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
   buildGlobalPhase1Anchor,
@@ -23,7 +23,7 @@ import type {
   UniversalProjectScaffold,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
-import { messageContentToString } from '../../../llm/llm-client'
+import { messageContentToString, streamChatCompletion } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
@@ -112,54 +112,54 @@ function extractExplicitProjectSlugFromText(...texts: Array<string | undefined |
 
 /**
  * Si Fase 1 redactó `ARQUITECTURA_SOLUCION.md` pero agotó iteraciones de investigación sin invocar
- * `declare_solution_projects`, realiza 1 única llamada focalizada (sin tools de investigación)
- * para formalizar los 1..N proyectos con su `projectId` y `rootDir` corto real (ej. `workboard-ai-app`).
+ * `declare_solution_projects`, realiza 1 única llamada JSON silenciosa (`streamChatCompletion`, sin
+ * `streamLlmPhase` ni segunda ejecución de Fase 1) para extraer los 1..N proyectos con su slug corto real.
  */
 async function formalizeSolutionProjectsWithLlm(params: {
   state: SDLCStateType
   architectureText: string
   componentsGraph: Record<string, ComponentNode>
 }): Promise<ProjectWorkspaceSpec[]> {
-  const declareSpec = getAllMasterToolSpecs().get('declare_solution_projects')
-  if (!declareSpec) return []
-
   const rawRequirements = params.state.phase0Data?.step1?.rawBusinessLanguageText || ''
   const featureTitle = params.state.phase0Data?.step1?.featureTitle || ''
   const compIds = Object.keys(params.componentsGraph)
 
-  const assembled = assemblePhaseContext({
-    state: params.state,
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    roleId: 'GovernanceProject_Planner',
-    rolePrologue:
-      'Extrae únicamente la lista formal de 1..N proyectos de la Arquitectura de Solución invocando `declare_solution_projects`.',
-    roleAddendum:
-      'REGLA CRÍTICA DE NOMBRADO: `projectId` y `rootDir` DEBEN ser el nombre corto/slug real del proyecto indicado en los requisitos o arquitectura (ej. `workboard-ai-app`, `apps/web`, `services/api`), NUNCA la descripción larga de la iniciativa.',
-    allowedToolNames: ['declare_solution_projects'],
-    ephemeralTaskPrompt:
-      `Requisitos / Título Fase 0:\n${featureTitle}\n${rawRequirements.slice(0, 1500)}\n\n` +
-      `Componentes del DAG: ${compIds.join(', ') || 'ninguno'}\n\n` +
-      `Extracto de Arquitectura de Solución (Fase 1):\n${params.architectureText.slice(0, 4500)}\n\n` +
-      `Invoca ahora obligatoriamente "declare_solution_projects" con los 1..N proyectos (rootDir corto real, stack, suggestedStructure y componentIds).`,
-  })
+  try {
+    const res = await streamChatCompletion({
+      scopeId: `p1_projects_extract_${params.state.sessionId || 'adhoc'}_${Date.now().toString(36)}`,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'Extraes la lista formal de 1..N proyectos a partir de la arquitectura de Fase 1. ' +
+            'REGLA CRÍTICA: `projectId` y `rootDir` DEBEN ser el nombre corto/slug real del proyecto (ej. "workboard-ai-app", "apps/web", "services/api"), NUNCA la descripción larga. ' +
+            'Responde ÚNICAMENTE con JSON válido: { "projects": [{ "projectId": "...", "name": "...", "rootDir": "...", "frameworkTitle": "...", "runtime": "...", "archetype": "...", "hasUI": true, "packageManager": "...", "standardGeneratorCmd": "...", "suggestedStructure": "...", "componentIds": ["..."], "buildCmd": "...", "testCmd": "..." }] }.',
+        },
+        {
+          role: 'user',
+          content:
+            `Requisitos / Título Fase 0:\n${featureTitle}\n${rawRequirements.slice(0, 1500)}\n\n` +
+            `Componentes del DAG: ${compIds.join(', ') || 'ninguno'}\n\n` +
+            `Extracto de Arquitectura de Solución (Fase 1):\n${params.architectureText.slice(0, 4500)}`,
+        },
+      ],
+      tools: [],
+      requestTimeoutMs: 25000,
+    })
 
-  const res = await streamLlmPhase({
-    sessionId: params.state.sessionId,
-    phaseName: 'Fase 1: Formalización de Proyectos para Fase 1.5',
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    roleId: 'GovernanceProject_Planner',
-    maxToolIterations: 1,
-    assembledContext: assembled,
-    systemPrompt: assembled.systemPrompt,
-    userPrompt: assembled.userPrompt,
-    tools: [declareSpec],
-    toolChoice: 'required',
-    defaultFallback: () => ({ content: '', thought: '' }),
-  })
-
-  const tc = res.toolCalls.find((c) => c.name === 'declare_solution_projects')
-  if (tc && Array.isArray(tc.args?.projects)) {
-    return parseDeclaredSolutionProjects(tc.args.projects, params.componentsGraph)
+    const raw = res.contentBuffer.trim()
+    const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+    const candidate = fence ? fence[1].trim() : raw
+    const objMatch = candidate.match(/\{[\s\S]*\}/)
+    if (!objMatch) return []
+    const parsed = JSON.parse(objMatch[0]) as { projects?: unknown }
+    if (Array.isArray(parsed.projects)) {
+      return parseDeclaredSolutionProjects(parsed.projects, params.componentsGraph)
+    }
+  } catch (err) {
+    trace('phase1.projects_extract.error', {
+      error: err instanceof Error ? err.message : String(err),
+    })
   }
   return []
 }

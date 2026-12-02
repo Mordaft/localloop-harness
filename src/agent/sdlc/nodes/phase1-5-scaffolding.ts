@@ -48,7 +48,7 @@ export interface Phase1_5Dependencies {
   checkTether?: (state: SDLCStateType) => Promise<{
     available: boolean
     interpreter?: ShellInterpreter
-    executeCli?: (cmd: string) => Promise<{ ok: boolean; output: string; exitCode: number }>
+    executeCli?: (cmd: string, shell?: ShellInterpreter) => Promise<{ ok: boolean; output: string; exitCode: number }>
   }>
   planBaseScaffold?: typeof planBaseScaffoldWithLlm
   planExtraDirs?: typeof planExtraDirsWithLlm
@@ -120,7 +120,7 @@ function normalizeProjectsOrder(state: SDLCStateType): ProjectWorkspaceSpec[] {
 async function defaultCheckTether(state: SDLCStateType): Promise<{
   available: boolean
   interpreter: ShellInterpreter
-  executeCli?: (cmd: string) => Promise<{ ok: boolean; output: string; exitCode: number }>
+  executeCli?: (cmd: string, shell?: ShellInterpreter) => Promise<{ ok: boolean; output: string; exitCode: number }>
 }> {
   const interpreter = detectHostInterpreter()
   const authContext: McpAuthConnectContext = {
@@ -140,7 +140,8 @@ async function defaultCheckTether(state: SDLCStateType): Promise<{
   return {
     available: true,
     interpreter,
-    executeCli: async (cmd: string) => executeCliViaMcp(cmd, authContext, cliTool),
+    executeCli: async (cmd: string, shell?: ShellInterpreter) =>
+      executeCliViaMcp(cmd, { ...authContext, shell: shell ?? interpreter }, cliTool),
   }
 }
 
@@ -327,7 +328,7 @@ export async function runPhase1_5Scaffolding(
         continue
       }
 
-      const mkdirRes = await tether.executeCli(mkdirCmd)
+      const mkdirRes = await tether.executeCli(mkdirCmd, interpreter)
       if (!mkdirRes.ok || mkdirRes.exitCode !== 0) {
         return pauseForHitl({
           state,
@@ -447,9 +448,9 @@ export async function runPhase1_5Scaffolding(
         })
       }
 
-      // 1 único intento automático vía Tether acotado a `project.rootDir`
+      // 1 único intento automático vía Tether acotado a `project.rootDir` en el intérprete exacto
       const scopedCmd = wrapCommandInProjectDir(project.rootDir, plan.command, plan.interpreter)
-      const execRes = await tether.executeCli(scopedCmd)
+      const execRes = await tether.executeCli(scopedCmd, plan.interpreter)
       const analysis = await analyzeOutputFn({
         purpose: `Scaffolding base (${plan.generatorName || project.frameworkTitle}) en "${project.rootDir}"`,
         command: scopedCmd,
@@ -558,7 +559,7 @@ export async function runPhase1_5Scaffolding(
 
       // Inspeccionar qué carpetas/ficheros existen ya dentro de `project.rootDir`
       const listCmd = buildListProjectDirCommand(project.rootDir, interpreter)
-      const listRes = await tether.executeCli(listCmd).catch(() => ({ ok: false, output: '', exitCode: 1 }))
+      const listRes = await tether.executeCli(listCmd, interpreter).catch(() => ({ ok: false, output: '', exitCode: 1 }))
 
       const dirsPlan: ExtraDirsPlan = await planExtraFn({
         state,
@@ -574,9 +575,9 @@ export async function runPhase1_5Scaffolding(
         continue
       }
 
-      // 1 único intento automático vía Tether acotado a `project.rootDir`
+      // 1 único intento automático vía Tether acotado a `project.rootDir` en el intérprete exacto
       const scopedDirsCmd = wrapCommandInProjectDir(project.rootDir, dirsPlan.command, dirsPlan.interpreter)
-      const dirsExec = await tether.executeCli(scopedDirsCmd)
+      const dirsExec = await tether.executeCli(scopedDirsCmd, dirsPlan.interpreter)
       const dirsAnalysis = await analyzeOutputFn({
         purpose: `Creación de carpetas adicionales sugeridas por arquitectura en "${project.rootDir}"`,
         command: scopedDirsCmd,
