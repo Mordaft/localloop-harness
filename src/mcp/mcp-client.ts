@@ -3286,10 +3286,12 @@ export async function executeCliViaMcp(
     exitCode: number
     text: string
     isMcpError: boolean
+    waitingForInput: boolean
   } => {
     let exitCode = 0
     let text = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput)
     let isMcpError = false
+    let waitingForInput = false
 
     try {
       const parsed = JSON.parse(text)
@@ -3328,6 +3330,7 @@ export async function executeCliViaMcp(
                 if (typeof inner.exit_code === 'number') exitCode = inner.exit_code
                 if (typeof inner.exitCode === 'number') exitCode = inner.exitCode
                 if (typeof inner.code === 'number') exitCode = inner.code
+                if (inner.waiting_for_input === true) waitingForInput = true
                 if (inner.error || inner.violation || inner.isError === true) {
                   isMcpError = true
                   if (exitCode === 0) exitCode = 1
@@ -3360,27 +3363,49 @@ export async function executeCliViaMcp(
       // texto plano
     }
 
-    return { exitCode, text, isMcpError }
+    return { exitCode, text, isMcpError, waitingForInput }
   }
 
   try {
     let rawOutput = await callMcpTool(cliTool, args, authContext)
-    let { exitCode, text, isMcpError } = parseExecutionResult(rawOutput)
+    let { exitCode, text, isMcpError, waitingForInput } = parseExecutionResult(rawOutput)
     let staticCheck = detectStaticErrorSignals(text, exitCode)
     let hasErrorSignals = exitCode !== 0 || isMcpError || staticCheck.hasErrors
 
-    // Auto-remediación inmediata si Tether devuelve error de sesión requerida o inexistente
+    // Auto-remediación inmediata si Tether devuelve error de sesión requerida/inexistente
+    // O si el PTY persistente quedó corrompido/desincronizado tras un comando interactivo previo
+    // (ej. exit_code === -1, waiting_for_input === true o fuga del marcador interno `__tether_ec` en prompt `>>`).
+    const isSessionMissingError =
+      /\b(?:session_id|sessionId|session|terminal session)\s+(?:is\s+required|not\s+found|required)\b/i.test(text)
+    const isCorruptedTetherPty =
+      exitCode === -1 ||
+      waitingForInput ||
+      /__tether_ec|__:\$\{__tethe/i.test(text)
+
     if (
       isTether &&
       hasErrorSignals &&
-      /\b(?:session_id|sessionId|session|terminal session)\s+(?:is\s+required|not\s+found|required)\b/i.test(text)
+      (isSessionMissingError || isCorruptedTetherPty)
     ) {
       trace('tether.execute.retry_session', {
         tool: cliTool.qualifiedName,
-        reason: text,
+        reason: isCorruptedTetherPty
+          ? `PTY de Tether desincronizado/corrompido (exitCode=${exitCode}, waitingForInput=${waitingForInput}); abriendo sesión limpia.`
+          : text,
       })
 
       try {
+        // Si el PTY quedó bloqueado/corrompido, cerrarlo explícitamente (`session_close`) para matar
+        // procesos hijos colgados (p. ej. generadores interactivos) antes de abrir una sesión nueva limpia.
+        if (isCorruptedTetherPty) {
+          const blockedSid =
+            (typeof args.session_id === 'string' && args.session_id) ||
+            (typeof args.sessionId === 'string' && args.sessionId) ||
+            (typeof args.session === 'string' && args.session) ||
+            undefined
+          await closeTetherSession(cliTool.serverUrl, blockedSid, authContext).catch(() => {})
+        }
+
         const freshSid = await ensureTetherSession(cliTool.serverUrl, authContext, null, {
           forceNew: true,
           shell: selectedShell,
@@ -3396,8 +3421,15 @@ export async function executeCliViaMcp(
         exitCode = retried.exitCode
         text = retried.text
         isMcpError = retried.isMcpError
+        waitingForInput = retried.waitingForInput
         staticCheck = detectStaticErrorSignals(text, exitCode)
         hasErrorSignals = exitCode !== 0 || isMcpError || staticCheck.hasErrors
+
+        // Si el propio comando reintentado volvió a dejar la sesión nueva bloqueada (p. ej. prompt interactivo),
+        // cerrar esa sesión inmediatamente para que el siguiente paso no herede un PTY colgado.
+        if (exitCode === -1 || waitingForInput || /__tether_ec|__:\$\{__tethe/i.test(text)) {
+          await closeTetherSession(cliTool.serverUrl, freshSid, authContext).catch(() => {})
+        }
       } catch (retryErr) {
         trace('tether.execute.retry_session_failed', {
           error: retryErr instanceof Error ? retryErr.message : String(retryErr),
