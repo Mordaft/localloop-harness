@@ -35,6 +35,7 @@ import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleThe
 import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
 import {
   formatManualExecutionSubmissionPrompt,
+  formatPhase2GatekeeperHitlSubmission,
   PHASE1_DIRECT_APPROVAL_MARKER,
   TETHER_CONNECTED_RETRY_MARKER,
 } from '../agent/sdlc'
@@ -896,7 +897,7 @@ export function renderFormattedMarkdown(raw: string): string {
   html = html.replace(/\*([^\*\n]+)\*/gim, '<em class="italic text-text-secondary">$1</em>')
 
   // 12. Código en línea: `código`
-  html = html.replace(/`([^`\n]+)`/gim, '<code class="rounded bg-bg-app px-1.5 py-0.5 font-mono text-[11px] text-accent border border-border-default">$1</code>')
+  html = html.replace(/`([^`\n]+)`/gim, '<code class="rounded bg-bg-app px-1.5 py-0.5 font-mono text-[11px] text-accent border border-border-default break-words [overflow-wrap:anywhere] max-w-full inline-block align-baseline">$1</code>')
 
   // 13. Párrafos estructurados (\n\n) y saltos de línea suaves (\n)
   const renderedLines = html.split('\n')
@@ -957,7 +958,7 @@ export function renderFormattedMarkdown(raw: string): string {
     tbl = tbl.replace(/&lt;br\s*\/?&gt;/gi, '<br />')
     tbl = tbl.replace(/\*\*([^\n]+?)\*\*/gim, '<strong class="font-semibold text-text-primary">$1</strong>')
     tbl = tbl.replace(/\*([^\*\n]+)\*/gim, '<em class="italic text-text-secondary">$1</em>')
-    tbl = tbl.replace(/`([^`\n]+)`/gim, '<code class="rounded bg-bg-app px-1.5 py-0.5 font-mono text-[11px] text-accent border border-border-default">$1</code>')
+    tbl = tbl.replace(/`([^`\n]+)`/gim, '<code class="rounded bg-bg-app px-1.5 py-0.5 font-mono text-[11px] text-accent border border-border-default break-words [overflow-wrap:anywhere] max-w-full">$1</code>')
     tbl = tbl.replace(/✅\s*PASS\b/g, '<span class="inline-flex items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-accent">✅ PASS</span>')
     tbl = tbl.replace(/❌\s*FAIL\b/g, '<span class="inline-flex items-center gap-1 rounded bg-coral/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-coral">❌ FAIL</span>')
     return tbl
@@ -1821,11 +1822,23 @@ async function renderWorkspaceScreenImpl(
     (lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario') ||
       lastMessage.includes('Solicitud de Asistencia al Usuario'))
 
+  const pendingPhase2Hitl = timelineModel?.pendingPhase2GatekeeperHitl ?? null
+  const isPhase2GatekeeperWaiting =
+    !running &&
+    !isPhase4Waiting &&
+    !isPhase1_5Waiting &&
+    !isPhase1Waiting &&
+    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    (Boolean(pendingPhase2Hitl) ||
+      (effectiveCurrentPhase === '2_TECHNICAL_DESIGN_GATE' &&
+        lastMessage.includes('Decisión Gatekeeper Requerida (HITL)')))
+
   const isPhase3Waiting =
     !running &&
     !isPhase4Waiting &&
     !isPhase1Waiting &&
     !isPhase1_5Waiting &&
+    !isPhase2GatekeeperWaiting &&
     effectiveStatus === SessionStatus.WAITING_APPROVAL &&
     (session.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
       lastMessage.includes('Asistencia Requerida en Verificación Unitaria') ||
@@ -1858,6 +1871,7 @@ async function renderWorkspaceScreenImpl(
     !running &&
     !isPhase4Waiting &&
     !isAssistedHitlWaiting &&
+    !isPhase2GatekeeperWaiting &&
     !isPhase1Waiting &&
     (effectiveCurrentPhase === '0_DISCOVERY_RIGOR' ||
       (!effectiveCurrentPhase &&
@@ -2428,6 +2442,87 @@ async function renderWorkspaceScreenImpl(
                     </div>
                   </div>
                 `
+      : ''
+    }
+
+            <!-- WIDGET INTERACTIVO HITL FASE 2.2: DECISIÓN GATEKEEPER (DEUDA TÉCNICA O INSTRUCCIONES POR PUNTO) -->
+            ${isPhase2GatekeeperWaiting
+      ? (() => {
+          const hitlCompId = pendingPhase2Hitl?.componentId || timelineModel?.activeComponentId || 'componente'
+          const hitlCompName = pendingPhase2Hitl?.componentName || hitlCompId
+          const conflicts =
+            pendingPhase2Hitl?.conflicts && pendingPhase2Hitl.conflicts.length > 0
+              ? pendingPhase2Hitl.conflicts
+              : [
+                  {
+                    id: 'CONFLICT-1',
+                    point: 'Incumplimiento señalado por el Gatekeeper en la validación de Fase 2.2.',
+                    expectedImpact: 'Riesgo de desalineación arquitectónica o integración en Fase 3.',
+                  },
+                ]
+          return `
+                  <div id="hitl-phase2-gatekeeper-card" data-component-id="${escapeHtmlAttr(hitlCompId)}" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
+                    <div class="flex items-center gap-3">
+                      <div class="text-amber-400">
+                        ${heroIcon('exclamation-triangle', 'h-5 w-5')}
+                      </div>
+                      <div>
+                        <h3 class="font-display text-sm font-bold text-text-primary">Decisión Gatekeeper de Arquitectura (Fase 2.2 - HITL)</h3>
+                        <p class="text-xs text-text-muted mt-0.5">El diseño técnico de <code class="font-mono text-text-primary">${escapeHtml(hitlCompName)}</code> (<code class="font-mono">${escapeHtml(hitlCompId)}</code>) mantiene ${conflicts.length} punto(s) sin cumplir tras ${pendingPhase2Hitl?.attemptsUsed || 2} validaciones.</p>
+                      </div>
+                    </div>
+
+                    <div class="space-y-3">
+                      ${conflicts
+                        .map(
+                          (c, idx) => `
+                        <div class="rounded-xl border border-border-default bg-bg-app p-3.5 space-y-2">
+                          <div class="flex items-start justify-between gap-2">
+                            <span class="inline-flex items-center rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-mono font-semibold text-amber-300">${escapeHtml(c.id)}</span>
+                            <span class="text-[11px] text-text-muted">Punto #${idx + 1}</span>
+                          </div>
+                          <p class="text-xs text-text-primary font-medium">${escapeHtml(c.point)}</p>
+                          <p class="text-[11px] text-amber-300/90"><strong>Impacto previsto en el desarrollo:</strong> ${escapeHtml(c.expectedImpact)}</p>
+                          <div class="pt-1">
+                            <label class="block text-[11px] font-medium text-text-secondary mb-1">Instrucciones para solventar ${escapeHtml(c.id)} (solo si eliges actualizar Fase 2.1):</label>
+                            <textarea
+                              class="hitl-phase2-conflict-input w-full rounded-lg border border-border-default bg-bg-card px-3 py-2 text-xs text-text-primary placeholder:text-text-muted focus:border-primary focus:outline-none"
+                              rows="2"
+                              data-conflict-id="${escapeHtmlAttr(c.id)}"
+                              data-conflict-point="${escapeHtmlAttr(c.point)}"
+                              placeholder="Indica cómo debe ajustarse el diseño de ${escapeHtmlAttr(hitlCompId)} para resolver este punto..."
+                            ></textarea>
+                          </div>
+                        </div>
+                      `,
+                        )
+                        .join('')}
+                    </div>
+
+                    <div class="space-y-1.5">
+                      <label for="hitl-phase2-notes-input" class="block text-[11px] font-medium text-text-secondary">Notas o plan de mitigación (opcional):</label>
+                      <input id="hitl-phase2-notes-input" type="text" class="w-full rounded-lg border border-border-default bg-bg-card px-3 py-2 text-xs text-text-primary placeholder:text-text-muted focus:border-primary focus:outline-none" placeholder="Ej. Se abordará en el siguiente sprint o criterio adicional para Fase 2.1..." />
+                    </div>
+
+                    <p id="hitl-phase2-error-msg" class="hidden text-xs font-medium text-red-400"></p>
+
+                    <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
+                      <button id="hitl-phase2-reset-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
+                        ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                        <span>${i18n.common.restartFromScratch}</span>
+                      </button>
+                      <div class="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
+                        <button id="hitl-phase2-accept-debt-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
+                          <span>1) Anotar Deuda Técnica y Aceptar</span>
+                        </button>
+                        <button id="hitl-phase2-send-instructions-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-primary/50 bg-primary/15 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition shadow-sm">
+                          <span>2) Enviar Instrucciones a Fase 2.1</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                `
+        })()
       : ''
     }
 
@@ -3397,8 +3492,63 @@ async function renderWorkspaceScreenImpl(
   root.querySelector<HTMLButtonElement>('#reset-session-from-scratch-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#btn-error-reset-from-scratch')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase1-reset-btn')?.addEventListener('click', handleResetFromScratch)
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase3-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase4-reset-btn')?.addEventListener('click', handleResetFromScratch)
+
+  // Handlers HITL Fase 2.2 (Gatekeeper): 1) Aceptar anotando deuda técnica, 2) Instrucciones por conflicto hacia Fase 2.1
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-accept-debt-btn')?.addEventListener('click', async () => {
+    const cardEl = root.querySelector<HTMLElement>('#hitl-phase2-gatekeeper-card')
+    const compId = cardEl?.getAttribute('data-component-id') || pendingPhase2Hitl?.componentId || 'componente'
+    const notesVal = root.querySelector<HTMLInputElement>('#hitl-phase2-notes-input')?.value.trim() || ''
+    const formatted = formatPhase2GatekeeperHitlSubmission({
+      decision: 'accept_with_debt',
+      componentId: compId,
+      generalNotes: notesVal || undefined,
+    })
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(sessionId, formatted)
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  })
+
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-send-instructions-btn')?.addEventListener('click', async () => {
+    const cardEl = root.querySelector<HTMLElement>('#hitl-phase2-gatekeeper-card')
+    const compId = cardEl?.getAttribute('data-component-id') || pendingPhase2Hitl?.componentId || 'componente'
+    const errEl = root.querySelector<HTMLElement>('#hitl-phase2-error-msg')
+    const notesVal = root.querySelector<HTMLInputElement>('#hitl-phase2-notes-input')?.value.trim() || ''
+    const inputs = Array.from(root.querySelectorAll<HTMLTextAreaElement>('.hitl-phase2-conflict-input'))
+    const instructionsByConflict = inputs
+      .map((el) => ({
+        conflictId: el.getAttribute('data-conflict-id') || 'CONFLICT-1',
+        point: el.getAttribute('data-conflict-point') || '',
+        instruction: el.value.trim(),
+      }))
+      .filter((item) => item.instruction.length > 0)
+
+    if (instructionsByConflict.length === 0) {
+      if (errEl) {
+        errEl.textContent = 'Indica al menos una instrucción en las cajas de los puntos conflictivos antes de relanzar Fase 2.1.'
+        errEl.classList.remove('hidden')
+      }
+      inputs[0]?.focus()
+      return
+    }
+    errEl?.classList.add('hidden')
+
+    const formatted = formatPhase2GatekeeperHitlSubmission({
+      decision: 'provide_instructions',
+      componentId: compId,
+      instructionsByConflict,
+      generalNotes: notesVal || undefined,
+    })
+    activeStreamBatcher?.stop()
+    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
+    updateLifecycleStepperInDom(root, sessionId)
+    void runAgentSessionTurn(sessionId, formatted)
+    await renderWorkspaceScreen(root, sessionId, rerender)
+  })
 
   // Handlers HITL Fase 3: Conexión Tether alternativa o Ejecución Manual Asistida
   root.querySelector<HTMLButtonElement>('#hitl-phase3-copy-cmd-btn')?.addEventListener('click', async (ev) => {

@@ -4,12 +4,18 @@ import type {
   ComponentNode,
   GatekeeperDecision,
   ProjectFrameworkConfig,
+  ProjectWorkspaceSpec,
   SDLCStateType,
   SdlcPhase,
   TechnicalDebtRecord,
   TechnicalDesignProposal,
   UniversalProjectScaffold,
 } from '../sdlc-state'
+import {
+  hasExplicitFileExtension,
+  resolveComponentProjectContext,
+  scopePathToProjectRoot,
+} from '../sdlc/project-paths'
 import type {
   AssembledPhaseContext,
   ComponentInterfaceDigest,
@@ -25,7 +31,8 @@ export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOO
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
    - Fase 1 (Arquitectura de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente. Entrega únicamente documentación descriptiva clara, diagramas Mermaid (\`sequenceDiagram\`, relaciones entre componentes, DAG), proyectos a crear, estructura inicial de carpetas adaptada al WBS e interfaces anotadas en JSON o YAML según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).
    - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), y (C) build básico inicial mediante HITL obligatorio analizando la salida completa antes de pasar a Fase 2. Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
-   - Fase 2 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
+   - Fase 2.1 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
+   - Fase 2.2 (Validación Gatekeeper): Validador estricto y breve del diseño generado en Fase 2.1. TERMINANTEMENTE PROHIBIDO rediseñar, redactar interfaces, diagramas de secuencia/flujo, tablas de datos o inventarios de ficheros. Su única responsabilidad es dictaminar si el diseño de Fase 2.1 cumple o no con la funcionalidad solicitada, la arquitectura de solución de Fase 1 y las integraciones con sus dependencias, generando realimentación accionable hacia Fase 2.1 ante incumplimientos.
    - Fase 3 (Desarrollo DDD y Pruebas): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas, con visibilidad acotada a la carpeta de cada proyecto. Enfoque DDD obligatorio, nunca se omiten pruebas y se exige cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%).
    - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
 2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
@@ -224,6 +231,7 @@ export function buildComponentScaffoldContract(params: {
   component: ComponentNode
   phaseOrigin: '1_STRATEGY_AND_PLAN' | '2_TECHNICAL_DESIGN_GATE'
   scaffold?: UniversalProjectScaffold | null
+  projects?: ProjectWorkspaceSpec[]
   frameworkConfig?: ProjectFrameworkConfig | null
   declaredDependencies?: Record<string, string>
   chosenDesign?: TechnicalDesignProposal
@@ -234,6 +242,7 @@ export function buildComponentScaffoldContract(params: {
     component,
     phaseOrigin,
     scaffold,
+    projects,
     frameworkConfig,
     declaredDependencies,
     chosenDesign,
@@ -241,19 +250,33 @@ export function buildComponentScaffoldContract(params: {
     debtRecord,
   } = params
 
+  const projectCtx = resolveComponentProjectContext(component, {
+    projects: projects || [],
+    projectScaffold: scaffold ?? null,
+  })
   const isService =
     component.id.includes('service') || component.name.toLowerCase().includes('servicio')
-  const baseDir = isService
-    ? scaffold?.serviceDirectory || scaffold?.componentDirectory || 'src/services'
-    : scaffold?.componentDirectory || 'src/components'
-  const testDir = scaffold?.testDirectory || 'tests'
-  const rawExt = scaffold?.fileExtension || 'ts'
-  const fileExtension = rawExt.startsWith('.') ? rawExt : `.${rawExt}`
+  const baseDir =
+    isService && scaffold?.serviceDirectory && !projectCtx.ownerProject?.sourceDirectory
+      ? scopePathToProjectRoot(scaffold.serviceDirectory, projectCtx.projectRootDir)
+      : projectCtx.sourceDir
+  const testDir = projectCtx.testDir
+  const rawExt = scaffold?.fileExtension || ''
+  const fileExtension = rawExt ? (rawExt.startsWith('.') ? rawExt : `.${rawExt}`) : ''
 
+  const scopedTargetPaths = (component.targetPaths || [])
+    .filter((p) => Boolean(p && hasExplicitFileExtension(p)))
+    .map((p) => scopePathToProjectRoot(p, projectCtx.projectRootDir))
+  const scopedPrimary =
+    component.targetPath && hasExplicitFileExtension(component.targetPath)
+      ? scopePathToProjectRoot(component.targetPath, projectCtx.projectRootDir)
+      : undefined
   const allowedPaths =
-    component.targetPaths && component.targetPaths.length > 0
-      ? [...component.targetPaths]
-      : [component.targetPath || `${baseDir}/${component.id}${fileExtension}`]
+    scopedTargetPaths.length > 0
+      ? scopedTargetPaths
+      : scopedPrimary
+        ? [scopedPrimary]
+        : [`${baseDir}/`, `${testDir}/`]
 
   const mergedDeps = Object.keys({
     ...(scaffold?.dependencies?.runtime || {}),
@@ -272,9 +295,9 @@ export function buildComponentScaffoldContract(params: {
       fileExtension,
     },
     runtimeConstraints: {
-      runtime: scaffold?.runtime || frameworkConfig?.runtime || 'typescript',
-      framework: frameworkConfig?.framework || scaffold?.frameworkTitle || 'Arquitectura acordada',
-      hasUI: scaffold?.hasUI ?? frameworkConfig?.hasUI ?? false,
+      runtime: projectCtx.ownerProject?.runtime || scaffold?.runtime || frameworkConfig?.runtime || 'typescript',
+      framework: projectCtx.ownerProject?.frameworkTitle || frameworkConfig?.framework || scaffold?.frameworkTitle || 'Arquitectura acordada',
+      hasUI: projectCtx.ownerProject?.hasUI ?? scaffold?.hasUI ?? frameworkConfig?.hasUI ?? false,
       allowedDependencies: mergedDeps,
     },
     approvedApproachName: chosenDesign?.approachName || gatekeeperDecision?.chosenApproachName,
@@ -462,7 +485,7 @@ export function formatComponentScaffoldContractMarkdown(
       `[U3: SCAFFOLDING Y RESTRICCIONES DEL COMPONENTE \`${contract.componentId}\`]`,
       `- Componente: ${contract.componentName} (\`${contract.componentId}\`) | Origen: ${contract.phaseOrigin}`,
       `- Rutas asignadas: ${contract.allowedPaths.map((p) => `\`${p}\``).join(', ')}`,
-      `- Directorios obligatorios: base=\`${contract.directoryConstraints.baseDir}/\`, tests=\`${contract.directoryConstraints.testDir}/\`, ext=\`${contract.directoryConstraints.fileExtension}\``,
+      `- Directorios obligatorios: base=\`${contract.directoryConstraints.baseDir}/\`, tests=\`${contract.directoryConstraints.testDir}/\`${contract.directoryConstraints.fileExtension ? `, ext_por_defecto=\`${contract.directoryConstraints.fileExtension}\`` : ' (cada fichero debe declarar su extensión explícita acorde a su tecnología)'}`,
       `- Runtime y Marco: ${contract.runtimeConstraints.framework} (runtime: ${contract.runtimeConstraints.runtime}, UI: ${contract.runtimeConstraints.hasUI ? 'Sí' : 'No'})`,
       ...(contract.runtimeConstraints.allowedDependencies.length > 0
         ? [`- Dependencias npm/runtime autorizadas: ${contract.runtimeConstraints.allowedDependencies.join(', ')}`]
@@ -476,7 +499,7 @@ export function formatComponentScaffoldContractMarkdown(
     if (contract.contracts.length > 0) {
       lines.push(
         `Contratos de Interfaz Aprobados:\n${contract.contracts
-          .map((c) => `\`\`\`typescript\n// Contrato: ${c.name}\n${c.schema}\n\`\`\``)
+          .map((c) => `\`\`\`yaml\n# Contrato: ${c.name}\n${c.schema}\n\`\`\``)
           .join('\n')}`,
       )
     }

@@ -15,6 +15,7 @@ import {
   node_component_scheduler,
   node_phase2_technical_design,
   node_phase2_gatekeeper,
+  node_phase2_gatekeeper_hitl,
   node_phase3_implement_component,
   node_phase3_unit_tests,
   node_phase3_assisted_execution,
@@ -46,9 +47,10 @@ const workflow = new StateGraph(SDLCState)
   // Despachador de Componentes (Fin-Inicio)
   .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
 
-  // Nodos Fase 2 (Diseño Técnico) y Fase 3 (Construcción y Pruebas por Componente)
+  // Nodos Fase 2 (Diseño Técnico + Gatekeeper + HITL) y Fase 3 (Construcción y Pruebas por Componente)
   .addNode('phase2_technical_design', withActivityTimeline('phase2_technical_design', node_phase2_technical_design))
   .addNode('phase2_gatekeeper', withActivityTimeline('phase2_gatekeeper', node_phase2_gatekeeper))
+  .addNode('phase2_gatekeeper_hitl', withActivityTimeline('phase2_gatekeeper_hitl', node_phase2_gatekeeper_hitl))
   .addNode('phase3_implement_component', withActivityTimeline('phase3_implement_component', node_phase3_implement_component))
   .addNode('phase3_unit_tests', withActivityTimeline('phase3_unit_tests', node_phase3_unit_tests))
   .addNode('phase3_assisted_execution', withActivityTimeline('phase3_assisted_execution', node_phase3_assisted_execution))
@@ -118,12 +120,34 @@ const workflow = new StateGraph(SDLCState)
     return END
   })
 
-  // Fase 2 (Diseño Técnico + Gatekeeper) desacoplada de Fase 3:
-  // Al aprobar diseño vuelve a component_scheduler para cerrar todos los diseños del incremento antes de Fase 3
-  // (salvo en remediación transversal Modo 2 donde pasa directo a Fase 3).
+  // Fase 2 (Diseño Técnico 2.1 + Gatekeeper 2.2 + Realimentación/HITL) desacoplada de Fase 3:
+  // - Si 2.2 rechaza dentro del límite de reintentos -> vuelve a 2.1 (phase2_technical_design).
+  // - Si 2.2 alcanza el límite de reintentos -> pausa HITL en phase2_gatekeeper_hitl.
+  // - Si 2.2 aprueba -> vuelve a component_scheduler (o pasa a Fase 3 en remediación transversal).
   .addEdge('phase2_technical_design', 'phase2_gatekeeper')
   .addConditionalEdges('phase2_gatekeeper', (state) => {
-    const activeComp = state.activeComponentId ? state.componentsGraph?.[state.activeComponentId] : undefined
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_gatekeeper_hitl'
+    }
+    const activeId = state.activeComponentId
+    if (activeId && state.gatekeeperDecisions?.[activeId]?.status === 'REJECTED_NEEDS_REDESIGN') {
+      return 'phase2_technical_design'
+    }
+    const activeComp = activeId ? state.componentsGraph?.[activeId] : undefined
+    if (activeComp?.remediationScope === 'cross_component_integration') {
+      return 'phase3_implement_component'
+    }
+    return 'component_scheduler'
+  })
+  .addConditionalEdges('phase2_gatekeeper_hitl', (state) => {
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_gatekeeper_hitl'
+    }
+    const activeId = state.activeComponentId
+    const activeComp = activeId ? state.componentsGraph?.[activeId] : undefined
+    if (activeComp?.status === 'IN_DESIGN') {
+      return 'phase2_technical_design'
+    }
     if (activeComp?.remediationScope === 'cross_component_integration') {
       return 'phase3_implement_component'
     }
@@ -205,6 +229,7 @@ export const compiledSDLCGraph = workflow.compile({
   interruptBefore: [
     'phase0_process_discovery',
     'phase1_confirm_framework',
+    'phase2_gatekeeper_hitl',
     'phase3_assisted_execution',
     'phase4_business_decision',
   ],

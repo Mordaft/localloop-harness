@@ -20,6 +20,10 @@ import type {
   ShellInterpreter,
 } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import {
+  hasExplicitFileExtension,
+  scopePathToProjectRoot,
+} from '../project-paths'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { resolveLocalloopDocPath } from '../guardrails'
 import {
@@ -347,7 +351,7 @@ export async function runPhase1_5Scaffolding(
           assistantMessage:
             `### ⚠️ Fase 1.5 — Acción Manual Requerida: Crear Carpeta del Proyecto (${projectLabel})\n\n` +
             `No se pudo crear automáticamente la carpeta \`${project.rootDir}\` vía Tether.\n` +
-            `* **Comando intentado:** \`${mkdirCmd}\`\n` +
+            `* **Comando intentado (${interpreter}):**\n\`\`\`${interpreter}\n${mkdirCmd}\n\`\`\`\n` +
             `* **Salida de error:**\n\`\`\`\n${mkdirRes.output.slice(0, 1200)}\n\`\`\`\n\n` +
             `> **Importante:** El éxito de este paso depende 100% de tu ejecución manual. Crea la carpeta \`${project.rootDir}\` y pega aquí **toda la salida generada en la línea de comandos** para analizarla y continuar.`,
           progressLabel: `HITL requerido para crear carpeta raíz ${project.rootDir}...`,
@@ -478,7 +482,7 @@ export async function runPhase1_5Scaffolding(
           assistantMessage:
             `### ⚠️ Fase 1.5 — Fallo en Scaffolding Automático (HITL Requerido) — ${projectLabel}\n\n` +
             `Se realizó el intento automático vía Tether dentro de \`${project.rootDir}\`, pero no finalizó correctamente.\n` +
-            `* **Comando ejecutado:** \`${scopedCmd}\`\n` +
+            `* **Comando ejecutado (${plan.interpreter}):**\n\`\`\`${plan.interpreter}\n${scopedCmd}\n\`\`\`\n` +
             `* **Diagnóstico:** ${analysis.summary}\n` +
             `* **Salida obtenida:**\n\`\`\`\n${(execRes.output || '').slice(0, 1500)}\n\`\`\`\n\n` +
             `#### Instrucciones para completar manualmente\n${plan.userInstructions}\n\n` +
@@ -605,7 +609,7 @@ export async function runPhase1_5Scaffolding(
           assistantMessage:
             `### ⚠️ Fase 1.5 — Fallo al Crear Carpetas Adicionales (HITL Requerido) — ${projectLabel}\n\n` +
             `No se pudieron crear automáticamente las carpetas adicionales sugeridas en Fase 1 dentro de \`${project.rootDir}\`.\n` +
-            `* **Comando ejecutado (${dirsPlan.interpreter}):** \`${scopedDirsCmd}\`\n` +
+            `* **Comando ejecutado (${dirsPlan.interpreter}):**\n\`\`\`${dirsPlan.interpreter}\n${scopedDirsCmd}\n\`\`\`\n` +
             `* **Diagnóstico:** ${dirsAnalysis.summary}\n` +
             `* **Salida obtenida:**\n\`\`\`\n${(dirsExec.output || '').slice(0, 1500)}\n\`\`\`\n\n` +
             `#### Instrucciones para completar manualmente\n${dirsPlan.userInstructions}\n\n` +
@@ -718,12 +722,16 @@ export async function runPhase1_5Scaffolding(
 
     const cleanRoot = ownerProject.rootDir.replace(/\/+$/, '')
     const currentTarget = comp.targetPath?.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+    // No fabricar rutas sintéticas sin extensión (ej. `${cleanRoot}/src/${id}`):
+    // cada fichero y su extensión concreta se definen en Fase 2 (Diseño Técnico).
     const scopedTargetPath =
-      currentTarget && currentTarget.startsWith(`${cleanRoot}/`)
-        ? currentTarget
-        : currentTarget
-          ? `${cleanRoot}/${currentTarget}`
-          : `${cleanRoot}/src/${id}`
+      currentTarget && hasExplicitFileExtension(currentTarget)
+        ? scopePathToProjectRoot(currentTarget, cleanRoot)
+        : undefined
+    const scopedTargetPaths = (comp.targetPaths || [])
+      .map((p) => p?.trim().replace(/\\/g, '/').replace(/^\/+/, ''))
+      .filter((p): p is string => Boolean(p && hasExplicitFileExtension(p)))
+      .map((p) => scopePathToProjectRoot(p, cleanRoot))
 
     updatedComponents[id] = {
       ...comp,
@@ -731,7 +739,12 @@ export async function runPhase1_5Scaffolding(
       projectId: ownerProject.projectId,
       projectRootDir: cleanRoot,
       targetPath: scopedTargetPath,
-      targetPaths: [scopedTargetPath],
+      targetPaths:
+        scopedTargetPaths.length > 0
+          ? scopedTargetPaths
+          : scopedTargetPath
+            ? [scopedTargetPath]
+            : undefined,
     }
   }
 

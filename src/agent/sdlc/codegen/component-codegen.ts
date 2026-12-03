@@ -4,6 +4,20 @@ import type {
   ProjectFrameworkConfig,
   UniversalProjectScaffold,
 } from '../../sdlc-state'
+import { normalizePosixDir, scopePathToProjectRoot } from '../project-paths'
+
+function computeRelativeModuleImport(fromFile: string, toFile: string): string {
+  const fromParts = fromFile.replace(/\\/g, '/').split('/').slice(0, -1)
+  const toNoExt = toFile.replace(/\\/g, '/').replace(/\.(?:ts|tsx|js|jsx|mts|cts)$/i, '')
+  const toParts = toNoExt.split('/')
+  while (fromParts.length > 0 && toParts.length > 0 && fromParts[0] === toParts[0]) {
+    fromParts.shift()
+    toParts.shift()
+  }
+  const up = fromParts.map(() => '..')
+  const rel = [...up, ...toParts].join('/')
+  return rel.startsWith('.') ? rel : `./${rel}`
+}
 
 export interface GeneratedComponentArtifacts {
   className: string
@@ -28,6 +42,8 @@ export interface ComponentCodegenOptions {
   marketArchStandard?: string
   contracts?: Array<{ name: string; schema: string }>
   targetPath?: string
+  projectRootDir?: string
+  testDir?: string
 }
 
 export type ComponentCodePresetProvider = (
@@ -68,7 +84,16 @@ export function generateComponentCode(
   const isUi = /\b(ui|web|dom|canvas|mobile|html|css|view|pantalla|interfaz|portal)\b/i.test(
     `${comp.id} ${comp.name} ${comp.description}`,
   )
-  const targetPath = options?.targetPath || comp.targetPath || `src/components/${comp.id}.ts`
+  const projectRootDir = normalizePosixDir(
+    options?.projectRootDir || comp.projectRootDir || options?.projectScaffold?.projectRootDir || '',
+  )
+  const scopedTestDir = scopePathToProjectRoot(
+    options?.testDir || options?.projectScaffold?.testing?.unitTestDir || options?.projectScaffold?.testDirectory || 'tests',
+    projectRootDir,
+  )
+  const scopedPublicDir = scopePathToProjectRoot('public', projectRootDir)
+  const rawTargetPath = options?.targetPath || comp.targetPath || `src/components/${comp.id}.ts`
+  const targetPath = scopePathToProjectRoot(rawTargetPath, projectRootDir)
 
   if (targetPath.endsWith('.go')) {
     const goCode = `package service
@@ -278,7 +303,7 @@ def test_${comp.id.replace(/[^a-zA-Z0-9_]/g, '_')}_lifecycle():
           description: `Módulo Python para ${comp.name}`,
         },
         {
-          path: `tests/test_${comp.id}.py`,
+          path: `${scopedTestDir}/test_${comp.id}.py`,
           content: pyTestCode,
           description: `Suite de pruebas pytest para ${comp.name}`,
         },
@@ -453,8 +478,10 @@ export class ${className} implements I${pascalId}Service {
     console.log('Contrato de ${className} (${comp.id}) verificado en Sandbox.');
     ({ pass: true, assertions: 3, componentId: '${comp.id}' });
   `
+  const unitTestPath = `${scopedTestDir}/${comp.id}.test.ts`
+  const unitImportSpec = computeRelativeModuleImport(unitTestPath, targetPath)
   const unitTestFileContent = `import { describe, it, expect } from 'vitest';
-import { ${className} } from '../${targetPath.replace(/\.tsx?$/, '')}';
+import { ${className} } from '${unitImportSpec}';
 
 describe('${comp.name} (${comp.id})', () => {
   it('debe instanciar ${className} y ejecutar acciones cumpliendo el contrato', () => {
@@ -473,11 +500,11 @@ describe('${comp.name} (${comp.id})', () => {
 `
   const files: GeneratedComponentFile[] = [
     { path: targetPath, content: code, description: comp.name },
-    { path: `tests/${comp.id}.test.ts`, content: unitTestFileContent, description: `Suite de pruebas unitarias para ${comp.name}` },
+    { path: unitTestPath, content: unitTestFileContent, description: `Suite de pruebas unitarias para ${comp.name}` },
   ]
   if (isUi) {
     files.push({
-      path: `public/${comp.id}.html`,
+      path: `${scopedPublicDir}/${comp.id}.html`,
       content: `<div id="${comp.id}" class="component-root"><h3>${comp.name}</h3><p>${comp.description}</p></div>`,
       description: `Vista HTML para ${comp.name}`,
     })

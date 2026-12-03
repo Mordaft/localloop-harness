@@ -118,6 +118,13 @@ export {
 export {
   node_phase2_technical_design,
   node_phase2_gatekeeper,
+  node_phase2_gatekeeper_hitl,
+  MAX_PHASE2_GATEKEEPER_AUTO_RETRIES,
+  PHASE2_HITL_ACCEPT_DEBT_MARKER,
+  PHASE2_HITL_INSTRUCTIONS_MARKER,
+  formatPhase2GatekeeperHitlSubmission,
+  parsePhase2GatekeeperHitlUserResponse,
+  type Phase2GatekeeperFeedbackContext,
 } from './nodes/phase2-design'
 
 export {

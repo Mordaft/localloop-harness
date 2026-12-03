@@ -58,6 +58,14 @@ function parseDeclaredSolutionProjects(
       projectId,
       name,
       rootDir,
+      sourceDirectory:
+        typeof item.sourceDirectory === 'string' && item.sourceDirectory.trim()
+          ? item.sourceDirectory.trim()
+          : undefined,
+      testDirectory:
+        typeof item.testDirectory === 'string' && item.testDirectory.trim()
+          ? item.testDirectory.trim()
+          : undefined,
       runtime: typeof item.runtime === 'string' && item.runtime.trim() ? item.runtime.trim() : 'generic',
       archetype: typeof item.archetype === 'string' && item.archetype.trim() ? item.archetype.trim() : 'MODULAR_SOLUTION',
       frameworkTitle,
@@ -133,7 +141,7 @@ async function formalizeSolutionProjectsWithLlm(params: {
           content:
             'Extraes la lista formal de 1..N proyectos a partir de la arquitectura de Fase 1. ' +
             'REGLA CRÍTICA: `projectId` y `rootDir` DEBEN ser el nombre corto/slug real del proyecto (ej. "workboard-ai-app", "apps/web", "services/api"), NUNCA la descripción larga. ' +
-            'Responde ÚNICAMENTE con JSON válido: { "projects": [{ "projectId": "...", "name": "...", "rootDir": "...", "frameworkTitle": "...", "runtime": "...", "archetype": "...", "hasUI": true, "packageManager": "...", "standardGeneratorCmd": "...", "suggestedStructure": "...", "componentIds": ["..."], "buildCmd": "...", "testCmd": "..." }] }.',
+            'Responde ÚNICAMENTE con JSON válido: { "projects": [{ "projectId": "...", "name": "...", "rootDir": "...", "sourceDirectory": "src", "testDirectory": "tests", "frameworkTitle": "...", "runtime": "...", "archetype": "...", "hasUI": true, "packageManager": "...", "standardGeneratorCmd": "...", "suggestedStructure": "...", "componentIds": ["..."], "buildCmd": "...", "testCmd": "..." }] }.',
         },
         {
           role: 'user',

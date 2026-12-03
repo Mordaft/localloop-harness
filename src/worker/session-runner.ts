@@ -5,7 +5,10 @@ import {
 } from '../agent/agent-graph'
 import { compiledSDLCGraph, buildLiveSdlcTimeline } from '../agent/sdlc-graph'
 import type { LiveSdlcTimelineModel } from '../agent/sdlc/timeline/live-timeline-projector'
-import { parseAssistedExecutionUserResponse } from '../agent/sdlc'
+import {
+  parseAssistedExecutionUserResponse,
+  parsePhase2GatekeeperHitlUserResponse,
+} from '../agent/sdlc'
 import type { Phase0ThreeStepData, SdlcPhase } from '../agent/sdlc-state'
 import { trace } from '../diagnostics'
 import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums'
@@ -180,6 +183,17 @@ export function resolveStalledSdlcRecovery(
   }
 
   if (phase === '2_TECHNICAL_DESIGN_GATE' || phase === '3_COMPONENT_CONSTRUCTION') {
+    if (storedValues.pendingPhase2GatekeeperHitl && updatePayload.phase2GatekeeperHitlResponse) {
+      return {
+        asNode: 'phase2_gatekeeper',
+        patch: {
+          ...updatePayload,
+          pendingPhase2GatekeeperHitl: storedValues.pendingPhase2GatekeeperHitl,
+          activeComponentId: storedValues.pendingPhase2GatekeeperHitl.componentId || storedValues.activeComponentId,
+        },
+        description: `Procesando decisión HITL del Gatekeeper (Fase 2.2) para ${storedValues.pendingPhase2GatekeeperHitl.componentId || ''}.`,
+      }
+    }
     if (storedValues.pendingAssistedExecution && updatePayload.assistedExecutionResponse) {
       return {
         asNode: 'phase3_assisted_execution',
@@ -424,6 +438,7 @@ export async function executeSessionTurn(
       const hasStoredState = Object.keys(storedValues).length > 0
       const currentPhase: string | undefined = storedValues.currentPhase || session.currentPhase
       const pendingAssistedExec = storedValues.pendingAssistedExecution
+      const pendingPhase2GatekeeperHitl = storedValues.pendingPhase2GatekeeperHitl
       const trimmedPrompt = (userPrompt || '').trim()
       const isExplicitResumeCmd =
         /^\s*(\/resume|\/continuar|contin[uú]a|contrin[uú]a|continuar|reanuda|reanudar|seguir|sigue|resume|continue)\s*$/i.test(
@@ -440,6 +455,16 @@ export async function executeSessionTurn(
         }
         const lowerPrompt = trimmedPrompt.toLowerCase()
         if (
+          pendingPhase2GatekeeperHitl &&
+          currentPhase === '2_TECHNICAL_DESIGN_GATE' &&
+          trimmedPrompt
+        ) {
+          updatePayload.phase2GatekeeperHitlResponse = parsePhase2GatekeeperHitlUserResponse(
+            trimmedPrompt,
+            pendingPhase2GatekeeperHitl,
+          )
+          updatePayload.businessApproval = null
+        } else if (
           pendingAssistedExec &&
           (currentPhase === '3_COMPONENT_CONSTRUCTION' || currentPhase === '1_5_PROJECT_SCAFFOLDING') &&
           trimmedPrompt
@@ -611,6 +636,11 @@ export async function executeSessionTurn(
       } else if (finalState.currentPhase === '0_DISCOVERY_RIGOR' && !finalState.discoveryCompleted) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (finalState.currentPhase === '1_STRATEGY_AND_PLAN' && !finalState.phase1FrameworkAgreed) {
+        resolvedStatus = SessionStatus.WAITING_APPROVAL
+      } else if (
+        finalState.currentPhase === '2_TECHNICAL_DESIGN_GATE' &&
+        Boolean(finalState.pendingPhase2GatekeeperHitl)
+      ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (
         (finalState.currentPhase === '3_COMPONENT_CONSTRUCTION' ||

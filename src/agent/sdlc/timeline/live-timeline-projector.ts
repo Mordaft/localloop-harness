@@ -1,5 +1,6 @@
 import type {
   ComponentNode,
+  PendingPhase2GatekeeperHitl,
   SdlcActivityEntry,
   SdlcActivityKind,
   SdlcActivityStatus,
@@ -82,6 +83,7 @@ export interface LiveSdlcTimelineModel {
   currentPhase: SdlcPhase
   activeComponentId: string | null
   nextNodes: string[]
+  pendingPhase2GatekeeperHitl?: PendingPhase2GatekeeperHitl | null
   timelineStartMs: number
   timelineEndMs: number
   totalDurationMs: number
@@ -130,15 +132,21 @@ const NODE_METADATA: Record<
     defaultKind: 'planned',
   },
   phase2_technical_design: {
-    label: 'Diseño Técnico',
+    label: 'Fase 2.1: Diseño Técnico',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
     isComponentScoped: true,
   },
   phase2_gatekeeper: {
-    label: 'Gatekeeper Arquitectura',
+    label: 'Fase 2.2: Validación Gatekeeper',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
+    isComponentScoped: true,
+  },
+  phase2_gatekeeper_hitl: {
+    label: 'Fase 2.2: Decisión Gatekeeper (HITL)',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'hitl',
     isComponentScoped: true,
   },
   phase3_implement_component: {
@@ -337,11 +345,33 @@ export function withActivityTimeline<TState extends SDLCStateType>(
         summary = result.rcaDiagnosis?.failureSummary || 'Diagnóstico RCA y plan de remediación generados.'
       } else if (nodeName === 'phase2_gatekeeper' && effectiveCompId) {
         const decision = result.gatekeeperDecisions?.[effectiveCompId]
-        summary = decision
-          ? `Dictamen ${decision.status} (${decision.chosenApproachName}).`
-          : 'Revisión de arquitectura completada.'
+        if (result.pendingPhase2GatekeeperHitl) {
+          kind = 'hitl'
+          status = 'waiting'
+          summary = result.pendingPhase2GatekeeperHitl.summary
+        } else if (decision?.status === 'REJECTED_NEEDS_REDESIGN') {
+          kind = 'remediation'
+          status = 'failed'
+          summary = `Ajuste requerido en Fase 2.1: ${decision.feedback}`
+        } else {
+          summary = decision
+            ? `Dictamen ${decision.status} (${decision.chosenApproachName}).`
+            : 'Validación de arquitectura completada.'
+        }
+      } else if (nodeName === 'phase2_gatekeeper_hitl' && effectiveCompId) {
+        status = result.pendingPhase2GatekeeperHitl ? 'waiting' : 'completed'
+        summary = result.pendingPhase2GatekeeperHitl
+          ? `Esperando decisión humana sobre deuda técnica o instrucciones para ${effectiveCompId}.`
+          : `Decisión HITL de Gatekeeper procesada para ${effectiveCompId}.`
       } else if (nodeName === 'phase2_technical_design' && effectiveCompId) {
-        summary = `Diseño técnico elaborado para ${effectiveCompId}.`
+        if (attempt > 1) {
+          kind = 'remediation'
+          label = `Fase 2.1: Revisión Diseño #${attempt}`
+        }
+        summary =
+          attempt > 1
+            ? `Diseño técnico actualizado (#${attempt}) para ${effectiveCompId} tras realimentación del Gatekeeper.`
+            : `Diseño técnico elaborado para ${effectiveCompId}.`
       } else if (nodeName === 'phase3_implement_component' && effectiveCompId) {
         summary = isUnitRemediation
           ? `Código fuente reparado en iteración de auto-remediación para ${effectiveCompId}.`
@@ -400,6 +430,14 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           (e.iteration || 1) === currentIteration
         ) {
           return true
+        }
+        if (
+          nodeName === 'phase2_gatekeeper_hitl' &&
+          !result.pendingPhase2GatekeeperHitl &&
+          e.phase === '2_TECHNICAL_DESIGN_GATE' &&
+          (e.iteration || 1) === currentIteration
+        ) {
+          return !effectiveCompId || e.componentId === effectiveCompId
         }
         if (
           nodeName === 'phase3_assisted_execution' &&
@@ -599,6 +637,27 @@ export function buildLiveSdlcTimeline(
       return rawEntries
         .slice(idx + 1)
         .some((later) => (later.iteration || 1) === entryIter && later.status !== 'waiting')
+    }
+
+    if (entry.phase === '2_TECHNICAL_DESIGN_GATE') {
+      if (
+        currentPhase === '3_COMPONENT_CONSTRUCTION' ||
+        currentPhase === '4_E2E_BUSINESS_AUDIT' ||
+        currentPhase === '5_STRATEGIC_RESILIENCE' ||
+        currentPhase === '6_DOCUMENTATION_PROJECTION' ||
+        currentPhase === 'COMPLETED'
+      ) {
+        return true
+      }
+      if (entry.componentId) {
+        const compStatus = safeState.componentsGraph?.[entry.componentId]?.status
+        if (compStatus === 'DESIGN_APPROVED' || compStatus === 'VERIFIED') return true
+        const isStillPending =
+          safeState.pendingPhase2GatekeeperHitl?.componentId === entry.componentId ||
+          (nextNodes.includes('phase2_gatekeeper_hitl') && activeComponentId === entry.componentId)
+        return !isStillPending
+      }
+      return !safeState.pendingPhase2GatekeeperHitl && !nextNodes.includes('phase2_gatekeeper_hitl')
     }
 
     if (entry.phase === '1_5_PROJECT_SCAFFOLDING' || entry.phase === '3_COMPONENT_CONSTRUCTION') {
@@ -1175,6 +1234,7 @@ export function buildLiveSdlcTimeline(
     currentPhase,
     activeComponentId,
     nextNodes,
+    pendingPhase2GatekeeperHitl: safeState.pendingPhase2GatekeeperHitl ?? null,
     timelineStartMs,
     timelineEndMs,
     totalDurationMs,

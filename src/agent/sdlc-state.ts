@@ -65,6 +65,10 @@ export interface ProjectWorkspaceSpec {
   name: string
   /** Carpeta raíz relativa al workspace (ej. 'mi-app', 'apps/web', 'services/billing') */
   rootDir: string
+  /** Carpeta de código fuente relativa a `rootDir` (ej. 'src', 'app', 'pkg') */
+  sourceDirectory?: string
+  /** Carpeta de pruebas unitarias relativa a `rootDir` (ej. 'tests', 'src/tests', '__tests__') */
+  testDirectory?: string
   runtime: string
   archetype: string
   frameworkTitle: string
@@ -123,6 +127,7 @@ export interface TechnicalSpecArtifactRef {
   projectId?: string
   specFilePath: string
   externalDesignFilePath?: string
+  specMarkdown?: string
   fileInventory: FileImplementationSpec[]
   externalUiComponents?: ExternalUiComponentSpec[]
   updatedAt: string
@@ -259,11 +264,38 @@ export interface TechnicalDebtRecord {
   createdAt: string
 }
 
+export interface Phase2GatekeeperConflictItem {
+  id: string
+  point: string
+  expectedImpact: string
+}
+
+export interface PendingPhase2GatekeeperHitl {
+  componentId: string
+  componentName: string
+  attemptsUsed: number
+  conflicts: Phase2GatekeeperConflictItem[]
+  summary: string
+  createdAt: string
+}
+
+export interface Phase2GatekeeperHitlResponse {
+  decision: 'accept_with_debt' | 'provide_instructions'
+  instructionsByConflict?: Array<{
+    conflictId: string
+    point: string
+    instruction: string
+  }>
+  generalNotes?: string
+  submittedAt: string
+}
+
 export interface GatekeeperDecision {
   componentId: string
   status: 'APPROVED' | 'REJECTED_NEEDS_REDESIGN' | 'APPROVED_WITH_DEBT'
   chosenApproachName: string
   feedback: string
+  conflicts?: Phase2GatekeeperConflictItem[]
   debtRecord?: TechnicalDebtRecord
 }
 
@@ -556,6 +588,18 @@ export const SDLCState = Annotation.Root({
   gatekeeperDecisions: Annotation<Record<string, GatekeeperDecision>>({
     reducer: (curr, next) => ({ ...curr, ...next }),
     default: () => ({}),
+  }),
+  phase2RedesignCounts: Annotation<Record<string, number>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  pendingPhase2GatekeeperHitl: Annotation<PendingPhase2GatekeeperHitl | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  phase2GatekeeperHitlResponse: Annotation<Phase2GatekeeperHitlResponse | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
   }),
   technicalDebtList: Annotation<TechnicalDebtRecord[]>({
     reducer: (curr, next) => {

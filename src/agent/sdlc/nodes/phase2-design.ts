@@ -4,7 +4,6 @@ import {
   saveSdlcPhaseArtifact,
   upsertScopedEngramArtifact,
 } from '../../../memory/engram-memory'
-import { hasLoadedWebGuidanceDocs } from '../../../memory/web-guidance-manager'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
@@ -18,6 +17,9 @@ import type {
   ExternalUiComponentSpec,
   FileImplementationSpec,
   GatekeeperDecision,
+  PendingPhase2GatekeeperHitl,
+  Phase2GatekeeperConflictItem,
+  Phase2GatekeeperHitlResponse,
   SDLCStateType,
   TechnicalDebtRecord,
   TechnicalDesignProposal,
@@ -27,21 +29,295 @@ import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
+import { hasExplicitFileExtension, resolveComponentProjectContext } from '../project-paths'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
+export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
+export const PHASE2_HITL_ACCEPT_DEBT_MARKER = '[FASE2_GATEKEEPER_ACEPTAR_DEUDA]'
+export const PHASE2_HITL_INSTRUCTIONS_MARKER = '[FASE2_GATEKEEPER_INSTRUCCIONES]'
+
+export interface Phase2GatekeeperFeedbackContext {
+  componentId: string
+  attempt: number
+  fromHumanHitl?: boolean
+  summary: string
+  conflicts: Phase2GatekeeperConflictItem[]
+  humanInstructions?: Array<{
+    conflictId: string
+    point: string
+    instruction: string
+  }>
+  generalNotes?: string
+}
+
+/**
+ * Formatea la respuesta del usuario en el HITL de Fase 2.2 (Gatekeeper) en un mensaje estructurado
+ * que `session-runner.ts` puede parsear de forma determinista.
+ */
+export function formatPhase2GatekeeperHitlSubmission(params: {
+  decision: 'accept_with_debt' | 'provide_instructions'
+  componentId: string
+  instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
+  generalNotes?: string
+}): string {
+  if (params.decision === 'accept_with_debt') {
+    const notes = params.generalNotes?.trim()
+    return [
+      `${PHASE2_HITL_ACCEPT_DEBT_MARKER} Componente: \`${params.componentId}\``,
+      'Decisión: Aceptar el diseño anotando los puntos pendientes como deuda técnica formal.',
+      ...(notes ? [`Notas adicionales: ${notes}`] : []),
+    ].join('\n')
+  }
+
+  const lines = [
+    `${PHASE2_HITL_INSTRUCTIONS_MARKER} Componente: \`${params.componentId}\``,
+    'Decisión: Aplicar instrucciones humanas por punto conflictivo y actualizar el diseño en Fase 2.1.',
+  ]
+  for (const item of params.instructionsByConflict || []) {
+    const instr = item.instruction.trim()
+    if (!instr) continue
+    lines.push(`- [${item.conflictId}] (${item.point}): ${instr}`)
+  }
+  if (params.generalNotes?.trim()) {
+    lines.push(`Notas adicionales: ${params.generalNotes.trim()}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Parsea la respuesta humana (desde el widget HITL o el chat libre) para `node_phase2_gatekeeper_hitl`.
+ */
+export function parsePhase2GatekeeperHitlUserResponse(
+  rawText: string,
+  pendingHitl: PendingPhase2GatekeeperHitl,
+): Phase2GatekeeperHitlResponse | null {
+  const text = (rawText || '').trim()
+  if (!text) return null
+  const nowIso = new Date().toISOString()
+
+  if (text.includes(PHASE2_HITL_ACCEPT_DEBT_MARKER)) {
+    const notesMatch = text.match(/Notas adicionales:\s*([\s\S]+)$/i)
+    return {
+      decision: 'accept_with_debt',
+      generalNotes: notesMatch?.[1]?.trim(),
+      submittedAt: nowIso,
+    }
+  }
+
+  if (text.includes(PHASE2_HITL_INSTRUCTIONS_MARKER)) {
+    const instructionsByConflict: Array<{ conflictId: string; point: string; instruction: string }> = []
+    const lineRegex = /^\s*-\s*\[([^\]]+)\]\s*(?:\(([^)]*)\))?\s*:\s*(.+)$/gm
+    let match: RegExpExecArray | null
+    while ((match = lineRegex.exec(text)) !== null) {
+      const conflictId = match[1].trim()
+      const matchedConflict = pendingHitl.conflicts.find((c) => c.id === conflictId)
+      instructionsByConflict.push({
+        conflictId,
+        point: matchedConflict?.point || match[2]?.trim() || conflictId,
+        instruction: match[3].trim(),
+      })
+    }
+    const notesMatch = text.match(/Notas adicionales:\s*([\s\S]+)$/i)
+    return {
+      decision: 'provide_instructions',
+      instructionsByConflict,
+      generalNotes: notesMatch?.[1]?.trim(),
+      submittedAt: nowIso,
+    }
+  }
+
+  // Fallback para respuesta en lenguaje natural desde el chat
+  const lower = text.toLowerCase()
+  const isAcceptDebt =
+    /\b(deuda\s*t[eé]cnica|aceptar\s+con\s+deuda|aceptar\s+deuda|anotar\s+deuda|accept[_\s]+with[_\s]+debt|apruebo\s+con\s+deuda)\b/i.test(
+      lower,
+    )
+  if (isAcceptDebt) {
+    return {
+      decision: 'accept_with_debt',
+      generalNotes: text,
+      submittedAt: nowIso,
+    }
+  }
+
+  // Si el usuario escribe instrucciones concretas directamente, tratarlo como camino 2
+  if (text.length >= 6) {
+    const fallbackConflicts =
+      pendingHitl.conflicts.length > 0
+        ? pendingHitl.conflicts
+        : [{ id: 'CONFLICT-1', point: pendingHitl.summary, expectedImpact: 'Impacto en integración/desarrollo' }]
+    return {
+      decision: 'provide_instructions',
+      instructionsByConflict: fallbackConflicts.map((c) => ({
+        conflictId: c.id,
+        point: c.point,
+        instruction: text,
+      })),
+      generalNotes: text,
+      submittedAt: nowIso,
+    }
+  }
+
+  return null
+}
+
+function normalizeGatekeeperConflicts(
+  rawConflicts: Array<{ point?: unknown; expectedImpact?: unknown }> | undefined,
+  rawReasons: unknown[] | undefined,
+): Phase2GatekeeperConflictItem[] {
+  const items: Phase2GatekeeperConflictItem[] = []
+  if (Array.isArray(rawConflicts)) {
+    rawConflicts.forEach((c, idx) => {
+      const point = String(c?.point || '').trim()
+      if (!point) return
+      const expectedImpact =
+        String(c?.expectedImpact || '').trim() ||
+        'Riesgo de desalineación arquitectónica o errores de integración en Fase 3.'
+      items.push({
+        id: `CONFLICT-${idx + 1}`,
+        point,
+        expectedImpact,
+      })
+    })
+  }
+  if (items.length === 0 && Array.isArray(rawReasons)) {
+    rawReasons.forEach((r, idx) => {
+      const point = String(r || '').trim()
+      if (!point) return
+      items.push({
+        id: `CONFLICT-${idx + 1}`,
+        point,
+        expectedImpact: 'Riesgo de incumplimiento funcional o desajuste en contratos con dependencias durante Fase 3.',
+      })
+    })
+  }
+  return items
+}
+
+function evaluateGatekeeperVerdict(params: {
+  toolCalls: Array<{ name: string; args: Record<string, unknown> }>
+  content: string
+  usedFallback?: boolean
+}): {
+  rejected: boolean
+  rationale?: string
+  conflicts: Phase2GatekeeperConflictItem[]
+} {
+  const rejectCall = params.toolCalls.find((tc) => tc.name === 'reject_with_redesign')
+  if (rejectCall) {
+    const conflicts = normalizeGatekeeperConflicts(
+      rejectCall.args.conflicts as Array<{ point?: unknown; expectedImpact?: unknown }> | undefined,
+      rejectCall.args.rejectionReasons as unknown[] | undefined,
+    )
+    return {
+      rejected: true,
+      conflicts:
+        conflicts.length > 0
+          ? conflicts
+          : [
+              {
+                id: 'CONFLICT-1',
+                point: 'El diseño de Fase 2.1 requiere ajustes para alinearse con la arquitectura de solución y dependencias.',
+                expectedImpact: 'Riesgo de retrabajo o fallos de integración en Fase 3.',
+              },
+            ],
+    }
+  }
+
+  const approveCall = params.toolCalls.find((tc) => tc.name === 'approve_design')
+  if (approveCall) {
+    return {
+      rejected: false,
+      rationale: String(approveCall.args.rationale || '').trim() || undefined,
+      conflicts: [],
+    }
+  }
+
+  if (params.usedFallback) {
+    return { rejected: false, conflicts: [] }
+  }
+
+  // Respaldo si el modelo respondió en texto sin invocar tool
+  const verdictLine = params.content.match(/veredicto[^:\n]*:\s*([^\n]+)/i)?.[1] || ''
+  const explicitReject =
+    /\b(RECHAZADO|REJECTED_NEEDS_REDESIGN|NO\s+CUMPLE|REQUIERE\s+AJUSTE)\b/i.test(verdictLine) ||
+    (/^\s*#{1,4}.*(RECHAZADO|NO\s+CUMPLE)/im.test(params.content) &&
+      !/\bAPROBADO\b/i.test(verdictLine))
+
+  if (explicitReject) {
+    const bulletLines = params.content
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^[-*]\s+/.test(l) && !/veredicto|estado|componente/i.test(l))
+      .map((l) => l.replace(/^[-*]\s+/, '').trim())
+      .filter((l) => l.length > 8)
+      .slice(0, 6)
+    const conflicts = normalizeGatekeeperConflicts(
+      undefined,
+      bulletLines.length > 0
+        ? bulletLines
+        : ['Incumplimiento detectado por el Gatekeeper en la validación de Fase 2.2.'],
+    )
+    return { rejected: true, conflicts }
+  }
+
+  return { rejected: false, conflicts: [] }
+}
+
+function formatDependencyPhase2ContextMarkdown(
+  state: SDLCStateType,
+  dependsOn: string[],
+): string {
+  if (!dependsOn || dependsOn.length === 0) return ''
+  const blocks: string[] = []
+  for (const depId of dependsOn) {
+    const depComp = state.componentsGraph?.[depId]
+    const depSpec = state.technicalSpecArtifacts?.[depId]
+    const depDesign = state.technicalDesigns?.[depId]?.[0]
+    if (!depComp && !depSpec && !depDesign) continue
+
+    const parts: string[] = [
+      `- Dependencia \`${depId}\`${depComp ? ` (${depComp.name}) [${depComp.status}]` : ''}:`,
+    ]
+    if (depDesign?.approachName) {
+      parts.push(`  * Enfoque: ${depDesign.approachName}`)
+    }
+    if (depSpec?.fileInventory?.length) {
+      parts.push(
+        `  * Ficheros declarados: ${depSpec.fileInventory.map((f) => `\`${f.path}\` (${f.classesOrSymbols.join(', ')})`).join('; ')}`,
+      )
+    }
+    if (depDesign?.contracts?.length) {
+      parts.push(`  * Contratos: ${depDesign.contracts.map((c) => c.name).join(', ')}`)
+    }
+    if (depSpec?.specMarkdown) {
+      parts.push(`  * Resumen especificación Fase 2.1:\n${depSpec.specMarkdown.slice(0, 900)}`)
+    }
+    blocks.push(parts.join('\n'))
+  }
+  if (blocks.length === 0) return ''
+  return `[DISEÑOS TÉCNICOS DE DEPENDENCIAS (FASE 2)]\n${blocks.join('\n\n')}`
+}
+
 /**
  * NODO 2.1: Diseño Técnico por Componente
- * Propone alternativas técnicas y contratos de interfaces.
+ * Genera (o actualiza tras feedback de Fase 2.2) la especificación técnica del componente
+ * y la publica explícitamente en la sesión.
  */
 export async function node_phase2_technical_design(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const compId = state.activeComponentId!
   const comp = state.componentsGraph[compId]
-  trace(`[SDLCGraph] Elaborando opciones de diseño técnico para ${compId}...`)
+  const currentRedesignCount = state.phase2RedesignCounts?.[compId] ?? 0
+  const ephemeral = (state.phaseEphemeralContext as Record<string, any> | undefined) || {}
+  const gatekeeperFeedback = ephemeral.phase2GatekeeperFeedback as Phase2GatekeeperFeedbackContext | undefined
+  const isFeedbackRevision =
+    Boolean(gatekeeperFeedback && gatekeeperFeedback.componentId === compId) || currentRedesignCount > 0
+
+  trace(`[SDLCGraph] Fase 2.1: Elaborando diseño técnico para ${compId}${isFeedbackRevision ? ` (revisión #${currentRedesignCount + 1})` : ''}...`)
 
   const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
-  const phase4GateRemedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
-    ?.phase4GateRemediation as
+  const phase4GateRemedy = ephemeral.phase4GateRemediation as
     | {
         crossComponentMode?: boolean
         implicatedPaths?: string[]
@@ -69,129 +345,6 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
     },
   ]
 
-  if (isCrossComponentRemediation || hasLoadedWebGuidanceDocs()) {
-    const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
-    const isUiComp = comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
-    const resolvedSkill = RuntimeSkillLoader.resolveContext({
-      ...state,
-      activeSkill: 'ComponentTechnical_Designer',
-    })
-
-    const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
-      sessionId: state.sessionId,
-      scope: `component_${compId}`,
-      artifactType: 'component_scaffold_contract',
-    }).catch(() => null)
-    const scaffoldContract =
-      storedScaffoldRec?.payload ??
-      buildComponentScaffoldContract({
-        component: comp,
-        phaseOrigin: '1_STRATEGY_AND_PLAN',
-        scaffold: state.projectScaffold,
-        frameworkConfig: state.frameworkConfig,
-        declaredDependencies: state.declaredDependencies,
-        chosenDesign: proposals[0],
-      })
-
-    const depDigests: ComponentInterfaceDigest[] = []
-    for (const depId of comp.dependsOn || []) {
-      const fromState = state.componentInterfaceDigests?.[depId]
-      if (fromState) {
-        depDigests.push(fromState)
-      } else {
-        const fromEngram = await getLatestScopedEngramArtifact<ComponentInterfaceDigest>({
-          sessionId: state.sessionId,
-          scope: `component_${depId}`,
-          artifactType: 'component_interface_digest',
-        }).catch(() => null)
-        if (fromEngram?.payload) depDigests.push(fromEngram.payload)
-      }
-    }
-
-    const fullSystemAtlasMd = isCrossComponentRemediation
-      ? formatE2eInterfaceAtlasMarkdown({
-          digests: state.componentInterfaceDigests || {},
-          dagOrder: Object.keys(state.componentsGraph || {}),
-          maxTokenBudget: 3200,
-        })
-      : ''
-
-    const ownerProject =
-      state.projects?.find((p) => p.projectId === comp.projectId) ||
-      state.projects?.find((p) => p.componentIds?.includes(compId))
-    const scopedProjectRoot = (comp.projectRootDir || ownerProject?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-    const projectScopeInstruction = scopedProjectRoot
-      ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros, módulos y pruebas que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` sin mezclar desarrollos de otros proyectos.`
-      : ''
-
-    const phase2DesignAssembled = assemblePhaseContext({
-      state,
-      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-      roleId: 'ComponentTechnical_Designer',
-      rolePrologue: resolvedSkill.rolePrologue,
-      roleAddendum: isCrossComponentRemediation
-        ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 2): Esta iteración NO está limitada a un único componente. Tu único objetivo es analizar todos los errores detectados en el Gate de Producción de Fase 4, identificar qué contratos/archivos de distintos componentes han divergido y definir un plan quirúrgico coordinado de cambios por archivo sin preguntar al usuario.`
-        : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase es 100% autónoma: selecciona directamente el diseño óptimo y sus contratos SIN hacer preguntas al usuario ni pedir confirmación.${projectScopeInstruction}`,
-      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-      allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-      componentId: compId,
-      engramSliceMarkdown: isCrossComponentRemediation
-        ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
-        : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-      ephemeralTaskPrompt: isCrossComponentRemediation
-        ? `Iteración transversal de remediación: ${comp.name} (\`${compId}\`)
-Objetivo: ${comp.description}
-${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
-Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin restringirte a un solo componente), qué interfaces, imports, tipos o firmas deben corregirse para que la solución completa compile y supere todas las pruebas de integración/regresión.`
-        : `Componente objetivo: ${comp.name} (\`${compId}\`)\nDescripción: ${comp.description}\nDefine el diseño técnico definitivo y sus contratos consultando search_web_guidance y read_web_guidance_doc si aplica.`,
-    })
-
-    const llmDesign = await streamLlmPhase({
-      sessionId: state.sessionId,
-      phaseName: isCrossComponentRemediation
-        ? `Fase 2.1: Diseño de Remediación Transversal — ${compId} [Skill: ${resolvedSkill.skill.name}]`
-        : `Fase 2.1: Diseño Técnico — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
-      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-      roleId: 'ComponentTechnical_Designer',
-      images: isUiComp && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
-      assembledContext: phase2DesignAssembled,
-      systemPrompt: phase2DesignAssembled.systemPrompt,
-      userPrompt: phase2DesignAssembled.userPrompt,
-      tools: resolvedSkill.tools,
-      maxToolIterations: 3,
-      defaultFallback: () => ({
-        content: proposals[0].description,
-        thought: `Diseñando plan técnico para ${comp.name}...`,
-      }),
-    })
-    const proposeCall = llmDesign.toolCalls.find((tc) => tc.name === 'propose_design_options')
-    if (proposeCall && Array.isArray(proposeCall.args.approaches) && proposeCall.args.approaches.length > 0) {
-      const firstApproach = proposeCall.args.approaches[0] as Record<string, unknown>
-      proposals = [
-        {
-          componentId: compId,
-          approachName: String(firstApproach.approachName || proposals[0].approachName),
-          isChosen: true,
-          description: String(firstApproach.description || proposals[0].description),
-          contracts: design.contracts,
-          dependencies: comp.dependsOn || [],
-          tradeOffAnalysis: String(firstApproach.tradeOffs || proposals[0].tradeOffAnalysis),
-        },
-      ]
-    } else if (isCrossComponentRemediation && llmDesign.content.trim().length > 20) {
-      proposals = [
-        {
-          ...proposals[0],
-          description: llmDesign.content.trim().slice(0, 2600),
-        },
-      ]
-    }
-  }
-
-  const updatedDesigns = { ...state.technicalDesigns, [compId]: proposals }
-
-  // Generar e indexar fichero revisable de Especificación Técnica (y Diseño Externo si aplica UI)
-  // bajo .localloop/[proyecto(opcional)]/doc/fase-2-diseno-tecnico/<componentId>.spec.md
   const isUiComp =
     comp.id.includes('ui') ||
     comp.name.toLowerCase().includes('interfaz') ||
@@ -203,23 +356,17 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
       .filter(Boolean)
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join('') || 'Component'
-  const ownerProjectForPaths =
-    state.projects?.find((p) => p.projectId === comp.projectId) ||
-    state.projects?.find((p) => p.componentIds?.includes(compId))
-  const projectRootForPaths = (comp.projectRootDir || ownerProjectForPaths?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-  const rawBaseDir = state.projectScaffold?.componentDirectory || 'src/components'
-  const rawTestDir = state.projectScaffold?.testDirectory || 'tests'
-  const baseDir =
-    projectRootForPaths && !rawBaseDir.startsWith(`${projectRootForPaths}/`)
-      ? `${projectRootForPaths}/${rawBaseDir}`
-      : rawBaseDir
-  const testDir =
-    projectRootForPaths && !rawTestDir.startsWith(`${projectRootForPaths}/`)
-      ? `${projectRootForPaths}/${rawTestDir}`
-      : rawTestDir
+  const projectCtx = resolveComponentProjectContext(comp, state)
+  const ownerProject = projectCtx.ownerProject
+  const scopedProjectRoot = projectCtx.projectRootDir
+  const baseDir = projectCtx.sourceDir
+  const testDir = projectCtx.testDir
   const rawExt = state.projectScaffold?.fileExtension || 'ts'
   const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`
-  const primaryPath = comp.targetPath || `${baseDir}/${compId}${ext}`
+  const primaryPath =
+    comp.targetPath && hasExplicitFileExtension(comp.targetPath)
+      ? comp.targetPath
+      : `${baseDir}/${compId}${ext}`
   const testPath = `${testDir}/${compId}.test${ext}`
 
   const fileInventory: FileImplementationSpec[] = [
@@ -263,17 +410,21 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
   )
   const depsSequenceLines =
     (comp.dependsOn || []).length > 0
-      ? comp.dependsOn.map((d) => `  ${compId}->>${d}: Invocar interfaz interna/externa\n  ${d}-->>${compId}: Resultado tipado`).join('\n')
+      ? comp.dependsOn
+          .map((d) => `  ${compId}->>${d}: Invocar interfaz interna/externa\n  ${d}-->>${compId}: Resultado tipado`)
+          .join('\n')
       : `  Actor->>${compId}: Solicitud de caso de uso\n  ${compId}-->>Actor: Respuesta validada`
 
-  const specDocMarkdown =
-    `# Especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''}: ${comp.name} (\`${compId}\`)\n\n` +
+  const buildFallbackSpecMarkdown = (proposal: TechnicalDesignProposal): string =>
+    `### 📐 Fase 2.1: Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} — \`${compId}\`\n\n` +
+    `- **Componente:** ${comp.name} (\`${compId}\`)\n` +
     `- **Proyecto:** \`${comp.projectId || 'default'}\`\n` +
     `- **Estándar Arquitectónico:** \`${state.marketArchStandard}\`\n` +
-    `- **Enfoque DDD:** ${proposals[0]?.approachName || 'Modular DDD'}\n` +
-    `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguna (Raíz)'}\n\n` +
-    `## 1. Descripción y Alcance Funcional\n${proposals[0]?.description || comp.description}\n\n` +
-    `## 2. Inventario Cerrado de Carpetas, Ficheros y Clases a Implementar\n` +
+    `- **Enfoque DDD:** ${proposal.approachName || 'Modular DDD'}\n` +
+    `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguna (Raíz)'}\n` +
+    `- **Especificación Revisable en Disco:** \`${specFilePath}\`\n\n` +
+    `#### 1. Descripción y Alcance Funcional\n${proposal.description || comp.description}\n\n` +
+    `#### 2. Inventario Cerrado de Carpetas, Ficheros y Clases a Implementar\n` +
     `| Fichero | Carpeta / Módulo | Capa DDD | Clases / Símbolos | Funcionalidad a Codificar |\n` +
     `| :--- | :--- | :--- | :--- | :--- |\n` +
     fileInventory
@@ -282,17 +433,12 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
           `| \`${fi.path}\` | \`${fi.moduleOrPackage || '-'}\` | \`${fi.dddLayer || 'domain'}\` | ${fi.classesOrSymbols.map((s) => `\`${s}\``).join(', ')} | ${fi.responsibility} |`,
       )
       .join('\n') +
-    `\n\n## 3. Detalle de Datos e Interfaces Estándar (YAML / JSON — 0 Código Fuente)\n` +
-    `| Campo | Tipo | Obligatorio | Descripción |\n` +
-    `| :--- | :--- | :--- | :--- |\n` +
-    `| \`id\` | \`string\` | Sí | Identificador único de entidad de dominio |\n` +
-    `| \`payload\` | \`object\` | Sí | Datos de entrada validados según contrato |\n` +
-    `| \`createdAt\` | \`string (ISO-8601)\` | Sí | Marca temporal de auditoría |\n\n` +
-    `\`\`\`yaml\n${(proposals[0]?.contracts || []).map((c) => c.schema).join('\n---\n')}\n\`\`\`\n\n` +
-    `## 4. Diagrama de Secuencia y Relaciones de Componentes\n` +
+    `\n\n#### 3. Contratos e Interfaces Estándar (YAML / JSON — 0 Código Fuente)\n` +
+    `\`\`\`yaml\n${(proposal.contracts || []).map((c) => c.schema).join('\n---\n')}\n\`\`\`\n\n` +
+    `#### 4. Diagrama de Secuencia y Relaciones de Componentes\n` +
     `\`\`\`mermaid\nsequenceDiagram\n  participant Actor\n  participant ${compId}\n${depsSequenceLines}\n\`\`\`\n` +
     (externalUiComponents
-      ? `\n## 5. Diseño Externo (Catálogo de Componentes Visuales UI)\n` +
+      ? `\n#### 5. Diseño Externo (Catálogo de Componentes Visuales UI)\n` +
         `| Componente Visual | Propósito | Jerarquía | Estados | Eventos / Interacciones |\n` +
         `| :--- | :--- | :--- | :--- | :--- |\n` +
         externalUiComponents
@@ -304,8 +450,169 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
         `\n`
       : '')
 
+  // Construir contexto enriquecido y ejecutar siempre Fase 2.1 con el LLM (con fallback determinista si no hay LLM en vivo)
+  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
+  const resolvedSkill = RuntimeSkillLoader.resolveContext({
+    ...state,
+    activeSkill: 'ComponentTechnical_Designer',
+  })
+
+  const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
+    sessionId: state.sessionId,
+    scope: `component_${compId}`,
+    artifactType: 'component_scaffold_contract',
+  }).catch(() => null)
+  const scaffoldContract =
+    storedScaffoldRec?.payload ??
+    buildComponentScaffoldContract({
+      component: comp,
+      phaseOrigin: '1_STRATEGY_AND_PLAN',
+      scaffold: state.projectScaffold,
+      projects: state.projects,
+      frameworkConfig: state.frameworkConfig,
+      declaredDependencies: state.declaredDependencies,
+      chosenDesign: proposals[0],
+    })
+
+  const depDigests: ComponentInterfaceDigest[] = []
+  for (const depId of comp.dependsOn || []) {
+    const fromState = state.componentInterfaceDigests?.[depId]
+    if (fromState) {
+      depDigests.push(fromState)
+    } else {
+      const fromEngram = await getLatestScopedEngramArtifact<ComponentInterfaceDigest>({
+        sessionId: state.sessionId,
+        scope: `component_${depId}`,
+        artifactType: 'component_interface_digest',
+      }).catch(() => null)
+      if (fromEngram?.payload) depDigests.push(fromEngram.payload)
+    }
+  }
+
+  const depPhase2ContextMd = formatDependencyPhase2ContextMarkdown(state, comp.dependsOn || [])
+  const fullSystemAtlasMd = isCrossComponentRemediation
+    ? formatE2eInterfaceAtlasMarkdown({
+        digests: state.componentInterfaceDigests || {},
+        dagOrder: Object.keys(state.componentsGraph || {}),
+        maxTokenBudget: 3200,
+      })
+    : ''
+
+  const projectScopeInstruction = scopedProjectRoot
+    ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` e incluir explícitamente la extensión adecuada para cada fichero según su tecnología/rol, sin mezclar desarrollos de otros proyectos.`
+    : ''
+
+  const previousSpecMd = state.technicalSpecArtifacts?.[compId]?.specMarkdown
+  let feedbackBlock = ''
+  if (gatekeeperFeedback && gatekeeperFeedback.componentId === compId) {
+    const conflictsMd = gatekeeperFeedback.conflicts
+      .map((c) => `- **${c.id}:** ${c.point} _(Impacto: ${c.expectedImpact})_`)
+      .join('\n')
+    const humanInstrMd = gatekeeperFeedback.humanInstructions?.length
+      ? `\nInstrucciones obligatorias de asistencia humana (HITL) por punto conflictivo:\n${gatekeeperFeedback.humanInstructions
+          .map((h) => `- **[${h.conflictId}] (${h.point}):** ${h.instruction}`)
+          .join('\n')}`
+      : ''
+    const notesMd = gatekeeperFeedback.generalNotes
+      ? `\nNotas adicionales del usuario: ${gatekeeperFeedback.generalNotes}`
+      : ''
+    feedbackBlock =
+      `\n\n[REALIMENTACIÓN OBLIGATORIA DESDE FASE 2.2 (GATEKEEPER)${gatekeeperFeedback.fromHumanHitl ? ' + INSTRUCCIONES HITL' : ''}]\n` +
+      `Debes actualizar el diseño técnico de \`${compId}\` para resolver TODOS los puntos señalados:\n` +
+      `${conflictsMd}${humanInstrMd}${notesMd}\n` +
+      (previousSpecMd
+        ? `\n[DISEÑO PREVIO DE FASE 2.1 A ACTUALIZAR]\n${previousSpecMd.slice(0, 3500)}`
+        : '')
+  }
+
+  const engramSliceParts = [
+    isCrossComponentRemediation
+      ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
+      : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+    depPhase2ContextMd,
+  ].filter(Boolean)
+
+  const phase2DesignAssembled = assemblePhaseContext({
+    state,
+    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+    roleId: 'ComponentTechnical_Designer',
+    rolePrologue: resolvedSkill.rolePrologue,
+    roleAddendum: isCrossComponentRemediation
+      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 2.1): Esta iteración NO está limitada a un único componente. Tu único objetivo es analizar todos los errores detectados en el Gate de Producción de Fase 4, identificar qué contratos/archivos de distintos componentes han divergido y definir un plan quirúrgico coordinado de cambios por archivo sin preguntar al usuario.`
+      : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase (Fase 2.1) es autónoma: genera directamente la especificación técnica definitiva del componente y sus contratos SIN hacer preguntas al usuario ni escribir código fuente ejecutable.${projectScopeInstruction}`,
+    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    componentId: compId,
+    engramSliceMarkdown: engramSliceParts.join('\n\n'),
+    ephemeralTaskPrompt: isCrossComponentRemediation
+      ? `Iteración transversal de remediación: ${comp.name} (\`${compId}\`)
+Objetivo: ${comp.description}
+${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
+Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin restringirte a un solo componente), qué interfaces, imports, tipos o firmas deben corregirse para que la solución completa compile y supere todas las pruebas de integración/regresión.${feedbackBlock}`
+      : `Componente objetivo: ${comp.name} (\`${compId}\`)
+Descripción: ${comp.description}
+Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
+Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} definitiva (sin código fuente ejecutable): alcance, inventario cerrado de carpetas/ficheros/clases, contratos JSON/YAML e integración con sus dependencias, y diagrama Mermaid de secuencia.${feedbackBlock}`,
+  })
+
+  const designPhaseLabel = isCrossComponentRemediation
+    ? `Fase 2.1: Diseño de Remediación Transversal (${compId})`
+    : isFeedbackRevision
+      ? `Fase 2.1: Revisión de Diseño Técnico #${currentRedesignCount + 1} (${compId})`
+      : `Fase 2.1: Diseño Técnico (${compId})`
+
+  const llmDesign = await streamLlmPhase({
+    sessionId: state.sessionId,
+    phaseName: `${designPhaseLabel} [Skill: ${resolvedSkill.skill.name}]`,
+    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+    roleId: 'ComponentTechnical_Designer',
+    images:
+      isUiComp && designDoc?.dataUrl
+        ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
+        : undefined,
+    assembledContext: phase2DesignAssembled,
+    systemPrompt: phase2DesignAssembled.systemPrompt,
+    userPrompt: phase2DesignAssembled.userPrompt,
+    tools: resolvedSkill.tools,
+    maxToolIterations: 3,
+    defaultFallback: () => ({
+      content: buildFallbackSpecMarkdown(proposals[0]),
+      thought: `Elaborando diseño técnico de Fase 2.1 para ${comp.name}...`,
+    }),
+  })
+
+  const proposeCall = llmDesign.toolCalls.find((tc) => tc.name === 'propose_design_options')
+  if (proposeCall && Array.isArray(proposeCall.args.approaches) && proposeCall.args.approaches.length > 0) {
+    const firstApproach = proposeCall.args.approaches[0] as Record<string, unknown>
+    proposals = [
+      {
+        componentId: compId,
+        approachName: String(firstApproach.approachName || proposals[0].approachName),
+        isChosen: true,
+        description: String(firstApproach.description || proposals[0].description),
+        contracts: design.contracts,
+        dependencies: comp.dependsOn || [],
+        tradeOffAnalysis: String(firstApproach.tradeOffs || proposals[0].tradeOffAnalysis),
+      },
+    ]
+  } else if (!llmDesign.usedFallback && llmDesign.content.trim().length > 20) {
+    proposals = [
+      {
+        ...proposals[0],
+        description: llmDesign.content.trim().slice(0, 2600),
+      },
+    ]
+  }
+
+  const finalSpecMarkdown =
+    !llmDesign.usedFallback && llmDesign.content.trim().length > 40
+      ? llmDesign.content.trim()
+      : buildFallbackSpecMarkdown(proposals[0])
+
+  const updatedDesigns = { ...state.technicalDesigns, [compId]: proposals }
+
   try {
-    await writeWorkspaceFileDirect(specFilePath, specDocMarkdown)
+    await writeWorkspaceFileDirect(specFilePath, finalSpecMarkdown)
   } catch (specWriteErr) {
     trace(`[SDLCGraph] Aviso guardando especificación técnica revisable (${specFilePath}): ${specWriteErr}`)
   }
@@ -314,6 +621,7 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
     componentId: compId,
     projectId: comp.projectId,
     specFilePath,
+    specMarkdown: finalSpecMarkdown,
     fileInventory,
     externalUiComponents,
     updatedAt: new Date().toISOString(),
@@ -323,10 +631,26 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
     ...state.componentsGraph,
     [compId]: {
       ...comp,
+      status: 'IN_DESIGN' as const,
       specFilePath,
       fileInventory,
     },
   }
+
+  const designMsg = {
+    role: 'assistant' as const,
+    content: finalSpecMarkdown,
+    thought: llmDesign.thought,
+  }
+
+  await emitSDLCProgress(
+    state.sessionId,
+    designMsg,
+    `Diseño técnico de ${compId} completado en Fase 2.1`,
+    '2_TECHNICAL_DESIGN_GATE',
+    llmDesign.tokenUsage,
+    designPhaseLabel,
+  )
 
   if (state.sessionId) {
     try {
@@ -349,6 +673,12 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
     }
   }
 
+  // Limpiar feedback de Gatekeeper ya consumido, preservando remediation de Fase 4 si existe
+  const nextEphemeral: Record<string, unknown> = {}
+  if (ephemeral.phase4GateRemediation) {
+    nextEphemeral.phase4GateRemediation = ephemeral.phase4GateRemediation
+  }
+
   return {
     componentsGraph: updatedComponentsGraph,
     technicalDesigns: updatedDesigns,
@@ -357,20 +687,27 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
       [compId]: specArtifactRef,
     },
     activeSkill: 'EnterpriseArch_Gatekeeper',
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phaseEphemeralContext: nextEphemeral,
+    messages: [...state.messages, designMsg],
   }
 }
 
 /**
- * NODO 2.2: Gatekeeper de Arquitectura Empresarial
- * Evalúa opciones, decide trade-offs y sincroniza deuda técnica si aplica.
+ * NODO 2.2: Gatekeeper de Arquitectura Empresarial (Validador Breve)
+ * Valida alineación y completitud del diseño generado en Fase 2.1 frente a la arquitectura de solución
+ * y las integraciones con sus dependencias. Si detecta incumplimientos, realimenta hacia Fase 2.1
+ * hasta el tope de reintentos automáticos y luego escala a HITL.
  */
 export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const compId = state.activeComponentId!
   const comp = state.componentsGraph[compId]
-  trace(`[SDLCGraph] Evaluando diseño técnico de ${compId} en el Gatekeeper de Arquitectura...`)
+  const currentRetries = state.phase2RedesignCounts?.[compId] ?? 0
+  trace(`[SDLCGraph] Fase 2.2: Validando diseño técnico de ${compId} en Gatekeeper (intento ${currentRetries + 1})...`)
 
   const proposals = state.technicalDesigns[compId] || []
   const chosenProposal = proposals[0] || generateComponentDesign(comp, state.marketArchStandard)
+  const specArtifact = state.technicalSpecArtifacts?.[compId]
 
   const isTransition =
     comp.targetState === 'TRANSITION' ||
@@ -378,9 +715,9 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     comp.name.toLowerCase().includes('adapter') ||
     comp.name.toLowerCase().includes('transic')
 
-  let debtRecord: TechnicalDebtRecord | undefined
+  let transitionalDebtRecord: TechnicalDebtRecord | undefined
   if (isTransition) {
-    debtRecord = {
+    transitionalDebtRecord = {
       id: `DEBT-${compId.toUpperCase()}`,
       componentId: compId,
       title: `Deuda Técnica Transicional de Convivencia: ${comp.name}`,
@@ -392,46 +729,30 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     }
   }
 
-  const compGraph = { ...state.componentsGraph }
-  const decision: GatekeeperDecision = {
-    componentId: compId,
-    status: isTransition ? 'APPROVED_WITH_DEBT' : 'APPROVED',
-    chosenApproachName: chosenProposal.approachName,
-    feedback: isTransition
-      ? 'Aprobado con registro formal de deuda técnica debido al estadio intermedio de transición.'
-      : `Diseño conforme a los estándares de arquitectura empresarial (${state.marketArchStandard}).`,
-    debtRecord,
-  }
-
-  compGraph[compId].status = 'DESIGN_APPROVED'
-
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'EnterpriseArch_Gatekeeper',
-  })
-
-  const refinedScaffoldContract = buildComponentScaffoldContract({
-    component: comp,
-    phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-    scaffold: state.projectScaffold,
-    frameworkConfig: state.frameworkConfig,
-    declaredDependencies: state.declaredDependencies,
-    chosenDesign: chosenProposal,
-    gatekeeperDecision: decision,
-    debtRecord,
   })
 
   const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
   const existingPhase4Remedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
     ?.phase4GateRemediation
 
+  const depPhase2ContextMd = formatDependencyPhase2ContextMarkdown(state, comp.dependsOn || [])
   const gatekeeperAtlasMd = isCrossComponentRemediation
     ? formatE2eInterfaceAtlasMarkdown({
         digests: state.componentInterfaceDigests || {},
         dagOrder: Object.keys(state.componentsGraph || {}),
-        maxTokenBudget: 2800,
+        maxTokenBudget: 2400,
       })
     : ''
+
+  const specToValidate = (specArtifact?.specMarkdown || chosenProposal.description || comp.description).slice(0, 6000)
+  const validationSliceParts = [
+    `[DISEÑO TÉCNICO GENERADO EN FASE 2.1 PARA VALIDAR — \`${compId}\`]\n${specToValidate}`,
+    gatekeeperAtlasMd,
+    depPhase2ContextMd,
+  ].filter(Boolean)
 
   const gatekeeperAssembled = assemblePhaseContext({
     state,
@@ -439,25 +760,26 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     roleId: 'EnterpriseArch_Gatekeeper',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
-      ? `MODO GATEKEEPER TRANSVERSAL (FASE 2): Valida que el plan de remediación multi-componente corrige todos los errores del Gate de Fase 4 sin romper los contratos de los demás componentes. NO plantees preguntas al usuario.`
-      : `IMPORTANTE: Esta es una validación técnica interna del flujo de construcción; NO plantees preguntas abiertas al usuario ni solicites una respuesta humana adicional en esta fase.`,
+      ? `MODO VALIDADOR GATEKEEPER TRANSVERSAL (FASE 2.2): Verifica de forma BREVE que el plan de remediación de Fase 2.1 corrige los errores del Gate de Fase 4 sin romper contratos de otros componentes. NO rediseñes ni generes interfaces, diagramas ni preguntas al usuario.`
+      : `RESTRICCIÓN ESTRICTA DE VALIDADOR (FASE 2.2): Tu respuesta debe ser BREVE (máximo ~12 líneas). NO redactes código, NO reescribas interfaces/esquemas YAML/JSON, NO generes diagramas de secuencia/flujo ni inventarios de ficheros. Limítate a validar si el diseño de Fase 2.1 cumple con la funcionalidad solicitada, la arquitectura de solución de Fase 1 y las integraciones con sus dependencias (\`${(comp.dependsOn || []).join(', ') || 'ninguna'}\`). Invoca \`approve_design\` si cumple, o \`reject_with_redesign\` con cada punto incumplido y su impacto previsto en el desarrollo si debe actualizarse en Fase 2.1.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     componentId: compId,
-    engramSliceMarkdown:
-      gatekeeperAtlasMd || formatComponentScaffoldContractMarkdown(refinedScaffoldContract),
-    ephemeralTaskPrompt: `Componente a auditar: ${comp.name} (\`${compId}\`)
-Propuesta Técnica Seleccionada: ${chosenProposal.approachName}
-Descripción: ${chosenProposal.description}
-Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED'}
-¿Es componente transicional de convivencia?: ${isTransition ? 'SÍ (Generar Deuda Técnica)' : 'NO'}
+    engramSliceMarkdown: validationSliceParts.join('\n\n'),
+    ephemeralTaskPrompt: `Componente a validar: ${comp.name} (\`${compId}\`)
+Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION (requiere registro de deuda técnica)' : 'DESIRED'}
+Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
 ${existingPhase4Remedy?.formattedEvidenceMarkdown ? `\n${existingPhase4Remedy.formattedEvidenceMarkdown}\n` : ''}
-Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en Markdown conciso, sin solicitar intervención del usuario.`,
+Emite un dictamen BREVE de validación:
+1. **Veredicto:** \`APROBADO\` | \`APROBADO CON DEUDA TÉCNICA\` | \`RECHAZADO (ACTUALIZAR FASE 2.1)\`
+2. **Alineación Funcional y Arquitectura de Solución:** Cumple / No cumple (1 frase).
+3. **Integración con Dependencias:** Cumple / No cumple (1 frase).
+4. **Acción para Fase 2.1** (solo si RECHAZADO): lista concisa de cada punto a actualizar y su impacto previsto en el desarrollo.`,
   })
 
   const llmGatekeeper = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 2: Dictamen Gatekeeper — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: `Fase 2.2: Validación Gatekeeper — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'EnterpriseArch_Gatekeeper',
     assembledContext: gatekeeperAssembled,
@@ -466,23 +788,161 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     tools: resolvedSkill.tools,
     defaultFallback: () => ({
       content:
-        `### 📐 Fase 2: Diseño Técnico & Gatekeeper — \`${compId}\`\n\n` +
-        `#### 1. Especificación de Diseño Arquitectónico\n` +
-        `* **Componente:** ${comp.name} (\`${compId}\`)\n` +
-        `* **Enfoque Técnico:** ${chosenProposal.approachName}\n` +
-        `* **Estado Objetivo:** ${comp.targetState === 'TRANSITION' ? 'Transición (Estadio Intermedio)' : 'Deseado (To-Be)'}\n` +
-        `* **Contratos de Interfaz Estándar (YAML/JSON — 0 código):**\n\`\`\`yaml\n${chosenProposal.contracts.map((c) => c.schema).join('\n\n')}\n\`\`\`\n` +
-        `* **Especificación Revisable en Disco:** \`${comp.specFilePath || resolveLocalloopDocPath(`doc/fase-2-diseno-tecnico/${compId}.spec.md`, comp.projectId)}\`\n` +
-        `* **Análisis de Trade-offs:** ${chosenProposal.tradeOffAnalysis}\n\n` +
-        `#### 2. Dictamen del Gatekeeper de Arquitectura Empresarial\n` +
-        `* **Estado:** ${isTransition ? '⚠️ **APROBADO CON REGISTRO DE DEUDA TÉCNICA**' : '✅ **APROBADO CONFORME A ESTÁNDAR**'}\n` +
-        `* **Evaluación:** ${decision.feedback}\n` +
-        (debtRecord
-          ? `* **Deuda Técnica Documentada en Plan:**\n  - **ID:** \`${debtRecord.id}\` | **Riesgo:** \`${debtRecord.riskLevel}\`\n  - **Plan de Mitigación:** ${debtRecord.mitigationPlan}\n  - **Sincronización:** ${debtRecord.syncedToMcp ? 'Sincronizado vía MCP de Arquitectura Empresarial.' : 'Registrado en memoria episódica Engram.'}\n`
-          : '* **Deuda Técnica:** 0 ítems registrados.\n') +
-        `\n> 🚀 **Pase a Construcción:** Autorizado para implementación de código fuente y pruebas unitarias.`,
-      thought: `Evaluando diseño técnico y registro de deuda técnica para ${comp.name}...`,
+        `### 🛡️ Fase 2.2: Validación Gatekeeper — \`${compId}\`\n\n` +
+        `- **Veredicto:** ${isTransition ? '⚠️ **APROBADO CON DEUDA TÉCNICA**' : '✅ **APROBADO**'}\n` +
+        `- **Alineación Funcional y Arquitectura de Solución:** Cumple con los requisitos y el estándar \`${state.marketArchStandard}\`.\n` +
+        `- **Integración con Dependencias:** ${comp.dependsOn.length > 0 ? `Contratos coherentes con ${comp.dependsOn.map((d) => `\`${d}\``).join(', ')}.` : 'Componente raíz sin dependencias previas.'}\n` +
+        (transitionalDebtRecord
+          ? `- **Deuda Técnica Transicional:** \`${transitionalDebtRecord.id}\` (${transitionalDebtRecord.riskLevel}) — ${transitionalDebtRecord.mitigationPlan}\n`
+          : '- **Deuda Técnica:** Ninguna.\n'),
+      thought: `Validando alineación y completitud del diseño de Fase 2.1 para ${comp.name}...`,
     }),
+  })
+
+  const verdict = evaluateGatekeeperVerdict({
+    toolCalls: llmGatekeeper.toolCalls,
+    content: llmGatekeeper.content,
+    usedFallback: llmGatekeeper.usedFallback,
+  })
+
+  const compGraph = { ...state.componentsGraph }
+
+  // CASO A: RECHAZADO POR EL GATEKEEPER
+  if (verdict.rejected) {
+    const conflicts = verdict.conflicts
+    const rejectionSummary = conflicts.map((c) => `${c.id}: ${c.point}`).join(' | ')
+    const rejectedDecision: GatekeeperDecision = {
+      componentId: compId,
+      status: 'REJECTED_NEEDS_REDESIGN',
+      chosenApproachName: chosenProposal.approachName,
+      feedback: rejectionSummary,
+      conflicts,
+    }
+
+    // A1: Aún hay margen para bucle automático 2.2 -> 2.1
+    if (currentRetries < MAX_PHASE2_GATEKEEPER_AUTO_RETRIES) {
+      const nextRetries = currentRetries + 1
+      compGraph[compId] = { ...comp, status: 'IN_DESIGN' }
+
+      const feedbackMarkdown =
+        `### ⚠️ Fase 2.2: Validación Gatekeeper — \`${compId}\` (Ajuste Requerido ${nextRetries}/${MAX_PHASE2_GATEKEEPER_AUTO_RETRIES})\n\n` +
+        `- **Veredicto:** ❌ **NO CUMPLE — Realimentando a Fase 2.1**\n` +
+        `- **Puntos a actualizar en el diseño de \`${compId}\`:**\n` +
+        conflicts
+          .map((c) => `  - **${c.id}:** ${c.point} _(Impacto previsto: ${c.expectedImpact})_`)
+          .join('\n') +
+        `\n\n> 🔁 Reenviando realimentación a **Fase 2.1** para actualizar el diseño técnico de \`${compId}\`.`
+
+      const rejectMsg = {
+        role: 'assistant' as const,
+        content: feedbackMarkdown,
+        thought: llmGatekeeper.thought,
+      }
+
+      await emitSDLCProgress(
+        state.sessionId,
+        rejectMsg,
+        `Gatekeeper solicita ajuste en Fase 2.1 para ${compId} (${nextRetries}/${MAX_PHASE2_GATEKEEPER_AUTO_RETRIES})`,
+        '2_TECHNICAL_DESIGN_GATE',
+        llmGatekeeper.tokenUsage,
+        `Fase 2.2: Validación Gatekeeper (${compId}) — Ajuste Requerido`,
+      )
+
+      const feedbackContext: Phase2GatekeeperFeedbackContext = {
+        componentId: compId,
+        attempt: nextRetries,
+        summary: rejectionSummary,
+        conflicts,
+      }
+
+      return {
+        componentsGraph: compGraph,
+        gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: rejectedDecision },
+        phase2RedesignCounts: { ...(state.phase2RedesignCounts || {}), [compId]: nextRetries },
+        pendingPhase2GatekeeperHitl: null,
+        phase2GatekeeperHitlResponse: null,
+        activeSkill: 'ComponentTechnical_Designer',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        phaseEphemeralContext: {
+          ...(existingPhase4Remedy ? { phase4GateRemediation: existingPhase4Remedy } : {}),
+          phase2GatekeeperFeedback: feedbackContext,
+        },
+        messages: [...state.messages, rejectMsg],
+      }
+    }
+
+    // A2: Se alcanzó el límite de reintentos automáticos -> ESCALADO A HITL
+    compGraph[compId] = { ...comp, status: 'IN_DESIGN' }
+    const pendingHitl: PendingPhase2GatekeeperHitl = {
+      componentId: compId,
+      componentName: comp.name,
+      attemptsUsed: currentRetries + 1,
+      conflicts,
+      summary: `El diseño técnico de ${comp.name} (${compId}) mantiene ${conflicts.length} punto(s) sin cumplir tras ${currentRetries + 1} validación(es) del Gatekeeper.`,
+      createdAt: new Date().toISOString(),
+    }
+
+    const hitlMarkdown =
+      `### 🛑 Fase 2.2: Decisión Gatekeeper Requerida (HITL) — \`${compId}\`\n\n` +
+      `Tras **${pendingHitl.attemptsUsed} validación(es)** entre Fase 2.1 y Fase 2.2, persisten puntos de incumplimiento en el diseño técnico de **${comp.name}** (\`${compId}\`):\n\n` +
+      `| ID | Punto No Cumplido | Impacto Previsto en el Desarrollo |\n` +
+      `| :--- | :--- | :--- |\n` +
+      conflicts.map((c) => `| \`${c.id}\` | ${c.point} | ${c.expectedImpact} |`).join('\n') +
+      `\n\n> ⚙️ **Asistencia Humana Requerida (HITL):** Selecciona cómo proceder en el panel inferior:\n` +
+      `> 1. **Anotar como Deuda Técnica y Aceptar:** se registra formalmente la deuda técnica con los puntos pendientes y el diseño pasa a construcción.\n` +
+      `> 2. **Indicar Instrucciones por Punto Conflictivo:** aporta directrices concretas para cada punto y Fase 2.1 actualizará el diseño técnico.`
+
+    const hitlMsg = {
+      role: 'assistant' as const,
+      content: hitlMarkdown,
+      thought: llmGatekeeper.thought,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      hitlMsg,
+      `Esperando decisión HITL de Fase 2.2 para ${compId}`,
+      '2_TECHNICAL_DESIGN_GATE',
+      llmGatekeeper.tokenUsage,
+      `Fase 2.2: Decisión Gatekeeper HITL (${compId})`,
+    )
+
+    return {
+      componentsGraph: compGraph,
+      gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: rejectedDecision },
+      pendingPhase2GatekeeperHitl: pendingHitl,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: 'EnterpriseArch_Gatekeeper',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      messages: [...state.messages, hitlMsg],
+    }
+  }
+
+  // CASO B: APROBADO (O APROBADO CON DEUDA TÉCNICA TRANSICIONAL)
+  const decision: GatekeeperDecision = {
+    componentId: compId,
+    status: isTransition ? 'APPROVED_WITH_DEBT' : 'APPROVED',
+    chosenApproachName: chosenProposal.approachName,
+    feedback:
+      verdict.rationale ||
+      (isTransition
+        ? 'Aprobado con registro formal de deuda técnica debido al estadio intermedio de transición.'
+        : `Diseño conforme a los requisitos funcionales, dependencias y estándar (${state.marketArchStandard}).`),
+    debtRecord: transitionalDebtRecord,
+  }
+
+  compGraph[compId] = { ...comp, status: 'DESIGN_APPROVED' }
+
+  const refinedScaffoldContract = buildComponentScaffoldContract({
+    component: comp,
+    phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+    scaffold: state.projectScaffold,
+    projects: state.projects,
+    frameworkConfig: state.frameworkConfig,
+    declaredDependencies: state.declaredDependencies,
+    chosenDesign: chosenProposal,
+    gatekeeperDecision: decision,
+    debtRecord: transitionalDebtRecord,
   })
 
   const gatekeeperMsg = {
@@ -494,10 +954,10 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
   await emitSDLCProgress(
     state.sessionId,
     gatekeeperMsg,
-    `Aprobado diseño de ${compId} en Gatekeeper`,
+    `Diseño de ${compId} validado en Fase 2.2`,
     '2_TECHNICAL_DESIGN_GATE',
     llmGatekeeper.tokenUsage,
-    `Fase 2: Dictamen Gatekeeper (${compId})`,
+    `Fase 2.2: Validación Gatekeeper (${compId})`,
   )
 
   if (state.sessionId) {
@@ -505,12 +965,12 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
         phaseName: '2_GATEKEEPER',
-        artifactTitle: `Dictamen Gatekeeper: ${comp.name} (${compId})`,
+        artifactTitle: `Validación Gatekeeper: ${comp.name} (${compId})`,
         artifactType: 'gatekeeper_decision',
         payload: {
           componentId: compId,
           decision,
-          debtRecord,
+          debtRecord: transitionalDebtRecord,
         },
         tags: [`comp:${compId}`, 'gatekeeper_audit'],
       })
@@ -519,7 +979,6 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     }
   }
 
-  // Persistir en Engram el contrato de scaffolding consolidado del componente (solo enfoque elegido, purgando descartados)
   try {
     await upsertScopedEngramArtifact({
       sessionId: state.sessionId,
@@ -533,20 +992,22 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
     trace(`[SDLCGraph] Aviso actualizando component_scaffold_contract en Engram: ${engramErr}`)
   }
 
-  // Extraer hallazgos y directrices operativas del Gatekeeper como Lecciones Aprendidas (LearnedGuardrails)
-  // para que el resto de Diseños Técnicos y la Construcción (Fase 3) se alineen automáticamente.
   const gatekeeperGuardrails = await extractAndPersistGatekeeperGuardrails({
     sessionId: state.sessionId,
     componentId: compId,
     gatekeeperMarkdown: llmGatekeeper.content,
     feedback: decision.feedback,
-    debtMitigationPlan: debtRecord?.mitigationPlan,
+    debtMitigationPlan: transitionalDebtRecord?.mitigationPlan,
   }).catch(() => [])
 
   return {
     componentsGraph: compGraph,
     gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: decision },
-    technicalDebtList: debtRecord ? [...state.technicalDebtList, debtRecord] : state.technicalDebtList,
+    technicalDebtList: transitionalDebtRecord
+      ? [...state.technicalDebtList, transitionalDebtRecord]
+      : state.technicalDebtList,
+    pendingPhase2GatekeeperHitl: null,
+    phase2GatekeeperHitlResponse: null,
     ...(gatekeeperGuardrails.length > 0 ? { learnedGuardrails: gatekeeperGuardrails } : {}),
     activeSkill: isCrossComponentRemediation ? 'Component_Implementer' : 'ComponentTechnical_Designer',
     currentPhase: isCrossComponentRemediation ? '3_COMPONENT_CONSTRUCTION' : '2_TECHNICAL_DESIGN_GATE',
@@ -560,5 +1021,212 @@ Genera el informe técnico y dictamen de pase a construcción del Gatekeeper en 
           }
         : {},
     messages: [...state.messages, gatekeeperMsg],
+  }
+}
+
+/**
+ * NODO 2.2-HITL: Resolución Humana de Conflictos del Gatekeeper
+ * Procesa la decisión humana tras alcanzar el límite de reintentos 2.2 -> 2.1:
+ *  1) Aceptar el diseño anotando formalmente la deuda técnica con los puntos incumplidos e impacto.
+ *  2) Proveer instrucciones específicas por cada punto conflictivo para realimentar Fase 2.1.
+ */
+export async function node_phase2_gatekeeper_hitl(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
+  const pendingHitl = state.pendingPhase2GatekeeperHitl
+  const compId = pendingHitl?.componentId || state.activeComponentId
+  if (!pendingHitl || !compId || !state.componentsGraph?.[compId]) {
+    return {
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+    }
+  }
+
+  const comp = state.componentsGraph[compId]
+  let response = state.phase2GatekeeperHitlResponse
+  if (!response) {
+    const lastUserMsg = [...(state.messages || [])].reverse().find((m) => m.role === 'user')
+    const rawContent = typeof lastUserMsg?.content === 'string' ? lastUserMsg.content : ''
+    response = parsePhase2GatekeeperHitlUserResponse(rawContent, pendingHitl)
+  }
+
+  if (!response) {
+    // Mantener pausa HITL hasta recibir una decisión clara
+    return {
+      pendingPhase2GatekeeperHitl: pendingHitl,
+      phase2GatekeeperHitlResponse: null,
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
+  const compGraph = { ...state.componentsGraph }
+  const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
+  const existingPhase4Remedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
+    ?.phase4GateRemediation
+  const chosenProposal =
+    (state.technicalDesigns?.[compId] || [])[0] || generateComponentDesign(comp, state.marketArchStandard)
+
+  // CAMINO 1: Anotar deuda técnica y aceptar el diseño
+  if (response.decision === 'accept_with_debt') {
+    const conflictsSummary = pendingHitl.conflicts
+      .map((c) => `[${c.id}] ${c.point} (Impacto: ${c.expectedImpact})`)
+      .join('; ')
+    const debtRecord: TechnicalDebtRecord = {
+      id: `DEBT-GK-${compId.toUpperCase()}-${Date.now().toString(36).slice(-4).toUpperCase()}`,
+      componentId: compId,
+      title: `Deuda Técnica Aceptada en Gatekeeper (Fase 2.2 HITL): ${comp.name}`,
+      description: conflictsSummary || pendingHitl.summary,
+      riskLevel: 'ALTO',
+      mitigationPlan:
+        response.generalNotes?.trim() ||
+        'Mitigar los puntos de incumplimiento documentados durante el desarrollo o en una iteración correctiva posterior.',
+      syncedToMcp: Boolean(state.mcpServerConfig?.connected),
+      createdAt: new Date().toISOString(),
+    }
+
+    const decision: GatekeeperDecision = {
+      componentId: compId,
+      status: 'APPROVED_WITH_DEBT',
+      chosenApproachName: chosenProposal.approachName,
+      feedback: `Aprobado por decisión humana (HITL) anotando deuda técnica: ${conflictsSummary}`,
+      conflicts: pendingHitl.conflicts,
+      debtRecord,
+    }
+
+    compGraph[compId] = { ...comp, status: 'DESIGN_APPROVED' }
+
+    const refinedScaffoldContract = buildComponentScaffoldContract({
+      component: comp,
+      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
+      scaffold: state.projectScaffold,
+      projects: state.projects,
+      frameworkConfig: state.frameworkConfig,
+      declaredDependencies: state.declaredDependencies,
+      chosenDesign: chosenProposal,
+      gatekeeperDecision: decision,
+      debtRecord,
+    })
+
+    const confirmMarkdown =
+      `### ✅ Fase 2.2 (HITL): Diseño Aceptado con Deuda Técnica — \`${compId}\`\n\n` +
+      `- **Decisión Humana:** Se acepta el diseño técnico de **${comp.name}** registrando deuda técnica formal.\n` +
+      `- **ID Deuda Técnica:** \`${debtRecord.id}\` (Riesgo: \`${debtRecord.riskLevel}\`)\n` +
+      `- **Puntos registrados:**\n` +
+      pendingHitl.conflicts
+        .map((c) => `  - **${c.id}:** ${c.point} _(Impacto: ${c.expectedImpact})_`)
+        .join('\n') +
+      (response.generalNotes ? `\n- **Notas:** ${response.generalNotes}` : '')
+
+    const confirmMsg = {
+      role: 'assistant' as const,
+      content: confirmMarkdown,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      confirmMsg,
+      `Deuda técnica registrada y diseño de ${compId} aceptado (HITL)`,
+      '2_TECHNICAL_DESIGN_GATE',
+      undefined,
+      `Fase 2.2: Deuda Técnica Aceptada (${compId})`,
+    )
+
+    if (state.sessionId) {
+      try {
+        await saveSdlcPhaseArtifact({
+          sessionId: state.sessionId,
+          phaseName: '2_GATEKEEPER',
+          artifactTitle: `Deuda Técnica HITL Aceptada: ${comp.name} (${compId})`,
+          artifactType: 'gatekeeper_decision',
+          payload: {
+            componentId: compId,
+            decision,
+            debtRecord,
+          },
+          tags: [`comp:${compId}`, 'gatekeeper_audit', 'hitl_accepted_debt'],
+        })
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      await upsertScopedEngramArtifact({
+        sessionId: state.sessionId,
+        scope: `component_${compId}`,
+        artifactType: 'component_scaffold_contract',
+        title: `Scaffolding y Contratos Aprobados con Deuda HITL (Fase 2): ${comp.name} (${compId})`,
+        payload: refinedScaffoldContract,
+        tags: [`comp:${compId}`, 'scaffold_constraints', 'approved_design', 'phase:2_TECHNICAL_DESIGN_GATE'],
+      })
+    } catch {
+      // ignore
+    }
+
+    return {
+      componentsGraph: compGraph,
+      gatekeeperDecisions: { ...state.gatekeeperDecisions, [compId]: decision },
+      technicalDebtList: [...state.technicalDebtList, debtRecord],
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: isCrossComponentRemediation ? 'Component_Implementer' : 'ComponentTechnical_Designer',
+      currentPhase: isCrossComponentRemediation ? '3_COMPONENT_CONSTRUCTION' : '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext:
+        isCrossComponentRemediation && existingPhase4Remedy
+          ? {
+              phase4GateRemediation: {
+                ...existingPhase4Remedy,
+                approvedRemediationPlan: chosenProposal.description,
+              },
+            }
+          : {},
+      messages: [...state.messages, confirmMsg],
+    }
+  }
+
+  // CAMINO 2: Instrucciones humanas por cada punto conflictivo -> realimentar Fase 2.1
+  compGraph[compId] = { ...comp, status: 'IN_DESIGN' }
+  const humanInstructions = response.instructionsByConflict || []
+  const feedbackContext: Phase2GatekeeperFeedbackContext = {
+    componentId: compId,
+    attempt: 1,
+    fromHumanHitl: true,
+    summary: `Instrucciones humanas HITL para resolver ${pendingHitl.conflicts.length} punto(s) conflictivo(s).`,
+    conflicts: pendingHitl.conflicts,
+    humanInstructions,
+    generalNotes: response.generalNotes,
+  }
+
+  const instructionsMarkdown =
+    `### 🔁 Fase 2.2 (HITL): Instrucciones Enviadas a Fase 2.1 — \`${compId}\`\n\n` +
+    `Se relanza **Fase 2.1 (Diseño Técnico)** para actualizar **${comp.name}** (\`${compId}\`) aplicando las instrucciones recibidas:\n` +
+    (humanInstructions.length > 0
+      ? humanInstructions.map((h) => `- **${h.conflictId} (${h.point}):** ${h.instruction}`).join('\n')
+      : `- **Directriz:** ${response.generalNotes || 'Resolver los puntos conflictivos señalados.'}`)
+
+  const instrMsg = {
+    role: 'assistant' as const,
+    content: instructionsMarkdown,
+  }
+
+  await emitSDLCProgress(
+    state.sessionId,
+    instrMsg,
+    `Relanzando Fase 2.1 para ${compId} con instrucciones HITL`,
+    '2_TECHNICAL_DESIGN_GATE',
+    undefined,
+    `Fase 2.2: Instrucciones HITL → Fase 2.1 (${compId})`,
+  )
+
+  return {
+    componentsGraph: compGraph,
+    phase2RedesignCounts: { ...(state.phase2RedesignCounts || {}), [compId]: 0 },
+    pendingPhase2GatekeeperHitl: null,
+    phase2GatekeeperHitlResponse: null,
+    activeSkill: 'ComponentTechnical_Designer',
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phaseEphemeralContext: {
+      ...(existingPhase4Remedy ? { phase4GateRemediation: existingPhase4Remedy } : {}),
+      phase2GatekeeperFeedback: feedbackContext,
+    },
+    messages: [...state.messages, instrMsg],
   }
 }

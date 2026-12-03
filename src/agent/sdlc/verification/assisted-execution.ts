@@ -7,6 +7,12 @@ import type {
   GeneratedComponentFile,
   SDLCStateType,
 } from '../../sdlc-state'
+import {
+  isTestFilePath,
+  resolveComponentProjectContext,
+  toProjectRelativePath,
+} from '../project-paths'
+import { wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
 
 export const ASSISTED_EXECUTION_TOOL_NAME = 'request_assisted_execution'
 export const TETHER_CONNECTED_RETRY_MARKER = '[LOCALLOOP_TETHER_CONNECTED_RETRY]'
@@ -72,7 +78,7 @@ export function extractRuntimeExternalImports(files: GeneratedComponentFile[]): 
 
   for (const f of files) {
     if (!/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(f.path)) continue
-    if (f.path.startsWith('tests/') || /\.(test|spec|d)\.[a-z0-9]+$/i.test(f.path)) continue
+    if (isTestFilePath(f.path) || /\.d\.[a-z0-9]+$/i.test(f.path)) continue
 
     const lines = f.content.split(/\r?\n/)
     for (const rawLine of lines) {
@@ -140,7 +146,7 @@ export function detectSandboxUnviability(params: {
   }
 
   const implFiles = (params.files || []).filter(
-    (f) => !f.path.startsWith('tests/') && !/\.(test|spec|d)\.[a-z0-9]+$/i.test(f.path),
+    (f) => !isTestFilePath(f.path) && !/\.d\.[a-z0-9]+$/i.test(f.path),
   )
   const combinedError = `${params.sandboxError || ''}\n${(params.sandboxLogs || []).join('\n')}`.trim()
   const lowerErr = combinedError.toLowerCase()
@@ -259,7 +265,19 @@ export function resolveComponentUnitTestCommand(
   comp: ComponentNode,
   state: Partial<SDLCStateType>,
 ): string {
+  const projectCtx = resolveComponentProjectContext(comp, {
+    projects: state.projects || [],
+    projectScaffold: state.projectScaffold ?? null,
+  })
+  const ownerProject = projectCtx.ownerProject
+  const projectRootDir = projectCtx.projectRootDir
+  const wrapIfScoped = (cmd: string): string =>
+    projectRootDir
+      ? wrapCommandInProjectDir(projectRootDir, cmd, ownerProject?.interpreter || 'bash')
+      : cmd
+
   const pkgMgr = (
+    ownerProject?.packageManager ||
     state.frameworkConfig?.packageManager ||
     state.projectScaffold?.packageManager ||
     'npx'
@@ -273,18 +291,37 @@ export function resolveComponentUnitTestCommand(
           ? 'bunx'
           : 'npx'
 
-  const testFile = (comp.files || []).find(
-    (f) =>
-      f.path.startsWith('tests/') ||
-      /\.(test|spec)\.(ts|tsx|js|jsx|mts|cts|py|go|cs)$/i.test(f.path) ||
-      /^test_.*\.py$/i.test(f.path.split('/').pop() || ''),
-  )
+  const testFile = (comp.files || []).find((f) => isTestFilePath(f.path, projectCtx.testDir))
+  const testFileArg = testFile ? toProjectRelativePath(testFile.path, projectRootDir) : ''
 
   const scaffoldTestCmd = (
+    ownerProject?.testCmd ||
     state.projectScaffold?.lifecycle?.testCmd ||
     state.frameworkConfig?.testCommand ||
     ''
   ).trim()
+
+  const runtime = (
+    ownerProject?.runtime ||
+    state.projectScaffold?.runtime ||
+    state.frameworkConfig?.runtime ||
+    ''
+  ).toLowerCase()
+  if (runtime === 'go' || comp.targetPath?.endsWith('.go')) {
+    return wrapIfScoped(scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'go test ./...')
+  }
+  if (runtime === 'csharp' || comp.targetPath?.endsWith('.cs')) {
+    return wrapIfScoped(scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'dotnet test')
+  }
+  if (runtime === 'python' || comp.targetPath?.endsWith('.py')) {
+    return wrapIfScoped(
+      testFileArg ? `pytest ${testFileArg}` : scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'pytest',
+    )
+  }
+  if (runtime === 'rust' || comp.targetPath?.endsWith('.rs')) {
+    return wrapIfScoped(scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'cargo test')
+  }
+
   const unitRunner = (
     state.projectScaffold?.testing?.unitTestRunner ||
     state.frameworkConfig?.testRunner ||
@@ -303,35 +340,17 @@ export function resolveComponentUnitTestCommand(
     unitRunner.includes('jest') || scaffoldTestCmd.includes('jest') || 'jest' in devDeps
 
   if (hasVitest) {
-    return testFile ? `${execPrefix} vitest run ${testFile.path}` : `${execPrefix} vitest run`
+    return wrapIfScoped(testFileArg ? `${execPrefix} vitest run ${testFileArg}` : `${execPrefix} vitest run`)
   }
   if (hasJest) {
-    return testFile ? `${execPrefix} jest ${testFile.path}` : `${execPrefix} jest`
-  }
-
-  const runtime = (
-    state.projectScaffold?.runtime ||
-    state.frameworkConfig?.runtime ||
-    ''
-  ).toLowerCase()
-  if (runtime === 'go' || comp.targetPath?.endsWith('.go')) {
-    return scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'go test ./...'
-  }
-  if (runtime === 'csharp' || comp.targetPath?.endsWith('.cs')) {
-    return scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'dotnet test'
-  }
-  if (runtime === 'python' || comp.targetPath?.endsWith('.py')) {
-    return testFile ? `pytest ${testFile.path}` : scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'pytest'
-  }
-  if (runtime === 'rust' || comp.targetPath?.endsWith('.rs')) {
-    return scaffoldTestCmd && scaffoldTestCmd !== 'test' ? scaffoldTestCmd : 'cargo test'
+    return wrapIfScoped(testFileArg ? `${execPrefix} jest ${testFileArg}` : `${execPrefix} jest`)
   }
 
   if (scaffoldTestCmd && scaffoldTestCmd !== 'test') {
-    return scaffoldTestCmd
+    return wrapIfScoped(scaffoldTestCmd)
   }
 
-  return `${execPrefix} tsc --noEmit`
+  return wrapIfScoped(`${execPrefix} tsc --noEmit`)
 }
 
 /**

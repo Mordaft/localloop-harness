@@ -105,15 +105,15 @@ export const SKILL_TREE: SkillBranch[] = [
         id: 'EnterpriseArch_Gatekeeper',
         branch: 'branch_2_design',
         name: 'Gatekeeper de Arquitectura Empresarial',
-        title: 'Auditoría de Contratos y Registro de Deuda Técnica',
-        description: 'Verifica la coherencia de contratos e interfaces internas/externas frente a la arquitectura acordada y registra deuda técnica transicional cuando aplica.',
+        title: 'Validación Breve de Alineación y Completitud del Diseño (Fase 2.2)',
+        description: 'Valida de forma concisa si el diseño técnico de Fase 2.1 cumple con la arquitectura de solución, funcionalidad solicitada e integraciones con dependencias, emitiendo realimentación hacia Fase 2.1 si hay incumplimientos.',
         allowedTools: ['search_web_guidance', 'read_web_guidance_doc', 'approve_design', 'reject_with_redesign', 'register_technical_debt_mcp'],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['enterprise_standards', 'trade_off_policies'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: EnterpriseArch_Gatekeeper] Eres el guardián de la arquitectura empresarial. GUARDRAIL ESTRICTO: NO emitas código fuente. Verifica la consistencia de las especificaciones técnicas y contratos JSON/YAML (interfaces internas intra-proyecto y APIs externas inter-proyecto) y registra formalmente la Deuda Técnica si el componente es de transición.`,
+          `[SKILL: EnterpriseArch_Gatekeeper] Eres el validador de Fase 2.2 (Gatekeeper de Arquitectura). GUARDRAIL ESTRICTO: NO emitas código fuente, NO rediseñes el componente y NO redactes interfaces, esquemas YAML/JSON, diagramas de secuencia/flujo, tablas de datos ni inventarios de ficheros (eso es responsabilidad exclusiva de Fase 2.1). Tu única función es emitir un dictamen BREVE que verifique: (1) alineación del diseño de Fase 2.1 con la funcionalidad solicitada y la arquitectura de solución de Fase 1, (2) coherencia de integraciones con las dependencias del componente, y (3) completitud mínima y deuda técnica transicional si aplica. Si cumple, invoca \`approve_design\`. Si detectas incumplimientos concretos, invoca \`reject_with_redesign\` indicando cada punto incumplido y el impacto previsto en el desarrollo para que Fase 2.1 actualice el diseño.`,
       },
       {
         id: 'Project_Scaffolder',

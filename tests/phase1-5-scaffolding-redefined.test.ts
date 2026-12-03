@@ -270,9 +270,17 @@ async function runTests() {
   assert.strictEqual(stepRes.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe pasar a Fase 2')
   assert.strictEqual(stepRes.scaffoldingCursor, null)
   assert.strictEqual(stepRes.componentsGraph?.comp_ui.projectRootDir, 'apps/web')
-  assert.ok(stepRes.componentsGraph?.comp_ui.targetPath?.startsWith('apps/web/'))
+  assert.strictEqual(
+    stepRes.componentsGraph?.comp_ui.targetPath,
+    undefined,
+    'Fase 1.5 no debe fabricar rutas sintéticas sin extensión antes de Fase 2',
+  )
   assert.strictEqual(stepRes.componentsGraph?.comp_api.projectRootDir, 'services/api')
-  assert.ok(stepRes.componentsGraph?.comp_api.targetPath?.startsWith('services/api/'))
+  assert.strictEqual(
+    stepRes.componentsGraph?.comp_api.targetPath,
+    undefined,
+    'Fase 1.5 no debe fabricar rutas sintéticas sin extensión antes de Fase 2',
+  )
   assert.ok(
     executedCli.length > 0 && executedCli.every((e) => e.shell === 'powershell'),
     'Cada comando enviado a Tether debe pasar explícitamente el shell/intérprete correspondiente',

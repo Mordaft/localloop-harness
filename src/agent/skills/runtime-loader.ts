@@ -225,6 +225,8 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
                 projectId: { type: 'string', description: 'Identificador único del proyecto (ej. "web", "api", "app").' },
                 name: { type: 'string', description: 'Nombre descriptivo del proyecto.' },
                 rootDir: { type: 'string', description: 'Carpeta raíz relativa al workspace donde se creará el proyecto (ej. "apps/web", "services/api", "mi-app").' },
+                sourceDirectory: { type: 'string', description: 'Carpeta principal de código fuente dentro de rootDir (ej. "src", "app", "pkg").' },
+                testDirectory: { type: 'string', description: 'Carpeta de pruebas unitarias dentro de rootDir (ej. "tests", "src/tests", "__tests__").' },
                 frameworkTitle: { type: 'string', description: 'Stack / framework elegido (ej. "React + Vite + TypeScript", "Go + Gin", ".NET 8 Web API").' },
                 runtime: { type: 'string', description: 'Runtime principal (ej. "node", "go", "python", "csharp", "rust").' },
                 archetype: { type: 'string', description: 'Arquetipo (ej. "WEB_APP", "API_SERVICE", "CLI_TOOL", "WORKER_SERVICE").' },
@@ -486,12 +488,24 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     type: 'function',
     function: {
       name: 'reject_with_redesign',
-      description: 'Rechaza el diseño técnico exigiendo un rediseño que cumpla con los estándares.',
+      description: 'Rechaza el diseño técnico exigiendo a Fase 2.1 una actualización concreta por cada punto incumplido.',
       parameters: {
         type: 'object',
         properties: {
           componentId: { type: 'string' },
           rejectionReasons: { type: 'array', items: { type: 'string' } },
+          conflicts: {
+            type: 'array',
+            description: 'Lista estructurada de puntos incumplidos y su impacto previsto en el desarrollo.',
+            items: {
+              type: 'object',
+              properties: {
+                point: { type: 'string', description: 'Punto específico que no cumple el diseño de Fase 2.1.' },
+                expectedImpact: { type: 'string', description: 'Impacto previsto en el desarrollo o integración si no se corrige.' },
+              },
+              required: ['point', 'expectedImpact'],
+            },
+          },
         },
         required: ['componentId', 'rejectionReasons'],
       },

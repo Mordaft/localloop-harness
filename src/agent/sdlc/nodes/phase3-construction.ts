@@ -61,6 +61,12 @@ import type {
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentCode, type GeneratedComponentArtifacts } from '../codegen/component-codegen'
+import {
+  hasExplicitFileExtension,
+  isTestFilePath,
+  resolveComponentProjectContext,
+  scopePathToProjectRoot,
+} from '../project-paths'
 import { validateExecutionWithLld } from '../verification/lld-execution-validator'
 import {
   ASSISTED_EXECUTION_TOOL_NAME,
@@ -278,21 +284,32 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
   const compGraph = { ...state.componentsGraph }
   compGraph[compId].status = 'IN_BUILD'
 
-  const ownerProject =
-    state.projects?.find((p) => p.projectId === comp.projectId) ||
-    state.projects?.find((p) => p.componentIds?.includes(compId))
-  const projectRootDir = (comp.projectRootDir || ownerProject?.rootDir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-  const rawCompDir = sanitizeWorkspacePath(state.projectScaffold?.componentDirectory) || 'src/components'
-  const compDir =
-    projectRootDir && !rawCompDir.startsWith(`${projectRootDir}/`)
-      ? `${projectRootDir}/${rawCompDir}`
-      : rawCompDir
+  const projectCtx = resolveComponentProjectContext(comp, state)
+  const ownerProject = projectCtx.ownerProject
+  const projectRootDir = projectCtx.projectRootDir
+  const compDir = projectCtx.sourceDir
+  const testDir = projectCtx.testDir
   const fileExt = state.projectScaffold?.fileExtension
     ? (state.projectScaffold.fileExtension.startsWith('.')
         ? state.projectScaffold.fileExtension
         : `.${state.projectScaffold.fileExtension}`)
     : '.ts'
-  const defaultTarget = sanitizeWorkspacePath(comp.targetPath) || `${compDir}/${compId}${fileExt}`
+  const designImplSpec = comp.fileInventory?.find(
+    (fi) => fi.dddLayer !== 'test' && !isTestFilePath(fi.path, testDir) && hasExplicitFileExtension(fi.path),
+  )
+  const designTestSpec = comp.fileInventory?.find(
+    (fi) => (fi.dddLayer === 'test' || isTestFilePath(fi.path, testDir)) && hasExplicitFileExtension(fi.path),
+  )
+  const cleanCompTarget = sanitizeWorkspacePath(comp.targetPath)
+  const defaultTarget =
+    cleanCompTarget && hasExplicitFileExtension(cleanCompTarget)
+      ? scopePathToProjectRoot(cleanCompTarget, projectRootDir)
+      : designImplSpec
+        ? scopePathToProjectRoot(designImplSpec.path, projectRootDir)
+        : `${compDir}/${compId}${fileExt}`
+  const expectedTestPath = designTestSpec
+    ? scopePathToProjectRoot(designTestSpec.path, projectRootDir)
+    : `${testDir}/${compId}.test${fileExt}`
 
   const defaultGen = generateComponentCode(comp, {
     frameworkConfig: state.frameworkConfig,
@@ -300,6 +317,8 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     marketArchStandard: state.marketArchStandard,
     contracts: state.technicalDesigns?.[compId]?.[0]?.contracts,
     targetPath: defaultTarget,
+    projectRootDir,
+    testDir,
   })
   const existingFiles =
     !defaultGen.fromPreset && comp.files && comp.files.length > 0 ? comp.files : undefined
@@ -344,6 +363,7 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
       component: comp,
       phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
       scaffold: state.projectScaffold,
+      projects: state.projects,
       frameworkConfig: state.frameworkConfig,
       declaredDependencies: state.declaredDependencies,
       chosenDesign,
@@ -518,6 +538,8 @@ Guarda los archivos completos y transpilables/interpretables en el workspace res
     phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'Component_Implementer',
+    projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
+    projectId: ownerProject?.projectId || comp.projectId,
     maxToolIterations: 8,
     images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     assembledContext: phase3ImplAssembled,
@@ -576,9 +598,7 @@ Guarda los archivos completos y transpilables/interpretables en el workspace res
 
   // Validar que los archivos extraídos del LLM tengan código fuente válido y transpilable/interpretable
   const evaluateHasValidCode = (files: GeneratedComponentFile[]): boolean => {
-    const nonTestFiles = files.filter(
-      (f) => !f.path.startsWith('tests/') && !/\.(test|spec)\.[a-z0-9]+$/i.test(f.path),
-    )
+    const nonTestFiles = files.filter((f) => !isTestFilePath(f.path, testDir))
     if (nonTestFiles.length === 0) return false
     const nonTypeFiles = nonTestFiles.filter((f) => !f.path.includes('/types/'))
     const candidates = nonTypeFiles.length > 0 ? nonTypeFiles : nonTestFiles
@@ -628,6 +648,8 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
         phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
+        projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
+        projectId: ownerProject?.projectId || comp.projectId,
         maxToolIterations: 6,
         assembledContext: fallbackAssembled,
         systemPrompt: fallbackAssembled.systemPrompt,
@@ -652,31 +674,66 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
     }
   }
 
+  const normalizeExtractedPathForProject = (rawPath: string): string | null => {
+    const clean = sanitizeWorkspacePath(rawPath)
+    if (!clean || !hasExplicitFileExtension(clean)) return null
+    if (!isCrossComponentRemediation && projectRootDir) {
+      if (clean.startsWith(`${projectRootDir}/`) || clean.startsWith('.localloop/')) {
+        return clean
+      }
+      if (isTestFilePath(clean, testDir)) {
+        const baseName = clean.split('/').pop() || `${compId}.test${fileExt}`
+        return `${testDir}/${baseName}`
+      }
+      return scopePathToProjectRoot(clean, projectRootDir)
+    }
+    return clean
+  }
+
   const finalFilesMap = new Map<string, GeneratedComponentFile>()
   if (!isCrossComponentRemediation && (llmCode.usedFallback || extractedFiles.length === 0 || !hasValidCodeFile)) {
     for (const f of defaultFiles) {
-      finalFilesMap.set(sanitizeWorkspacePath(f.path) || f.path, {
+      const normalizedPath = normalizeExtractedPathForProject(f.path)
+      if (!normalizedPath) continue
+      finalFilesMap.set(normalizedPath, {
         ...f,
-        path: sanitizeWorkspacePath(f.path) || f.path,
+        path: normalizedPath,
       })
     }
   }
   for (const f of extractedFiles) {
-    if (f.content.trim().length >= 10 && isValidSourceCodeForPath(f.path, f.content)) {
-      finalFilesMap.set(f.path, f)
+    const normalizedPath = normalizeExtractedPathForProject(f.path)
+    if (normalizedPath && f.content.trim().length >= 10 && isValidSourceCodeForPath(normalizedPath, f.content)) {
+      finalFilesMap.set(normalizedPath, { ...f, path: normalizedPath })
     }
   }
 
-  // Si el LLM generó el código del componente pero omitió el archivo de pruebas unitarias:
+  const computeRelImport = (fromFile: string, toFile: string): string => {
+    const fromParts = fromFile.split('/').slice(0, -1)
+    const toNoExt = toFile.replace(/\.(?:ts|tsx|js|jsx|mts|cts)$/i, '')
+    const toParts = toNoExt.split('/')
+    while (fromParts.length > 0 && toParts.length > 0 && fromParts[0] === toParts[0]) {
+      fromParts.shift()
+      toParts.shift()
+    }
+    const up = fromParts.map(() => '..')
+    const rel = [...up, ...toParts].join('/')
+    return rel.startsWith('.') ? rel : `./${rel}`
+  }
+
+  // Si el LLM generó el código del componente pero omitió el archivo de pruebas unitarias dentro del proyecto:
   let hasValidTestFile = Array.from(finalFilesMap.values()).some(
-    (f) => f.path.startsWith('tests/') && isValidSourceCodeForPath(f.path, f.content),
+    (f) =>
+      isTestFilePath(f.path, testDir) &&
+      (!projectRootDir || f.path.startsWith(`${projectRootDir}/`)) &&
+      isValidSourceCodeForPath(f.path, f.content),
   )
 
   if (!hasValidTestFile && !llmCode.usedFallback && isTypeScriptStack) {
-    trace(`[SDLCGraph] Fallback activo: Archivo de test faltante para ${compId}. Solicitando generación de pruebas al LLM...`)
+    trace(`[SDLCGraph] Fallback activo: Archivo de test faltante para ${compId} en "${testDir}/". Solicitando generación de pruebas al LLM...`)
     try {
       const primaryImpl = Array.from(finalFilesMap.values()).find(
-        (f) => !f.path.startsWith('tests/') && !f.path.includes('/types/'),
+        (f) => !isTestFilePath(f.path, testDir) && !f.path.includes('/types/'),
       )
       const testSkillCtx = RuntimeSkillLoader.resolveContext({
         ...state,
@@ -688,17 +745,17 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'UnitTest_Engineer',
         rolePrologue: testSkillCtx.rolePrologue,
-        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}". Escribe el archivo usando "fs_write_file" o un bloque con path="tests/${compId}.test.ts".`,
+        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}".${projectRootDir ? ` OBLIGATORIO: guarda el archivo de pruebas EXCLUSIVAMENTE dentro del proyecto en "${testDir}/" (nunca en la raíz del workspace).` : ''} Escribe el archivo usando "fs_write_file" o un bloque con path="${expectedTestPath}".`,
         validatedMcpSupplement: testSkillCtx.mcpPromptSupplement,
         allowedToolNames: testGenTools.map((t) => t.function.name),
         componentId: compId,
         engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}).
+        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}) en la ruta "${expectedTestPath}".
 Código de implementación existente:
 --- "${primaryImpl?.path || defaultTarget}" ---
 ${primaryImpl?.content || ''}
 
-Asegura aserciones claras que validen el contrato y funcionamiento del componente.`,
+Asegura aserciones claras que validen el contrato y funcionamiento del componente usando imports relativos correctos desde "${expectedTestPath}".`,
       })
 
       const testLlm = await streamLlmPhase({
@@ -706,6 +763,8 @@ Asegura aserciones claras que validen el contrato y funcionamiento del component
         phaseName: `Fase 3: Generación de Pruebas Unitarias — ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'UnitTest_Engineer',
+        projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
+        projectId: ownerProject?.projectId || comp.projectId,
         assembledContext: testGenAssembled,
         systemPrompt: testGenAssembled.systemPrompt,
         userPrompt: testGenAssembled.userPrompt,
@@ -717,17 +776,21 @@ Asegura aserciones claras que validen el contrato y funcionamiento del component
         content: testLlm.content,
         toolCalls: testLlm.toolCalls,
         subagentDeliverables: testLlm.subagentDeliverables,
-        defaultFallbackPath: `tests/${compId}.test.ts`,
+        defaultFallbackPath: expectedTestPath,
         defaultFallbackDescription: `Pruebas unitarias para ${comp.name}`,
       })
       mergeExtractedFiles(testFilesFromLlm)
       for (const f of testFilesFromLlm) {
-        if ((f.path.startsWith('tests/') || /\.(test|spec)\.[a-z0-9]+$/i.test(f.path)) && isValidSourceCodeForPath(f.path, f.content)) {
-          finalFilesMap.set(f.path, f)
+        const normalizedPath = normalizeExtractedPathForProject(f.path)
+        if (normalizedPath && isTestFilePath(normalizedPath, testDir) && isValidSourceCodeForPath(normalizedPath, f.content)) {
+          finalFilesMap.set(normalizedPath, { ...f, path: normalizedPath })
         }
       }
       hasValidTestFile = Array.from(finalFilesMap.values()).some(
-        (f) => (f.path.startsWith('tests/') || /\.(test|spec)\.[a-z0-9]+$/i.test(f.path)) && isValidSourceCodeForPath(f.path, f.content),
+        (f) =>
+          isTestFilePath(f.path, testDir) &&
+          (!projectRootDir || f.path.startsWith(`${projectRootDir}/`)) &&
+          isValidSourceCodeForPath(f.path, f.content),
       )
     } catch (testErr) {
       trace(`[SDLCGraph] Aviso en generación de test con LLM para ${compId}: ${testErr}`)
@@ -737,17 +800,18 @@ Asegura aserciones claras que validen el contrato y funcionamiento del component
   // Si tras la consulta al LLM todavía no hay archivo de test (o en modo offline de tests):
   if (!hasValidTestFile && isTypeScriptStack) {
     for (const df of defaultFiles) {
-      if (df.path.startsWith('tests/')) {
+      const scopedDefaultPath = normalizeExtractedPathForProject(df.path)
+      if (scopedDefaultPath && isTestFilePath(scopedDefaultPath, testDir)) {
         const primaryImpl = Array.from(finalFilesMap.values()).find(
-          (f) => /\.(ts|tsx)$/.test(f.path) && !f.path.startsWith('tests/') && !f.path.includes('/types/'),
+          (f) => /\.(ts|tsx)$/.test(f.path) && !isTestFilePath(f.path, testDir) && !f.path.includes('/types/'),
         )
         const exportedClassMatch = primaryImpl?.content.match(/\bexport\s+class\s+([A-Za-z_$][A-Za-z0-9_$]*)/)
         const exportedFuncMatch = primaryImpl?.content.match(/\bexport\s+(?:function|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/)
         if (primaryImpl && exportedClassMatch && exportedClassMatch[1] !== defaultGen.className) {
           const exportedClass = exportedClassMatch[1]
-          const relImportPath = '../' + primaryImpl.path.replace(/\.(ts|tsx)$/, '')
-          finalFilesMap.set(df.path, {
-            path: df.path,
+          const relImportPath = computeRelImport(scopedDefaultPath, primaryImpl.path)
+          finalFilesMap.set(scopedDefaultPath, {
+            path: scopedDefaultPath,
             description: df.description,
             content: `import { describe, it, expect } from 'vitest';
 import { ${exportedClass} } from '${relImportPath}';
@@ -761,9 +825,9 @@ describe('${comp.name} (${compId})', () => {
           })
         } else if (primaryImpl && !exportedClassMatch && exportedFuncMatch) {
           const exportedSymbol = exportedFuncMatch[1]
-          const relImportPath = '../' + primaryImpl.path.replace(/\.(ts|tsx)$/, '')
-          finalFilesMap.set(df.path, {
-            path: df.path,
+          const relImportPath = computeRelImport(scopedDefaultPath, primaryImpl.path)
+          finalFilesMap.set(scopedDefaultPath, {
+            path: scopedDefaultPath,
             description: df.description,
             content: `import { describe, it, expect } from 'vitest';
 import { ${exportedSymbol} } from '${relImportPath}';
@@ -776,7 +840,7 @@ describe('${comp.name} (${compId})', () => {
 `,
           })
         } else {
-          finalFilesMap.set(df.path, df)
+          finalFilesMap.set(scopedDefaultPath, { ...df, path: scopedDefaultPath })
         }
       }
     }
@@ -877,6 +941,12 @@ describe('${comp.name} (${compId})', () => {
           sessionId: state.sessionId || 0,
           fsWriteMode: FsWriteMode.AUTO,
           onProposalCreated: callbacks?.onProposalCreated,
+          guardrailContext: {
+            roleId: 'Component_Implementer',
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
+            projectId: ownerProject?.projectId || comp.projectId,
+          },
         },
       )
       persistedPaths.push(safePath)
@@ -910,13 +980,13 @@ describe('${comp.name} (${compId})', () => {
     filesToWrite.find((f) => f.path === defaultTarget) ||
     filesToWrite.find(
       (f) =>
-        !f.path.startsWith('tests/') &&
+        !isTestFilePath(f.path, testDir) &&
         !f.path.includes('/types/') &&
         (f.path.includes('/components/') || f.path.includes('/services/')),
     ) ||
     filesToWrite.find(
       (f) =>
-        !f.path.startsWith('tests/') &&
+        !isTestFilePath(f.path, testDir) &&
         !f.path.includes('/types/') &&
         !f.path.endsWith('/module.ts'),
     ) ||
@@ -1336,11 +1406,18 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
     }
   }
 
+  const unitProjectCtx = resolveComponentProjectContext(comp, state)
+  const unitOwnerProject = unitProjectCtx.ownerProject
+  const unitProjectRootDir = unitProjectCtx.projectRootDir
+  const unitTestDir = unitProjectCtx.testDir
+
   const defaultGen = generateComponentCode(comp, {
     frameworkConfig: state.frameworkConfig,
     projectScaffold: state.projectScaffold,
     marketArchStandard: state.marketArchStandard,
     contracts: state.technicalDesigns?.[compId]?.[0]?.contracts,
+    projectRootDir: unitProjectRootDir,
+    testDir: unitTestDir,
   })
 
   const isBrowserComp =
@@ -1380,6 +1457,7 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
       component: comp,
       phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
       scaffold: state.projectScaffold,
+      projects: state.projects,
       frameworkConfig: state.frameworkConfig,
       declaredDependencies: state.declaredDependencies,
       chosenDesign: state.technicalDesigns?.[compId]?.[0],
@@ -1407,7 +1485,16 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
     reasonPrefix: string,
   ): Promise<string[]> => {
     const modifiedPaths: string[] = []
-    for (const rf of repairedList) {
+    for (const rawRf of repairedList) {
+      const cleanPath = sanitizeWorkspacePath(rawRf.path)
+      if (!cleanPath || !hasExplicitFileExtension(cleanPath)) continue
+      const targetPath =
+        unitProjectRootDir && !cleanPath.startsWith(`${unitProjectRootDir}/`) && !cleanPath.startsWith('.localloop/')
+          ? isTestFilePath(cleanPath, unitTestDir)
+            ? `${unitTestDir}/${cleanPath.split('/').pop()}`
+            : scopePathToProjectRoot(cleanPath, unitProjectRootDir)
+          : cleanPath
+      const rf = { ...rawRf, path: targetPath }
       try {
         await executeFileSystemTool(
           'fs_write_file',
@@ -1420,6 +1507,12 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
             sessionId: state.sessionId || 0,
             fsWriteMode: FsWriteMode.AUTO,
             onProposalCreated: callbacks?.onProposalCreated,
+            guardrailContext: {
+              roleId: 'Component_Implementer',
+              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+              projectRootDir: unitProjectRootDir || undefined,
+              projectId: unitOwnerProject?.projectId || comp.projectId,
+            },
           },
         )
       } catch {
@@ -1551,6 +1644,8 @@ Emite el archivo o archivos corregidos completos usando fs_write_file o bloques 
           phaseName: `Fase 3: Auto-reparación Tether CLI de ${compId} (intento ${attempt})`,
           sdlcPhase: '3_COMPONENT_CONSTRUCTION',
           roleId: 'Component_Implementer',
+          projectRootDir: unitProjectRootDir || undefined,
+          projectId: unitOwnerProject?.projectId || comp.projectId,
           assembledContext: repairAssembled,
           systemPrompt: repairAssembled.systemPrompt,
           userPrompt: repairAssembled.userPrompt,
@@ -1840,6 +1935,8 @@ Corrige el archivo o archivos necesarios.`,
               phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
+              projectRootDir: unitProjectRootDir || undefined,
+              projectId: unitOwnerProject?.projectId || comp.projectId,
               assembledContext: repairAssembled,
               systemPrompt: repairAssembled.systemPrompt,
               userPrompt: repairAssembled.userPrompt,
@@ -2021,6 +2118,8 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
               phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
+              projectRootDir: unitProjectRootDir || undefined,
+              projectId: unitOwnerProject?.projectId || comp.projectId,
               assembledContext: repairAssembled,
               systemPrompt: repairAssembled.systemPrompt,
               userPrompt: repairAssembled.userPrompt,
@@ -2157,6 +2256,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     component: compGraph[compId],
     phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
     scaffold: state.projectScaffold,
+    projects: state.projects,
     frameworkConfig: state.frameworkConfig,
     declaredDependencies: state.declaredDependencies,
     chosenDesign: state.technicalDesigns?.[compId]?.[0],

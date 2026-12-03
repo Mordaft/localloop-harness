@@ -1,4 +1,5 @@
 import type { SdlcPhase } from '../../sdlc-state'
+import { hasExplicitFileExtension } from '../project-paths'
 
 export type WriteScopeKind =
   | 'NONE'
@@ -491,6 +492,15 @@ export function evaluateFileWritePolicy(params: FileWritePolicyCheckParams): Fil
         policyApplied: scope,
         reason: `Guardrail Multi-Proyecto (Fase 3): el archivo "${normalizedPath}" está fuera de la carpeta raíz asignada al proyecto ("${cleanRoot}/").`,
       }
+    }
+  }
+
+  if (!lower.startsWith('.localloop/') && !hasExplicitFileExtension(normalizedPath)) {
+    return {
+      allowed: false,
+      normalizedPath,
+      policyApplied: scope,
+      reason: `Guardrail de Extensión Explícita (Fase 3): el archivo "${normalizedPath}" carece de extensión de fichero. Indica la ruta completa con la extensión adecuada acorde al diseño técnico y la tecnología del proyecto.`,
     }
   }
 
