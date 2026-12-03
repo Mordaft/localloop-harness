@@ -1797,11 +1797,12 @@ async function renderWorkspaceScreenImpl(
   const isPhase1_5Waiting =
     !running &&
     !isPhase4Waiting &&
-    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    effectiveStatus !== SessionStatus.ERROR &&
     (effectiveCurrentPhase === '1_5_PROJECT_SCAFFOLDING' ||
       session.currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
-      lastMessage.includes('Fase 1.5 —') ||
-      lastMessage.includes('Fase 1.5: Tether CLI Requerido'))
+      (effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+        (lastMessage.includes('Fase 1.5 —') ||
+          lastMessage.includes('Fase 1.5: Tether CLI Requerido'))))
 
   const isPhase1Waiting =
     !running &&

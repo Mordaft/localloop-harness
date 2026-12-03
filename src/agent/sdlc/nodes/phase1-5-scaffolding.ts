@@ -28,6 +28,7 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { resolveLocalloopDocPath } from '../guardrails'
 import {
   analyzeCommandOutputWithLlm,
+  buildCheckProjectDirExistsCommand,
   buildCreateProjectDirCommand,
   buildListProjectDirCommand,
   detectHostInterpreter,
@@ -294,9 +295,15 @@ export async function runPhase1_5Scaffolding(
     const projectLabel = `**${project.name}** (\`${project.rootDir}\`) [${cursor.projectIndex + 1}/${projects.length}]`
 
     // -------------------------------------------------------------------------
-    // PASO 1: Crear carpeta raíz del proyecto
+    // PASO 1: Crear carpeta raíz del proyecto (solo si no existe ya)
     // -------------------------------------------------------------------------
     if (cursor.step === 'mkdir_root') {
+      // Si el scaffolding base ya fue validado (p. ej. generado manualmente por un generador), saltar mkdir_root
+      if (project.baseScaffoldValidated) {
+        cursor = { projectIndex: cursor.projectIndex, step: 'extra_dirs', interpreter }
+        continue
+      }
+
       const mkdirCmd = buildCreateProjectDirCommand(project.rootDir, interpreter)
 
       if (incomingHitlResponse && incomingHitlResponse.confirmed) {
@@ -328,6 +335,25 @@ export async function runPhase1_5Scaffolding(
           })
         }
 
+        // Si el usuario ya ejecutó el generador oficial creando tanto la carpeta como el proyecto base,
+        // marcar `baseScaffoldValidated` y avanzar directamente a `extra_dirs`.
+        if (analysis.scaffoldCompleted) {
+          project.baseScaffoldValidated = true
+          cursor = { projectIndex: cursor.projectIndex, step: 'extra_dirs', interpreter }
+        } else {
+          cursor = { projectIndex: cursor.projectIndex, step: 'base_scaffold', interpreter }
+        }
+        continue
+      }
+
+      // Comprobar primero si la carpeta ya existe (p. ej. generada previamente por un generador)
+      const checkDirCmd = buildCheckProjectDirExistsCommand(project.rootDir, interpreter)
+      const checkDirRes = await tether.executeCli(checkDirCmd, interpreter).catch(() => ({
+        ok: false,
+        output: '',
+        exitCode: 1,
+      }))
+      if (checkDirRes.ok && /\bDIR_EXISTS\b/.test(checkDirRes.output || '')) {
         cursor = { projectIndex: cursor.projectIndex, step: 'base_scaffold', interpreter }
         continue
       }
@@ -452,8 +478,17 @@ export async function runPhase1_5Scaffolding(
         })
       }
 
-      // 1 único intento automático vía Tether acotado a `project.rootDir` en el intérprete exacto
-      const scopedCmd = wrapCommandInProjectDir(project.rootDir, plan.command, plan.interpreter)
+      // 1 único intento automático vía Tether en el intérprete exacto:
+      // Si el generador ya recibe `project.rootDir` como destino (crea la carpeta él mismo), ejecutarlo
+      // en la raíz del workspace para no anidar `${rootDir}/${rootDir}`; si no, acotarlo a `project.rootDir`.
+      const commandTargetsRootDir =
+        Boolean(plan.createsRootDir) ||
+        new RegExp(`(?:^|\\s)["']?${project.rootDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']?(?:\\s|$)`).test(
+          plan.command,
+        )
+      const scopedCmd = commandTargetsRootDir
+        ? plan.command.trim()
+        : wrapCommandInProjectDir(project.rootDir, plan.command, plan.interpreter)
       const execRes = await tether.executeCli(scopedCmd, plan.interpreter)
       const analysis = await analyzeOutputFn({
         purpose: `Scaffolding base (${plan.generatorName || project.frameworkTitle}) en "${project.rootDir}"`,

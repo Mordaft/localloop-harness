@@ -119,7 +119,7 @@ export function resolveStalledSdlcRecovery(
 ): StalledSdlcRecoveryPlan {
   const phase = currentPhase || storedValues.currentPhase || '0_DISCOVERY_RIGOR'
 
-  if (phase === '0_DISCOVERY_RIGOR' || (!storedValues.discoveryCompleted && phase !== '1_STRATEGY_AND_PLAN')) {
+  if (phase === '0_DISCOVERY_RIGOR') {
     if (storedValues.discoveryInputValid) {
       return {
         asNode: 'phase0_process_discovery',
@@ -165,20 +165,25 @@ export function resolveStalledSdlcRecovery(
           pendingAssistedExecution: null,
           activeComponentId: null,
           currentPhase: '1_5_PROJECT_SCAFFOLDING',
+          phase1FrameworkAgreed: true,
+          phase1_5ScaffoldingCompleted: false,
+          ...(storedValues.scaffoldingCursor ? { scaffoldingCursor: storedValues.scaffoldingCursor } : {}),
         },
         description: 'Reanudando Fase 1.5 (Scaffolding por Proyecto) tras asistencia HITL / Tether.',
       }
     }
     return {
-      asNode: 'phase1_confirm_framework',
+      asNode: 'phase3_assisted_execution',
       patch: {
         ...updatePayload,
         phase1FrameworkAgreed: true,
         phase1_5ScaffoldingCompleted: false,
         pendingAssistedExecution: null,
         activeComponentId: null,
+        currentPhase: '1_5_PROJECT_SCAFFOLDING',
+        ...(storedValues.scaffoldingCursor ? { scaffoldingCursor: storedValues.scaffoldingCursor } : {}),
       },
-      description: 'Reanudando Fase 1.5 (Scaffolding por Proyecto) desde el entregable de Fase 1.',
+      description: 'Reanudando Fase 1.5 (Scaffolding por Proyecto) desde el punto actual del cursor sin repetir Fase 1.',
     }
   }
 
@@ -557,7 +562,17 @@ export async function executeSessionTurn(
       } else if (hasPendingNodes) {
         // Checkpoint activo con nodos pendientes en `next`: actualizar estado y reanudar directamente.
         const updatePayload = buildResumeUpdatePayload()
-        await compiledSDLCGraph.updateState(threadConfig, updatePayload)
+        // En pausas HITL de Fase 1.5 (interruptBefore phase3_assisted_execution), atribuir explícitamente
+        // la actualización a `phase1_5_scaffolding` evita ambigüedad de `asNode` en LangGraph y preserva el cursor.
+        const explicitAsNode =
+          pendingNextNodes.includes('phase3_assisted_execution') && currentPhase === '1_5_PROJECT_SCAFFOLDING'
+            ? 'phase1_5_scaffolding'
+            : undefined
+        if (explicitAsNode) {
+          await compiledSDLCGraph.updateState(threadConfig, updatePayload, explicitAsNode)
+        } else {
+          await compiledSDLCGraph.updateState(threadConfig, updatePayload)
+        }
         finalState = await compiledSDLCGraph.invoke(null, threadConfig)
       } else if (hasStoredState && currentPhase !== 'COMPLETED') {
         // Checkpoint detenido sin nodos pendientes (`next: []`) antes de COMPLETED

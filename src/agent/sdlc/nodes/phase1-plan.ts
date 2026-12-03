@@ -798,6 +798,21 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
  * entrega la lista explícita de 1..N proyectos (`state.projects`) a Fase 1.5.
  */
 export async function node_phase1_confirm_framework(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
+  // Salvaguarda anti-regresión: si Fase 1 ya fue aprobada y Fase 1.5 está en curso (cursor activo o fase 1.5),
+  // nunca repetir Fase 1 ni resetear `scaffoldingCursor`; continuar directamente en Fase 1.5.
+  if (
+    state.phase1FrameworkAgreed &&
+    !state.phase1_5ScaffoldingCompleted &&
+    (state.currentPhase === '1_5_PROJECT_SCAFFOLDING' || Boolean(state.scaffoldingCursor))
+  ) {
+    trace('[SDLCGraph] Fase 1 ya aprobada y Fase 1.5 en curso; continuando directamente sin repetir Fase 1.')
+    return {
+      phase1FrameworkAgreed: true,
+      currentPhase: '1_5_PROJECT_SCAFFOLDING',
+      activeSkill: 'Project_Scaffolder',
+    }
+  }
+
   trace('[SDLCGraph] Confirmando Arquitectura de Solución de Fase 1 y delegando scaffolding a Fase 1.5...')
 
   const userMessages = state.messages.filter((m) => m.role === 'user')

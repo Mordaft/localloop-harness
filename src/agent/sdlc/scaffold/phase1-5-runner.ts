@@ -16,6 +16,8 @@ export interface BaseScaffoldPlan {
   mode: 'cli' | 'hitl'
   interpreter: ShellInterpreter
   command?: string
+  /** True si el generador crea la propia carpeta `rootDir` desde la raíz del workspace (ej. `pnpm create vite mi-app`). */
+  createsRootDir?: boolean
   generatorName?: string
   userInstructions: string
   reason: string
@@ -41,6 +43,8 @@ export interface CliOutputAnalysis {
   ok: boolean
   summary: string
   errorDetails?: string
+  /** True cuando la salida demuestra que el generador ya creó el proyecto y completó el scaffolding base. */
+  scaffoldCompleted?: boolean
 }
 
 export interface ExtractedLessonResult {
@@ -116,6 +120,25 @@ export function buildCreateProjectDirCommand(
     return `if not exist "${winDir}" mkdir "${winDir}"`
   }
   return `mkdir -p "${safe}"`
+}
+
+/**
+ * Comprueba si la carpeta raíz del proyecto ya existe en el workspace (p. ej. creada por un generador).
+ */
+export function buildCheckProjectDirExistsCommand(
+  rootDir: string,
+  interpreter: ShellInterpreter,
+): string {
+  const safe = rootDir.trim().replace(/^\/+|\/+$/g, '')
+  if (interpreter === 'powershell') {
+    const winDir = safe.replace(/\//g, '\\')
+    return `if (Test-Path -PathType Container "${winDir}") { Write-Output "DIR_EXISTS" } else { Write-Output "DIR_MISSING" }`
+  }
+  if (interpreter === 'cmd') {
+    const winDir = safe.replace(/\//g, '\\')
+    return `if exist "${winDir}\\NUL" (echo DIR_EXISTS) else (echo DIR_MISSING)`
+  }
+  return `if [ -d "${safe}" ]; then echo "DIR_EXISTS"; else echo "DIR_MISSING"; fi`
 }
 
 /**
@@ -235,6 +258,7 @@ export async function planBaseScaffoldWithLlm(params: {
       `{\n` +
       `  "mode": "cli" | "hitl",\n` +
       `  "interpreter": "${interpreter}",\n` +
+      `  "createsRootDir": false,\n` +
       `  "generatorName": "nombre de la herramienta",\n` +
       `  "command": "comando no interactivo (obligatorio si mode=cli)",\n` +
       `  "userInstructions": "instrucciones claras para el usuario si necesita ejecutarlo manualmente",\n` +
@@ -256,6 +280,7 @@ export async function planBaseScaffoldWithLlm(params: {
       mode,
       interpreter: parsed.interpreter || interpreter,
       command: parsed.command?.trim() || undefined,
+      createsRootDir: Boolean(parsed.createsRootDir),
       generatorName: parsed.generatorName?.trim() || undefined,
       userInstructions:
         parsed.userInstructions?.trim() ||
@@ -333,9 +358,11 @@ export async function planExtraDirsWithLlm(params: {
       `Estructura de carpetas sugerida en Fase 1:\n` +
       `${suggestedText}\n\n` +
       `Instrucciones:\n` +
-      `1. Evalúa si es viable y necesario crear carpetas adicionales dentro de "${project.rootDir}" respetando la estructura del generador.\n` +
-      `2. Si aplica, genera una instrucción CLI idempotente válida para el intérprete "${interpreter}" (sin crear archivos de código, solo carpetas) respetando las lecciones aprendidas de Engram.\n` +
-      `3. Devuelve ÚNICAMENTE un JSON válido:\n` +
+      `1. La carpeta raíz "${project.rootDir}" YA EXISTE (fue creada por el generador). NUNCA generes comandos para crear "${project.rootDir}" ni dupliques el prefijo "${project.rootDir}/" en las rutas.\n` +
+      `2. NO solicites crear carpetas que ya existan en "Contenido actual detectado dentro de ${project.rootDir}".\n` +
+      `3. Evalúa si es viable y necesario crear únicamente carpetas adicionales faltantes dentro de "${project.rootDir}" respetando la estructura del generador. Si ya existen todas las necesarias, responde "needed": false.\n` +
+      `4. Si aplica, genera una instrucción CLI idempotente válida para el intérprete "${interpreter}" (sin crear archivos de código, solo carpetas) respetando las lecciones aprendidas de Engram.\n` +
+      `5. Devuelve ÚNICAMENTE un JSON válido:\n` +
       `{\n` +
       `  "needed": true | false,\n` +
       `  "interpreter": "${interpreter}",\n` +
@@ -364,11 +391,25 @@ export async function planExtraDirsWithLlm(params: {
     }
   }
 
-  // Fallback determinista si existen wbsDirectories explícitos
+  // Fallback determinista si existen wbsDirectories explícitos (filtrando rootDir y carpetas ya existentes)
   if (project.wbsDirectories && project.wbsDirectories.length > 0) {
+    const cleanRoot = project.rootDir.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const existingSet = new Set(
+      existingEntriesOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase())
+        .filter(Boolean),
+    )
     const cleanDirs = project.wbsDirectories
-      .map((d) => d.trim().replace(/^\/+|\/+$/g, ''))
-      .filter(Boolean)
+      .map((d) => {
+        let norm = d.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')
+        if (cleanRoot && norm.toLowerCase() === cleanRoot.toLowerCase()) return ''
+        if (cleanRoot && norm.toLowerCase().startsWith(`${cleanRoot.toLowerCase()}/`)) {
+          norm = norm.slice(cleanRoot.length + 1)
+        }
+        return norm
+      })
+      .filter((d) => Boolean(d) && d !== '.' && !existingSet.has(d.toLowerCase()))
     if (cleanDirs.length > 0) {
       const cmd =
         interpreter === 'powershell'
@@ -383,6 +424,12 @@ export async function planExtraDirsWithLlm(params: {
         userInstructions: `Crea las carpetas adicionales dentro de \`${project.rootDir}\` ejecutando:\n\`\`\`${interpreter}\n${cmd}\n\`\`\``,
         reason: 'Carpetas WBS definidas en Fase 1.',
       }
+    }
+    return {
+      needed: false,
+      interpreter,
+      userInstructions: '',
+      reason: `Todas las carpetas sugeridas ya existen dentro de "${project.rootDir}".`,
     }
   }
 
@@ -462,9 +509,10 @@ export async function analyzeCommandOutputWithLlm(params: {
   const parsed = await askJsonLlm<Partial<CliOutputAnalysis>>({
     scopeId: `p15_analyze_${project.projectId}_${Date.now().toString(36)}`,
     systemPrompt:
-      'Eres un auditor técnico estricto de salidas de línea de comandos para Fase 1.5 (Scaffolding). ' +
+      'Eres un auditor técnico estricto pero pragmático de salidas de línea de comandos para Fase 1.5 (Scaffolding). ' +
       'Evalúa si la salida obtenida confirma que la operación terminó correctamente sin errores bloqueantes. ' +
-      'Responde ÚNICAMENTE con JSON válido: { "ok": true | false, "summary": "...", "errorDetails": "..." }.',
+      'IMPORTANTE: Si el usuario ejecutó un generador oficial (ej. vite, create-next-app, dotnet new, cargo new, uv init) que ya creó la carpeta del proyecto e inicializó los archivos base sin errores fatales (exit code 0), debes marcar "ok": true y "scaffoldCompleted": true. Ignora avisos informativos o nombres de paquetes que contengan la palabra error. ' +
+      'Responde ÚNICAMENTE con JSON válido: { "ok": true | false, "scaffoldCompleted": true | false, "summary": "...", "errorDetails": "..." }.',
     userPrompt:
       `Proyecto: ${project.name} (${project.frameworkTitle}, carpeta: ${project.rootDir})\n` +
       `Propósito: ${purpose}\n` +
@@ -474,20 +522,33 @@ export async function analyzeCommandOutputWithLlm(params: {
       `¿La ejecución ha sido completamente satisfactoria?`,
   })
 
+  const looksLikeScaffoldCompleted =
+    /\b(?:scaffolding project in|done\.\s*now run|created\s+(?:project|package|application)|project\s+(?:created|initialized)|successfully\s+created|template\s+.*created|initialized\s+empty|create-vite|create-next-app)\b/i.test(
+      `${command}\n${output}`,
+    )
+
   if (parsed && typeof parsed.ok === 'boolean') {
     return {
       ok: parsed.ok,
+      scaffoldCompleted:
+        typeof parsed.scaffoldCompleted === 'boolean'
+          ? parsed.scaffoldCompleted
+          : parsed.ok && looksLikeScaffoldCompleted,
       summary: parsed.summary?.trim() || (parsed.ok ? 'Ejecución verificada correctamente.' : 'Se detectaron errores en la salida.'),
       errorDetails: parsed.errorDetails?.trim() || undefined,
     }
   }
 
-  // Fallback determinista si no hay LLM en vivo
+  // Fallback determinista si no hay LLM en vivo (evitando falsos positivos como "0 errors" o nombres de paquetes)
+  const sanitizedOut = output.replace(/\b0\s+(?:errors?|failed|failures?)\b/gi, 'zero_issues')
   const hasExplicitFail =
     (exitCode !== undefined && exitCode !== 0) ||
-    /\b(?:error|failed|exception|not found|enoent|fatal|command not found|no se reconoce)\b/i.test(output)
+    /(?:^|\n)\s*(?:error\b|err!|npm\s+err!|pnpm\s+err|fatal:|exception\b|traceback\b|enoent\b|command not found|is not recognized|no se reconoce)/im.test(
+      sanitizedOut,
+    )
   return {
     ok: !hasExplicitFail,
+    scaffoldCompleted: !hasExplicitFail && looksLikeScaffoldCompleted,
     summary: hasExplicitFail
       ? 'Se detectaron señales de error o código de salida distinto de 0 en la consola.'
       : 'Salida sin errores bloqueantes detectados.',

@@ -6,10 +6,13 @@ import {
   type Phase1_5Dependencies,
 } from '../src/agent/sdlc/nodes/phase1-5-scaffolding'
 import {
+  analyzeCommandOutputWithLlm,
   buildCreateProjectDirCommand,
   normalizeProjectRootDir,
+  planExtraDirsWithLlm,
   wrapCommandInProjectDir,
 } from '../src/agent/sdlc/scaffold/phase1-5-runner'
+import { resolveStalledSdlcRecovery } from '../src/worker/session-runner'
 import {
   node_phase1_confirm_framework,
   PHASE1_DIRECT_APPROVAL_MARKER,
@@ -335,6 +338,80 @@ async function runTests() {
   assert.strictEqual(confirmRes.projects?.[0]?.rootDir, 'workboard-ai-app', 'Debe usar el slug corto real workboard-ai-app, nunca la descripción larga')
   assert.ok(confirmElapsed < 2000, `El cortocircuito de aprobación directa debe ser inmediato (tardó ${confirmElapsed}ms)`)
   console.log('✓ Test 3: Cortocircuito de aprobación directa Fase 1 y nombre corto de proyecto (workboard-ai-app) verificados.')
+
+  // 5. Regresión: reanudación de HITL en Fase 1.5 nunca repite Fase 1 ni resetea `scaffoldingCursor`
+  const stalledP15 = resolveStalledSdlcRecovery(
+    {
+      currentPhase: '1_5_PROJECT_SCAFFOLDING',
+      discoveryCompleted: false, // incluso si faltara en checkpoint, no debe regresar a Fase 0/1
+      phase1FrameworkAgreed: true,
+      phase1_5ScaffoldingCompleted: false,
+      scaffoldingCursor: { projectIndex: 0, step: 'base_scaffold', interpreter: 'powershell' },
+      pendingAssistedExecution: {
+        requestId: 'p15_hitl_1',
+        phase: '1_5_PROJECT_SCAFFOLDING',
+        command: 'pnpm create vite workboard-ai-app --template lit-ts',
+        reason: 'HITL',
+        requestedAt: new Date().toISOString(),
+      },
+    },
+    '1_5_PROJECT_SCAFFOLDING',
+    { sessionId: 1 },
+  )
+  assert.strictEqual(stalledP15.asNode, 'phase3_assisted_execution', 'Fase 1.5 debe reanudar sin volver a Fase 1')
+  assert.strictEqual(stalledP15.patch.scaffoldingCursor?.step, 'base_scaffold', 'Debe preservar scaffoldingCursor exacto')
+
+  const p1AlreadyApprovedRes = await node_phase1_confirm_framework({
+    ...directApproveState,
+    currentPhase: '1_5_PROJECT_SCAFFOLDING',
+    phase1FrameworkAgreed: true,
+    phase1_5ScaffoldingCompleted: false,
+    scaffoldingCursor: { projectIndex: 0, step: 'extra_dirs', interpreter: 'powershell' },
+  } as unknown as SDLCStateType)
+  assert.strictEqual(p1AlreadyApprovedRes.currentPhase, '1_5_PROJECT_SCAFFOLDING')
+  assert.strictEqual(p1AlreadyApprovedRes.scaffoldingCursor, undefined, 'No debe resetear scaffoldingCursor a null')
+
+  // 6. Regresión: extra_dirs nunca intenta recrear la carpeta raíz del proyecto ni carpetas ya creadas por el generador
+  const extraDirsPlan = await planExtraDirsWithLlm({
+    state: {},
+    project: {
+      projectId: 'web',
+      name: 'Workboard',
+      rootDir: 'workboard-ai-app',
+      runtime: 'node',
+      archetype: 'WEB_APP',
+      frameworkTitle: 'Vite + Lit',
+      hasUI: true,
+      wbsDirectories: ['workboard-ai-app', 'workboard-ai-app/src', 'workboard-ai-app/tests'],
+    },
+    interpreter: 'powershell',
+    existingEntriesOutput: 'src\npublic\npackage.json\n',
+    scaffoldingLessonsMarkdown: '',
+  })
+  assert.strictEqual(extraDirsPlan.needed, true)
+  assert.ok(!extraDirsPlan.command?.includes('workboard-ai-app'), `No debe intentar crear workboard-ai-app otra vez (cmd: ${extraDirsPlan.command})`)
+  assert.ok(!extraDirsPlan.command?.includes('"src"'), `No debe intentar recrear src si ya existe (cmd: ${extraDirsPlan.command})`)
+  assert.ok(extraDirsPlan.command?.includes('tests'), `Debe crear únicamente las carpetas faltantes como tests (cmd: ${extraDirsPlan.command})`)
+
+  // 7. Regresión: evaluación de salida de generador detecta éxito (0 errors) y `scaffoldCompleted: true`
+  const genAnalysis = await analyzeCommandOutputWithLlm({
+    purpose: 'Scaffolding base de workboard-ai-app',
+    command: 'pnpm create vite workboard-ai-app --template lit-ts',
+    output: 'Scaffolding project in C:\\ws\\workboard-ai-app...\nDone. Now run:\n  cd workboard-ai-app\n  pnpm install\n0 errors',
+    exitCode: 0,
+    project: {
+      projectId: 'web',
+      name: 'Workboard',
+      rootDir: 'workboard-ai-app',
+      runtime: 'node',
+      archetype: 'WEB_APP',
+      frameworkTitle: 'Vite + Lit',
+      hasUI: true,
+    },
+  })
+  assert.strictEqual(genAnalysis.ok, true, 'Salida exitosa del generador con 0 errors debe evaluarse como ok=true')
+  assert.strictEqual(genAnalysis.scaffoldCompleted, true, 'Debe detectar que el generador ya completó el scaffolding base')
+  console.log('✓ Test 4: Anti-regresión HITL Fase 1.5 (sin repetir Fase 1, sin recrear carpeta raíz y evaluación de salida de generador) verificada.')
 
   console.log('--- Todas las pruebas de Fase 1.5 redefinida pasaron con éxito ---')
 }
