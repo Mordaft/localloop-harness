@@ -69,7 +69,7 @@ async function persistProjectScaffoldingEvidence(
 ): Promise<string> {
   const evidencePath = resolveLocalloopDocPath(
     'doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
-    project.projectId,
+    project.rootDir || project.projectId,
   )
   const content =
     `# Fase 1.5: Evidencia de Scaffolding — Proyecto \`${project.name}\` (\`${project.projectId}\`)\n\n` +

@@ -71,6 +71,12 @@ export interface StoredWorkspaceHandle {
 
 export type McpServerAuthStatus = 'none' | 'pending_approval' | 'authorized' | 'failed'
 
+export interface StoredWorkspaceAuthToken {
+  token: string
+  agentId?: string
+  authorizedAt: string
+}
+
 export interface StoredMcpServer {
   id?: number
   name: string
@@ -78,8 +84,11 @@ export interface StoredMcpServer {
   transport: McpTransportTypeValue
   enabled: boolean
   authToken?: string
+  /** Tokens Bearer de Tether aislados por carpeta de workspace normalizada */
+  authTokensByWorkspace?: Record<string, StoredWorkspaceAuthToken>
   agentId?: string
   agentName?: string
+  /** @deprecated Ya no se usa para Tether; cada sesión define su propio workspace */
   workspace?: string
   authStatus?: McpServerAuthStatus
   createdAt: string

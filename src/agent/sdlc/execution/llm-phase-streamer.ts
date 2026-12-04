@@ -270,11 +270,17 @@ export async function streamLlmPhase(params: {
   )
   const useStableToolCatalog = Boolean(params.stableToolCatalog ?? config.stableToolCatalog)
 
-  let effectiveWs = (params.workspacePath || getActiveWorkspacePath() || '').trim()
+  let effectiveWs = (params.workspacePath || '').trim()
   if ((!effectiveWs || !isAbsoluteOsPath(effectiveWs)) && sessionId) {
     const session = await getSessionById(sessionId).catch(() => null)
     if (session?.workspacePath && isAbsoluteOsPath(session.workspacePath)) {
       effectiveWs = session.workspacePath.trim()
+    }
+  }
+  if (!effectiveWs || !isAbsoluteOsPath(effectiveWs)) {
+    const activeWs = (getActiveWorkspacePath() || '').trim()
+    if (activeWs && isAbsoluteOsPath(activeWs)) {
+      effectiveWs = activeWs
     }
   }
   if (!effectiveWs || !isAbsoluteOsPath(effectiveWs)) {

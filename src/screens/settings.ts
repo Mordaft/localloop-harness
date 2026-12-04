@@ -7,6 +7,7 @@ import {
 } from '../config/brand-config'
 import { heroIcon } from '../config/heroicons'
 import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
+import { verifyActiveWorkspaceExistsOnDisk } from '../fs/workspace-fs'
 import { formatText, t } from '../i18n'
 import {
   defaultCodingLlmConfig,
@@ -51,9 +52,17 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   )
 
   const tetherUrl = tetherServer?.url || 'http://localhost:7432/sse'
-  const tetherWorkspace = tetherServer?.workspace || ''
-  const isTetherConnected =
-    tetherServer?.authStatus === 'authorized' || Boolean(tetherServer?.authToken)
+  const activeWsCheck = await verifyActiveWorkspaceExistsOnDisk().catch(() => ({
+    exists: false,
+    path: undefined,
+    reason: 'check_failed',
+  }))
+  const canAuthorizeTether = Boolean(activeWsCheck.exists && activeWsCheck.path)
+  const hasAnyTetherToken = Boolean(
+    tetherServer?.authToken ||
+      (tetherServer?.authTokensByWorkspace && Object.keys(tetherServer.authTokensByWorkspace).length > 0),
+  )
+  const isTetherConnected = tetherServer?.authStatus === 'authorized' || hasAnyTetherToken
   const isTetherPending = tetherServer?.authStatus === 'pending_approval'
   const isTetherFailed = tetherServer?.authStatus === 'failed'
 
@@ -341,15 +350,18 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
               </div>
 
               <form id="tether-mcp-form" class="space-y-4">
-                <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div class="space-y-2">
                   <div>
                     <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="tether-url">${i18n.settings.tetherUrlLabel}</label>
                     <input id="tether-url" name="tetherUrl" value="${tetherUrl}" placeholder="http://localhost:7432/sse" class="w-full rounded-lg border border-border-default bg-bg-card px-3.5 py-2 text-xs text-text-primary font-mono outline-none focus:border-primary" required />
                   </div>
-                  <div>
-                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="tether-workspace">${i18n.settings.tetherWorkspaceLabel}</label>
-                    <input id="tether-workspace" name="tetherWorkspace" value="${tetherWorkspace}" placeholder="c:/Users/alvar/git/localloop" class="w-full rounded-lg border border-border-default bg-bg-card px-3.5 py-2 text-xs text-text-primary font-mono outline-none focus:border-primary" />
-                  </div>
+                  <p class="text-[11px] leading-relaxed ${canAuthorizeTether ? 'text-emerald-400' : 'text-text-muted'}">
+                    ${
+                      canAuthorizeTether && activeWsCheck.path
+                        ? formatText(i18n.settings.tetherWorkspaceSessionHint, { path: activeWsCheck.path })
+                        : i18n.settings.tetherWorkspaceMissingHint
+                    }
+                  </p>
                 </div>
 
                 <div class="flex flex-wrap items-center justify-between gap-2.5 pt-1">
@@ -358,7 +370,13 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                       ${heroIcon('check-circle', 'h-3.5 w-3.5')}
                       <span>${i18n.settings.tetherSaveBtn}</span>
                     </button>
-                    <button type="button" id="auth-tether-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/20 active:scale-95">
+                    <button
+                      type="button"
+                      id="auth-tether-btn"
+                      ${canAuthorizeTether ? '' : 'disabled'}
+                      title="${canAuthorizeTether ? i18n.settings.tetherConnectBtn : i18n.settings.tetherWorkspaceMissingHint}"
+                      class="inline-flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/20 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-primary/10 disabled:active:scale-100"
+                    >
                       ${heroIcon('bolt', 'h-3.5 w-3.5')}
                       <span>${i18n.settings.tetherConnectBtn}</span>
                     </button>
@@ -791,21 +809,17 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   root.querySelector<HTMLFormElement>('#tether-mcp-form')?.addEventListener('submit', async (ev) => {
     ev.preventDefault()
     const urlInput = root.querySelector<HTMLInputElement>('#tether-url')
-    const workspaceInput = root.querySelector<HTMLInputElement>('#tether-workspace')
     const url = urlInput?.value.trim() || 'http://localhost:7432/sse'
-    const ws = workspaceInput?.value.trim() || ''
 
     if (tetherServer?.id) {
       await updateMcpServer(tetherServer.id, {
         name: 'tether',
         url,
-        workspace: ws || undefined,
       })
     } else {
       await addMcpServer({
         name: 'tether',
         url,
-        workspace: ws || undefined,
       })
     }
     clearMcpCapabilityCache()
@@ -815,33 +829,44 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   })
 
   root.querySelector<HTMLButtonElement>('#auth-tether-btn')?.addEventListener('click', async () => {
+    const wsCheck = await verifyActiveWorkspaceExistsOnDisk().catch(() => ({
+      exists: false,
+      path: undefined,
+      reason: 'check_failed',
+    }))
+    if (!wsCheck.exists || !wsCheck.path) {
+      showMcpFeedback(`⚠️ ${i18n.settings.tetherWorkspaceMissingHint}`)
+      return
+    }
+
     const urlInput = root.querySelector<HTMLInputElement>('#tether-url')
-    const workspaceInput = root.querySelector<HTMLInputElement>('#tether-workspace')
     const url = urlInput?.value.trim() || 'http://localhost:7432/sse'
-    const ws = workspaceInput?.value.trim() || ''
+    const ws = wsCheck.path
 
     let target = tetherServer
     if (!target) {
-      const id = await addMcpServer({ name: 'tether', url, workspace: ws })
+      const id = await addMcpServer({ name: 'tether', url })
       const list = await listMcpServers()
       target = list.find((s) => s.id === id)
     } else {
-      await updateMcpServer(target.id!, { url, workspace: ws })
+      await updateMcpServer(target.id!, { url })
       target.url = url
-      target.workspace = ws
     }
     if (!target) return
 
-    showMcpFeedback(`Iniciando /auth/connect con Tether (${target.url})...`)
+    showMcpFeedback(`Iniciando /auth/connect con Tether (${target.url}) en workspace "${ws}"...`)
     try {
       await authenticateMcpServer(target, {
         forceReconnect: true,
         workspace: ws,
         onAuthStatus: (msg) => showMcpFeedback(msg),
       })
-      const report = await analyzeAndAssignMcpCapabilities({ forceRefresh: true })
+      const report = await analyzeAndAssignMcpCapabilities({
+        forceRefresh: true,
+        authContext: { workspace: ws },
+      })
       showMcpFeedback(
-        `✅ Conectado a Tether: ${report.tools.length} herramientas MCP descubiertas y asignadas a roles SDLC.`,
+        `✅ Conectado a Tether en "${ws}": ${report.tools.length} herramientas MCP descubiertas y asignadas a roles SDLC.`,
       )
       setTimeout(() => rerender(), 1200)
     } catch (err) {

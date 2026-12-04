@@ -406,7 +406,7 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
 
   const specFilePath = resolveLocalloopDocPath(
     `doc/fase-2-diseno-tecnico/${compId}.spec.md`,
-    comp.projectId,
+    scopedProjectRoot || comp.projectRootDir || ownerProject?.rootDir || comp.projectId,
   )
   const depsSequenceLines =
     (comp.dependsOn || []).length > 0
@@ -552,6 +552,7 @@ Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin
       : `Componente objetivo: ${comp.name} (\`${compId}\`)
 Descripción: ${comp.description}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
+Ruta canónica de persistencia de esta especificación en disco: \`${specFilePath}\`
 Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} definitiva (sin código fuente ejecutable): alcance, inventario cerrado de carpetas/ficheros/clases, contratos JSON/YAML e integración con sus dependencias, y diagrama Mermaid de secuencia.${feedbackBlock}`,
   })
 
@@ -769,6 +770,7 @@ export async function node_phase2_gatekeeper(state: SDLCStateType): Promise<Part
     ephemeralTaskPrompt: `Componente a validar: ${comp.name} (\`${compId}\`)
 Estado Objetivo: ${comp.targetState === 'TRANSITION' ? 'TRANSITION (requiere registro de deuda técnica)' : 'DESIRED'}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
+Ruta esperada de la especificación técnica en disco: \`${specArtifact?.specFilePath || comp.specFilePath || 'N/A'}\`
 ${existingPhase4Remedy?.formattedEvidenceMarkdown ? `\n${existingPhase4Remedy.formattedEvidenceMarkdown}\n` : ''}
 Emite un dictamen BREVE de validación:
 1. **Veredicto:** \`APROBADO\` | \`APROBADO CON DEUDA TÉCNICA\` | \`RECHAZADO (ACTUALIZAR FASE 2.1)\`

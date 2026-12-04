@@ -320,16 +320,23 @@ export function normalizeGuardrailPath(rawPath: string): string {
 }
 
 /**
- * Construye rutas canónicas de documentación de LocalLoop bajo `.localloop/[proyecto(opcional)]/...`.
+ * Construye rutas canónicas de documentación de LocalLoop bajo `.localloop/[carpetaRaizProyecto(opcional)]/...`.
+ * Prioriza siempre la carpeta raíz definida para el proyecto (`projectRootDir`) en lugar de IDs improvisados.
  */
-export function resolveLocalloopDocPath(relativeSubpath: string, projectId?: string): string {
+export function resolveLocalloopDocPath(relativeSubpath: string, projectRootDir?: string): string {
   const cleanSub = normalizeGuardrailPath(relativeSubpath).replace(/^\.localloop\/+/i, '')
-  const cleanProj = (projectId || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-  if (cleanProj && cleanProj !== 'default' && cleanProj !== '.') {
-    return normalizeGuardrailPath(`.localloop/${cleanProj}/${cleanSub}`)
+  const cleanSegments = normalizeGuardrailPath(projectRootDir || '')
+    .split('/')
+    .map((seg) =>
+      seg
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, ''),
+    )
+    .filter((seg) => seg && seg !== '.' && seg !== '..' && seg !== 'default')
+
+  if (cleanSegments.length > 0) {
+    return normalizeGuardrailPath(`.localloop/${cleanSegments.join('/')}/${cleanSub}`)
   }
   return normalizeGuardrailPath(`.localloop/${cleanSub}`)
 }

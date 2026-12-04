@@ -516,18 +516,51 @@ function getServerOriginKey(rawUrl: string): string {
   }
 }
 
-export function getCachedServerAuthToken(serverUrl: string, fallbackToken?: string): string | undefined {
-  if (fallbackToken) {
-    setCachedServerAuthToken(serverUrl, fallbackToken)
-    return fallbackToken
-  }
-  const originKey = getServerOriginKey(serverUrl)
-  return serverAuthTokenCache.get(originKey)
+function normalizeTetherWorkspaceKey(workspace?: string): string {
+  if (!workspace || typeof workspace !== 'string') return ''
+  const norm = workspace.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^[a-zA-Z]:\//.test(norm) ? norm.toLowerCase() : norm
 }
 
-export function setCachedServerAuthToken(serverUrl: string, token: string): void {
+function getAuthTokenCacheKey(serverUrl: string, workspace?: string): string {
   const originKey = getServerOriginKey(serverUrl)
-  serverAuthTokenCache.set(originKey, token)
+  const wsKey = normalizeTetherWorkspaceKey(workspace)
+  return wsKey ? `${originKey}::ws::${wsKey}` : originKey
+}
+
+function getStoredWorkspaceToken(server: StoredMcpServer, workspace?: string): string | undefined {
+  if (!isTetherServer(server)) {
+    return server.authToken
+  }
+  const wsKey = normalizeTetherWorkspaceKey(workspace)
+  if (wsKey) {
+    const mapped = server.authTokensByWorkspace?.[wsKey]?.token
+    if (mapped) return mapped
+    // Migración retrocompatible solo si el token legado pertenecía exactamente a este mismo workspace
+    if (server.authToken && normalizeTetherWorkspaceKey(server.workspace) === wsKey) {
+      return server.authToken
+    }
+    return undefined
+  }
+  return server.authToken
+}
+
+export function getCachedServerAuthToken(
+  serverUrl: string,
+  fallbackToken?: string,
+  workspace?: string,
+): string | undefined {
+  const cacheKey = getAuthTokenCacheKey(serverUrl, workspace)
+  if (fallbackToken) {
+    serverAuthTokenCache.set(cacheKey, fallbackToken)
+    return fallbackToken
+  }
+  return serverAuthTokenCache.get(cacheKey)
+}
+
+export function setCachedServerAuthToken(serverUrl: string, token: string, workspace?: string): void {
+  const cacheKey = getAuthTokenCacheKey(serverUrl, workspace)
+  serverAuthTokenCache.set(cacheKey, token)
 }
 
 /**
@@ -809,27 +842,29 @@ export async function authenticateMcpServer(
 
   const originKey = getServerOriginKey(server.url)
   const isTether = isTetherServer(server)
-  const rawWs = (context?.workspace || server.workspace || '').trim()
-  const normalizedWs = rawWs ? rawWs.replace(/\\/g, '/') : ''
+  const rawWs = (isTether ? context?.workspace || '' : context?.workspace || server.workspace || '').trim()
+  const normalizedWs = rawWs ? rawWs.replace(/\\/g, '/').replace(/\/+$/, '') : ''
+  const wsKey = normalizeTetherWorkspaceKey(normalizedWs)
+  const authLockKey = isTether && wsKey ? `${originKey}::ws::${wsKey}` : originKey
 
   if (!context?.forceReconnect) {
-    const cachedWs = tetherTokenWorkspaceCache.get(originKey)
-    const wsChanged = isTether && normalizedWs && cachedWs && normalizedWs !== cachedWs
-    if (!wsChanged) {
-      const existingToken = getCachedServerAuthToken(server.url, server.authToken)
-      if (existingToken) {
-        serverAuthTokenCache.set(originKey, existingToken)
-        return existingToken
-      }
-      const inFlight = inFlightAuthPromises.get(originKey)
-      if (inFlight) {
-        return inFlight
-      }
-    } else {
-      // Si el workspace cambió en Tether, invalidar la sesión PTY y el token previo
-      clearTetherSessionsForOrigin(originKey)
-      serverAuthTokenCache.delete(originKey)
+    const storedTokenForWs = getStoredWorkspaceToken(server, normalizedWs)
+    const existingToken = getCachedServerAuthToken(
+      server.url,
+      storedTokenForWs,
+      isTether ? normalizedWs : undefined,
+    )
+    if (existingToken) {
+      setCachedServerAuthToken(server.url, existingToken, isTether ? normalizedWs : undefined)
+      return existingToken
     }
+    const inFlight = inFlightAuthPromises.get(authLockKey)
+    if (inFlight) {
+      return inFlight
+    }
+  } else if (isTether) {
+    clearTetherSessionsForOrigin(originKey, normalizedWs || undefined)
+    serverAuthTokenCache.delete(getAuthTokenCacheKey(server.url, normalizedWs || undefined))
   }
 
   const authPromise = (async (): Promise<string | null> => {
@@ -840,8 +875,7 @@ export async function authenticateMcpServer(
 
     const agentId = (context?.agentId || server.agentId || `localloop-agent-${generatedGuid}`).trim()
     const agentName = (context?.agentName || server.agentName || 'LocalLoop SDLC Agent').trim()
-    const rawWs = (context?.workspace || server.workspace || '').trim()
-    if (isTetherServer(server) && rawWs.includes('...')) {
+    if (isTether && rawWs.includes('...')) {
       throw new Error(
         `[Tether Error Crítico] La ruta de workspace para Tether contiene puntos suspensivos ficticios ("${rawWs}"). Debes indicar la ruta absoluta real en el disco anfitrión.`,
       )
@@ -969,8 +1003,9 @@ export async function authenticateMcpServer(
       return null
     }
 
-    setCachedServerAuthToken(server.url, obtainedToken)
-    setCachedServerAuthToken(workingOriginUrl, obtainedToken)
+    const effectiveTokenWs = isTether ? normalizedWs || undefined : undefined
+    setCachedServerAuthToken(server.url, obtainedToken, effectiveTokenWs)
+    setCachedServerAuthToken(workingOriginUrl, obtainedToken, effectiveTokenWs)
 
     // Si el servidor devolvió el token de inmediato pero requiere que el usuario apruebe en la UI/CLI de Tether
     // para activarlo, sondeamos hasta que deje de devolver 401/403 (cuando waitForApproval !== false).
@@ -1000,13 +1035,23 @@ export async function authenticateMcpServer(
       }
     }
 
+    const nextTokensByWorkspace = isTether && wsKey
+      ? {
+          ...(server.authTokensByWorkspace || {}),
+          [wsKey]: {
+            token: obtainedToken,
+            agentId,
+            authorizedAt: new Date().toISOString(),
+          },
+        }
+      : server.authTokensByWorkspace
+
     if (server.id) {
       try {
         await updateMcpServer(server.id, {
-          authToken: obtainedToken,
+          ...(isTether ? { authTokensByWorkspace: nextTokensByWorkspace } : { authToken: obtainedToken, workspace }),
           agentId,
           agentName,
-          workspace,
           authStatus: 'authorized',
         })
       } catch {
@@ -1014,10 +1059,14 @@ export async function authenticateMcpServer(
       }
     }
 
-    server.authToken = obtainedToken
+    if (isTether) {
+      server.authTokensByWorkspace = nextTokensByWorkspace
+    } else {
+      server.authToken = obtainedToken
+      server.workspace = workspace
+    }
     server.agentId = agentId
     server.agentName = agentName
-    server.workspace = workspace
     server.authStatus = 'authorized'
 
     trace('mcp.auth.connect.authorized', {
@@ -1033,11 +1082,11 @@ export async function authenticateMcpServer(
     return obtainedToken
   })()
 
-  inFlightAuthPromises.set(originKey, authPromise)
+  inFlightAuthPromises.set(authLockKey, authPromise)
   try {
     return await authPromise
   } finally {
-    inFlightAuthPromises.delete(originKey)
+    inFlightAuthPromises.delete(authLockKey)
   }
 }
 
@@ -1326,7 +1375,25 @@ async function invokeMcpServerRpc(
   authContext?: McpAuthConnectContext,
 ): Promise<{ result?: unknown; error?: { code?: number; message?: string } } | null> {
   const serverUrl = server.url
-  let authToken = getCachedServerAuthToken(serverUrl, server.authToken)
+  const isTether = isTetherServer(server)
+  const effectiveWs = isTether ? authContext?.workspace?.trim() || undefined : undefined
+  let authToken = getCachedServerAuthToken(
+    serverUrl,
+    getStoredWorkspaceToken(server, effectiveWs),
+    effectiveWs,
+  )
+
+  // Si es Tether con workspace de sesión explícito y aún no existe token autorizado para ESE workspace,
+  // autenticar en `/auth/connect` antes de enviar cualquier RPC para nunca reutilizar un token de otra sesión.
+  if (isTether && effectiveWs && !authToken) {
+    const freshToken = await authenticateMcpServer(server, {
+      ...authContext,
+      workspace: effectiveWs,
+    })
+    if (freshToken) {
+      authToken = freshToken
+    }
+  }
 
   const attemptRpcWithToken = async (
     token?: string,
@@ -1456,8 +1523,6 @@ async function invokeMcpServerRpc(
   }
 
   // Si aún no tenemos token pero el servidor es tether (o puerto 7432), autenticar proactivamente en /auth/connect
-  const isTether = isTetherServer(server)
-
   const firstAttempt = await attemptRpcWithToken(authToken)
   if (firstAttempt.payload) {
     return firstAttempt.payload
@@ -1649,11 +1714,6 @@ export async function callMcpTool(
       tool.qualifiedName.toLowerCase().includes('tether')
     const isSessionOpen = /\b(session_open|open_session|create_session)\b/i.test(tool.name)
 
-    const serverAbsWorkspace =
-      matchedServer.workspace && isAbsoluteOsPath(matchedServer.workspace) && !matchedServer.workspace.includes('...')
-        ? matchedServer.workspace.trim()
-        : undefined
-
     if (isTetherTool) {
       const schemaProps = (tool.inputSchema?.properties as Record<string, unknown>) || {}
       const schemaRequired = Array.isArray(tool.inputSchema?.required)
@@ -1695,13 +1755,13 @@ export async function callMcpTool(
         if ((isSessionExec || 'command' in schemaProps) && typeof sanitizedArgs.command === 'string') {
           sanitizedArgs.command = sanitizeCommandForTether(
             sanitizedArgs.command,
-            authContext?.workspace || serverAbsWorkspace,
+            authContext?.workspace,
           )
         }
         if ('cmd' in schemaProps && typeof sanitizedArgs.cmd === 'string') {
           sanitizedArgs.cmd = sanitizeCommandForTether(
             sanitizedArgs.cmd,
-            authContext?.workspace || serverAbsWorkspace,
+            authContext?.workspace,
           )
         }
 
@@ -1718,7 +1778,7 @@ export async function callMcpTool(
             : undefined
         const knownSessionShell = explicitSessionId
           ? getTetherSessionShell(tool.serverUrl, explicitSessionId)
-          : getTetherSessionShell(tool.serverUrl, getTetherActiveSessionId(tool.serverUrl))
+          : getTetherSessionShell(tool.serverUrl, getTetherActiveSessionId(tool.serverUrl, authContext?.workspace))
 
         let resolvedExecShell: string | undefined
         if (toolAcceptsShell) {
@@ -1736,20 +1796,26 @@ export async function callMcpTool(
         if (isSessionMember) {
           if (resolvedExecShell) {
             // Evitar error `shell mismatch` en Tether: si la sesión explícita o cacheada corre un shell distinto,
-            // redirigir a la sesión activa de `resolvedExecShell` o dejar cadena vacía para auto-apertura transparente en Tether.
+            // redirigir a la sesión activa de `resolvedExecShell` para el workspace actual o dejar cadena vacía.
             if (explicitSessionId) {
               const explicitShell = getTetherSessionShell(tool.serverUrl, explicitSessionId)
               if (explicitShell && explicitShell.toLowerCase() !== resolvedExecShell.toLowerCase()) {
-                sanitizedArgs.session_id = getTetherSessionForShell(tool.serverUrl, resolvedExecShell) ?? ''
+                sanitizedArgs.session_id =
+                  getTetherSessionForShell(tool.serverUrl, resolvedExecShell, false, authContext?.workspace) ?? ''
               }
             } else {
-              const matchingSid = getTetherSessionForShell(tool.serverUrl, resolvedExecShell)
+              const matchingSid = getTetherSessionForShell(
+                tool.serverUrl,
+                resolvedExecShell,
+                false,
+                authContext?.workspace,
+              )
               if (matchingSid !== undefined) {
                 sanitizedArgs.session_id = matchingSid
               }
             }
           } else if (!sanitizedArgs.session_id) {
-            const sid = getTetherActiveSessionId(tool.serverUrl)
+            const sid = getTetherActiveSessionId(tool.serverUrl, authContext?.workspace)
             if (sid) sanitizedArgs.session_id = sid
           }
 
@@ -1779,8 +1845,12 @@ export async function callMcpTool(
         if (typeof sanitizedArgs[dirKey] === 'string') {
           const rawDir = String(sanitizedArgs[dirKey]).trim()
           if (!rawDir || !isAbsoluteOsPath(rawDir)) {
-            if (serverAbsWorkspace) {
-              sanitizedArgs[dirKey] = serverAbsWorkspace
+            const sessionAbsWs =
+              authContext?.workspace && isAbsoluteOsPath(authContext.workspace) && !authContext.workspace.includes('...')
+                ? authContext.workspace.trim()
+                : undefined
+            if (sessionAbsWs) {
+              sanitizedArgs[dirKey] = sessionAbsWs
             } else {
               delete sanitizedArgs[dirKey]
             }
@@ -1839,7 +1909,7 @@ export async function callMcpTool(
 
       const mismatchMatch = /session\s+\\?"([^"\\]+)\\?"\s+runs\s+\\?"([^"\\]+)\\?"/i.exec(payloadStr)
       if (mismatchMatch?.[1] && mismatchMatch?.[2]) {
-        recordTetherSessionBinding(tool.serverUrl, mismatchMatch[1], mismatchMatch[2])
+        recordTetherSessionBinding(tool.serverUrl, mismatchMatch[1], mismatchMatch[2], authContext?.workspace)
       }
 
       const cmdForRetry =
@@ -1865,7 +1935,7 @@ export async function callMcpTool(
 
       const retryArgs: Record<string, unknown> = { ...sanitizedArgs, shell: retryShell }
       if (payloadStr.includes('shell mismatch:') || isPs5ChainingErr) {
-        retryArgs.session_id = getTetherSessionForShell(tool.serverUrl, retryShell, true) ?? ''
+        retryArgs.session_id = getTetherSessionForShell(tool.serverUrl, retryShell, true, authContext?.workspace) ?? ''
       }
 
       const retryPayload = await invokeMcpServerRpc(
@@ -1905,12 +1975,13 @@ export async function callMcpTool(
           typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : undefined,
         )
         if (extracted.sessionId) {
-          recordTetherSessionBinding(tool.serverUrl, extracted.sessionId, extracted.shell)
+          recordTetherSessionBinding(tool.serverUrl, extracted.sessionId, extracted.shell, authContext?.workspace)
         }
       } else if (/\b(session_close|close_session)\b/i.test(tool.name)) {
         removeTetherSessionBinding(
           tool.serverUrl,
           typeof sanitizedArgs.session_id === 'string' ? sanitizedArgs.session_id : undefined,
+          authContext?.workspace,
         )
       }
     }
@@ -2341,14 +2412,28 @@ export async function testContext7Connection(server: StoredMcpServer): Promise<{
 
 const tetherActiveSessionCache = new Map<string, string>()
 
-function clearTetherSessionsForOrigin(originKey: string): void {
-  tetherActiveSessionCache.delete(originKey)
-  const prefix = `${originKey}::`
+function getTetherScopeKey(serverUrl: string, workspace?: string): string {
+  const originKey = getServerOriginKey(serverUrl)
+  const wsKey = normalizeTetherWorkspaceKey(workspace)
+  return wsKey ? `${originKey}::ws::${wsKey}` : originKey
+}
+
+function clearTetherSessionsForOrigin(originKey: string, workspace?: string): void {
+  const wsKey = normalizeTetherWorkspaceKey(workspace)
+  const scopePrefix = wsKey ? `${originKey}::ws::${wsKey}` : originKey
+  for (const k of Array.from(tetherActiveSessionCache.keys())) {
+    if (k === scopePrefix || k.startsWith(`${scopePrefix}::`)) {
+      tetherActiveSessionCache.delete(k)
+    }
+  }
+  const prefix = `${scopePrefix}::`
   for (const k of Array.from(tetherSessionsByOriginAndShell.keys())) {
     if (k.startsWith(prefix)) tetherSessionsByOriginAndShell.delete(k)
   }
-  for (const k of Array.from(tetherSessionShellById.keys())) {
-    if (k.startsWith(prefix)) tetherSessionShellById.delete(k)
+  if (!wsKey) {
+    for (const k of Array.from(tetherSessionShellById.keys())) {
+      if (k.startsWith(`${originKey}::`)) tetherSessionShellById.delete(k)
+    }
   }
 }
 
@@ -2356,31 +2441,39 @@ export function recordTetherSessionBinding(
   serverUrl: string | undefined,
   sessionId: string,
   shell?: string,
+  workspace?: string,
 ): void {
   if (!serverUrl || !sessionId) return
   const originKey = getServerOriginKey(serverUrl)
-  tetherActiveSessionCache.set(originKey, sessionId)
+  const scopeKey = getTetherScopeKey(serverUrl, workspace)
+  tetherActiveSessionCache.set(scopeKey, sessionId)
   const cleanShell = shell?.trim()
   if (cleanShell) {
-    tetherSessionsByOriginAndShell.set(`${originKey}::${cleanShell.toLowerCase()}`, sessionId)
+    tetherSessionsByOriginAndShell.set(`${scopeKey}::${cleanShell.toLowerCase()}`, sessionId)
     tetherSessionShellById.set(`${originKey}::${sessionId}`, cleanShell)
   }
 }
 
-function removeTetherSessionBinding(serverUrl: string | undefined, sessionId?: string): void {
+function removeTetherSessionBinding(
+  serverUrl: string | undefined,
+  sessionId?: string,
+  workspace?: string,
+): void {
   if (!serverUrl) return
   const originKey = getServerOriginKey(serverUrl)
+  const scopeKey = getTetherScopeKey(serverUrl, workspace)
   if (!sessionId) {
-    clearTetherSessionsForOrigin(originKey)
+    clearTetherSessionsForOrigin(originKey, workspace)
     return
   }
-  if (tetherActiveSessionCache.get(originKey) === sessionId) {
-    tetherActiveSessionCache.delete(originKey)
+  for (const [k, v] of Array.from(tetherActiveSessionCache.entries())) {
+    if ((k === scopeKey || k === originKey || k.startsWith(`${originKey}::ws::`)) && v === sessionId) {
+      tetherActiveSessionCache.delete(k)
+    }
   }
   tetherSessionShellById.delete(`${originKey}::${sessionId}`)
-  const prefix = `${originKey}::`
   for (const [k, v] of Array.from(tetherSessionsByOriginAndShell.entries())) {
-    if (k.startsWith(prefix) && v === sessionId) {
+    if ((k.startsWith(`${scopeKey}::`) || k.startsWith(`${originKey}::`)) && v === sessionId) {
       tetherSessionsByOriginAndShell.delete(k)
     }
   }
@@ -2399,17 +2492,19 @@ export function getTetherSessionForShell(
   serverUrl: string | undefined,
   shell: string | undefined,
   strictMatchOnly = false,
+  workspace?: string,
 ): string | undefined {
   if (!serverUrl) return tetherActiveSessionCache.values().next().value
   const originKey = getServerOriginKey(serverUrl)
+  const scopeKey = getTetherScopeKey(serverUrl, workspace)
   const cleanShell = shell?.trim().toLowerCase()
   if (cleanShell) {
-    const exact = tetherSessionsByOriginAndShell.get(`${originKey}::${cleanShell}`)
+    const exact = tetherSessionsByOriginAndShell.get(`${scopeKey}::${cleanShell}`)
     if (exact) return exact
   }
   if (strictMatchOnly) return undefined
 
-  const activeSid = tetherActiveSessionCache.get(originKey)
+  const activeSid = tetherActiveSessionCache.get(scopeKey)
   if (!activeSid) return undefined
 
   const activeShell = tetherSessionShellById.get(`${originKey}::${activeSid}`)
@@ -2776,10 +2871,10 @@ export function resolveTetherShell(params?: {
   return 'cmd.exe'
 }
 
-export function getTetherActiveSessionId(serverUrl?: string): string | undefined {
+export function getTetherActiveSessionId(serverUrl?: string, workspace?: string): string | undefined {
   if (serverUrl) {
-    const originKey = getServerOriginKey(serverUrl)
-    return tetherActiveSessionCache.get(originKey)
+    const scopeKey = getTetherScopeKey(serverUrl, workspace)
+    return tetherActiveSessionCache.get(scopeKey)
   }
   return tetherActiveSessionCache.values().next().value
 }
@@ -2788,8 +2883,9 @@ export function setTetherActiveSessionId(
   serverUrl: string,
   sessionId: string,
   shell?: string,
+  workspace?: string,
 ): void {
-  recordTetherSessionBinding(serverUrl, sessionId, shell)
+  recordTetherSessionBinding(serverUrl, sessionId, shell, workspace)
 }
 
 export function clearTetherActiveSessions(): void {
@@ -2942,7 +3038,7 @@ export async function ensureTetherSession(
   })
 
   if (!options?.forceNew && serverUrl) {
-    const cachedSid = getTetherSessionForShell(serverUrl, targetShell)
+    const cachedSid = getTetherSessionForShell(serverUrl, targetShell, false, authContext?.workspace)
     if (cachedSid) {
       return cachedSid
     }
@@ -3021,6 +3117,7 @@ export async function ensureTetherSession(
           serverUrl || sessionOpenTool.serverUrl,
           extractedSessionId,
           extractedShell,
+          authContext?.workspace,
         )
         return extractedSessionId
       }
@@ -3034,7 +3131,7 @@ export async function ensureTetherSession(
 
   if (authContext?.sessionId) {
     if (serverUrl) {
-      recordTetherSessionBinding(serverUrl, authContext.sessionId, authContext.shell)
+      recordTetherSessionBinding(serverUrl, authContext.sessionId, authContext.shell, authContext.workspace)
     }
     return authContext.sessionId
   }
@@ -3197,7 +3294,7 @@ export async function executeCliViaMcp(
   }
 
   // 1b. Resolver y asignar el intérprete obligatorio `shell` para Tether MCP
-  const activeSidBeforeExec = getTetherActiveSessionId(cliTool.serverUrl)
+  const activeSidBeforeExec = getTetherActiveSessionId(cliTool.serverUrl, authContext?.workspace)
   const knownSessionShell = getTetherSessionShell(cliTool.serverUrl, activeSidBeforeExec)
   const needsShellParam =
     isTether &&
@@ -3229,8 +3326,8 @@ export async function executeCliViaMcp(
 
   if (isSessionBasedCli) {
     let sid = isTether
-      ? getTetherSessionForShell(cliTool.serverUrl, selectedShell)
-      : (authContext?.sessionId || getTetherActiveSessionId(cliTool.serverUrl))
+      ? getTetherSessionForShell(cliTool.serverUrl, selectedShell, false, authContext?.workspace)
+      : (authContext?.sessionId || getTetherActiveSessionId(cliTool.serverUrl, authContext?.workspace))
 
     if (!sid && isTether) {
       sid = await ensureTetherSession(cliTool.serverUrl, authContext, null, {
@@ -3466,5 +3563,209 @@ export async function executeCliViaMcp(
       output: errorMsg,
       exitCode: 1,
     }
+  }
+}
+
+function encodeUtf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  const chunkSize = 8192
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize)
+    binary += String.fromCharCode(...slice)
+  }
+  return btoa(binary)
+}
+
+/**
+ * Localiza una herramienta MCP directa de escritura de archivos (priorizando Tether).
+ */
+export function findFileWriteTool(report?: McpCapabilityAssignmentReport | null): McpToolDefinition | null {
+  const rep = report ?? getCachedMcpCapabilityReport()
+  if (!rep || rep.tools.length === 0) return null
+
+  const isWriteTool = (t: AnalyzedMcpToolCapability) => {
+    const name = t.tool.name.toLowerCase()
+    if (!/(?:^|_)(?:write|create|save)_?file\b|file_?write\b/i.test(name)) return false
+    const props = (t.tool.inputSchema?.properties as Record<string, unknown>) || {}
+    const hasPath = 'path' in props || 'file_path' in props || 'filePath' in props
+    const hasContent = 'content' in props || 'text' in props || 'data' in props
+    return hasPath && hasContent
+  }
+
+  const tetherWrite = rep.tools.find(
+    (t) =>
+      (t.tool.serverName.toLowerCase().includes('tether') ||
+        t.tool.qualifiedName.toLowerCase().includes('tether')) &&
+      isWriteTool(t),
+  )
+  if (tetherWrite) return tetherWrite.tool
+
+  const anyWrite = rep.tools.find(isWriteTool)
+  return anyWrite ? anyWrite.tool : null
+}
+
+export interface TetherDiskWriteResult {
+  ok: boolean
+  method?: 'mcp_write_tool' | 'tether_cli'
+  error?: string
+}
+
+/**
+ * Escribe un archivo en disco dentro de `workspacePath` utilizando Tether MCP
+ * como respaldo cuando el navegador ha perdido el permiso del `FileSystemDirectoryHandle`
+ * (p. ej. tras recargar o reanudar una sesión en un Web Worker).
+ */
+export async function writeFileViaTetherMcp(
+  relativePath: string,
+  content: string,
+  workspacePath: string,
+): Promise<TetherDiskWriteResult> {
+  const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '')
+  const cleanWs = workspacePath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!cleanRel || !cleanWs) {
+    return { ok: false, error: 'Ruta relativa o workspacePath vacíos.' }
+  }
+
+  const report = getCachedMcpCapabilityReport()
+  if (!report || report.tools.length === 0) {
+    return { ok: false, error: 'Sin reporte MCP en caché para escritura de respaldo.' }
+  }
+
+  const authContext: McpAuthConnectContext = {
+    agentId: 'localloop-fs-fallback',
+    agentName: 'LocalLoop (FS Disk Fallback)',
+    workspace: cleanWs,
+  }
+
+  // 1. Intentar herramienta directa de escritura de archivos si el servidor MCP la expone
+  const writeTool = findFileWriteTool(report)
+  if (writeTool) {
+    try {
+      const props = (writeTool.inputSchema?.properties as Record<string, unknown>) || {}
+      const pathKey = 'file_path' in props ? 'file_path' : 'filePath' in props ? 'filePath' : 'path'
+      const contentKey = 'text' in props && !('content' in props) ? 'text' : 'content'
+      const args: Record<string, unknown> = {
+        [pathKey]: cleanRel,
+        [contentKey]: content,
+      }
+      if ('workspace' in props) args.workspace = cleanWs
+      const res = await callMcpTool(writeTool, args, authContext)
+      const isErr = !res || /(?:"isError"\s*:\s*true|^\s*error\b)/i.test(res)
+      if (!isErr) {
+        trace('fs.file.written_to_disk_via_tether', {
+          path: cleanRel,
+          bytes: content.length,
+          method: 'mcp_write_tool',
+          tool: writeTool.qualifiedName,
+        })
+        return { ok: true, method: 'mcp_write_tool' }
+      }
+    } catch (err) {
+      trace('fs.file.tether_write_tool_failed', {
+        path: cleanRel,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  // 2. Fallback vía Tether CLI con codificación UTF-8 Base64 (troceada para soportar ficheros grandes en Windows)
+  const cliTool = findCliExecutionTool(report)
+  if (!cliTool) {
+    return { ok: false, error: 'No hay herramienta CLI de Tether disponible para respaldo en disco.' }
+  }
+
+  const isWindows = /^[a-zA-Z]:\//.test(cleanWs)
+  const b64 = encodeUtf8ToBase64(content)
+  const CHUNK_SIZE = 2800
+
+  try {
+    if (isWindows) {
+      const escapedRel = cleanRel.replace(/'/g, "''")
+      if (b64.length <= CHUNK_SIZE) {
+        const cmd =
+          `$p=Join-Path (Get-Location) '${escapedRel}'; ` +
+          `$d=[System.IO.Path]::GetDirectoryName($p); ` +
+          `if($d){[System.IO.Directory]::CreateDirectory($d)|Out-Null}; ` +
+          `[System.IO.File]::WriteAllBytes($p,[System.Convert]::FromBase64String('${b64}'))`
+        const execRes = await executeCliViaMcp(cmd, { ...authContext, shell: 'powershell' }, cliTool)
+        if (!execRes.ok || execRes.exitCode !== 0) {
+          return { ok: false, error: execRes.output || `exitCode=${execRes.exitCode}` }
+        }
+      } else {
+        const tmpRel = `.localloop/.tmp_write_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.b64`
+        const escapedTmp = tmpRel.replace(/'/g, "''")
+        const initCmd =
+          `$t=Join-Path (Get-Location) '${escapedTmp}'; ` +
+          `$td=[System.IO.Path]::GetDirectoryName($t); ` +
+          `if($td){[System.IO.Directory]::CreateDirectory($td)|Out-Null}; ` +
+          `Set-Content -LiteralPath $t -Value '${b64.slice(0, CHUNK_SIZE)}' -NoNewline -Encoding Ascii`
+        const initRes = await executeCliViaMcp(initCmd, { ...authContext, shell: 'powershell' }, cliTool)
+        if (!initRes.ok || initRes.exitCode !== 0) {
+          return { ok: false, error: initRes.output || `init exitCode=${initRes.exitCode}` }
+        }
+        for (let offset = CHUNK_SIZE; offset < b64.length; offset += CHUNK_SIZE) {
+          const chunk = b64.slice(offset, offset + CHUNK_SIZE)
+          const appendCmd = `Add-Content -LiteralPath (Join-Path (Get-Location) '${escapedTmp}') -Value '${chunk}' -NoNewline -Encoding Ascii`
+          const appRes = await executeCliViaMcp(appendCmd, { ...authContext, shell: 'powershell' }, cliTool)
+          if (!appRes.ok || appRes.exitCode !== 0) {
+            return { ok: false, error: appRes.output || `append exitCode=${appRes.exitCode}` }
+          }
+        }
+        const finalizeCmd =
+          `$p=Join-Path (Get-Location) '${escapedRel}'; ` +
+          `$t=Join-Path (Get-Location) '${escapedTmp}'; ` +
+          `$d=[System.IO.Path]::GetDirectoryName($p); ` +
+          `if($d){[System.IO.Directory]::CreateDirectory($d)|Out-Null}; ` +
+          `[System.IO.File]::WriteAllBytes($p,[System.Convert]::FromBase64String((Get-Content -LiteralPath $t -Raw))); ` +
+          `Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue`
+        const finRes = await executeCliViaMcp(finalizeCmd, { ...authContext, shell: 'powershell' }, cliTool)
+        if (!finRes.ok || finRes.exitCode !== 0) {
+          return { ok: false, error: finRes.output || `finalize exitCode=${finRes.exitCode}` }
+        }
+      }
+    } else {
+      const escapedRel = cleanRel.replace(/'/g, "'\\''")
+      if (b64.length <= CHUNK_SIZE) {
+        const cmd = `mkdir -p "$(dirname '${escapedRel}')" && printf '%s' '${b64}' | base64 -d > '${escapedRel}'`
+        const execRes = await executeCliViaMcp(cmd, { ...authContext, shell: 'bash' }, cliTool)
+        if (!execRes.ok || execRes.exitCode !== 0) {
+          return { ok: false, error: execRes.output || `exitCode=${execRes.exitCode}` }
+        }
+      } else {
+        const tmpRel = `.localloop/.tmp_write_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.b64`
+        const escapedTmp = tmpRel.replace(/'/g, "'\\''")
+        const initCmd = `mkdir -p "$(dirname '${escapedTmp}')" && printf '%s' '${b64.slice(0, CHUNK_SIZE)}' > '${escapedTmp}'`
+        const initRes = await executeCliViaMcp(initCmd, { ...authContext, shell: 'bash' }, cliTool)
+        if (!initRes.ok || initRes.exitCode !== 0) {
+          return { ok: false, error: initRes.output || `init exitCode=${initRes.exitCode}` }
+        }
+        for (let offset = CHUNK_SIZE; offset < b64.length; offset += CHUNK_SIZE) {
+          const chunk = b64.slice(offset, offset + CHUNK_SIZE)
+          const appRes = await executeCliViaMcp(
+            `printf '%s' '${chunk}' >> '${escapedTmp}'`,
+            { ...authContext, shell: 'bash' },
+            cliTool,
+          )
+          if (!appRes.ok || appRes.exitCode !== 0) {
+            return { ok: false, error: appRes.output || `append exitCode=${appRes.exitCode}` }
+          }
+        }
+        const finCmd = `mkdir -p "$(dirname '${escapedRel}')" && base64 -d '${escapedTmp}' > '${escapedRel}' && rm -f '${escapedTmp}'`
+        const finRes = await executeCliViaMcp(finCmd, { ...authContext, shell: 'bash' }, cliTool)
+        if (!finRes.ok || finRes.exitCode !== 0) {
+          return { ok: false, error: finRes.output || `finalize exitCode=${finRes.exitCode}` }
+        }
+      }
+    }
+
+    trace('fs.file.written_to_disk_via_tether', {
+      path: cleanRel,
+      bytes: content.length,
+      method: 'tether_cli',
+    })
+    return { ok: true, method: 'tether_cli' }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
 }

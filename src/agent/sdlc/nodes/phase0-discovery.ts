@@ -6,11 +6,11 @@ import {
   saveSdlcPhaseArtifact,
   upsertScopedEngramArtifact,
 } from '../../../memory/engram-memory'
-import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById, listMcpServers, updateSessionMetrics } from '../../../memory/app-db'
+import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById, updateSessionMetrics } from '../../../memory/app-db'
 import { SessionStatus } from '../../../enums'
 import { getSessionCallbacks } from '../../agent-graph'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
-import { isAbsoluteOsPath, isTetherServer } from '../../../mcp/mcp-client'
+import { isAbsoluteOsPath } from '../../../mcp/mcp-client'
 import { messageContentToString } from '../../../llm/llm-client'
 import { buildGlobalPhase0Anchor } from '../../context/context-assembler'
 import type { BusinessUseCase, Phase0ThreeStepData, SDLCStateType } from '../../sdlc-state'
@@ -93,13 +93,6 @@ export async function resolveRequiredSessionWorkspacePath(
     const saved = await getSavedWorkspaceHandle().catch(() => null)
     if (saved?.path && isAbsoluteOsPath(saved.path)) {
       resolvedWsPath = saved.path.trim()
-    }
-  }
-  if (!resolvedWsPath || !isAbsoluteOsPath(resolvedWsPath)) {
-    const servers = await listMcpServers().catch(() => [])
-    const tether = servers.find((s) => isTetherServer(s))
-    if (tether?.workspace && isAbsoluteOsPath(tether.workspace)) {
-      resolvedWsPath = tether.workspace.trim()
     }
   }
 

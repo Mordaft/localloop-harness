@@ -520,12 +520,16 @@ async function runTetherIntegrationTests(): Promise<void> {
         `No debe producirse shell mismatch al cambiar a git-bash: ${rawBashOut}`,
       )
       assert(
-        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'cmd.exe') === 'sess-1',
-        'Debe mantener sess-1 asociada a cmd.exe',
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'cmd.exe', false, 'c:/Users/alvar/git/localloop') === 'sess-1',
+        'Debe mantener sess-1 asociada a cmd.exe en su workspace',
       )
       assert(
-        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'git-bash') === 'sess-2',
-        'Debe asociar sess-2 a git-bash tras la ejecución',
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'git-bash', false, 'c:/Users/alvar/git/localloop') === 'sess-2',
+        'Debe asociar sess-2 a git-bash tras la ejecución en su workspace',
+      )
+      assert(
+        getTetherSessionForShell('http://127.0.0.1:7432/mcp', 'cmd.exe', false, 'c:/Users/alvar/git/otro-proyecto') === undefined,
+        'No debe reutilizar sess-1 de un workspace al cambiar a otro workspace distinto',
       )
 
       // 6c. Verificar que /auth/connect pobló tetherEnvironmentCache con las shells y versiones del host

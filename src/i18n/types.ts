@@ -207,7 +207,8 @@ export interface TranslationDictionary {
     tetherTitle: string
     tetherDesc: string
     tetherUrlLabel: string
-    tetherWorkspaceLabel: string
+    tetherWorkspaceSessionHint: string
+    tetherWorkspaceMissingHint: string
     tetherConnectBtn: string
     tetherSaveBtn: string
     tetherDeleteBtn: string

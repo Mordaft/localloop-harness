@@ -1,6 +1,7 @@
 import { heroIcon } from '../config/heroicons'
 import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums'
 import {
+  ensureWorkspaceDirectoryPermission,
   getActiveWorkspacePath,
   getWorkspaceDirectoryHandle,
   listWorkspaceFiles,
@@ -1750,9 +1751,11 @@ async function renderWorkspaceScreenImpl(
 
   if (session.workspacePath && isAbsoluteOsPath(session.workspacePath)) {
     setActiveWorkspacePath(session.workspacePath)
+    syncWorkerEnvironment()
   } else if (!session.workspacePath && getActiveWorkspacePath()) {
     session.workspacePath = getActiveWorkspacePath()
     await updateSessionMetrics(sessionId, { workspacePath: session.workspacePath })
+    syncWorkerEnvironment()
   }
   const activeFsPath = session.workspacePath || getActiveWorkspacePath()
 
@@ -3414,8 +3417,18 @@ async function renderWorkspaceScreenImpl(
     attachSdlcTimelineListeners(timelineContainer, timelineModel, timelineUiState, rebindTimeline)
   }
 
+  // Recupera permiso de escritura sobre el FileSystemDirectoryHandle guardado en IndexedDB
+  // aprovechando el gesto de usuario (click/submit) antes de lanzar o reanudar un turno en el Worker.
+  const ensureWorkspaceHandleForUserAction = async () => {
+    const restored = await ensureWorkspaceDirectoryPermission().catch(() => undefined)
+    if (restored) {
+      syncWorkerEnvironment()
+    }
+  }
+
   // Reanudar ejecución SDLC desde el último checkpoint guardado
   root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', async () => {
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3507,6 +3520,7 @@ async function renderWorkspaceScreenImpl(
       componentId: compId,
       generalNotes: notesVal || undefined,
     })
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3544,6 +3558,7 @@ async function renderWorkspaceScreenImpl(
       instructionsByConflict,
       generalNotes: notesVal || undefined,
     })
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3566,6 +3581,7 @@ async function renderWorkspaceScreenImpl(
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-phase3-tether-btn')?.addEventListener('click', async () => {
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3612,6 +3628,7 @@ async function renderWorkspaceScreenImpl(
       componentId: phase3RequestedCompId || undefined,
     })
 
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3624,6 +3641,7 @@ async function renderWorkspaceScreenImpl(
     const input = root.querySelector<HTMLInputElement>('#chat-prompt-input')
     const customText = input?.value.trim()
     if (input) input.value = ''
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3640,6 +3658,7 @@ async function renderWorkspaceScreenImpl(
 
   // Relanzamiento forzado de Fase 4 (cabecera y tarjeta HITL de Fase 4)
   const handleForceRerunPhase4 = async () => {
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3657,6 +3676,7 @@ async function renderWorkspaceScreenImpl(
 
   // Submit interactivo HITL 2: FASE 4 (Aprobación Formal)
   root.querySelector<HTMLButtonElement>('#hitl-approve-btn')?.addEventListener('click', async () => {
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3665,6 +3685,7 @@ async function renderWorkspaceScreenImpl(
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-reject-btn')?.addEventListener('click', async () => {
+    await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
@@ -3796,6 +3817,7 @@ async function renderWorkspaceScreenImpl(
       return
     }
 
+    await ensureWorkspaceHandleForUserAction()
     void runAgentSessionTurn(sessionId, text)
     void renderWorkspaceScreen(root, sessionId, rerender)
   })

@@ -1,9 +1,12 @@
 import { trace } from '../diagnostics'
-import { isAbsoluteOsPath, isTetherServer } from '../mcp/mcp-client'
+import {
+  isAbsoluteOsPath,
+  writeFileViaTetherMcp,
+  type TetherDiskWriteResult,
+} from '../mcp/mcp-client'
 import {
   getSavedWorkspaceHandle,
   listFileProposals,
-  listMcpServers,
   saveWorkspaceHandle,
 } from '../memory/app-db'
 
@@ -50,6 +53,18 @@ const BINARY_EXTENSIONS = new Set([
 let activeDirectoryHandle: FileSystemDirectoryHandle | undefined
 let activeWorkspacePath: string | undefined
 const virtualFileSystem = new Map<string, string>()
+
+type TetherDiskWriterFn = (
+  relativePath: string,
+  content: string,
+  workspacePath: string,
+) => Promise<TetherDiskWriteResult>
+
+let customTetherDiskWriterForTests: TetherDiskWriterFn | null = null
+
+export function setTetherDiskWriteFallbackForTests(writer: TetherDiskWriterFn | null): void {
+  customTetherDiskWriterForTests = writer
+}
 
 export function setWorkspaceDirectoryHandle(
   handle: FileSystemDirectoryHandle | undefined,
@@ -174,14 +189,6 @@ export function clearVirtualFiles(): void {
 export async function resolveOrPromptWorkspacePath(folderName: string): Promise<string | undefined> {
   const saved = await getSavedWorkspaceHandle().catch(() => null)
   let suggested = saved?.path || activeWorkspacePath || ''
-
-  if (!suggested) {
-    const servers = await listMcpServers().catch(() => [])
-    const tether = servers.find((s) => isTetherServer(s))
-    if (tether?.workspace && isAbsoluteOsPath(tether.workspace) && !tether.workspace.includes('...')) {
-      suggested = tether.workspace.trim()
-    }
-  }
 
   // Si no hay suggested, comprobar si recordamos el directorio padre previo en localStorage
   if (!suggested && typeof window !== 'undefined' && window.localStorage) {
@@ -319,6 +326,124 @@ export async function restoreSavedWorkspaceDirectory(): Promise<FileSystemDirect
     // Permission not yet re-granted
   }
   return undefined
+}
+
+/**
+ * Debe invocarse dentro de un gesto de usuario en el hilo principal (p. ej. pulsar "Reanudar",
+ * enviar un mensaje de chat o confirmar un HITL). Si el `FileSystemDirectoryHandle` guardado en
+ * IndexedDB perdió el permiso `granted` tras recargar o reabrir el navegador (estado `prompt`),
+ * solicita explícitamente `requestPermission({ mode: 'readwrite' })` para recuperar la escritura
+ * directa a disco antes de reanudar el Web Worker.
+ */
+export async function ensureWorkspaceDirectoryPermission(): Promise<FileSystemDirectoryHandle | undefined> {
+  const existing = activeDirectoryHandle
+  if (existing) {
+    const permHandle = existing as unknown as {
+      queryPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+      requestPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+    }
+    try {
+      if (typeof permHandle.queryPermission === 'function') {
+        const st = await permHandle.queryPermission({ mode: 'readwrite' })
+        if (st === 'granted') return existing
+        if (typeof permHandle.requestPermission === 'function') {
+          const req = await permHandle.requestPermission({ mode: 'readwrite' })
+          if (req === 'granted') return existing
+        }
+      } else {
+        return existing
+      }
+    } catch {
+      // Fallback a recuperar desde IndexedDB
+    }
+  }
+
+  const saved = await getSavedWorkspaceHandle().catch(() => null)
+  if (saved?.path && isAbsoluteOsPath(saved.path) && !activeWorkspacePath) {
+    activeWorkspacePath = saved.path.trim().replace(/\\/g, '/')
+  }
+  if (!saved?.handle) return undefined
+
+  const permHandle = saved.handle as unknown as {
+    queryPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+    requestPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+  }
+
+  try {
+    let state: PermissionState = 'granted'
+    if (typeof permHandle.queryPermission === 'function') {
+      state = await permHandle.queryPermission({ mode: 'readwrite' })
+    }
+    if (state !== 'granted' && typeof permHandle.requestPermission === 'function') {
+      state = await permHandle.requestPermission({ mode: 'readwrite' })
+    }
+    if (state === 'granted') {
+      activeDirectoryHandle = saved.handle
+      if (activeWorkspacePath) {
+        ;(saved.handle as any).path = activeWorkspacePath
+      }
+      trace('fs.workspace.permission_restored', {
+        name: saved.handle.name,
+        path: activeWorkspacePath,
+      })
+      return saved.handle
+    }
+  } catch (err) {
+    trace('fs.workspace.permission_restore_failed', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+  return undefined
+}
+
+export interface WorkspaceDiskCheckResult {
+  exists: boolean
+  path?: string
+  reason?: string
+}
+
+/**
+ * Valida si `getActiveWorkspacePath()` corresponde a una ruta absoluta válida y existente
+ * en el sistema de archivos local (verificando el acceso real mediante el `FileSystemDirectoryHandle`).
+ */
+export async function verifyActiveWorkspaceExistsOnDisk(): Promise<WorkspaceDiskCheckResult> {
+  if (!activeDirectoryHandle) {
+    await restoreSavedWorkspaceDirectory().catch(() => undefined)
+  }
+
+  const wsPath = getActiveWorkspacePath()?.trim()
+  if (!wsPath || !isAbsoluteOsPath(wsPath)) {
+    return { exists: false, reason: 'no_active_workspace_path' }
+  }
+
+  const handle = activeDirectoryHandle
+  if (!handle) {
+    return { exists: false, path: wsPath, reason: 'no_directory_handle' }
+  }
+
+  try {
+    const iterableHandle = handle as unknown as {
+      queryPermission?: (opts: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>
+      values?: () => AsyncIterableIterator<FileSystemHandle>
+    }
+    if (typeof iterableHandle.queryPermission === 'function') {
+      const perm = await iterableHandle.queryPermission({ mode: 'read' })
+      if (perm !== 'granted') {
+        return { exists: false, path: wsPath, reason: `permission_${perm}` }
+      }
+    }
+    if (typeof iterableHandle.values === 'function') {
+      const iter = iterableHandle.values()
+      await iter.next()
+    }
+    return { exists: true, path: wsPath }
+  } catch (err) {
+    return {
+      exists: false,
+      path: wsPath,
+      reason: err instanceof Error ? err.name || err.message : String(err),
+    }
+  }
 }
 
 export async function listWorkspaceFiles(maxFiles = 200): Promise<WorkspaceFileEntry[]> {
@@ -555,6 +680,32 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
       throw err
     }
   } else {
+    // Fallback de persistencia real a disco vía Tether MCP si el navegador perdió el permiso del handle
+    // (p. ej. al reanudar tras recargar la pestaña o reiniciar el navegador) pero conocemos `activeWorkspacePath`.
+    if (activeWorkspacePath) {
+      const writer = customTetherDiskWriterForTests ?? writeFileViaTetherMcp
+      const tetherRes = await writer(normalized, stringContent, activeWorkspacePath).catch(
+        (err): TetherDiskWriteResult => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      )
+      if (tetherRes.ok) {
+        trace('fs.file.written_to_disk_via_tether_fallback', {
+          path: normalized,
+          bytes: stringContent.length,
+          method: tetherRes.method || 'tether_cli',
+        })
+        return
+      }
+      trace('fs.file.written_to_virtual', {
+        path: normalized,
+        bytes: stringContent.length,
+        tetherFallbackAttempted: true,
+        tetherFallbackError: tetherRes.error,
+      })
+      return
+    }
     trace('fs.file.written_to_virtual', { path: normalized, bytes: stringContent.length })
   }
 }
