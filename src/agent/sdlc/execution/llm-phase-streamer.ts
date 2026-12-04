@@ -23,7 +23,7 @@ import {
 } from '../../../memory/engram-memory'
 import { executeWebGuidanceTool, getWebGuidanceToolSpecs } from '../../../memory/web-guidance-manager'
 import {
-  SlmConcurrencyGate,
+  getConcurrencyGateForProfile,
   procesarNodoScope,
   streamChatCompletion,
   type ChatMessage,
@@ -31,7 +31,12 @@ import {
   type OpenAiToolSpec,
   type ParsedToolCall,
 } from '../../../llm/llm-client'
-import { getLlmConfig } from '../../../llm/llm-config'
+import {
+  getLlmConfig,
+  isCodingOperation,
+  resolveEffectiveLlmConfig,
+  type LlmModelProfile,
+} from '../../../llm/llm-config'
 import { getEngramToolSpecs, getSessionCallbacks } from '../../agent-graph'
 import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById } from '../../../memory/app-db'
 import {
@@ -234,6 +239,8 @@ export async function streamLlmPhase(params: {
   assembledContext?: AssembledPhaseContext
   /** Activa modo catálogo estable de herramientas (nativas + MCP validadas) con guardrail de rol en runtime. */
   stableToolCatalog?: boolean
+  /** Perfil de modelo explícito (`primary` o `coding`). Si se omite, se infiere automáticamente del rol/fase. */
+  modelProfile?: LlmModelProfile
   images?: Array<{ dataUrl: string; mimeType?: string; detail?: string }>
   tools?: OpenAiToolSpec[]
   toolChoice?: 'auto' | 'required' | 'none'
@@ -278,6 +285,10 @@ export async function streamLlmPhase(params: {
   }
 
   const effectiveRoleId = inferRoleIdForPhase(phaseName, sdlcPhase, params.roleId)
+  const requestedModelProfile: LlmModelProfile =
+    params.modelProfile ??
+    (isCodingOperation({ roleId: effectiveRoleId, sdlcPhase }) ? 'coding' : 'primary')
+  const effectiveLlm = resolveEffectiveLlmConfig(requestedModelProfile, config)
   const mcpAuthContext = {
     agentId: sessionId ? `localloop-session-${sessionId}` : 'localloop-sdlc-agent',
     agentName: `LocalLoop (${effectiveRoleId})`,
@@ -379,13 +390,13 @@ export async function streamLlmPhase(params: {
   }
 
   trace(
-    `[SDLCGraph] Invocando LLM (${config.model}) en ${config.baseUrl} para: ${phaseName} con ${publishedTools.length} herramientas publicadas: ${publishedTools.map((t) => t.function.name).join(', ')}`,
+    `[SDLCGraph] Invocando LLM (${effectiveLlm.model}${effectiveLlm.usesDedicatedCodingModel ? ' [coding]' : ''}) en ${effectiveLlm.baseUrl} para: ${phaseName} con ${publishedTools.length} herramientas publicadas: ${publishedTools.map((t) => t.function.name).join(', ')}`,
   )
 
   if (callbacks && sessionId) {
     callbacks.onThinking?.({
       sessionId,
-      thought: `Consultando modelo LLM ${config.model} (${config.baseUrl}) con herramientas [${publishedTools.map((t) => t.function.name).join(', ')}] para ${phaseName}...`,
+      thought: `Consultando modelo LLM ${effectiveLlm.model} (${effectiveLlm.baseUrl}) con herramientas [${publishedTools.map((t) => t.function.name).join(', ')}] para ${phaseName}...`,
       phase: 'thinking',
       sdlcPhase,
     })
@@ -393,7 +404,7 @@ export async function streamLlmPhase(params: {
       sessionId,
       contentSoFar: '',
       delta: '',
-      thought: `Analizando ${phaseName} con ${config.model}...`,
+      thought: `Analizando ${phaseName} con ${effectiveLlm.model}...`,
       phase: phaseName,
       sdlcPhase,
     })
@@ -448,6 +459,7 @@ export async function streamLlmPhase(params: {
 
       const response = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_iter_${iteration + 1}`,
+        modelProfile: requestedModelProfile,
         messages: conversationMessages,
         tools: publishedTools,
         toolChoice: iteration === 0 ? (params.toolChoice ?? 'auto') : 'auto',
@@ -696,7 +708,7 @@ export async function streamLlmPhase(params: {
               normalizedTasks,
               String(tc.args.workGoal ?? tc.args.taskDescription ?? phaseName),
             )
-            const gate = new SlmConcurrencyGate(config.maxConcurrency)
+            const gate = getConcurrencyGateForProfile(requestedModelProfile)
 
             // Ordenar subtareas por capa arquitectónica (tipos -> servicios/adaptadores -> componentes UI -> HTML/CSS -> tests)
             // para que cada sub-agente conozca los contratos, clases y rutas reales generados por las capas previas.
@@ -744,8 +756,9 @@ export async function streamLlmPhase(params: {
                   codeContent,
                   baseInstructions: `${enrichedSystemPrompt}\n\nREGLA DE CÓDIGO LIMPIO EN SUB-AGENTE: En "ejecutar_tarea_atomica", el campo "tarea_realizada" debe contener EXCLUSIVAMENTE el código fuente válido del archivo "${targetPath}", sin bloques Markdown (\`\`\`), sin introducciones en prosa y sin mensajes de error.`,
                   maxDepth: config.maxDepth,
-                  maxConcurrency: config.maxConcurrency,
+                  maxConcurrency: effectiveLlm.maxConcurrency,
                   concurrencyGate: gate,
+                  modelProfile: requestedModelProfile,
                   onThinking: (t) => {
                     if (sessionId) {
                       callbacks?.onThinking?.({
@@ -934,6 +947,7 @@ export async function streamLlmPhase(params: {
       const priorAccumulated = accumulatedContent
       const synthResponse = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_final_synth`,
+        modelProfile: requestedModelProfile,
         messages: conversationMessages,
         tools: [],
         toolChoice: 'none',
@@ -992,6 +1006,7 @@ export async function streamLlmPhase(params: {
         try {
           const correctedResp = await streamChatCompletion({
             scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_guardrail_fix`,
+            modelProfile: requestedModelProfile,
             messages: conversationMessages,
             tools: [],
             toolChoice: 'none',
@@ -1079,7 +1094,7 @@ export async function streamLlmPhase(params: {
 
     if (mustUseLiveLlm) {
       throw new Error(
-        `El servidor LLM local (${config.baseUrl} — modelo "${config.model}") devolvió una respuesta vacía durante "${phaseName}".`,
+        `El servidor LLM local (${effectiveLlm.baseUrl} — modelo "${effectiveLlm.model}") devolvió una respuesta vacía durante "${phaseName}".`,
       )
     }
   } catch (err) {
@@ -1087,7 +1102,7 @@ export async function streamLlmPhase(params: {
       const errMsg = err instanceof Error ? err.message : String(err)
       trace(`[SDLCGraph] Error crítico conectando con LLM local en sesión activa: ${errMsg}`)
       throw new Error(
-        `No se pudo conectar con el servidor LLM local en ${config.baseUrl} (modelo "${config.model}") durante "${phaseName}". Inicia o conecta tu motor LLM local (Ollama / LM Studio) y vuelve a intentarlo. Detalle: ${errMsg}`,
+        `No se pudo conectar con el servidor LLM local en ${effectiveLlm.baseUrl} (modelo "${effectiveLlm.model}") durante "${phaseName}". Inicia o conecta tu motor LLM local (Ollama / LM Studio) y vuelve a intentarlo. Detalle: ${errMsg}`,
       )
     }
     trace(`[SDLCGraph] Endpoint LLM no disponible (${err}). Usando motor arquitectónico con streaming interactivo.`)

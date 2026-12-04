@@ -1568,6 +1568,7 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
         exitCode: cliRes.exitCode,
         expectedPurpose: `Prueba unitaria y verificación TypeScript del componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        modelProfile: 'coding',
       })
 
       tetherPassed = cliRes.ok && lldVal.isValid
@@ -1801,6 +1802,7 @@ Emite el archivo o archivos corregidos completos usando fs_write_file o bloques 
         exitCode: assistedRes.exitCode,
         expectedPurpose: `Prueba unitaria asistida por humano (HITL) para el componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        modelProfile: 'coding',
       })
 
       const manualPassed = Boolean(assistedRes.confirmed && assistedRes.exitCode === 0 && lldVal.isValid)

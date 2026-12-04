@@ -1,5 +1,20 @@
 import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
 
+export type LlmModelProfile = 'primary' | 'coding'
+
+/**
+ * Configuración opcional de modelo local SLM/LLM dedicado exclusivamente
+ * a operaciones de programación (implementación/reparación de código) y pruebas unitarias.
+ * Si no está habilitado o configurado, el sistema utiliza el modelo principal.
+ */
+export interface CodingLlmConfig {
+  enabled: boolean
+  baseUrl: string
+  model: string
+  maxConcurrency: number
+  supportsVision?: boolean
+}
+
 export interface LlmConfig {
   baseUrl: string
   model: string
@@ -19,6 +34,23 @@ export interface LlmConfig {
    * (ej. Qwen3.8-Flash-Next), aplicando el aislamiento de rol en runtime.
    */
   stableToolCatalog?: boolean
+  /**
+   * Configuración opcional de modelo local SLM/LLM exclusivo para programación y pruebas unitarias.
+   * Su parámetro `maxConcurrency` es independiente del modelo principal.
+   */
+  codingModel?: CodingLlmConfig
+}
+
+export interface ResolvedLlmEndpointConfig {
+  profile: LlmModelProfile
+  usesDedicatedCodingModel: boolean
+  baseUrl: string
+  model: string
+  temperature: number
+  maxTokens: number
+  maxConcurrency: number
+  renderThinking: boolean
+  supportsVision?: boolean
 }
 
 const STORAGE_KEY = 'localloop-llm-config'
@@ -30,6 +62,14 @@ Reglas operativas:
 3. Entrega de tarea atómica: Cuando un sub-agente realiza una tarea que no se puede descomponer en otras, tiene que entregar obligatoriamente: 1) la tarea realizada (tarea_realizada), 2) la prueba automatizada implementada (prueba_automatizada), y 3) una evidencia verificable de haber ejecutado la prueba (evidencia_prueba).
 4. Pruebas en Navegador (Iframe Sandbox) y JS: Usa run_browser_sandbox para probar en el navegador mediante un sandbox en iframe (consultando el DOM resultante, los logs de consola/errores y obteniendo una captura del área renderizada) o run_sandboxed_js para lógica JS aislada.
 5. Cuando necesites crear o modificar un archivo, invoca fs_write_file indicando el path y el contenido completo actualizado.`
+
+export const defaultCodingLlmConfig: CodingLlmConfig = {
+  enabled: false,
+  baseUrl: 'http://localhost:11434/v1',
+  model: '',
+  maxConcurrency: 2,
+  supportsVision: undefined,
+}
 
 export const defaultLlmConfig: LlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
@@ -45,6 +85,62 @@ export const defaultLlmConfig: LlmConfig = {
   renderThinking: false,
   supportsVision: false,
   stableToolCatalog: false,
+  codingModel: undefined,
+}
+
+const CODING_ROLE_IDS = new Set([
+  'Component_Implementer',
+  'UnitTest_Engineer',
+  'skill_coder',
+])
+
+export function isCodingOperation(params: {
+  roleId?: string
+  sdlcPhase?: string
+  skill?: string
+}): boolean {
+  if (params.roleId && CODING_ROLE_IDS.has(params.roleId)) return true
+  if (params.skill && CODING_ROLE_IDS.has(params.skill)) return true
+  if (params.sdlcPhase === '3_COMPONENT_CONSTRUCTION') return true
+  return false
+}
+
+export function isCodingModelConfigured(config?: LlmConfig): boolean {
+  const cfg = config ?? getLlmConfig()
+  const coding = cfg.codingModel
+  if (!coding || !coding.enabled) return false
+  return Boolean(coding.baseUrl?.trim() && coding.model?.trim())
+}
+
+export function resolveEffectiveLlmConfig(
+  profile: LlmModelProfile = 'primary',
+  config?: LlmConfig,
+): ResolvedLlmEndpointConfig {
+  const cfg = config ?? getLlmConfig()
+  if (profile === 'coding' && isCodingModelConfigured(cfg) && cfg.codingModel) {
+    return {
+      profile: 'coding',
+      usesDedicatedCodingModel: true,
+      baseUrl: cfg.codingModel.baseUrl,
+      model: cfg.codingModel.model,
+      temperature: cfg.temperature,
+      maxTokens: cfg.maxTokens,
+      maxConcurrency: cfg.codingModel.maxConcurrency,
+      renderThinking: cfg.renderThinking,
+      supportsVision: cfg.codingModel.supportsVision,
+    }
+  }
+  return {
+    profile: 'primary',
+    usesDedicatedCodingModel: false,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    temperature: cfg.temperature,
+    maxTokens: cfg.maxTokens,
+    maxConcurrency: cfg.maxConcurrency,
+    renderThinking: cfg.renderThinking,
+    supportsVision: cfg.supportsVision,
+  }
 }
 
 export const VISION_MODEL_PATTERN =
@@ -95,17 +191,112 @@ export async function checkModelVisionSupport(config?: LlmConfig): Promise<boole
   return false
 }
 
+function cloneLlmConfig(config: LlmConfig): LlmConfig {
+  return {
+    ...config,
+    codingModel: config.codingModel ? { ...config.codingModel } : undefined,
+  }
+}
+
+function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const candidate = raw as Partial<CodingLlmConfig>
+  const enabled = Boolean(candidate.enabled)
+  const rawBaseUrl = typeof candidate.baseUrl === 'string' ? candidate.baseUrl.trim() : ''
+  let normalizedBaseUrl = rawBaseUrl
+  if (rawBaseUrl) {
+    try {
+      const parsedUrl = new URL(rawBaseUrl)
+      if (['http:', 'https:'].includes(parsedUrl.protocol)) {
+        normalizedBaseUrl = parsedUrl.toString().replace(/\/$/, '')
+      } else {
+        normalizedBaseUrl = ''
+      }
+    } catch {
+      normalizedBaseUrl = ''
+    }
+  }
+  const model = typeof candidate.model === 'string' ? candidate.model.trim() : ''
+  const maxConcurrency =
+    Number.isInteger(candidate.maxConcurrency) &&
+    (candidate.maxConcurrency as number) >= 1 &&
+    (candidate.maxConcurrency as number) <= 6
+      ? (candidate.maxConcurrency as number)
+      : defaultCodingLlmConfig.maxConcurrency
+  const supportsVision =
+    typeof candidate.supportsVision === 'boolean' ? candidate.supportsVision : undefined
+
+  return {
+    enabled: enabled && Boolean(normalizedBaseUrl && model),
+    baseUrl: normalizedBaseUrl || defaultCodingLlmConfig.baseUrl,
+    model,
+    maxConcurrency,
+    supportsVision,
+  }
+}
+
+function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLlmConfig | undefined {
+  if (!raw) return undefined
+  const enabled = Boolean(raw.enabled)
+  const rawBaseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  const maxConcurrency = Number.isInteger(raw.maxConcurrency)
+    ? Math.min(6, Math.max(1, raw.maxConcurrency))
+    : defaultCodingLlmConfig.maxConcurrency
+  const supportsVision = typeof raw.supportsVision === 'boolean' ? raw.supportsVision : undefined
+
+  if (enabled) {
+    if (!rawBaseUrl) {
+      throw new Error('Debes indicar la URL del runtime para el modelo de programación y pruebas unitarias.')
+    }
+    const url = new URL(rawBaseUrl)
+    if (!['http:', 'https:'].includes(url.protocol)) {
+      throw new Error('La URL del runtime del modelo de programación debe usar HTTP o HTTPS.')
+    }
+    if (!model) {
+      throw new Error('Debes indicar el nombre del modelo LLM/SLM para programación y pruebas unitarias.')
+    }
+    return {
+      enabled: true,
+      baseUrl: url.toString().replace(/\/$/, ''),
+      model,
+      maxConcurrency,
+      supportsVision,
+    }
+  }
+
+  let normalizedBaseUrl = defaultCodingLlmConfig.baseUrl
+  if (rawBaseUrl) {
+    try {
+      const url = new URL(rawBaseUrl)
+      if (['http:', 'https:'].includes(url.protocol)) {
+        normalizedBaseUrl = url.toString().replace(/\/$/, '')
+      }
+    } catch {
+      normalizedBaseUrl = defaultCodingLlmConfig.baseUrl
+    }
+  }
+
+  return {
+    enabled: false,
+    baseUrl: normalizedBaseUrl,
+    model,
+    maxConcurrency,
+    supportsVision,
+  }
+}
+
 let workerConfigOverride: LlmConfig | undefined
 
 export function setWorkerLlmConfig(config: LlmConfig): void {
-  workerConfigOverride = { ...config }
+  workerConfigOverride = cloneLlmConfig(config)
 }
 
 export function getLlmConfig(): LlmConfig {
-  if (workerConfigOverride) return { ...workerConfigOverride }
-  if (typeof localStorage === 'undefined') return { ...defaultLlmConfig }
+  if (workerConfigOverride) return cloneLlmConfig(workerConfigOverride)
+  if (typeof localStorage === 'undefined') return cloneLlmConfig(defaultLlmConfig)
   const saved = localStorage.getItem(STORAGE_KEY)
-  if (!saved) return { ...defaultLlmConfig }
+  if (!saved) return cloneLlmConfig(defaultLlmConfig)
   try {
     const parsed = { ...defaultLlmConfig, ...(JSON.parse(saved) as Partial<LlmConfig>) }
     if (!parsed.maxTokens || parsed.maxTokens < 256) parsed.maxTokens = defaultLlmConfig.maxTokens
@@ -130,9 +321,10 @@ export function getLlmConfig(): LlmConfig {
     parsed.renderThinking = typeof parsed.renderThinking === 'boolean' ? parsed.renderThinking : false
     parsed.supportsVision = typeof parsed.supportsVision === 'boolean' ? parsed.supportsVision : undefined
     parsed.stableToolCatalog = typeof parsed.stableToolCatalog === 'boolean' ? parsed.stableToolCatalog : false
+    parsed.codingModel = normalizeCodingModelForRead(parsed.codingModel)
     return parsed
   } catch {
-    return { ...defaultLlmConfig }
+    return cloneLlmConfig(defaultLlmConfig)
   }
 }
 
@@ -144,6 +336,7 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
   if (!config.model.trim()) {
     throw new Error('Debes indicar el nombre del modelo LLM/SLM.')
   }
+  const normalizedCodingModel = normalizeCodingModelForSave(config.codingModel)
   const normalized: LlmConfig = {
     baseUrl: url.toString().replace(/\/$/, ''),
     model: config.model.trim(),
@@ -162,12 +355,13 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
     renderThinking: Boolean(config.renderThinking),
     supportsVision: typeof config.supportsVision === 'boolean' ? config.supportsVision : undefined,
     stableToolCatalog: Boolean(config.stableToolCatalog),
+    codingModel: normalizedCodingModel,
   }
-  workerConfigOverride = normalized
+  workerConfigOverride = cloneLlmConfig(normalized)
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
   }
-  return normalized
+  return cloneLlmConfig(normalized)
 }
 
 export async function testLlmConnection(config: Pick<LlmConfig, 'baseUrl'>): Promise<{

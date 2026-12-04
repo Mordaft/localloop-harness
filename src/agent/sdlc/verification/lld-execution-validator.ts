@@ -1,5 +1,6 @@
 import { trace } from '../../../diagnostics'
 import { streamChatCompletion, type ChatMessage } from '../../../llm/llm-client'
+import type { LlmModelProfile } from '../../../llm/llm-config'
 import {
   detectStaticErrorSignals,
   KNOWN_CLI_ERROR_PATTERNS,
@@ -21,6 +22,7 @@ export interface ValidateExecutionParams {
   exitCode?: number
   expectedPurpose?: string
   sessionId?: string
+  modelProfile?: LlmModelProfile
   customValidator?: (params: {
     command: string
     output: string
@@ -39,7 +41,7 @@ export interface ValidateExecutionParams {
 export async function validateExecutionWithLld(
   params: ValidateExecutionParams,
 ): Promise<LldExecutionValidationResult> {
-  const { command, output, exitCode = 0, expectedPurpose, sessionId, customValidator, signal } = params
+  const { command, output, exitCode = 0, expectedPurpose, sessionId, modelProfile, customValidator, signal } = params
 
   // 1. Si existe un validador inyectado (p. ej. en pruebas unitarias)
   if (customValidator) {
@@ -93,6 +95,7 @@ Evalúa críticamente si la salida anterior representa una validación 100% exit
 
     const llmRes = await streamChatCompletion({
       scopeId: `lld_val_${sessionId || 'adhoc'}_${Date.now().toString(36)}`,
+      modelProfile,
       messages,
       tools: [],
       requestTimeoutMs: 25000,

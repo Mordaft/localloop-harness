@@ -160,6 +160,22 @@ export interface TranslationDictionary {
     supportsVisionAuto: string
     supportsVisionEnabled: string
     supportsVisionDisabled: string
+    codingConnEyebrow: string
+    codingConnTitle: string
+    codingConnDesc: string
+    codingEnabledLabel: string
+    codingEnabledHint: string
+    codingBadgeActive: string
+    codingBadgeInactive: string
+    codingRuntimeUrlLabel: string
+    codingRuntimeUrlHint: string
+    codingModelLabel: string
+    codingModelPlaceholder: string
+    codingMaxConcurrencyLabel: string
+    codingMaxConcurrencyHint: string
+    codingSupportsVisionLabel: string
+    codingSupportsVisionHint: string
+    codingTestBtn: string
     budgetEyebrow: string
     budgetTitle: string
     budgetDesc: string

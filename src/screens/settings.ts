@@ -8,7 +8,12 @@ import {
 import { heroIcon } from '../config/heroicons'
 import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
 import { formatText, t } from '../i18n'
-import { getLlmConfig, saveLlmConfig, testLlmConnection } from '../llm/llm-config'
+import {
+  defaultCodingLlmConfig,
+  getLlmConfig,
+  saveLlmConfig,
+  testLlmConnection,
+} from '../llm/llm-config'
 import {
   analyzeAndAssignMcpCapabilities,
   authenticateMcpServer,
@@ -31,6 +36,8 @@ import { bindLangToggle, renderLangToggle, renderSidebar, toggleTheme } from './
 
 export async function renderSettingsScreen(root: HTMLElement, rerender: () => void): Promise<void> {
   const config = getLlmConfig()
+  const codingConfig = config.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: config.baseUrl }
+  const isCodingEnabled = Boolean(codingConfig.enabled)
   const brand = getBrandConfig()
   const mcpServers = await listMcpServers()
   const i18n = t()
@@ -132,6 +139,12 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                 </div>
 
                 <div class="md:col-span-2">
+                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxConcurrency">${i18n.settings.maxConcurrencyLabel}</label>
+                  <input id="maxConcurrency" name="maxConcurrency" type="number" min="1" max="6" step="1" value="${config.maxConcurrency}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
+                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxConcurrencyHint}</p>
+                </div>
+
+                <div class="md:col-span-2">
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="renderThinking">${i18n.settings.renderThinkingLabel}</label>
                   <select id="renderThinking" name="renderThinking" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
                     <option value="false" ${!config.renderThinking ? 'selected' : ''}>${i18n.settings.renderThinkingDisabled}</option>
@@ -164,7 +177,79 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
               </div>
             </section>
 
-            <!-- 2. Turn / Token Budget & Concurrency -->
+            <!-- 1B. Optional Dedicated Coding & Unit Testing Model -->
+            <section class="rounded-2xl border border-border-default bg-bg-card p-6">
+              <div class="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle pb-4">
+                <div>
+                  <p class="text-xs uppercase tracking-widest text-accent">${i18n.settings.codingConnEyebrow}</p>
+                  <h2 class="mt-1 font-display text-lg font-bold text-text-primary">${i18n.settings.codingConnTitle}</h2>
+                  <p class="mt-0.5 text-xs text-text-muted">${i18n.settings.codingConnDesc}</p>
+                </div>
+                <span id="coding-model-badge" class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ${isCodingEnabled ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-text-muted'}">
+                  ${isCodingEnabled ? `● ${i18n.settings.codingBadgeActive}` : `○ ${i18n.settings.codingBadgeInactive}`}
+                </span>
+              </div>
+
+              <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-border-default bg-bg-app p-3.5 transition hover:border-primary/40">
+                <input id="codingModelEnabled" name="codingModelEnabled" type="checkbox" ${isCodingEnabled ? 'checked' : ''} class="mt-0.5 h-4 w-4 rounded border-border-default text-primary focus:ring-primary" />
+                <div>
+                  <span class="block text-xs font-semibold text-text-primary">${i18n.settings.codingEnabledLabel}</span>
+                  <span class="mt-0.5 block text-[11px] text-text-muted">${i18n.settings.codingEnabledHint}</span>
+                </div>
+              </label>
+
+              <div id="coding-model-fields" class="${isCodingEnabled ? '' : 'hidden'} mt-5 space-y-5">
+                <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
+                  <div class="md:col-span-2">
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingRuntimeUrl">${i18n.settings.codingRuntimeUrlLabel}</label>
+                    <input id="codingRuntimeUrl" name="codingRuntimeUrl" value="${codingConfig.baseUrl}" placeholder="http://127.0.0.1:1234/v1" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
+                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingRuntimeUrlHint}</p>
+                  </div>
+
+                  <div class="md:col-span-2">
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingModel">${i18n.settings.codingModelLabel}</label>
+                    <div class="flex items-center gap-2">
+                      <select id="codingModel" name="codingModel" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary" ${isCodingEnabled ? 'required' : ''}>
+                        ${codingConfig.model ? `<option value="${codingConfig.model}" selected>${codingConfig.model}</option>` : `<option value="" selected>${i18n.settings.codingModelPlaceholder}</option>`}
+                      </select>
+                      <button type="button" id="refresh-coding-models-btn" class="inline-flex shrink-0 items-center justify-center rounded-lg border border-border-default bg-bg-app p-2.5 text-text-secondary transition hover:border-primary/40 hover:bg-bg-elevated hover:text-text-primary" title="${i18n.settings.refreshModelsTitle}">
+                        ${heroIcon('arrow-path', 'h-4 w-4')}
+                      </button>
+                    </div>
+                    <p id="coding-model-hint" class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingModelPlaceholder}</p>
+                  </div>
+
+                  <div class="md:col-span-2">
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingMaxConcurrency">${i18n.settings.codingMaxConcurrencyLabel}</label>
+                    <input id="codingMaxConcurrency" name="codingMaxConcurrency" type="number" min="1" max="6" step="1" value="${codingConfig.maxConcurrency}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
+                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingMaxConcurrencyHint}</p>
+                  </div>
+
+                  <div class="md:col-span-2">
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingSupportsVision">${i18n.settings.codingSupportsVisionLabel}</label>
+                    <select id="codingSupportsVision" name="codingSupportsVision" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
+                      <option value="auto" ${codingConfig.supportsVision === undefined ? 'selected' : ''}>${i18n.settings.supportsVisionAuto}</option>
+                      <option value="true" ${codingConfig.supportsVision === true ? 'selected' : ''}>${i18n.settings.supportsVisionEnabled}</option>
+                      <option value="false" ${codingConfig.supportsVision === false ? 'selected' : ''}>${i18n.settings.supportsVisionDisabled}</option>
+                    </select>
+                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingSupportsVisionHint}</p>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-4">
+                  <div class="flex items-center gap-2.5">
+                    <button type="button" id="test-coding-llm-btn" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-app px-3.5 py-2 text-xs font-medium text-text-primary transition hover:border-primary/40 hover:bg-bg-elevated active:scale-95">
+                      ${heroIcon('bolt', 'h-3.5 w-3.5 text-accent')}
+                      <span>${i18n.settings.codingTestBtn}</span>
+                    </button>
+                    <span id="test-coding-llm-status" class="text-xs"></span>
+                  </div>
+                  <span class="text-[11px] text-text-muted">OpenAI /v1 specification</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- 2. Turn / Token Budget -->
             <section class="rounded-2xl border border-border-default bg-bg-card p-6">
               <div class="mb-5 border-b border-border-subtle pb-4">
                 <p class="text-xs uppercase tracking-widest text-primary">${i18n.settings.budgetEyebrow}</p>
@@ -201,12 +286,6 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxDepth">${i18n.settings.maxDepthLabel}</label>
                   <input id="maxDepth" name="maxDepth" type="number" min="1" max="5" step="1" value="${config.maxDepth}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxDepthHint}</p>
-                </div>
-
-                <div>
-                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxConcurrency">${i18n.settings.maxConcurrencyLabel}</label>
-                  <input id="maxConcurrency" name="maxConcurrency" type="number" min="1" max="8" step="1" value="${config.maxConcurrency}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
-                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxConcurrencyHint}</p>
                 </div>
               </div>
             </section>
@@ -469,6 +548,15 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   const runtimeUrlInput = root.querySelector<HTMLInputElement>('#runtimeUrl')!
   const modelSelect = root.querySelector<HTMLSelectElement>('#model')!
   const modelHint = root.querySelector<HTMLElement>('#model-hint')!
+  const codingEnabledCheckbox = root.querySelector<HTMLInputElement>('#codingModelEnabled')
+  const codingFieldsContainer = root.querySelector<HTMLElement>('#coding-model-fields')
+  const codingBadgeEl = root.querySelector<HTMLElement>('#coding-model-badge')
+  const codingRuntimeUrlInput = root.querySelector<HTMLInputElement>('#codingRuntimeUrl')
+  const codingModelSelect = root.querySelector<HTMLSelectElement>('#codingModel')
+  const codingModelHint = root.querySelector<HTMLElement>('#coding-model-hint')
+  const codingMaxConcurrencyInput = root.querySelector<HTMLInputElement>('#codingMaxConcurrency')
+  const testCodingLlmBtn = root.querySelector<HTMLButtonElement>('#test-coding-llm-btn')
+  const testCodingLlmStatus = root.querySelector<HTMLElement>('#test-coding-llm-status')
   const headerStatusEl = root.querySelector<HTMLElement>('#header-status')
   const testLlmBtn = root.querySelector<HTMLButtonElement>('#test-llm-btn')
   const testLlmStatus = root.querySelector<HTMLElement>('#test-llm-status')
@@ -497,8 +585,96 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
 
   void populateModelsList(config.model)
 
+  async function populateCodingModelsList(selectedModel?: string) {
+    if (!codingRuntimeUrlInput || !codingModelSelect || !codingModelHint) return
+    const url = codingRuntimeUrlInput.value.trim()
+    if (!url) return
+    codingModelHint.textContent = i18n.settings.loadingModels
+    try {
+      const res = await testLlmConnection({ baseUrl: url })
+      const availableModels = (res.data ?? []).map((item) => item.id)
+      const currentVal = selectedModel ?? (codingModelSelect.value || codingConfig.model)
+      const models = availableModels.length > 0 ? [...availableModels] : currentVal ? [currentVal] : []
+      if (currentVal && !models.includes(currentVal)) models.unshift(currentVal)
+      if (models.length === 0) {
+        codingModelSelect.innerHTML = `<option value="" selected>${i18n.settings.codingModelPlaceholder}</option>`
+      } else {
+        codingModelSelect.innerHTML = models
+          .map((m: string) => `<option value="${m}" ${m === (currentVal || models[0]) ? 'selected' : ''}>${m}</option>`)
+          .join('')
+      }
+      codingModelHint.textContent = formatText(i18n.settings.modelsAvailable, {
+        count: availableModels.length,
+      })
+    } catch {
+      codingModelHint.textContent = i18n.settings.modelsError
+    }
+  }
+
+  if (isCodingEnabled) {
+    void populateCodingModelsList(codingConfig.model)
+  }
+
+  codingEnabledCheckbox?.addEventListener('change', () => {
+    const enabled = Boolean(codingEnabledCheckbox.checked)
+    codingFieldsContainer?.classList.toggle('hidden', !enabled)
+    if (codingRuntimeUrlInput) codingRuntimeUrlInput.required = enabled
+    if (codingModelSelect) codingModelSelect.required = enabled
+    if (codingMaxConcurrencyInput) codingMaxConcurrencyInput.required = enabled
+    if (codingBadgeEl) {
+      codingBadgeEl.textContent = enabled
+        ? `● ${i18n.settings.codingBadgeActive}`
+        : `○ ${i18n.settings.codingBadgeInactive}`
+      codingBadgeEl.className = `inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+        enabled ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-text-muted'
+      }`
+    }
+    if (enabled) {
+      void populateCodingModelsList()
+    }
+  })
+
   root.querySelector<HTMLButtonElement>('#refresh-models-btn')?.addEventListener('click', () => {
     void populateModelsList()
+  })
+
+  root.querySelector<HTMLButtonElement>('#refresh-coding-models-btn')?.addEventListener('click', () => {
+    void populateCodingModelsList()
+  })
+
+  testCodingLlmBtn?.addEventListener('click', async () => {
+    const url = codingRuntimeUrlInput?.value.trim() || ''
+    if (!url) {
+      if (testCodingLlmStatus) {
+        testCodingLlmStatus.textContent = i18n.settings.errorRequired
+        testCodingLlmStatus.className = 'text-xs font-medium text-red-500'
+      }
+      return
+    }
+
+    if (testCodingLlmBtn) testCodingLlmBtn.disabled = true
+    if (testCodingLlmStatus) {
+      testCodingLlmStatus.textContent = i18n.settings.testConnectionTesting
+      testCodingLlmStatus.className = 'text-xs text-text-muted animate-pulse'
+    }
+
+    try {
+      const res = await testLlmConnection({ baseUrl: url })
+      const count = res.data?.length ?? 0
+      if (testCodingLlmStatus) {
+        testCodingLlmStatus.textContent = formatText(i18n.settings.testConnectionSuccess, { count })
+        testCodingLlmStatus.className = 'text-xs font-medium text-accent'
+      }
+      void populateCodingModelsList()
+    } catch (err) {
+      if (testCodingLlmStatus) {
+        testCodingLlmStatus.textContent =
+          err instanceof Error ? `✕ ${err.message}` : `✕ ${i18n.settings.errorTest}`
+        testCodingLlmStatus.className = 'text-xs font-medium text-red-500'
+      }
+    } finally {
+      if (testCodingLlmBtn) testCodingLlmBtn.disabled = false
+    }
   })
 
   testLlmBtn?.addEventListener('click', async () => {
@@ -555,6 +731,16 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
         maxConcurrency: Number(fd.get('maxConcurrency') ?? config.maxConcurrency),
         fsWriteMode: (fd.get('fsWriteMode') as FsWriteModeType) ?? FsWriteMode.CONFIRM,
         systemPrompt: config.systemPrompt,
+        codingModel: {
+          enabled: fd.get('codingModelEnabled') === 'on',
+          baseUrl: String(fd.get('codingRuntimeUrl') ?? codingConfig.baseUrl),
+          model: String(fd.get('codingModel') ?? codingConfig.model),
+          maxConcurrency: Number(fd.get('codingMaxConcurrency') ?? codingConfig.maxConcurrency),
+          supportsVision:
+            fd.get('codingSupportsVision') === 'auto'
+              ? undefined
+              : fd.get('codingSupportsVision') === 'true',
+        },
       })
       syncWorkerEnvironment()
 

@@ -1,4 +1,7 @@
-import { getLlmConfig } from './llm-config'
+import {
+  resolveEffectiveLlmConfig,
+  type LlmModelProfile,
+} from './llm-config'
 import { trace } from '../diagnostics'
 import {
   AgentScopeStorage,
@@ -150,6 +153,10 @@ export class SlmConcurrencyGate {
     this.limit = Math.max(1, maxConcurrent)
   }
 
+  getLimit(): number {
+    return this.limit
+  }
+
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError')
@@ -199,6 +206,31 @@ export class SlmConcurrencyGate {
       this.active = Math.max(0, this.active - 1)
     }
   }
+}
+
+const profileConcurrencyGates: Partial<Record<LlmModelProfile, SlmConcurrencyGate>> = {}
+
+/**
+ * Devuelve un `SlmConcurrencyGate` independiente por configuración de modelo (`primary` vs `coding`).
+ * Si el modelo de programación no está configurado/habilitado, delega al gate del modelo principal.
+ */
+export function getConcurrencyGateForProfile(
+  profile: LlmModelProfile = 'primary',
+): SlmConcurrencyGate {
+  const resolved = resolveEffectiveLlmConfig(profile)
+  const effectiveProfile: LlmModelProfile = resolved.usesDedicatedCodingModel ? 'coding' : 'primary'
+  const existing = profileConcurrencyGates[effectiveProfile]
+  if (existing && existing.getLimit() === resolved.maxConcurrency) {
+    return existing
+  }
+  const created = new SlmConcurrencyGate(resolved.maxConcurrency)
+  profileConcurrencyGates[effectiveProfile] = created
+  return created
+}
+
+export function resetProfileConcurrencyGates(): void {
+  delete profileConcurrencyGates.primary
+  delete profileConcurrencyGates.coding
 }
 
 export function completeJsonObjects(content: string): string[] {
@@ -281,6 +313,7 @@ export function estimateMessageTokens(messages: ChatMessage[], completionText = 
  */
 export async function streamChatCompletion(params: {
   scopeId?: string
+  modelProfile?: LlmModelProfile
   messages: ChatMessage[]
   tools?: OpenAiToolSpec[]
   toolChoice?: 'none' | 'auto' | 'required'
@@ -291,9 +324,9 @@ export async function streamChatCompletion(params: {
   signal?: AbortSignal
 }): Promise<LlmStreamResponse> {
   const { messages, tools, onThinking, onContentDelta, signal } = params
-  const releaseGate = params.concurrencyGate
-    ? await params.concurrencyGate.acquire(signal)
-    : () => { }
+  const requestedProfile: LlmModelProfile = params.modelProfile ?? 'primary'
+  const effectiveGate = params.concurrencyGate ?? getConcurrencyGateForProfile(requestedProfile)
+  const releaseGate = await effectiveGate.acquire(signal)
 
   const inactivityTimeoutMs = params.requestTimeoutMs ?? DEFAULT_STREAM_INACTIVITY_TIMEOUT_MS
   const requestAbortController = new AbortController()
@@ -319,15 +352,18 @@ export async function streamChatCompletion(params: {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
 
   try {
-    const config = getLlmConfig()
+    const config = resolveEffectiveLlmConfig(requestedProfile)
     const startedAt = performance.now()
     const hasTools = Boolean(tools && tools.length > 0)
     const toolChoice = hasTools ? (params.toolChoice ?? 'auto') : undefined
 
     trace('llm.stream.start', {
       scopeId: params.scopeId,
+      modelProfile: config.profile,
       model: config.model,
+      baseUrl: config.baseUrl,
       maxTokens: config.maxTokens,
+      maxConcurrency: config.maxConcurrency,
       toolsCount: tools?.length ?? 0,
     })
 
@@ -1046,6 +1082,7 @@ export interface FractalScopeContext {
   maxDepth: number
   maxConcurrency: number
   concurrencyGate: SlmConcurrencyGate
+  modelProfile?: LlmModelProfile
   forceRootDecomposition?: boolean
   enableWebGuidance?: boolean
   maxGuidanceIterations?: number
@@ -1245,11 +1282,14 @@ export async function procesarNodoScope(
       const isLastIter = iter === maxGuidanceIterations - 1
       const toolsForTurn = isLastIter ? baseStep1Tools : guidanceStep1Tools
 
+      const effectiveScopeProfile: LlmModelProfile =
+        context.modelProfile ?? (task.skill_requerida === 'skill_coder' ? 'coding' : 'primary')
       response = await streamChatCompletion({
         scopeId:
           maxGuidanceIterations > 1
             ? `${currentStorage.scopeId}_iter_${iter + 1}`
             : currentStorage.scopeId,
+        modelProfile: effectiveScopeProfile,
         messages: scopeMessages,
         tools: toolsForTurn,
         toolChoice: 'required',

@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict'
+import {
+  defaultLlmConfig,
+  getLlmConfig,
+  isCodingModelConfigured,
+  isCodingOperation,
+  resolveEffectiveLlmConfig,
+  saveLlmConfig,
+  setWorkerLlmConfig,
+} from '../src/llm/llm-config'
+import {
+  getConcurrencyGateForProfile,
+  resetProfileConcurrencyGates,
+  streamChatCompletion,
+} from '../src/llm/llm-client'
+import { setLanguage, t } from '../src/i18n'
+
+console.log('--- Iniciando pruebas de Configuración de Modelo Dedicado de Programación y Pruebas Unitarias ---')
+
+function createMockSseResponse(text: string): Response {
+  const ssePayload = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('')
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(ssePayload))
+      controller.close()
+    },
+  })
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+
+async function runTests() {
+  // 1. Por defecto sin modelo de programación -> fallback completo al modelo principal
+  {
+    setWorkerLlmConfig({ ...defaultLlmConfig, maxConcurrency: 2, codingModel: undefined })
+    resetProfileConcurrencyGates()
+
+    assert.strictEqual(isCodingModelConfigured(), false, 'Sin codingModel, isCodingModelConfigured debe ser false')
+
+    const primaryResolved = resolveEffectiveLlmConfig('primary')
+    const codingFallback = resolveEffectiveLlmConfig('coding')
+
+    assert.strictEqual(codingFallback.usesDedicatedCodingModel, false)
+    assert.strictEqual(codingFallback.profile, 'primary')
+    assert.strictEqual(codingFallback.baseUrl, primaryResolved.baseUrl)
+    assert.strictEqual(codingFallback.model, primaryResolved.model)
+    assert.strictEqual(codingFallback.maxConcurrency, primaryResolved.maxConcurrency)
+
+    // Cuando no hay modelo dedicado, ambos perfiles comparten el mismo gate del modelo principal
+    const gatePrimary = getConcurrencyGateForProfile('primary')
+    const gateCoding = getConcurrencyGateForProfile('coding')
+    assert.strictEqual(gatePrimary, gateCoding, 'Sin modelo dedicado, ambos perfiles deben usar el gate principal')
+  }
+
+  // 2. Clasificación de operaciones de programación y pruebas unitarias vs resto de fases
+  {
+    assert.strictEqual(isCodingOperation({ roleId: 'Component_Implementer' }), true)
+    assert.strictEqual(isCodingOperation({ roleId: 'UnitTest_Engineer' }), true)
+    assert.strictEqual(isCodingOperation({ skill: 'skill_coder' }), true)
+    assert.strictEqual(isCodingOperation({ sdlcPhase: '3_COMPONENT_CONSTRUCTION' }), true)
+
+    assert.strictEqual(isCodingOperation({ roleId: 'GovernanceProject_Planner', sdlcPhase: '1_STRATEGY_AND_PLAN' }), false)
+    assert.strictEqual(isCodingOperation({ roleId: 'ComponentTechnical_Designer', sdlcPhase: '2_TECHNICAL_DESIGN_GATE' }), false)
+    assert.strictEqual(isCodingOperation({ roleId: 'E2EAutomation_Runner', sdlcPhase: '4_E2E_BUSINESS_AUDIT' }), false)
+    assert.strictEqual(isCodingOperation({ roleId: 'RootCause_Analyzer', sdlcPhase: '5_STRATEGIC_RESILIENCE' }), false)
+    assert.strictEqual(isCodingOperation({ skill: 'skill_architect' }), false)
+  }
+
+  // 3. Guardado con modelo dedicado habilitado y concurrencias independientes
+  {
+    const saved = saveLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://localhost:11434/v1',
+      model: 'qwen3-architect',
+      maxConcurrency: 1,
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://127.0.0.1:1234/v1/',
+        model: 'qwen2.5-coder-32b',
+        maxConcurrency: 4,
+        supportsVision: false,
+      },
+    })
+
+    assert.strictEqual(isCodingModelConfigured(saved), true)
+    assert.strictEqual(saved.maxConcurrency, 1)
+    assert.strictEqual(saved.codingModel?.baseUrl, 'http://127.0.0.1:1234/v1')
+    assert.strictEqual(saved.codingModel?.model, 'qwen2.5-coder-32b')
+    assert.strictEqual(saved.codingModel?.maxConcurrency, 4)
+
+    const primaryResolved = resolveEffectiveLlmConfig('primary')
+    const codingResolved = resolveEffectiveLlmConfig('coding')
+
+    assert.strictEqual(primaryResolved.model, 'qwen3-architect')
+    assert.strictEqual(primaryResolved.baseUrl, 'http://localhost:11434/v1')
+    assert.strictEqual(primaryResolved.maxConcurrency, 1)
+    assert.strictEqual(primaryResolved.usesDedicatedCodingModel, false)
+
+    assert.strictEqual(codingResolved.model, 'qwen2.5-coder-32b')
+    assert.strictEqual(codingResolved.baseUrl, 'http://127.0.0.1:1234/v1')
+    assert.strictEqual(codingResolved.maxConcurrency, 4)
+    assert.strictEqual(codingResolved.usesDedicatedCodingModel, true)
+  }
+
+  // 4. Validación: habilitado sin modelo o con URL inválida debe lanzar error
+  {
+    assert.throws(
+      () =>
+        saveLlmConfig({
+          ...defaultLlmConfig,
+          codingModel: {
+            enabled: true,
+            baseUrl: 'http://127.0.0.1:1234/v1',
+            model: '   ',
+            maxConcurrency: 3,
+          },
+        }),
+      /modelo LLM\/SLM para programación/i,
+    )
+
+    assert.throws(
+      () =>
+        saveLlmConfig({
+          ...defaultLlmConfig,
+          codingModel: {
+            enabled: true,
+            baseUrl: 'ftp://127.0.0.1:1234/v1',
+            model: 'qwen2.5-coder',
+            maxConcurrency: 3,
+          },
+        }),
+      /HTTP o HTTPS/i,
+    )
+
+    // Clamping de maxConcurrency independiente (1..6)
+    const clamped = saveLlmConfig({
+      ...defaultLlmConfig,
+      maxConcurrency: 99,
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://127.0.0.1:1234/v1',
+        model: 'qwen2.5-coder',
+        maxConcurrency: 0,
+      },
+    })
+    assert.strictEqual(clamped.maxConcurrency, 6)
+    assert.strictEqual(clamped.codingModel?.maxConcurrency, 1)
+  }
+
+  // 5. Enrutamiento real en streamChatCompletion y gates HTTP independientes
+  {
+    saveLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'primary-architect',
+      maxConcurrency: 1,
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://coder.local:1234/v1',
+        model: 'local-coder-slm',
+        maxConcurrency: 3,
+      },
+    })
+    resetProfileConcurrencyGates()
+
+    const primaryGate = getConcurrencyGateForProfile('primary')
+    const codingGate = getConcurrencyGateForProfile('coding')
+    assert.notStrictEqual(primaryGate, codingGate, 'Los gates de concurrencia deben ser independientes por configuración')
+    assert.strictEqual(primaryGate.getLimit(), 1)
+    assert.strictEqual(codingGate.getLimit(), 3)
+
+    const recordedCalls: Array<{ url: string; model: string }> = []
+    let activePrimary = 0
+    let maxPrimary = 0
+    let activeCoding = 0
+    let maxCoding = 0
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
+      recordedCalls.push({ url, model: body.model ?? '' })
+
+      const isCoding = url.includes('coder.local')
+      if (isCoding) {
+        activeCoding += 1
+        maxCoding = Math.max(maxCoding, activeCoding)
+      } else {
+        activePrimary += 1
+        maxPrimary = Math.max(maxPrimary, activePrimary)
+      }
+
+      await new Promise((r) => setTimeout(r, 35))
+
+      if (isCoding) {
+        activeCoding -= 1
+      } else {
+        activePrimary -= 1
+      }
+
+      return createMockSseResponse(isCoding ? 'coding-ok' : 'primary-ok')
+    }) as typeof fetch
+
+    try {
+      const [p1, p2, c1, c2, c3] = await Promise.all([
+        streamChatCompletion({
+          scopeId: 'primary_1',
+          modelProfile: 'primary',
+          messages: [{ role: 'user', content: 'Planifica arquitectura' }],
+        }),
+        streamChatCompletion({
+          scopeId: 'primary_2',
+          modelProfile: 'primary',
+          messages: [{ role: 'user', content: 'Audita diseño' }],
+        }),
+        streamChatCompletion({
+          scopeId: 'coding_1',
+          modelProfile: 'coding',
+          messages: [{ role: 'user', content: 'Implementa servicio' }],
+        }),
+        streamChatCompletion({
+          scopeId: 'coding_2',
+          modelProfile: 'coding',
+          messages: [{ role: 'user', content: 'Escribe pruebas unitarias' }],
+        }),
+        streamChatCompletion({
+          scopeId: 'coding_3',
+          modelProfile: 'coding',
+          messages: [{ role: 'user', content: 'Repara compilación' }],
+        }),
+      ])
+
+      assert.strictEqual(p1.contentBuffer, 'primary-ok')
+      assert.strictEqual(p2.contentBuffer, 'primary-ok')
+      assert.strictEqual(c1.contentBuffer, 'coding-ok')
+      assert.strictEqual(c2.contentBuffer, 'coding-ok')
+      assert.strictEqual(c3.contentBuffer, 'coding-ok')
+
+      assert.strictEqual(maxPrimary, 1, 'El modelo principal debe respetar maxConcurrency = 1')
+      assert.strictEqual(maxCoding, 3, 'El modelo de programación debe alcanzar su propia maxConcurrency = 3 sin ser bloqueado por el principal')
+
+      const primaryCalls = recordedCalls.filter((c) => c.url.includes('primary.local'))
+      const codingCalls = recordedCalls.filter((c) => c.url.includes('coder.local'))
+      assert.strictEqual(primaryCalls.length, 2)
+      assert.strictEqual(codingCalls.length, 3)
+      assert.ok(primaryCalls.every((c) => c.model === 'primary-architect'))
+      assert.ok(codingCalls.every((c) => c.model === 'local-coder-slm'))
+
+      // Deshabilitar modelo de programación -> las llamadas 'coding' vuelven automáticamente al modelo principal
+      saveLlmConfig({
+        ...getLlmConfig(),
+        codingModel: {
+          ...getLlmConfig().codingModel!,
+          enabled: false,
+        },
+      })
+      recordedCalls.length = 0
+
+      const fallbackRes = await streamChatCompletion({
+        scopeId: 'coding_fallback',
+        modelProfile: 'coding',
+        messages: [{ role: 'user', content: 'Genera código con fallback al principal' }],
+      })
+      assert.strictEqual(fallbackRes.contentBuffer, 'primary-ok')
+      assert.strictEqual(recordedCalls.length, 1)
+      assert.ok(recordedCalls[0].url.includes('primary.local'))
+      assert.strictEqual(recordedCalls[0].model, 'primary-architect')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
+  // 6. Claves i18n en español e inglés
+  {
+    setLanguage('es')
+    const es = t()
+    assert.ok(es.settings.codingConnTitle)
+    assert.ok(es.settings.codingEnabledLabel)
+    assert.ok(es.settings.codingMaxConcurrencyLabel)
+    assert.ok(es.settings.codingTestBtn)
+
+    setLanguage('en')
+    const en = t()
+    assert.ok(en.settings.codingConnTitle)
+    assert.ok(en.settings.codingEnabledLabel)
+    assert.ok(en.settings.codingMaxConcurrencyLabel)
+    assert.ok(en.settings.codingTestBtn)
+    setLanguage('es')
+  }
+
+  console.log('✓ Todas las pruebas de Modelo Dedicado de Programación y Pruebas Unitarias pasaron exitosamente.')
+}
+
+runTests().catch((err) => {
+  console.error('Error en pruebas de coding-model-config:', err)
+  process.exit(1)
+})

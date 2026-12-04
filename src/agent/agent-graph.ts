@@ -4,15 +4,20 @@ import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../fs/fs-tools'
 import { readWorkspaceFile } from '../fs/workspace-fs'
 import {
+  getConcurrencyGateForProfile,
   messageContentToString,
   procesarNodoScope,
-  SlmConcurrencyGate,
   streamChatCompletion,
   type ChatMessage,
   type OpenAiToolSpec,
   type ParsedToolCall,
 } from '../llm/llm-client'
-import { getLlmConfig } from '../llm/llm-config'
+import {
+  getLlmConfig,
+  isCodingOperation,
+  resolveEffectiveLlmConfig,
+  type LlmModelProfile,
+} from '../llm/llm-config'
 import {
   analyzeAndAssignMcpCapabilities,
   callMcpTool,
@@ -666,11 +671,15 @@ async function toolRuntimeNode(state: AgentGraphState): Promise<Partial<AgentGra
         })
 
         await rootStorage.saveSubPlan(normalizedTasks, workGoal)
-        const gate = new SlmConcurrencyGate(config.maxConcurrency)
 
         const subagentResults = await Promise.all(
           normalizedTasks.map(async (subTask) => {
             const targetPath = subTask.targetPath ?? 'workspace'
+            const subProfile: LlmModelProfile = isCodingOperation({ skill: subTask.skill_requerida })
+              ? 'coding'
+              : 'primary'
+            const effectiveSubLlm = resolveEffectiveLlmConfig(subProfile, config)
+            const subGate = getConcurrencyGateForProfile(subProfile)
             let codeContent = ''
             try {
               const readRes = await readWorkspaceFile(targetPath)
@@ -686,8 +695,9 @@ async function toolRuntimeNode(state: AgentGraphState): Promise<Partial<AgentGra
                 codeContent,
                 baseInstructions: config.systemPrompt,
                 maxDepth: config.maxDepth,
-                maxConcurrency: config.maxConcurrency,
-                concurrencyGate: gate,
+                maxConcurrency: effectiveSubLlm.maxConcurrency,
+                concurrencyGate: subGate,
+                modelProfile: subProfile,
                 onThinking: (thought) => {
                   callbacks?.onThinking?.({
                     sessionId: state.sessionId,
@@ -743,6 +753,8 @@ async function toolRuntimeNode(state: AgentGraphState): Promise<Partial<AgentGra
           filePath: targetPath,
           scopeId: rootScopeId,
         })
+        const subProfile: LlmModelProfile = isCodingOperation({ skill }) ? 'coding' : 'primary'
+        const effectiveSubLlm = resolveEffectiveLlmConfig(subProfile, config)
         const scopeRes = await procesarNodoScope(
           {
             id_subtarea: rootScopeId,
@@ -757,8 +769,9 @@ async function toolRuntimeNode(state: AgentGraphState): Promise<Partial<AgentGra
             codeContent,
             baseInstructions: config.systemPrompt,
             maxDepth: config.maxDepth,
-            maxConcurrency: config.maxConcurrency,
-            concurrencyGate: new SlmConcurrencyGate(config.maxConcurrency),
+            maxConcurrency: effectiveSubLlm.maxConcurrency,
+            concurrencyGate: getConcurrencyGateForProfile(subProfile),
+            modelProfile: subProfile,
             onThinking: (thought) => {
               callbacks?.onThinking?.({
                 sessionId: state.sessionId,
