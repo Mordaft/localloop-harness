@@ -480,9 +480,9 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     roleId: 'Component_Implementer',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
-      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente mediante "fs_write_file" (o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`). Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos.`
+      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente EXCLUSIVAMENTE mediante la herramienta "fs_write_file". Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos. NO emitas explicaciones, resúmenes ni bloques de código en la conversación.`
       : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`) — GUARDRAIL DDD Y PRUEBAS OBLIGATORIAS:
-${projectRootDir ? `0. **Visibilidad Acotada al Proyecto**: Este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || projectRootDir}" dentro de \`${projectRootDir}/\`. TODOS los archivos que leas o escribas DEBEN permanecer dentro de \`${projectRootDir}/\` sin mezclar desarrollos de otros proyectos.\n` : ''}1. **Construcción Directa DDD**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Escribe los archivos completos y funcionales con "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.
+${projectRootDir ? `0. **Visibilidad Acotada al Proyecto**: Este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || projectRootDir}" dentro de \`${projectRootDir}/\`. TODOS los archivos que leas o escribas DEBEN permanecer dentro de \`${projectRootDir}/\` sin mezclar desarrollos de otros proyectos.\n` : ''}1. **Construcción Directa DDD (Solo Herramientas)**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Guarda TODOS los archivos completos y funcionales EXCLUSIVAMENTE mediante llamadas a la herramienta "fs_write_file". NO añadas explicaciones ni pegues código fuente en la conversación.
 2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
 3. **Pruebas Automatizadas Obligatorias y Cobertura**: NO puedes omitir las pruebas automatizadas. Objetivo obligatorio: cobertura >85% de líneas en CADA fichero (entre 75% y 85% solo con justificación de complejidad para aprobación HITL; <75% es fallo bloqueante).
 ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando el Diseño Externo y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, entidades DDD y modelos de datos acordados.'}`,
@@ -522,14 +522,14 @@ ${phase4GateRemedy?.approvedRemediationPlan ? `- Plan quirúrgico aprobado en Fa
         : ''
     }${
       isCrossComponentRemediation
-        ? `Aplica las correcciones coordinadas multi-componente para: ${comp.name} (\`${compId}\`). Guarda únicamente los archivos que necesiten corrección con su contenido completo mediante fs_write_file.`
+        ? `Aplica las correcciones coordinadas multi-componente para: ${comp.name} (\`${compId}\`). Guarda únicamente los archivos que necesiten corrección con su contenido completo mediante fs_write_file, sin emitir explicaciones ni código en la conversación.`
         : `Implementa el componente: ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
 
 Archivos sugeridos para esta funcionalidad:
 ${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
 
-Guarda los archivos completos y transpilables/interpretables en el workspace respetando estrictamente las rutas y contratos indicados en el slice de scaffolding.`
+Guarda los archivos completos y transpilables/interpretables en el workspace EXCLUSIVAMENTE mediante "fs_write_file", respetando estrictamente las rutas y contratos indicados en el slice de scaffolding. NO escribas explicaciones ni bloques de código en la conversación.`
     }`,
   })
 
@@ -629,7 +629,7 @@ Guarda los archivos completos y transpilables/interpretables en el workspace res
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
         rolePrologue: resolvedSkill.rolePrologue,
-        roleAddendum: `Fallback de Autocorrección de Construcción: Tu turno anterior no produjo código fuente completo o válido para "${comp.name}" (\`${compId}\`). Escribe los archivos completos y transpilables usando "fs_write_file" o bloques \`\`\`<lenguaje> path="ruta/archivo.ext"\`.`,
+        roleAddendum: `Fallback de Autocorrección de Construcción: Tu turno anterior no produjo código fuente completo o válido para "${comp.name}" (\`${compId}\`). Guarda los archivos completos y transpilables EXCLUSIVAMENTE usando la herramienta "fs_write_file", sin añadir explicaciones ni código en la conversación.`,
         validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
         allowedToolNames: fallbackTools.map((t) => t.function.name),
         componentId: compId,
@@ -640,7 +640,7 @@ Responsabilidad: ${comp.description}
 Archivos requeridos para esta funcionalidad:
 ${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
 
-IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido usando fs_write_file o bloques de código anotados con path="...".`,
+IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EXCLUSIVAMENTE mediante "fs_write_file". NO emitas explicaciones ni bloques de código en la conversación.`,
       })
 
       const repairLlm = await streamLlmPhase({
@@ -745,17 +745,17 @@ IMPORTANTE: Escribe los archivos completos sin placeholders ni código omitido u
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'UnitTest_Engineer',
         rolePrologue: testSkillCtx.rolePrologue,
-        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}".${projectRootDir ? ` OBLIGATORIO: guarda el archivo de pruebas EXCLUSIVAMENTE dentro del proyecto en "${testDir}/" (nunca en la raíz del workspace).` : ''} Escribe el archivo usando "fs_write_file" o un bloque con path="${expectedTestPath}".`,
+        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}".${projectRootDir ? ` OBLIGATORIO: guarda el archivo de pruebas EXCLUSIVAMENTE dentro del proyecto en "${testDir}/" (nunca en la raíz del workspace).` : ''} Guarda el archivo EXCLUSIVAMENTE usando la herramienta "fs_write_file" en "${expectedTestPath}". NO añadas explicaciones ni pegues código en la conversación.`,
         validatedMcpSupplement: testSkillCtx.mcpPromptSupplement,
         allowedToolNames: testGenTools.map((t) => t.function.name),
         componentId: compId,
         engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}) en la ruta "${expectedTestPath}".
+        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}) y guárdalas EXCLUSIVAMENTE mediante "fs_write_file" en la ruta "${expectedTestPath}".
 Código de implementación existente:
 --- "${primaryImpl?.path || defaultTarget}" ---
 ${primaryImpl?.content || ''}
 
-Asegura aserciones claras que validen el contrato y funcionamiento del componente usando imports relativos correctos desde "${expectedTestPath}".`,
+Asegura aserciones claras que validen el contrato y funcionamiento del componente usando imports relativos correctos desde "${expectedTestPath}". NO emitas explicaciones ni bloques de código en la conversación.`,
       })
 
       const testLlm = await streamLlmPhase({
@@ -1636,7 +1636,7 @@ ${cliRes.output.slice(0, 3000)}
 Archivos actuales del componente:
 ${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
-Emite el archivo o archivos corregidos completos usando fs_write_file o bloques path="...".`,
+Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herramienta "fs_write_file", sin añadir explicaciones ni código en la conversación.`,
           repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
         })
 
@@ -1911,7 +1911,7 @@ Emite el archivo o archivos corregidos completos usando fs_write_file o bloques 
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
               rolePrologue: repairRoleCtx.rolePrologue,
-              roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+              roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Guarda los archivos completos EXCLUSIVAMENTE con "fs_write_file", sin emitir explicaciones ni código en la conversación.`,
               validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
               allowedToolNames: repairTools.map((t) => t.function.name),
               componentId: compId,
@@ -2094,7 +2094,7 @@ Corrige el archivo o archivos necesarios.`,
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
               rolePrologue: repairRoleCtx.rolePrologue,
-              roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Emite archivos completos con fs_write_file o bloques path="...".`,
+              roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Guarda los archivos completos EXCLUSIVAMENTE con "fs_write_file", sin emitir explicaciones ni código en la conversación.`,
               validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
               allowedToolNames: repairTools.map((t) => t.function.name),
               componentId: compId,
@@ -2315,6 +2315,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     phaseName: `Fase 3: Pruebas Unitarias — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'UnitTest_Engineer',
+    modelProfile: 'primary',
     assembledContext: unitReportAssembled,
     systemPrompt: unitReportAssembled.systemPrompt,
     userPrompt: unitReportAssembled.userPrompt,

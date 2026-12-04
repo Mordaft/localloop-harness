@@ -1916,10 +1916,12 @@ async function renderWorkspaceScreenImpl(
 
           <div class="flex items-center gap-2.5">
             ${!running &&
-      (Boolean(timelineModel && timelineModel.summary.componentsTotal > 0) ||
-        effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
+      (effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
         effectiveCurrentPhase === '5_STRATEGIC_RESILIENCE' ||
-        effectiveCurrentPhase === 'COMPLETED')
+        effectiveCurrentPhase === '6_DOCUMENTATION_PROJECTION' ||
+        effectiveCurrentPhase === 'COMPLETED' ||
+        (effectiveCurrentPhase === '3_COMPONENT_CONSTRUCTION' &&
+          Boolean(timelineModel && timelineModel.summary.componentsVerified > 0)))
       ? `
                 <button id="header-rerun-phase4-btn" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-semibold text-primary transition hover:bg-primary/20" title="Forzar relanzamiento completo de Fase 4 (E2E + Gate de Calidad para Producción)">
                   ${heroIcon('arrow-path', 'h-3.5 w-3.5')}

@@ -773,7 +773,7 @@ export async function verifyAndRepairApplicationCompilation(
         rolePrologue: repairSkillCtx.rolePrologue,
         roleAddendum: `Especialista en Corrección Quirúrgica de Compilación (Tether CLI — intento ${attempt}/${maxIterations}):
 Tu tarea es resolver de forma quirúrgica el error de compilación o arranque reportado.
-Emite las correcciones completas con fs_write_file o bloques cercados con path="...".${context7Hint}`,
+Guarda las correcciones completas EXCLUSIVAMENTE con la herramienta "fs_write_file", sin añadir explicaciones ni código en la conversación.${context7Hint}`,
         validatedMcpSupplement: repairSkillCtx.mcpPromptSupplement,
         allowedToolNames: repairTools.map((t) => t.function.name),
         engramSliceMarkdown: atlasMarkdown,
@@ -790,7 +790,7 @@ ${filesSection}
 
 INSTRUCCIONES DE AUTO-REPARACIÓN:
 1. Analiza el error del compilador (TypeScript/Vite/SyntaxError), identifica exactamente el archivo, línea y causa raíz (import roto, export no coincidente, tipo incorrecto o sintaxis inválida).
-2. Usa la herramienta "fs_write_file" o bloques de código \`\`\`typescript path="ruta/archivo.ts" para escribir el archivo corregido de forma completa y transpilable.
+2. Usa EXCLUSIVAMENTE la herramienta "fs_write_file" para escribir el archivo corregido de forma completa y transpilable, sin emitir explicaciones ni bloques de código en la conversación.
 3. Puedes invocar Tether (${cliTool.qualifiedName}) para revalidar antes de responder.${context7Hint}`,
         repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(repairLedger),
       })

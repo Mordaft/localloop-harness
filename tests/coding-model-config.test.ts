@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import type http from 'node:http'
 import {
   defaultLlmConfig,
   getLlmConfig,
@@ -14,6 +17,11 @@ import {
   streamChatCompletion,
 } from '../src/llm/llm-client'
 import { setLanguage, t } from '../src/i18n'
+import {
+  isStreamingProxyResponse,
+  pipeProxyResponseWithCoalescing,
+  STREAM_PROXY_FLUSH_INTERVAL_MS,
+} from '../vite-stream-proxy-buffer'
 
 console.log('--- Iniciando pruebas de Configuración de Modelo Dedicado de Programación y Pruebas Unitarias ---')
 
@@ -100,11 +108,13 @@ async function runTests() {
     assert.strictEqual(primaryResolved.model, 'qwen3-architect')
     assert.strictEqual(primaryResolved.baseUrl, 'http://localhost:11434/v1')
     assert.strictEqual(primaryResolved.maxConcurrency, 1)
+    assert.strictEqual(primaryResolved.enableThinking, true)
     assert.strictEqual(primaryResolved.usesDedicatedCodingModel, false)
 
     assert.strictEqual(codingResolved.model, 'qwen2.5-coder-32b')
     assert.strictEqual(codingResolved.baseUrl, 'http://127.0.0.1:1234/v1')
     assert.strictEqual(codingResolved.maxConcurrency, 4)
+    assert.strictEqual(codingResolved.enableThinking, false, 'enableThinking debe ser false por defecto en modelo de programación')
     assert.strictEqual(codingResolved.usesDedicatedCodingModel, true)
   }
 
@@ -175,7 +185,7 @@ async function runTests() {
     assert.strictEqual(primaryGate.getLimit(), 1)
     assert.strictEqual(codingGate.getLimit(), 3)
 
-    const recordedCalls: Array<{ url: string; model: string }> = []
+    const recordedCalls: Array<{ url: string; model: string; enableThinking?: boolean }> = []
     let activePrimary = 0
     let maxPrimary = 0
     let activeCoding = 0
@@ -184,8 +194,15 @@ async function runTests() {
     const originalFetch = globalThis.fetch
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string }
-      recordedCalls.push({ url, model: body.model ?? '' })
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model?: string
+        chat_template_kwargs?: { enable_thinking?: boolean }
+      }
+      recordedCalls.push({
+        url,
+        model: body.model ?? '',
+        enableThinking: body.chat_template_kwargs?.enable_thinking,
+      })
 
       const isCoding = url.includes('coder.local')
       if (isCoding) {
@@ -250,7 +267,9 @@ async function runTests() {
       assert.strictEqual(primaryCalls.length, 2)
       assert.strictEqual(codingCalls.length, 3)
       assert.ok(primaryCalls.every((c) => c.model === 'primary-architect'))
+      assert.ok(primaryCalls.every((c) => c.enableThinking === true), 'El modelo principal debe enviar enable_thinking: true')
       assert.ok(codingCalls.every((c) => c.model === 'local-coder-slm'))
+      assert.ok(codingCalls.every((c) => c.enableThinking === false), 'El modelo de programación debe enviar enable_thinking: false por defecto')
 
       // Deshabilitar modelo de programación -> las llamadas 'coding' vuelven automáticamente al modelo principal
       saveLlmConfig({
@@ -290,8 +309,70 @@ async function runTests() {
     assert.ok(en.settings.codingConnTitle)
     assert.ok(en.settings.codingEnabledLabel)
     assert.ok(en.settings.codingMaxConcurrencyLabel)
+    assert.ok(en.settings.codingEnableThinkingLabel)
     assert.ok(en.settings.codingTestBtn)
     setLanguage('es')
+  }
+
+  // 7. Acumulador de streaming del proxy de Vite (150 ms)
+  {
+    assert.strictEqual(STREAM_PROXY_FLUSH_INTERVAL_MS, 150)
+    assert.strictEqual(isStreamingProxyResponse({ 'content-type': 'text/event-stream; charset=utf-8' }), true)
+    assert.strictEqual(isStreamingProxyResponse({ 'content-type': 'application/json' }), false)
+
+    const upstream = Object.assign(new PassThrough(), {
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' } as http.IncomingHttpHeaders,
+    })
+
+    const writtenBatches: string[] = []
+    let ended = false
+    const mockRes = Object.assign(new EventEmitter(), {
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      writeHead(_status: number, _headers?: http.OutgoingHttpHeaders) {
+        this.headersSent = true
+        return this
+      },
+      write(chunk: Buffer | string) {
+        writtenBatches.push(chunk.toString())
+        return true
+      },
+      end() {
+        this.writableEnded = true
+        ended = true
+        return this
+      },
+    }) as unknown as http.ServerResponse
+
+    pipeProxyResponseWithCoalescing(upstream, mockRes, 150)
+
+    // Emitir 4 chunks seguidos dentro de la primera ventana de 150 ms
+    upstream.write('data: {"delta":"a"}\n\n')
+    upstream.write('data: {"delta":"b"}\n\n')
+    upstream.write('data: {"delta":"c"}\n\n')
+    upstream.write('data: {"delta":"d"}\n\n')
+
+    // A los 40 ms aún no debería haberse enviado ningún lote
+    await new Promise((r) => setTimeout(r, 40))
+    assert.strictEqual(writtenBatches.length, 0, 'Los chunks deben acumularse durante la ventana de 150 ms')
+
+    // Pasados los 150 ms debe haberse enviado todo coalescido en un único lote
+    await new Promise((r) => setTimeout(r, 150))
+    assert.strictEqual(writtenBatches.length, 1, 'Los 4 chunks deben agruparse en un solo envío')
+    assert.strictEqual(
+      writtenBatches[0],
+      'data: {"delta":"a"}\n\ndata: {"delta":"b"}\n\ndata: {"delta":"c"}\n\ndata: {"delta":"d"}\n\n',
+    )
+
+    // Un último chunk seguido inmediatamente de end() debe volcarse sin esperar 150 ms
+    upstream.write('data: [DONE]\n\n')
+    upstream.end()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.strictEqual(ended, true)
+    assert.strictEqual(writtenBatches.length, 2)
+    assert.strictEqual(writtenBatches[1], 'data: [DONE]\n\n')
   }
 
   console.log('✓ Todas las pruebas de Modelo Dedicado de Programación y Pruebas Unitarias pasaron exitosamente.')

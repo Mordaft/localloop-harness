@@ -12,6 +12,8 @@ export interface CodingLlmConfig {
   baseUrl: string
   model: string
   maxConcurrency: number
+  /** Por defecto `false` para modelos rápidos/instruct de programación y pruebas unitarias. */
+  enableThinking?: boolean
   supportsVision?: boolean
 }
 
@@ -49,6 +51,7 @@ export interface ResolvedLlmEndpointConfig {
   temperature: number
   maxTokens: number
   maxConcurrency: number
+  enableThinking: boolean
   renderThinking: boolean
   supportsVision?: boolean
 }
@@ -68,6 +71,7 @@ export const defaultCodingLlmConfig: CodingLlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
   model: '',
   maxConcurrency: 2,
+  enableThinking: false,
   supportsVision: undefined,
 }
 
@@ -126,6 +130,7 @@ export function resolveEffectiveLlmConfig(
       temperature: cfg.temperature,
       maxTokens: cfg.maxTokens,
       maxConcurrency: cfg.codingModel.maxConcurrency,
+      enableThinking: Boolean(cfg.codingModel.enableThinking),
       renderThinking: cfg.renderThinking,
       supportsVision: cfg.codingModel.supportsVision,
     }
@@ -138,6 +143,7 @@ export function resolveEffectiveLlmConfig(
     temperature: cfg.temperature,
     maxTokens: cfg.maxTokens,
     maxConcurrency: cfg.maxConcurrency,
+    enableThinking: true,
     renderThinking: cfg.renderThinking,
     supportsVision: cfg.supportsVision,
   }
@@ -223,6 +229,8 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
     (candidate.maxConcurrency as number) <= 6
       ? (candidate.maxConcurrency as number)
       : defaultCodingLlmConfig.maxConcurrency
+  const enableThinking =
+    typeof candidate.enableThinking === 'boolean' ? candidate.enableThinking : false
   const supportsVision =
     typeof candidate.supportsVision === 'boolean' ? candidate.supportsVision : undefined
 
@@ -231,6 +239,7 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
     baseUrl: normalizedBaseUrl || defaultCodingLlmConfig.baseUrl,
     model,
     maxConcurrency,
+    enableThinking,
     supportsVision,
   }
 }
@@ -243,6 +252,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
   const maxConcurrency = Number.isInteger(raw.maxConcurrency)
     ? Math.min(6, Math.max(1, raw.maxConcurrency))
     : defaultCodingLlmConfig.maxConcurrency
+  const enableThinking = Boolean(raw.enableThinking)
   const supportsVision = typeof raw.supportsVision === 'boolean' ? raw.supportsVision : undefined
 
   if (enabled) {
@@ -261,6 +271,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
       baseUrl: url.toString().replace(/\/$/, ''),
       model,
       maxConcurrency,
+      enableThinking,
       supportsVision,
     }
   }
@@ -282,6 +293,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
     baseUrl: normalizedBaseUrl,
     model,
     maxConcurrency,
+    enableThinking,
     supportsVision,
   }
 }

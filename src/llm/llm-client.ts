@@ -364,6 +364,7 @@ export async function streamChatCompletion(params: {
       baseUrl: config.baseUrl,
       maxTokens: config.maxTokens,
       maxConcurrency: config.maxConcurrency,
+      enableThinking: config.enableThinking,
       toolsCount: tools?.length ?? 0,
     })
 
@@ -376,7 +377,7 @@ export async function streamChatCompletion(params: {
       max_completion_tokens: config.maxTokens,
       stream: true,
       chat_template_kwargs: {
-        enable_thinking: true,
+        enable_thinking: config.enableThinking,
       },
       messages: messages.map(({ thought: _t, ...rest }) => rest),
     }

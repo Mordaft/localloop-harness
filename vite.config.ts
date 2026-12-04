@@ -3,6 +3,10 @@ import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
+import {
+  pipeProxyResponseWithCoalescing,
+  STREAM_PROXY_FLUSH_INTERVAL_MS,
+} from './vite-stream-proxy-buffer.ts'
 
 const pkg = JSON.parse(
   fs.readFileSync(path.resolve(import.meta.dirname, 'package.json'), 'utf-8')
@@ -151,8 +155,14 @@ export default defineConfig({
       '/api': {
         target: 'http://192.168.1.33:8731', // Ejemplo: 'http://192.168.1.50:8731' o 'http://localhost:8731'
         changeOrigin: true,
+        selfHandleResponse: true,
         // Elimina "/api" de la ruta antes de enviarla a Halogen
         rewrite: (path) => path.replace(/^\/api/, ''),
+        configure: (proxy) => {
+          proxy.on('proxyRes', (proxyRes, _req, res) => {
+            pipeProxyResponseWithCoalescing(proxyRes, res, STREAM_PROXY_FLUSH_INTERVAL_MS)
+          })
+        },
       },
     },
   },
