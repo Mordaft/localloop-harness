@@ -1,7 +1,7 @@
 # LocalLoop AI
 
-> **Arnés Agéntico Minimalista y Local-First en formato Progressive Web App (PWA)**  
-> Desarrollado con Vanilla TypeScript, LangGraph.js, Engram-TS, IndexedDB (Dexie), Web Workers y File System Access API.
+> **Arnés Agéntico de Ingeniería SDLC Local-First en formato Progressive Web App (PWA)**  
+> Desarrollado con Vanilla TypeScript, LangGraph.js, Engram-TS, IndexedDB (Dexie), Web Workers, Model Context Protocol (MCP) y File System Access API.
 
 **[English](README.md)** | **[Español](README.es.md)**
 
@@ -9,106 +9,121 @@
 
 ## Descripción General
 
-**LocalLoop** es un entorno de trabajo agéntico 100 % descentralizado y ejecutado en el cliente, diseñado como una Single Page Application (SPA) y Progressive Web App (PWA). Se conecta directamente a motores LLM/SLM locales o compatibles con la API de OpenAI (como **Ollama**, **LM Studio**, **vLLM** o **llama.cpp**) garantizando privacidad total, coste cero de servidor y persistencia local extendida.
+**LocalLoop** es un entorno de ingeniería de software agéntica 100 % ejecutado en el cliente y *local-first*, diseñado como una Single Page Application (SPA) y Progressive Web App (PWA). Se conecta directamente a motores LLM/SLM locales o compatibles con la API de OpenAI (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**, **SGLang**) sin necesidad de servidor backend.
 
-Todo el bucle de ejecución del agente corre aislado dentro de un **Web Worker** dedicado, manteniendo la interfaz de usuario fluida mientras orquesta grafos de estado cíclicos con **LangGraph.js**, memoria episódica persistente mediante **Engram-TS** + **IndexedDB**, lectura y edición directa de archivos locales con **File System Access API**, ejecución aislada de código JavaScript en sandbox e integración con servidores **Model Context Protocol (MCP)**.
+Más allá de un chat con herramientas, LocalLoop orquesta un **ciclo de vida completo de ingeniería de software (SDLC, Fases 0 a 6)** sobre **LangGraph.js**, respaldado por **ingeniería de contexto `cache-first`** para maximizar el aprovechamiento de la caché K/V (Prefix Caching), **guardrails estrictos de rol y salida**, puntos de control **Human-in-the-Loop (HITL)**, **pipeline dual de modelos** (`primary` + modelo dedicado de `coding`), memoria episódica y acotada persistente (**Engram-TS + Lunr + IndexedDB**), sandboxes aislados de JS y navegador (iframe), e integración nativa con **MCP** (**Tether CLI** y **Context7**).
 
 ---
 
 ## Características Principales
 
-- **100 % en el Navegador y Privado**: Sin servidores intermedios. Todas las sesiones, checkpoints del grafo, memorias episódicas y ajustes se almacenan localmente en el navegador (`IndexedDB` y `localStorage`).
-- **Ejecución en Segundo Plano (Web Worker)**: El ciclo de LangGraph.js y el streaming del LLM se ejecutan en un hilo secundario (`agent.worker.ts`) con soporte de fallback, evitando bloqueos en el hilo principal de la UI.
-- **Grafo de Estado Cíclico con 4 Capacidades (`LangGraph.js`)**:
-  1. **Contenedor de Estado Tipado (`AgentState`)**: Gestiona el historial de mensajes, la skill activa, las llamadas a herramientas pendientes, el estado de la sesión y el presupuesto de turnos y tokens.
-  2. **Nodo de Decisión (`llm_router`)**: Recibe en streaming la respuesta y el razonamiento (`<think>...</think>`) del modelo local y decide si finalizar la tarea o invocar herramientas.
-  3. **Nodo Ejecutor de Herramientas (`tool_runtime`)**: Orquesta operaciones sobre el sistema de archivos local, consultas/escrituras en memoria episódica, ejecución en el sandbox JS, delegación en sub-agentes fractales o herramientas MCP.
-  4. **Borde de Presupuesto de Turnos/Tokens (`halt_budget_exceeded`)**: Protección nativa contra bucles infinitos que detiene el grafo de forma segura y persiste el checkpoint cuando se alcanza `maxTurns` o `maxTokenBudget`.
-- **Doble Capa de Persistencia sobre IndexedDB**:
-  - **Checkpointer de LangGraph (`IndexedDBSaver`)**: Guarda cada transición de estado del grafo permitiendo inspección y *time-travel*.
-  - **Memoria Episódica y Sub-Agentes Fractales (`engram-ts` + `Lunr`)**: Búsqueda de texto completo sobre episodios previos y delegación jerárquica de subtareas (`delegate_subagent_scope`) con control de concurrencia para SLMs (`SlmConcurrencyGate`).
-- **Acceso Directo al Sistema de Archivos Local (`File System Access API`)**:
-  - Vincula cualquier directorio local mediante `window.showDirectoryPicker()`.
-  - Soporta dos modos de escritura: **Confirmación Humana (`confirm`)** con bandeja interactiva de revisión de cambios (diff original vs. propuesto) o **Escritura Automática (`auto`)**.
-- **Sandbox de Código JavaScript**: Ejecuta scripts generados por el agente (`run_sandboxed_js`) en un Web Worker efímero sin acceso a red (`connect-src 'none'`) y con límite estricto de tiempo de ejecución.
-- **Integración con Ecosistema MCP (Model Context Protocol)**: Conecta servidores MCP externos vía HTTP/JSON-RPC o SSE para exponer sus herramientas automáticamente al grafo de LangGraph.
-- **Marca Blanca (White-Label) e Internacionalización (`ES` / `EN`)**: Personalización inmediata del nombre de la organización, logotipo (SVG o URL), tipografía (`Inter` o `Roboto`) y 5 colores semánticos de tema en sus variantes **Claro** y **Oscuro**.
+### 1. Grafo SDLC Completo (`LangGraph.js`, Fases 0 a 6)
+LocalLoop orquesta iniciativas mono-proyecto y multi-proyecto mediante un DAG estricto de dependencias Fin-Inicio, con checkpoints persistidos en `IndexedDBSaver` e interrupciones HITL:
+
+- **Fase 0 — Descubrimiento y Rigor Arquitectónico**: Captura estructurada en 3 pasos de Necesidades de Negocio, Alineación de Arquitectura Empresarial (As-Is / To-Be / Transición), Componentes de Solución, casos de uso BDD y documento visual de diseño opcional (soporte multimodal/visión).
+- **Fase 1 — Arquitectura de Solución, WBS Multi-Proyecto y DAG**: Genera documentación arquitectónica (`.localloop/doc/fase-1-arquitectura/`), diagramas Mermaid de secuencia y DAG, contratos estándar (OpenAPI, AsyncAPI, JSON Schema) y declaración explícita de los 1..N proyectos. *Guardrail estricto de cero código fuente*. Pausa para aprobación HITL.
+- **Fase 1.5 — Scaffolding Universal por Proyecto**: Crea la carpeta raíz de cada proyecto, ejecuta generadores oficiales en modo no interactivo vía **Tether CLI** (o reconducción asistida HITL), materializa carpetas WBS, valida el build inicial y persiste lecciones reutilizables de scaffolding en Engram.
+- **Fase 2 — Diseño Técnico (2.1) y Gatekeeper Arquitectónico (2.2)**:
+  - **2.1 Diseño Técnico y Diseño Externo UI**: Genera especificaciones revisables por componente (`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/`) con inventario cerrado de ficheros, clases, contratos e inventario visual. *Guardrail estricto de cero código fuente*.
+  - **2.2 Validación Gatekeeper Breve**: Audita el cumplimiento frente a Fase 1 y dependencias sin rediseñar; realimenta a Fase 2.1 ante incumplimientos o escala a **HITL de Gatekeeper** (aceptar anotando deuda técnica formal o aportar instrucciones humanas puntuales).
+- **Fase 3 — Construcción DDD de Componentes y Verificación Unitaria**:
+  - **Única fase** autorizada a escribir código fuente funcional y pruebas automatizadas, con visibilidad acotada a la carpeta raíz de cada proyecto.
+  - **Reconducción Adaptativa de Verificación**: Selecciona automáticamente entre **Sandbox JS / Navegador Iframe**, ejecución en anfitrión vía **Tether CLI** o **Ejecución Asistida HITL** cuando el sandbox de navegador no es viable (runtimes nativos, TypeScript modular, dependencias externas).
+  - **Puerta de Cobertura por Fichero**: Exige `>85 %` de cobertura de líneas por fichero (dispensa HITL justificada entre `75 %` y `85 %`; suelo estricto del `75 %`).
+  - **Bucle de Auto-reparación y Aprendizaje de Errores**: Registra intentos en `RepairAttemptLedger` y destila `LearnedGuardrails` reutilizables en Engram.
+- **Fase 4 — Auditoría E2E de Negocio y Gate de Producción**: Evalúa los criterios BDD sobre un **Atlas Comprimido de Interfaces E2E**, ejecuta auditoría estática de integración multi-componente y compilación, y pausa para **Aprobación Formal de Negocio (HITL)**.
+- **Fase 5 — Resiliencia Estratégica y Análisis de Causa Raíz (RCA)**: Reconduce defectos hacia remediación localizada de un componente, iteración transversal de integración (Fase 2 + 3) o re-planificación global (Fase 1).
+- **Fase 6 — Proyección Documental y Cierre**: Consolida eventos de progreso, deuda técnica y entregables finales.
+
+### 2. Ingeniería de Contexto `cache-first` y Optimización de Caché K/V
+Diseñado específicamente para acelerar la inferencia local y maximizar la tasa de acierto de Prefix / KV Cache:
+- **`MESSAGE 0` (`system`) 100 % inmutable**: Construido de forma determinista post-Fase 1 (`[S1]` Reglas Globales del Harness + `[S2]` Lecciones Globales Iniciales + `[S3]` Ancla Congelada de Fase 0 + `[S4]` Ancla Congelada de Fase 1) con huella `systemPrefixFingerprint`. Permanece intacto entre las Fases 2–6 y en sub-agentes.
+- **`MESSAGE 1` (`user`) efímero**: Contiene exclusivamente el contexto del turno (`[U1]` Prólogo de Rol y capacidades MCP validadas + `[U2]` Delta de Lecciones de Sesión + `[U3]` Slice Engram / Atlas E2E / Reconducción de Verificación + `[U4]` Tarea Efímera y Repair Ledger).
+- **Catálogo Estable de Herramientas (`stableToolCatalog`)**: Opción configurable en Ajustes que mantiene el array `tools` fijo y ordenado entre fases (y lo conserva con `tool_choice: "none"` en pasos de síntesis y corrección de guardrails) para no invalidar el prefijo K/V en motores donde `<tools>` precede a `system` (p. ej. Qwen / llama.cpp). El aislamiento de rol se aplica en runtime.
+- **Afinidad y Telemetría de Caché**: Envía `cache_prompt: true` y `prompt_cache_key` (`systemPrefixFingerprint`), y registra `cachedPromptTokens` y `cacheHitRatio` reales desde OpenAI/vLLM (`usage.prompt_tokens_details.cached_tokens`) y llama.cpp (`timings.cache_n`).
+- **Serialización FIFO entre Sesiones**: Evita que dos sesiones distintas compitan sobre el mismo modelo local (eliminando *KV cache thrashing* y condiciones de carrera sobre el workspace activo en el Web Worker).
+
+### 3. Modelo Dedicado de Programación y Pipeline Dual (`primary` + `coding`)
+- Permite configurar un **modelo local SLM/LLM dedicado exclusivamente a programación y pruebas unitarias** (`codingModel`), con `baseUrl`, `model`, `enableThinking` y semáforo `SlmConcurrencyGate` independientes.
+- **Pipeline Dual (`dual_pipeline_design_and_build`)**: Cuando el modelo de programación apunta a un **endpoint independiente** (`coding.baseUrl !== primary.baseUrl`), el planificador del DAG solapa automáticamente la **Fase 2 (`primary`)** de un componente con la **Fase 3 (`coding`)** de otro componente ya aprobado, manteniendo cachés K/V calientes y aisladas en ambos servidores sin *model swapping*.
+
+### 4. Sandboxes Duales, Ecosistema MCP y Observabilidad en Vivo
+- **Doble Sandbox Local**:
+  - **Sandbox JS (`run_sandboxed_js`)**: Web Worker efímero sin acceso a red (`connect-src 'none'`), captura de `console.log` y timeouts estrictos.
+  - **Sandbox de Navegador en Iframe (`run_browser_sandbox`)**: Monta HTML/CSS/JS en un iframe aislado, inspecciona el DOM resultante, captura logs/errores y genera capturas visuales.
+- **Ecosistema MCP (Model Context Protocol)**:
+  - Conecta servidores MCP vía HTTP/JSON-RPC o SSE con asignación de capacidades por rol (`ROLE_CAPABILITY_MATRIX`).
+  - Integración de primer nivel con **Tether CLI** (ejecución de comandos en el host para scaffolding, compilación, tests y cobertura) y **Context7** (documentación actualizada de librerías), enrutados mediante el proxy MCP local integrado en Vite (`/__mcp_proxy__`).
+- **Mapa Vivo y Timeline SDLC**: Línea temporal interactiva con pastillas expandibles por fase/componente, rondas de remediación, pausas HITL, duraciones y visualización de solapamiento paralelo.
+- **Modern Web Guidance**: Sincronización automática de guías de desarrollo web moderno en Engram (`search_web_guidance` / `read_web_guidance_doc`).
+- **Marca Blanca (White-Label) e Internacionalización (`ES` / `EN`)**: Personalización de nombre, logotipo SVG/URL, tipografía (`Inter` / `Roboto`) y 5 colores semánticos en modo Claro/Oscuro.
 
 ---
 
 ## Arquitectura del Sistema
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                           Navegador (PWA)                            │
-│                                                                      │
-│  ┌────────────────────────┐         ┌─────────────────────────────┐  │
-│  │       UI Thread        │         │         Web Worker          │  │
-│  │    (Hilo Principal)    │◄───────►│ (Bucle de Ejecución Agente) │  │
-│  └───────────┬────────────┘  RPC /  └──────────────┬──────────────┘  │
-│              │              Streams                │                 │
-│              ▼                                     ▼                 │
-│  ┌────────────────────────┐         ┌─────────────────────────────┐  │
-│  │ File System Access API │         │       LangGraph Core        │  │
-│  │  (Handle de Directorio │         │   llm_router ⇄ tool_runtime │  │
-│  │   y Revisión de Diffs) │         │     ↘ halt_budget_exceeded  │  │
-│  └────────────────────────┘         └──────┬───────────────┬──────┘  │
-│                                            │               │         │
-│                                            ▼               ▼         │
-│                              ┌──────────────────┐ ┌────────────────┐ │
-│                              │  IndexedDBSaver  │ │   Engram-TS    │ │
-│                              │   (Checkpoints)  │ │(Memoria Lunr y │ │
-│                              └──────────────────┘ │Scopes Fractal) │ │
-│                                                   └────────────────┘ │
-└──────────────────────────────────────────────────────────────────────┘
+```text
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│                                Navegador (PWA)                                   │
+│                                                                                  │
+│  ┌───────────────────────────┐            ┌───────────────────────────────────┐  │
+│  │      Hilo Principal       │◄── RPC ───►│       Web Worker Dedicado         │  │
+│  │  • Panel de Sesiones      │  Streams   │  • Cola FIFO de Sesiones (KV-safe)│  │
+│  │  • Workspace y Mapa Vivo  │            │  • Grafo SDLC (Fases 0–6)         │  │
+│  │  • HITL y Revisión Diffs  │            │  • Pipeline Dual (primary+coding) │  │
+│  │  • Sandbox Iframe DOM     │            │  • ContextAssembler (cache-first) │  │
+│  │  • File System Access API │            │  • Guardrails Estrictos de Rol    │  │
+│  └─────────────┬─────────────┘            └────────┬────────────────┬─────────┘  │
+│                │                                   │                │            │
+│                ▼                                   ▼                ▼            │
+│  ┌───────────────────────────┐   ┌───────────────────────┐ ┌──────────────────┐  │
+│  │   IndexedDB (Dexie.js)    │   │  Runtimes LLM / SLM   │ │  Servidores MCP  │  │
+│  │  • IndexedDBSaver (Grafo) │   │  • Modelo Principal   │ │  • Tether CLI    │  │
+│  │  • Engram-TS + Índice Lunr│   │  • Modelo Coding      │ │  • Context7 Docs │  │
+│  │  • Sesiones y Propuestas  │   │  (Prefix / KV Cache)  │ │  • MCP Custom    │  │
+│  └───────────────────────────┘   └───────────────────────┘ └──────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Funcionamiento de la Aplicación
+## Pantallas y Navegación
 
-### 1. Pantallas y Flujo de Trabajo
-
-LocalLoop utiliza enrutamiento basado en hash (`src/main.ts`) estructurado en cuatro vistas principales:
+LocalLoop utiliza enrutamiento por hash (`src/main.ts`) dividido en cuatro vistas principales:
 
 1. **Panel de Sesiones (`#/sessions`)**:
-   - Vincula la carpeta local de tu proyecto mediante la **File System Access API**.
-   - Selecciona la **Skill Especialista** con la que operará el agente:
-     - `skill_general`: Agente Generalista Full-Stack
-     - `skill_architect`: Arquitecto SOLID & Modularidad
-     - `skill_coder`: Implementador & Refactorizador
-     - `skill_security`: Auditor de Seguridad & Sandboxing
-   - Crea nuevas sesiones agénticas, supervisa en tiempo real el indicador de pensamiento (*thinking pill*), consulta el consumo de turnos/tokens y gestiona las sesiones existentes.
+   - Vincula la carpeta local del proyecto mediante `window.showDirectoryPicker()` (File System Access API).
+   - Crea sesiones SDLC (con el asistente de 3 pasos de Fase 0 y documento visual de diseño opcional) o sesiones agénticas generales.
+   - Supervisa sesiones activas, indicadores de pensamiento en vivo (*thinking pills*) y consumo de turnos/tokens.
 2. **Workspace del Agente (`#/sessions/:id`)**:
-   - **Flujo de Conversación y Razonamiento**: Visualiza en tiempo real las respuestas en streaming, los bloques desplegables de pensamiento (`<think>`) y las invocaciones a herramientas con sus argumentos y resultados.
-   - **Bandeja de Propuestas de Archivos (Human-in-the-Loop)**: Cuando el modo de escritura está en `confirm`, cualquier llamada a `fs_write_file` registra una propuesta pendiente. Desde la bandeja lateral puedes comparar el contenido original y el propuesto y pulsar **Aprobar y Escribir en Disco** o **Rechazar**.
-   - **Inspector de Checkpoints (Time-Travel)**: Examina cada paso persistido del grafo (`turnsUsed`, `tokensUsed` y estado interno) almacenado en `IndexedDBSaver`.
+   - **Flujo de Conversación y Razonamiento**: Streaming en tiempo real, bloques `<think>` desplegables opcionales, trazas de herramientas y métricas de tokens.
+   - **Mapa Vivo & Timeline SDLC**: Seguimiento visual de fases y DAG con estado de cada componente, iteraciones, pausas HITL y solapamiento `primary` + `coding`.
+   - **Widgets HITL y Bandeja de Propuestas**: Revisión de diffs de archivos (`confirm` vs `auto`), confirmación de arquitectura de Fase 1, resolución de conflictos del Gatekeeper (Fase 2.2), ejecución asistida / dispensas de cobertura (Fase 3) y aprobación formal de negocio (Fase 4).
+   - **Inspector de Checkpoints**: Consulta los snapshots persistidos del grafo en `IndexedDBSaver`.
 3. **Explorador de Memoria (`#/memory`)**:
-   - Realiza búsquedas full-text con **Lunr** sobre las memorias episódicas de `engram-ts`, filtra por proyecto/sesión, registra memorias manualmente o inspecciona los hallazgos generados por sub-agentes fractales.
-   - Permite **exportar e importar** toda la base de datos de memoria (`IndexedDB` + `engram-ts`) en formato `.json`.
+   - Búsqueda full-text con **Lunr** sobre memorias episódicas de `engram-ts`, artefactos por componente, lecciones aprendidas y entregables de sub-agentes.
+   - Exportación e importación completa en `.json` de `IndexedDB` + `engram-ts`.
 4. **Ajustes (`#/settings`)**:
-   - **Motor LLM / SLM**: Configura `baseUrl` (por ejemplo, `http://localhost:11434/v1`), identificador del modelo, temperatura, `maxTokens`, límite de turnos (`maxTurns`), presupuesto de tokens (`maxTokenBudget`), profundidad fractal (`maxDepth`), concurrencia (`maxConcurrency`), modo de escritura en disco (`confirm` o `auto`) y *system prompt*. Incluye botón para verificar la conexión en vivo (`GET /models`).
-   - **Servidores MCP**: Añade, activa/desactiva y verifica servidores Model Context Protocol externos.
-   - **Personalización de Marca (White-Label)**: Configura el nombre de la empresa, logotipo SVG o URL, fuente (`Inter` / `Roboto`) y los 5 pares de colores de tema (Claro/Oscuro) con previsualización instantánea.
+   - **Motor LLM / SLM Principal**: `baseUrl`, `model`, `temperature`, `maxTokens`, `maxTurns`, `maxTokenBudget`, `maxDepth`, `maxConcurrency`, `renderThinking`, `supportsVision`, **`stableToolCatalog` (Prefix / KV Cache)**, `fsWriteMode` y prueba en vivo contra `/models`.
+   - **Modelo Dedicado de Programación y Pruebas Unitarias (Opcional)**: `baseUrl`, `model`, `maxConcurrency` y `enableThinking` independientes para Fase 3 y sub-agentes de código (habilita automáticamente el Pipeline Dual al usar un endpoint separado).
+   - **Servidores MCP**: Registro, activación y verificación de Tether, Context7 y servidores MCP personalizados.
+   - **Marca Blanca (White-Label)**: Nombre de empresa, logotipo, tipografía y paleta semántica Claro/Oscuro.
 
 ---
 
-### 2. Herramientas Nativas del Agente
+## Herramientas Integradas del Agente
 
-En cada ciclo `llm_router` → `tool_runtime`, el agente dispone del siguiente conjunto de herramientas:
+Las herramientas se ordenan determinísticamente y se gobiernan mediante políticas estrictas por rol (`ROLE_GUARDRAIL_POLICIES`):
 
-| Categoría | Herramienta | Descripción |
+| Categoría | Herramienta(s) | Propósito |
 | :--- | :--- | :--- |
-| **Sistema de Archivos** | `fs_list_dir` | Lista los archivos del directorio local vinculado (con filtro opcional por prefijo). |
-| **Sistema de Archivos** | `fs_read_file` | Lee el contenido completo o un rango de líneas numeradas de un archivo local. |
-| **Sistema de Archivos** | `fs_write_file` | Crea o modifica un archivo local (genera propuesta sujeta a aprobación en modo `confirm` o escribe directamente en modo `auto`). |
-| **Sistema de Archivos** | `fs_search` | Busca texto o patrones en todos los archivos del workspace local. |
-| **Memoria Episódica** | `memory_search` | Búsqueda full-text sobre la memoria episódica persistente (`engram-ts` / `Lunr`). |
-| **Memoria Episódica** | `memory_get` | Recupera el documento completo de una memoria de `engram-ts` por su UUID. |
-| **Memoria Episódica** | `memory_save` | Guarda decisiones arquitectónicas, hallazgos o resúmenes en `engram-ts`. |
-| **Sub-Agentes Fractales** | `delegate_subagent_scope` | Delega el análisis profundo de un módulo o subtarea a un árbol de sub-agentes con caché en `engram-ts` y semáforo de concurrencia. |
-| **Sandbox de Código** | `run_sandboxed_js` | Ejecuta código JavaScript aislado en un Web Worker sin red (`connect-src 'none'`), capturando `console.log` y errores con timeout. |
-| **Ecosistema MCP** | `mcp_<servidor>_<tool>` | Herramientas cargadas dinámicamente desde los servidores MCP activos. |
+| **Sistema de Archivos** | `fs_list_dir`, `fs_read_file`, `fs_write_file`, `fs_search` | Exploración del workspace y escritura controlada (sujeta a ACLs por rol/ruta y modo `confirm`/`auto`). |
+| **Memoria Episódica y Acotada** | `memory_search`, `memory_get`, `memory_save`, `engram_search` | Búsqueda full-text con Lunr y persistencia de decisiones, contratos y guardrails aprendidos en `engram-ts`. |
+| **Sub-Agentes Fractales** | `plan_and_delegate_tasks`, `delegate_subagent_scope` | Descomposición orientada a pruebas (TDD agéntico) con preservación inmutable de `MESSAGE 0` y `SlmConcurrencyGate`. |
+| **Sandboxes** | `run_sandboxed_js`, `run_browser_sandbox` | Ejecución aislada de JS (Web Worker sin red) y pruebas interactivas de DOM/CSS/JS con captura visual (iframe). |
+| **Web Guidance** | `search_web_guidance`, `read_web_guidance_doc` | Consulta de buenas prácticas de desarrollo web moderno sincronizadas en Engram. |
+| **Gobierno SDLC** | `declare_solution_projects`, `create_components_dag`, `propose_design_options`, `approve_design`, `reject_with_redesign`, `request_assisted_execution`, `diagnose_root_cause`, ... | Transiciones estructuradas de fase, declaración multi-proyecto, dictámenes del Gatekeeper, ejecución asistida HITL y RCA. |
+| **Ecosistema MCP** | `mcp_<servidor>_<tool>` (p. ej. Tether CLI, Context7) | Herramientas descubiertas y validadas dinámicamente asignadas según rol. |
 
 ---
 
@@ -117,8 +132,9 @@ En cada ciclo `llm_router` → `tool_runtime`, el agente dispone del siguiente c
 ### Requisitos Previos
 
 - **Node.js** (v20+ recomendado) y **pnpm**
-- Un navegador moderno basado en Chromium (Chrome, Edge, Brave) para soporte completo de `window.showDirectoryPicker()` (File System Access API)
-- Un servidor LLM local compatible con la API de OpenAI (p. ej. [Ollama](https://ollama.com/) en `http://localhost:11434/v1` o [LM Studio](https://lmstudio.ai/) en `http://localhost:1234/v1`) con CORS habilitado
+- Un navegador moderno basado en Chromium (Chrome, Edge, Brave) para soporte completo de `File System Access API`
+- Al menos un servidor LLM/SLM local compatible con OpenAI (p. ej. [Ollama](https://ollama.com/) en `http://localhost:11434/v1`, [LM Studio](https://lmstudio.ai/) en `http://localhost:1234/v1`, **llama.cpp** o **vLLM**) con CORS habilitado
+- *(Opcional)* Demonio **Tether MCP** para ejecución de comandos CLI en el host (scaffolding, builds, tests unitarios, cobertura) y/o una segunda instancia LLM para el **Modelo de Programación** dedicado
 
 ### Instalación
 
@@ -132,6 +148,8 @@ pnpm install
 pnpm dev
 ```
 
+*(Incluye el middleware `/__mcp_proxy__` para servidores MCP locales / Context7 y buffering coalescente de streaming.)*
+
 ### Compilación para Producción y Previsualización
 
 ```bash
@@ -141,7 +159,7 @@ pnpm run preview
 
 ### Ejecución de Pruebas
 
-La suite de pruebas verifica el cliente LLM y el motor de sub-agentes fractales, el checkpointer `IndexedDBSaver`, la memoria persistente con `engram-ts`, el grafo cíclico de `LangGraph` y su corte por presupuesto, las herramientas del sistema de archivos, la integridad de las traducciones (`i18n`) y las reglas de caché del Service Worker de la PWA:
+La suite automatizada (ejecutada con `jiti`) valida el cliente LLM, telemetría de caché K/V y pipeline dual, enrutamiento de modelo dedicado de coding, ensamblado `cache-first`, Fases 0–6 del grafo SDLC, guardrails, scaffolding, integración con Tether/MCP, persistencia Engram/IndexedDB, sandboxes, i18n y reglas del Service Worker PWA:
 
 ```bash
 pnpm test
@@ -154,45 +172,41 @@ pnpm test
 ```text
 localloop/
 ├── public/
-│   ├── sw.js                  # Service Worker offline-first (caché del App Shell y exclusión de LLM/MCP)
-│   ├── manifest.webmanifest   # Manifiesto de la PWA
+│   ├── sw.js                           # Service Worker offline-first de la PWA
+│   ├── manifest.webmanifest            # Manifiesto de la PWA
 │   └── favicon.svg
 ├── src/
 │   ├── agent/
-│   │   ├── agent-graph.ts     # Grafo cíclico en LangGraph.js (llm_router, tool_runtime, budget edge)
-│   │   └── skills-registry.ts # Registro de skills especialistas integradas
-│   ├── config/
-│   │   ├── brand-config.ts    # Configuración de marca blanca, logotipo, tipografía y 5 colores (Claro/Oscuro)
-│   │   └── heroicons.ts       # Iconografía SVG basada en Heroicons
-│   ├── fs/
-│   │   ├── workspace-fs.ts    # Gestión de FileSystemDirectoryHandle y persistencia en IndexedDB
-│   │   └── fs-tools.ts        # Herramientas fs_list_dir, fs_read_file, fs_write_file, fs_search y aprobaciones
-│   ├── i18n/
-│   │   ├── index.ts           # Sistema reactivo de internacionalización (ES / EN)
-│   │   └── locales/           # Diccionarios completos en español (es.ts) e inglés (en.ts)
+│   │   ├── agent-graph.ts              # Grafo cíclico general en LangGraph.js
+│   │   ├── sdlc-graph.ts               # Grafo SDLC completo (Fases 0–6 + Pipeline Dual + HITL)
+│   │   ├── sdlc-state.ts               # Estado tipado SDLCState, anclas y timeline
+│   │   ├── context/
+│   │   │   ├── context-assembler.ts    # Ensamblador cache-first MESSAGE 0 / MESSAGE 1 y Atlas E2E
+│   │   │   ├── error-learning.ts       # RepairAttemptLedger y extracción de LearnedGuardrails
+│   │   │   └── interface-digest-extractor.ts # Digests de interfaces exportadas por componente
+│   │   ├── sdlc/
+│   │   │   ├── execution/              # llm-phase-streamer.ts (streaming, catálogo estable, compactación)
+│   │   │   ├── guardrails/             # role-policy.ts, output-validator.ts, coverage-guardrail.ts
+│   │   │   ├── nodes/                  # Nodos del grafo para Fases 0, 1, 1.5, 2, 3, 4 y 5
+│   │   │   ├── scaffold/               # Scaffolding universal multi-proyecto y parser DAG
+│   │   │   ├── scheduler/              # component-scheduler.ts y dual-pipeline-executor.ts
+│   │   │   ├── timeline/               # live-timeline-projector.ts (actividad en vivo y solapamiento)
+│   │   │   ├── verification/           # compilation-verifier, unit-test-planner, assisted-execution
+│   │   │   └── documentation/          # doc-projector.ts (entregables de Fase 6)
+│   │   └── skills/                     # skills-tree.ts y runtime-loader.ts
+│   ├── config/                         # brand-config.ts y heroicons.ts
+│   ├── fs/                             # workspace-fs.ts y fs-tools.ts
+│   ├── i18n/                           # Diccionarios bilingües ES / EN
 │   ├── llm/
-│   │   ├── llm-client.ts      # Cliente OpenAI en streaming, parser <think> y motor fractal de scopes
-│   │   └── llm-config.ts      # Configuración y validación de parámetros del motor LLM/SLM
-│   ├── mcp/
-│   │   └── mcp-client.ts      # Cliente Model Context Protocol (JSON-RPC / SSE)
-│   ├── memory/
-│   │   ├── app-db.ts          # Esquema Dexie sobre IndexedDB (sesiones, mensajes, propuestas, MCP)
-│   │   ├── engram-memory.ts   # Integración de PersistentEngram, índice Lunr y AgentScopeStorage
-│   │   └── indexeddb-saver.ts # Implementación de BaseCheckpointSaver para LangGraph.js en IndexedDB
-│   ├── sandbox/
-│   │   └── code-runner.ts     # Sandbox JS en Web Worker aislado sin acceso a red
-│   ├── screens/
-│   │   ├── dashboard.ts       # Vista del Panel de Sesiones
-│   │   ├── workspace.ts       # Vista del Workspace de Sesión, revisión de diffs y checkpoints
-│   │   ├── memory-explorer.ts # Explorador de Memoria Engram-TS y exportación/importación JSON
-│   │   ├── settings.ts        # Pantalla de configuración de LLM, MCP y Marca Blanca
-│   │   └── shared.ts          # Barra lateral, selector de tema claro/oscuro y selector de idioma
-│   ├── worker/
-│   │   ├── agent.worker.ts    # Punto de entrada del Web Worker del agente
-│   │   ├── agent-bridge.ts    # Puente de comunicación entre el hilo principal y el Web Worker
-│   │   └── session-runner.ts  # Orquestador de sesiones y reanudación tras confirmación humana
-│   ├── diagnostics.ts         # Telemetría estructurada en memoria (__localloop_diagnostics)
-│   └── main.ts                # Enrutador SPA y gestor de actualizaciones de la PWA
-└── tests/                     # Pruebas unitarias y de integración automatizadas
+│   │   ├── llm-client.ts               # Cliente OpenAI SSE, telemetría KV cache, SlmConcurrencyGate y scopes
+│   │   └── llm-config.ts               # Configuración del modelo principal y modelo dedicado de coding
+│   ├── mcp/                            # mcp-client.ts (matriz de roles para Tether, Context7 y MCP custom)
+│   ├── memory/                         # app-db.ts, engram-memory.ts, indexeddb-saver.ts, web-guidance-manager.ts
+│   ├── sandbox/                        # code-runner.ts (Worker JS) y browser-sandbox.ts (Iframe)
+│   ├── screens/                        # dashboard.ts, workspace.ts, sdlc-timeline-view.ts, memory-explorer.ts, settings.ts
+│   ├── worker/                         # agent.worker.ts, agent-bridge.ts, session-runner.ts (cola FIFO de sesiones)
+│   ├── diagnostics.ts                  # Telemetría estructurada en memoria (__localloop_diagnostics)
+│   └── main.ts                         # Enrutador SPA y gestor de actualizaciones PWA
+├── vite.config.ts                      # Build Vite, versionado PWA y proxy MCP local
+└── tests/                              # +45 suites de pruebas unitarias y de integración automatizadas
 ```
-
