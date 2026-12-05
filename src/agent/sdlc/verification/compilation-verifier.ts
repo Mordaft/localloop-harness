@@ -1,5 +1,6 @@
 import { trace } from '../../../diagnostics'
 import {
+  getActiveWorkspacePath,
   getVirtualFile,
   readWorkspaceFile,
   writeWorkspaceFileDirect,
@@ -473,7 +474,11 @@ export async function verifyAndRepairApplicationCompilation(
   const authContext: McpAuthConnectContext = {
     agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-verifier',
     agentName: 'LocalLoop (Compilation_Verifier)',
-    workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+    workspace:
+      state.workspacePath ||
+      getActiveWorkspacePath() ||
+      (state.mcpServerConfig as any)?.workspace ||
+      '',
     sessionId: state.sessionId ? String(state.sessionId) : undefined,
     ...(options?.authContext || {}),
   }
@@ -800,6 +805,7 @@ INSTRUCCIONES DE AUTO-REPARACIÓN:
         phaseName: `Fase 4: Auto-reparación de Compilación con Tether (intento ${attempt})`,
         sdlcPhase: '4_E2E_BUSINESS_AUDIT',
         roleId: 'Component_Implementer',
+        workspacePath: authContext.workspace || undefined,
         assembledContext: repairAssembled,
         systemPrompt: repairAssembled.systemPrompt,
         userPrompt: repairAssembled.userPrompt,

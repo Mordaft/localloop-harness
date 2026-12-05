@@ -561,6 +561,104 @@ async function runTetherIntegrationTests(): Promise<void> {
     }
   }
 
+  // 5. Regresión 401 en Fase 3 / sub-agentes: callMcpTool sin authContext.workspace tras autorizar un workspace
+  console.log('[Test 5] Verificando preservación de Bearer token Tether cuando authContext.workspace se omite...')
+  {
+    const prevFetch = globalThis.fetch
+    clearMcpCapabilityCache(true)
+    const authConnectWorkspaces: string[] = []
+    const observedAuthHeaders: Array<string | null> = []
+
+    try {
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const urlStr = String(url)
+        const headers = (init?.headers || {}) as Record<string, string>
+        const authHeader = headers.Authorization || headers.authorization || null
+
+        if (urlStr.includes('/auth/connect')) {
+          const body = JSON.parse(String(init?.body || '{}'))
+          authConnectWorkspaces.push(String(body.workspace ?? ''))
+          if (!body.workspace) {
+            return new Response(JSON.stringify({ error: 'workspace required' }), { status: 400 })
+          }
+          return new Response(
+            JSON.stringify({
+              token: 'tether-ws-tok-phase3',
+              workspace_root: body.workspace,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+
+        if (urlStr.includes('7432/mcp')) {
+          observedAuthHeaders.push(authHeader)
+          if (authHeader !== 'Bearer tether-ws-tok-phase3') {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })
+          }
+          const body = JSON.parse(String(init?.body || '{}'))
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({ session_id: 'sess-p3', output: 'PHASE3_OK', exit_code: 0 }),
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+
+        return new Response('Not found', { status: 404 })
+      }) as typeof fetch
+
+      const execTool: McpToolDefinition = {
+        serverName: 'tether',
+        serverUrl: 'http://127.0.0.1:7432/mcp',
+        name: 'session_exec',
+        qualifiedName: 'mcp_tether_session_exec',
+        description: 'Execute shell command in Tether',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            session_id: { type: 'string' },
+            shell: { type: 'string', enum: ['powershell.exe', 'cmd.exe'] },
+            command: { type: 'string' },
+          },
+          required: ['command', 'shell'],
+        },
+      }
+
+      // Paso A: Fase 1.5 autentica con workspace explícito
+      const firstOut = await callMcpTool(
+        execTool,
+        { command: 'npm run build', shell: 'powershell.exe' },
+        { workspace: 'C:/Users/alvar/proyecto-demo', waitForApproval: false },
+      )
+      assert(firstOut.includes('PHASE3_OK'), 'La llamada inicial autenticada debe completarse')
+
+      // Paso B: Llamada posterior en Fase 3 / sub-agente sin authContext (workspace omitido)
+      const secondOut = await callMcpTool(execTool, { command: 'npm test', shell: 'powershell.exe' })
+      assert(secondOut.includes('PHASE3_OK'), 'La llamada sin authContext.workspace debe reutilizar el token del workspace autorizado')
+      assert(
+        authConnectWorkspaces.length === 1,
+        'No debe re-invocar /auth/connect con workspace vacío tras autorizar el workspace',
+      )
+      assert(
+        observedAuthHeaders.every((h) => h === 'Bearer tether-ws-tok-phase3'),
+        `Todas las llamadas a /mcp deben llevar el Bearer token del workspace autorizado (observados: ${JSON.stringify(observedAuthHeaders)})`,
+      )
+      console.log('✓ Regresión 401 resuelta: llamadas sin authContext.workspace conservan Bearer token sin re-autenticar con workspace vacío.')
+    } finally {
+      globalThis.fetch = prevFetch
+      clearMcpCapabilityCache(true)
+    }
+  }
+
   console.log('\n=== ¡Todas las Pruebas de Integración y Saneamiento de Tether MCP pasaron exitosamente! ===')
 }
 

@@ -2,7 +2,7 @@ import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
 import { trace } from '../diagnostics'
 import { SessionStatus, type SessionStatus as SessionStatusType } from '../enums'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../fs/fs-tools'
-import { readWorkspaceFile } from '../fs/workspace-fs'
+import { getActiveWorkspacePath, readWorkspaceFile } from '../fs/workspace-fs'
 import {
   getConcurrencyGateForProfile,
   messageContentToString,
@@ -796,7 +796,12 @@ async function toolRuntimeNode(state: AgentGraphState): Promise<Partial<AgentGra
         })
       } else if (mcpRegistry.has(tc.name)) {
         const mcpTool = mcpRegistry.get(tc.name)!
-        toolResultContent = await callMcpTool(mcpTool, tc.args)
+        toolResultContent = await callMcpTool(mcpTool, tc.args, {
+          agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-agent',
+          agentName: `LocalLoop (${state.skill || 'agent'})`,
+          workspace: getActiveWorkspacePath() || '',
+          sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        })
       } else {
         toolResultContent = JSON.stringify({ error: `Herramienta no reconocida: ${tc.name}` })
       }

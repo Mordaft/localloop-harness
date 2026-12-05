@@ -25,6 +25,7 @@ import {
   callMcpTool,
   getCachedMcpCapabilityReport,
   getMcpToolsForRole,
+  type McpAuthConnectContext,
 } from '../mcp/mcp-client'
 import {
   executeBrowserSandbox,
@@ -1124,6 +1125,8 @@ export interface FractalScopeContext {
   subagentDirective?: string
   /** Clave determinista del prefijo K/V (`systemPrefixFingerprint`) para afinidad de prompt caching. */
   promptCacheKey?: string
+  /** Contexto de autenticación MCP (workspace, agentId, sessionId) para que Tether mantenga su token Bearer en sub-agentes. */
+  mcpAuthContext?: McpAuthConnectContext
   maxDepth: number
   maxConcurrency: number
   concurrencyGate: SlmConcurrencyGate
@@ -1416,7 +1419,7 @@ export async function procesarNodoScope(
         } else if (mcpReport?.registry.has(tc.name)) {
           try {
             const mcpTool = mcpReport.registry.get(tc.name)!
-            toolOutput = await callMcpTool(mcpTool, tc.args)
+            toolOutput = await callMcpTool(mcpTool, tc.args, context.mcpAuthContext)
           } catch (err) {
             toolOutput = JSON.stringify({
               error: err instanceof Error ? err.message : String(err),

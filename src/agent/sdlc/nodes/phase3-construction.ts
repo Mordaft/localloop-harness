@@ -2,6 +2,7 @@ import { trace } from '../../../diagnostics'
 import { getSessionCallbacks } from '../../agent-graph'
 import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
 import {
+  getActiveWorkspacePath,
   getWorkspaceDirectoryHandle,
   readWorkspaceFile,
   sanitizeWorkspacePath,
@@ -568,6 +569,7 @@ Guarda los archivos completos y transpilables/interpretables en el workspace EXC
     phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'Component_Implementer',
+    workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
     projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
     projectId: ownerProject?.projectId || comp.projectId,
     maxToolIterations: 8,
@@ -677,6 +679,7 @@ IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EX
         phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
+        workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
         projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
         projectId: ownerProject?.projectId || comp.projectId,
         maxToolIterations: 6,
@@ -792,6 +795,7 @@ Asegura aserciones claras que validen el contrato y funcionamiento del component
         phaseName: `Fase 3: Generación de Pruebas Unitarias — ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'UnitTest_Engineer',
+        workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
         projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
         projectId: ownerProject?.projectId || comp.projectId,
         assembledContext: testGenAssembled,
@@ -1464,7 +1468,11 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   const authContext: McpAuthConnectContext = {
     agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
     agentName: 'LocalLoop (UnitTest_Engineer)',
-    workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+    workspace:
+      state.workspacePath ||
+      getActiveWorkspacePath() ||
+      (state.mcpServerConfig as any)?.workspace ||
+      '',
     sessionId: state.sessionId ? String(state.sessionId) : undefined,
   }
   const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({
@@ -1852,6 +1860,7 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
           phaseName: `Fase 3: Auto-reparación Tether CLI de ${compId} (intento ${attempt})`,
           sdlcPhase: '3_COMPONENT_CONSTRUCTION',
           roleId: 'Component_Implementer',
+          workspacePath: authContext.workspace || undefined,
           projectRootDir: unitProjectRootDir || undefined,
           projectId: unitOwnerProject?.projectId || comp.projectId,
           assembledContext: repairAssembled,
@@ -2187,6 +2196,7 @@ Corrige el archivo o archivos necesarios.`,
               phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
+              workspacePath: authContext.workspace || undefined,
               projectRootDir: unitProjectRootDir || undefined,
               projectId: unitOwnerProject?.projectId || comp.projectId,
               assembledContext: repairAssembled,
@@ -2383,6 +2393,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
               phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
               sdlcPhase: '3_COMPONENT_CONSTRUCTION',
               roleId: 'Component_Implementer',
+              workspacePath: authContext.workspace || undefined,
               projectRootDir: unitProjectRootDir || undefined,
               projectId: unitOwnerProject?.projectId || comp.projectId,
               assembledContext: repairAssembled,
@@ -2578,6 +2589,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     phaseName: `Fase 3: Pruebas Unitarias — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'UnitTest_Engineer',
+    workspacePath: authContext.workspace || undefined,
     modelProfile: 'primary',
     assembledContext: unitReportAssembled,
     systemPrompt: unitReportAssembled.systemPrompt,
@@ -2815,7 +2827,11 @@ export async function node_phase3_assisted_execution(
     const authContext: McpAuthConnectContext = {
       agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
       agentName: isPhase1_5ScaffoldingHitl ? 'LocalLoop (Project_Scaffolder)' : 'LocalLoop (UnitTest_Engineer)',
-      workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+      workspace:
+        state.workspacePath ||
+        getActiveWorkspacePath() ||
+        (state.mcpServerConfig as any)?.workspace ||
+        '',
       sessionId: state.sessionId ? String(state.sessionId) : undefined,
       forceReconnect: true,
     }

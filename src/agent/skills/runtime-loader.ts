@@ -722,7 +722,15 @@ export class RuntimeSkillLoader {
    */
   public static async resolveContextAsync(state: SDLCStateType): Promise<ResolvedAgentContext> {
     const extraUrls = state.mcpServerConfig?.url ? [state.mcpServerConfig.url] : undefined
-    await this.syncMcpCapabilities({ extraServerUrls: extraUrls })
+    await this.syncMcpCapabilities({
+      extraServerUrls: extraUrls,
+      authContext: {
+        agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-sdlc-agent',
+        agentName: `LocalLoop (${state.activeSkill || 'SDLC'})`,
+        workspace: state.workspacePath || (state.mcpServerConfig as any)?.workspace || '',
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+      },
+    })
     return this.resolveContext(state)
   }
 }

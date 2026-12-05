@@ -769,6 +769,7 @@ export async function streamLlmPhase(params: {
                   baseInstructions: enrichedSystemPrompt,
                   subagentDirective: `REGLA DE CÓDIGO LIMPIO EN SUB-AGENTE: En "ejecutar_tarea_atomica", el campo "tarea_realizada" debe contener EXCLUSIVAMENTE el código fuente válido del archivo "${targetPath}", sin bloques Markdown (\`\`\`), sin introducciones en prosa y sin mensajes de error.`,
                   promptCacheKey,
+                  mcpAuthContext,
                   maxDepth: config.maxDepth,
                   maxConcurrency: effectiveLlm.maxConcurrency,
                   concurrencyGate: gate,

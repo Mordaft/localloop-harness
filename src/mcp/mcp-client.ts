@@ -545,6 +545,36 @@ function getStoredWorkspaceToken(server: StoredMcpServer, workspace?: string): s
   return server.authToken
 }
 
+/**
+ * Resuelve el workspace efectivo para Tether cuando un llamador omite `authContext.workspace`
+ * (p. ej. sub-agentes fractales o herramientas invocadas sin contexto de sesión explícito),
+ * evitando misses en `authTokensByWorkspace` / `serverAuthTokenCache` que derivarían en HTTP 401.
+ */
+function resolveEffectiveTetherWorkspace(
+  server: StoredMcpServer,
+  explicitWorkspace?: string,
+): string | undefined {
+  const trimmed = explicitWorkspace?.trim()
+  if (trimmed) return trimmed
+  if (!isTetherServer(server)) return undefined
+
+  const originKey = getServerOriginKey(server.url)
+  const cachedWs = tetherTokenWorkspaceCache.get(originKey)?.trim()
+  if (cachedWs) return cachedWs
+
+  const mapEntries = Object.entries(server.authTokensByWorkspace || {}).filter(
+    ([wsKey, rec]) => Boolean(wsKey && rec?.token),
+  )
+  if (mapEntries.length > 0) {
+    mapEntries.sort((a, b) =>
+      String(b[1]?.authorizedAt || '').localeCompare(String(a[1]?.authorizedAt || '')),
+    )
+    return mapEntries[0][0]
+  }
+
+  return server.workspace?.trim() || undefined
+}
+
 export function getCachedServerAuthToken(
   serverUrl: string,
   fallbackToken?: string,
@@ -842,7 +872,11 @@ export async function authenticateMcpServer(
 
   const originKey = getServerOriginKey(server.url)
   const isTether = isTetherServer(server)
-  const rawWs = (isTether ? context?.workspace || '' : context?.workspace || server.workspace || '').trim()
+  const rawWs = (
+    isTether
+      ? resolveEffectiveTetherWorkspace(server, context?.workspace) || ''
+      : context?.workspace || server.workspace || ''
+  ).trim()
   const normalizedWs = rawWs ? rawWs.replace(/\\/g, '/').replace(/\/+$/, '') : ''
   const wsKey = normalizeTetherWorkspaceKey(normalizedWs)
   const authLockKey = isTether && wsKey ? `${originKey}::ws::${wsKey}` : originKey
@@ -856,6 +890,9 @@ export async function authenticateMcpServer(
     )
     if (existingToken) {
       setCachedServerAuthToken(server.url, existingToken, isTether ? normalizedWs : undefined)
+      if (isTether && normalizedWs) {
+        tetherTokenWorkspaceCache.set(originKey, normalizedWs)
+      }
       return existingToken
     }
     const inFlight = inFlightAuthPromises.get(authLockKey)
@@ -1376,12 +1413,17 @@ async function invokeMcpServerRpc(
 ): Promise<{ result?: unknown; error?: { code?: number; message?: string } } | null> {
   const serverUrl = server.url
   const isTether = isTetherServer(server)
-  const effectiveWs = isTether ? authContext?.workspace?.trim() || undefined : undefined
+  const effectiveWs = isTether
+    ? resolveEffectiveTetherWorkspace(server, authContext?.workspace)
+    : undefined
   let authToken = getCachedServerAuthToken(
     serverUrl,
     getStoredWorkspaceToken(server, effectiveWs),
     effectiveWs,
   )
+  if (isTether && effectiveWs && authToken) {
+    tetherTokenWorkspaceCache.set(getServerOriginKey(serverUrl), effectiveWs.replace(/\\/g, '/'))
+  }
 
   // Si es Tether con workspace de sesión explícito y aún no existe token autorizado para ESE workspace,
   // autenticar en `/auth/connect` antes de enviar cualquier RPC para nunca reutilizar un token de otra sesión.
@@ -1488,6 +1530,10 @@ async function invokeMcpServerRpc(
           }
 
           const retry = await sendHttpPostRpc(candidateUrl, method, params, sessionId, token)
+          if (retry.status === 401 || retry.status === 403) {
+            sawUnauthorized = true
+            continue
+          }
           if (retry.ok && retry.payload && ('result' in retry.payload || 'error' in retry.payload)) {
             resolvedEndpointCache.set(serverUrl, {
               mode: 'http-post',
@@ -1532,6 +1578,7 @@ async function invokeMcpServerRpc(
   if (isTether && (firstAttempt.unauthorized || !authToken)) {
     const newToken = await authenticateMcpServer(server, {
       ...authContext,
+      ...(effectiveWs ? { workspace: effectiveWs } : {}),
       forceReconnect: Boolean(authToken && firstAttempt.unauthorized),
     })
     if (newToken) {
@@ -1712,6 +1759,13 @@ export async function callMcpTool(
     const isTetherTool =
       tool.serverName.toLowerCase().includes('tether') ||
       tool.qualifiedName.toLowerCase().includes('tether')
+    const resolvedTetherWs = isTetherTool
+      ? resolveEffectiveTetherWorkspace(matchedServer, authContext?.workspace)
+      : authContext?.workspace
+    const effectiveAuthContext: McpAuthConnectContext | undefined =
+      resolvedTetherWs && resolvedTetherWs !== authContext?.workspace
+        ? { ...authContext, workspace: resolvedTetherWs }
+        : authContext
     const isSessionOpen = /\b(session_open|open_session|create_session)\b/i.test(tool.name)
 
     if (isTetherTool) {
@@ -1866,7 +1920,7 @@ export async function callMcpTool(
         name: tool.name,
         arguments: sanitizedArgs,
       },
-      authContext,
+      effectiveAuthContext,
     )
 
     let payloadStr = JSON.stringify(payload ?? '')
@@ -1886,7 +1940,7 @@ export async function callMcpTool(
           name: tool.name,
           arguments: retryArgs,
         },
-        authContext,
+        effectiveAuthContext,
       )
       if (retryPayload && !retryPayload.error) {
         payload = retryPayload
@@ -1945,7 +1999,7 @@ export async function callMcpTool(
           name: tool.name,
           arguments: retryArgs,
         },
-        authContext,
+        effectiveAuthContext,
       )
       if (retryPayload && !retryPayload.error) {
         payload = retryPayload
