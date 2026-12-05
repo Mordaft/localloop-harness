@@ -458,6 +458,8 @@ export async function streamLlmPhase(params: {
       { role: 'system', content: enrichedSystemPrompt },
       { role: 'user', content: userContent },
     ]
+    const promptCacheKey = assembledContext?.breakdown.systemPrefixFingerprint
+    const phaseRequestTimeoutMs = effectiveLlm.maxConcurrency > 1 ? 90_000 : 60_000
     const toolMsgIterations = new Map<number, number>()
     const writtenFileSignatures = new Set<string>()
     let finishedWithToolCalls = false
@@ -469,6 +471,7 @@ export async function streamLlmPhase(params: {
       const response = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_iter_${iteration + 1}`,
         modelProfile: requestedModelProfile,
+        promptCacheKey,
         messages: conversationMessages,
         tools: publishedTools,
         toolChoice: iteration === 0 ? (params.toolChoice ?? 'auto') : 'auto',
@@ -520,7 +523,7 @@ export async function streamLlmPhase(params: {
           }
         },
         signal: callbacks?.signal,
-        requestTimeoutMs: 35000,
+        requestTimeoutMs: phaseRequestTimeoutMs,
       })
 
       totalPhasePromptTokens += (response.promptTokens || 0)
@@ -763,7 +766,9 @@ export async function streamLlmPhase(params: {
                 {
                   targetPath,
                   codeContent,
-                  baseInstructions: `${enrichedSystemPrompt}\n\nREGLA DE CÓDIGO LIMPIO EN SUB-AGENTE: En "ejecutar_tarea_atomica", el campo "tarea_realizada" debe contener EXCLUSIVAMENTE el código fuente válido del archivo "${targetPath}", sin bloques Markdown (\`\`\`), sin introducciones en prosa y sin mensajes de error.`,
+                  baseInstructions: enrichedSystemPrompt,
+                  subagentDirective: `REGLA DE CÓDIGO LIMPIO EN SUB-AGENTE: En "ejecutar_tarea_atomica", el campo "tarea_realizada" debe contener EXCLUSIVAMENTE el código fuente válido del archivo "${targetPath}", sin bloques Markdown (\`\`\`), sin introducciones en prosa y sin mensajes de error.`,
+                  promptCacheKey,
                   maxDepth: config.maxDepth,
                   maxConcurrency: effectiveLlm.maxConcurrency,
                   concurrencyGate: gate,
@@ -957,8 +962,9 @@ export async function streamLlmPhase(params: {
       const synthResponse = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_final_synth`,
         modelProfile: requestedModelProfile,
+        promptCacheKey,
         messages: conversationMessages,
-        tools: [],
+        tools: useStableToolCatalog ? publishedTools : [],
         toolChoice: 'none',
         onThinking: (thought) => {
           accumulatedThought = thought
@@ -987,7 +993,7 @@ export async function streamLlmPhase(params: {
           }
         },
         signal: callbacks?.signal,
-        requestTimeoutMs: 35000,
+        requestTimeoutMs: phaseRequestTimeoutMs,
       })
       if (synthResponse.contentBuffer.trim().length > priorAccumulated.trim().length) {
         accumulatedContent = synthResponse.contentBuffer.trim()
@@ -1016,8 +1022,9 @@ export async function streamLlmPhase(params: {
           const correctedResp = await streamChatCompletion({
             scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_guardrail_fix`,
             modelProfile: requestedModelProfile,
+            promptCacheKey,
             messages: conversationMessages,
-            tools: [],
+            tools: useStableToolCatalog ? publishedTools : [],
             toolChoice: 'none',
             onThinking: (thought) => {
               accumulatedThought = thought
@@ -1043,7 +1050,7 @@ export async function streamLlmPhase(params: {
               }
             },
             signal: callbacks?.signal,
-            requestTimeoutMs: 35000,
+            requestTimeoutMs: phaseRequestTimeoutMs,
           })
           const correctedTrimmed = correctedResp.contentBuffer.trim()
           const minAcceptableLen = Math.min(200, Math.floor(content.length * 0.35))

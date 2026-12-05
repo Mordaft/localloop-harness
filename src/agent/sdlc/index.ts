@@ -67,8 +67,9 @@ export {
   type CoverageGateEvaluation,
 } from './guardrails'
 
-// Planificador topológico Fin-Inicio
+// Planificador topológico Fin-Inicio y Pipeline Dual primary+coding
 export { node_component_scheduler } from './scheduler/component-scheduler'
+export { node_dual_pipeline_design_and_build } from './scheduler/dual-pipeline-executor'
 
 // Verificación y validación de ejecución LLD
 export {

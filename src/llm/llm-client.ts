@@ -73,6 +73,14 @@ interface ChatCompletionChunk {
     prompt_tokens?: number
     completion_tokens?: number
     total_tokens?: number
+    prompt_tokens_details?: {
+      cached_tokens?: number
+    }
+  }
+  timings?: {
+    cache_n?: number
+    prompt_n?: number
+    predicted_n?: number
   }
 }
 
@@ -135,6 +143,8 @@ export interface LlmStreamResponse {
   promptTokens: number
   completionTokens: number
   totalTokens: number
+  cachedPromptTokens: number
+  cacheHitRatio: number
 }
 
 const DEFAULT_STREAM_INACTIVITY_TIMEOUT_MS = 90_000
@@ -314,6 +324,7 @@ export function estimateMessageTokens(messages: ChatMessage[], completionText = 
 export async function streamChatCompletion(params: {
   scopeId?: string
   modelProfile?: LlmModelProfile
+  promptCacheKey?: string
   messages: ChatMessage[]
   tools?: OpenAiToolSpec[]
   toolChoice?: 'none' | 'auto' | 'required'
@@ -387,6 +398,8 @@ export async function streamChatCompletion(params: {
       max_tokens: config.maxTokens,
       max_completion_tokens: config.maxTokens,
       stream: true,
+      cache_prompt: true,
+      ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
       chat_template_kwargs: {
         enable_thinking: config.enableThinking,
       },
@@ -434,6 +447,7 @@ export async function streamChatCompletion(params: {
     let usagePromptTokens = 0
     let usageCompletionTokens = 0
     let usageTotalTokens = 0
+    let usageCachedPromptTokens = 0
 
     let inThinkTag = false
     let thinkTagBuffer = ''
@@ -664,6 +678,12 @@ export async function streamChatCompletion(params: {
         if (typeof parsed.usage.total_tokens === 'number') {
           usageTotalTokens = parsed.usage.total_tokens
         }
+        if (typeof parsed.usage.prompt_tokens_details?.cached_tokens === 'number') {
+          usageCachedPromptTokens = parsed.usage.prompt_tokens_details.cached_tokens
+        }
+      }
+      if (typeof parsed.timings?.cache_n === 'number' && parsed.timings.cache_n > usageCachedPromptTokens) {
+        usageCachedPromptTokens = parsed.timings.cache_n
       }
       const choice = parsed.choices?.[0]
       if (!choice) return
@@ -833,6 +853,10 @@ export async function streamChatCompletion(params: {
         ? usageTotalTokens
         : promptTokens + completionTokens
 
+    const cachedPromptTokens = Math.max(0, Math.min(promptTokens, usageCachedPromptTokens))
+    const cacheHitRatio =
+      promptTokens > 0 ? Math.round((cachedPromptTokens / promptTokens) * 1000) / 1000 : 0
+
     trace('llm.stream.complete', {
       scopeId: params.scopeId,
       elapsedMs: Math.round(performance.now() - startedAt),
@@ -844,6 +868,9 @@ export async function streamChatCompletion(params: {
       estimatedTokens: totalTokens,
       promptTokens,
       completionTokens,
+      cachedPromptTokens,
+      cacheHitRatio,
+      ...(params.promptCacheKey ? { promptCacheKey: params.promptCacheKey } : {}),
     })
 
     return {
@@ -856,6 +883,8 @@ export async function streamChatCompletion(params: {
       promptTokens,
       completionTokens,
       totalTokens,
+      cachedPromptTokens,
+      cacheHitRatio,
     }
   } catch (err) {
     if (timedOut && !signal?.aborted) {
@@ -1091,6 +1120,10 @@ export interface FractalScopeContext {
   targetPath: string
   codeContent: string
   baseInstructions: string
+  /** Directiva efímera del sub-agente (inyectada en MESSAGE 1 `user` para no romper el prefijo K/V de MESSAGE 0 `system`). */
+  subagentDirective?: string
+  /** Clave determinista del prefijo K/V (`systemPrefixFingerprint`) para afinidad de prompt caching. */
+  promptCacheKey?: string
   maxDepth: number
   maxConcurrency: number
   concurrencyGate: SlmConcurrencyGate
@@ -1271,16 +1304,38 @@ export async function procesarNodoScope(
       ? 'Actúa con precisión técnica verificando empíricamente cada entrega mediante su prueba de aceptación.'
       : context.baseInstructions
 
+    // MODO CACHE-FIRST EN SUB-AGENTES:
+    // MESSAGE 0 (`system`) permanece 100% inmutable e idéntico al prefijo global de sesión.
+    // Toda directiva específica del sub-agente (rol, targetPath, descomposición y MCP) vive en MESSAGE 1 (`user`).
+    const immutableSystemPrompt =
+      sanitizedBaseInstructions.trim() ||
+      'Eres un sub-agente especializado dentro de LocalLoop con memoria engram-ts.'
+
+    const ephemeralSubagentPrologue = [
+      `[PRÓLOGO DE SUB-AGENTE — EFÍMERO]`,
+      `Eres un sub-agente especializado dentro de LocalLoop con memoria engram-ts.${decompositionDirective}`,
+      context.subagentDirective?.trim() || '',
+      mcpRoleAssignment.promptSupplement?.trim() || '',
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
     const scopeMessages: ChatMessage[] = [
       {
         role: 'system',
-        content: `Eres un sub-agente especializado dentro de LocalLoop con memoria engram-ts.\n${sanitizedBaseInstructions}${decompositionDirective}${mcpRoleAssignment.promptSupplement}`,
+        content: immutableSystemPrompt,
       },
       {
         role: 'user',
-        content: `SCOPE: ${currentStorage.scopeId} (Profundidad ${currentStorage.depth}/${context.maxDepth})\nTAREA: ${task.descripcion}\nPRUEBA DE ACEPTACIÓN: ${acceptanceCriterion}\nOBJETIVO: ${context.targetPath}${memoryCatalogText}\n\nCONTENIDO:\n${rawSlice.slice(0, 12000)}`,
+        content: `${ephemeralSubagentPrologue}\n\n---\n\nSCOPE: ${currentStorage.scopeId} (Profundidad ${currentStorage.depth}/${context.maxDepth})\nTAREA: ${task.descripcion}\nPRUEBA DE ACEPTACIÓN: ${acceptanceCriterion}\nOBJETIVO: ${context.targetPath}${memoryCatalogText}\n\nCONTENIDO:\n${rawSlice.slice(0, 12000)}`,
       },
     ]
+
+    // Mantener el catálogo de herramientas estable y ordenado determinísticamente entre iteraciones
+    // para no invalidar el prefijo K/V cuando `<tools>` precede al mensaje `system`.
+    const stableScopeTools = [...guidanceStep1Tools].sort((a, b) =>
+      a.function.name.localeCompare(b.function.name),
+    )
 
     let response!: LlmStreamResponse
     let decisionCall: ParsedToolCall | undefined
@@ -1292,7 +1347,13 @@ export async function procesarNodoScope(
 
     for (let iter = 0; iter < maxGuidanceIterations; iter++) {
       const isLastIter = iter === maxGuidanceIterations - 1
-      const toolsForTurn = isLastIter ? baseStep1Tools : guidanceStep1Tools
+      if (isLastIter && iter > 0 && guidanceStep1Tools.length > baseStep1Tools.length) {
+        scopeMessages.push({
+          role: 'user',
+          content:
+            'Has alcanzado la última iteración de este sub-scope. Invoca AHORA la herramienta de entrega/decisión ("ejecutar_tarea_atomica", "descomponer_en_subtareas" o "reutilizar_scope_memoria") sin realizar más consultas auxiliares.',
+        })
+      }
 
       const effectiveScopeProfile: LlmModelProfile =
         context.modelProfile ?? (task.skill_requerida === 'skill_coder' ? 'coding' : 'primary')
@@ -1302,8 +1363,9 @@ export async function procesarNodoScope(
             ? `${currentStorage.scopeId}_iter_${iter + 1}`
             : currentStorage.scopeId,
         modelProfile: effectiveScopeProfile,
+        promptCacheKey: context.promptCacheKey,
         messages: scopeMessages,
-        tools: toolsForTurn,
+        tools: stableScopeTools,
         toolChoice: 'required',
         concurrencyGate: context.concurrencyGate,
         onThinking: context.onThinking,

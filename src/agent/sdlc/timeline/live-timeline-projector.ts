@@ -131,6 +131,11 @@ const NODE_METADATA: Record<
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
   },
+  dual_pipeline_design_and_build: {
+    label: 'Pipeline Dual (Diseño primary + Construcción coding)',
+    phase: '3_COMPONENT_CONSTRUCTION',
+    defaultKind: 'planned',
+  },
   phase2_technical_design: {
     label: 'Fase 2.1: Diseño Técnico',
     phase: '2_TECHNICAL_DESIGN_GATE',

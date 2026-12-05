@@ -1,4 +1,5 @@
 import { trace } from '../../../diagnostics'
+import { isIndependentCodingRuntimeConfigured } from '../../../llm/llm-config'
 import type { ComponentNode, SDLCStateType } from '../../sdlc-state'
 
 /**
@@ -159,6 +160,30 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     }
   }
 
+  // 2.1 PIPELINE DUAL (`primary` Fase 2 + `coding` Fase 3):
+  // Si existe un runtime dedicado e independiente para programación y hay a la vez un componente listo
+  // para Diseño Técnico (Fase 2, perfil `primary`) y otro distinto listo para Construcción (Fase 3, perfil `coding`),
+  // despachamos ambos en paralelo manteniendo cachés K/V aisladas y calientes en cada servidor.
+  if (
+    nextDesignComponentId &&
+    nextBuildComponentId &&
+    nextDesignComponentId !== nextBuildComponentId &&
+    isIndependentCodingRuntimeConfigured()
+  ) {
+    graph[nextDesignComponentId].status = 'IN_DESIGN'
+    trace(
+      `[SDLCGraph] Scheduler (Pipeline Dual primary+coding) solapando Diseño Fase 2 (${nextDesignComponentId} -> primary) y Construcción Fase 3 (${nextBuildComponentId} -> coding).`,
+    )
+    return {
+      componentsGraph: graph,
+      activeComponentId: nextBuildComponentId,
+      parallelDesignComponentId: nextDesignComponentId,
+      parallelBuildComponentId: nextBuildComponentId,
+      activeSkill: 'Component_Implementer',
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+    }
+  }
+
   // 2A. OLEADA DE DISEÑO (Fase 2): cerrar todos los Diseños Técnicos y Gatekeeper antes de Fase 3
   if (nextDesignComponentId) {
     graph[nextDesignComponentId].status = 'IN_DESIGN'
@@ -168,6 +193,8 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     return {
       componentsGraph: graph,
       activeComponentId: nextDesignComponentId,
+      parallelDesignComponentId: null,
+      parallelBuildComponentId: null,
       activeSkill: 'ComponentTechnical_Designer',
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
     }
@@ -181,6 +208,8 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     return {
       componentsGraph: graph,
       activeComponentId: nextBuildComponentId,
+      parallelDesignComponentId: null,
+      parallelBuildComponentId: null,
       activeSkill: 'Component_Implementer',
       currentPhase: '3_COMPONENT_CONSTRUCTION',
     }

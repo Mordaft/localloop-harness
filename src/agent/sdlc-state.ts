@@ -584,6 +584,16 @@ export const SDLCState = Annotation.Root({
     reducer: (_, next) => next,
     default: () => null,
   }),
+  /** Componente asignado a la rama `primary` (Fase 2) cuando se solapan `primary` y `coding`. */
+  parallelDesignComponentId: Annotation<string | null>({
+    reducer: (_, next) => next,
+    default: () => null,
+  }),
+  /** Componente asignado a la rama `coding` (Fase 3) cuando se solapan `primary` y `coding`. */
+  parallelBuildComponentId: Annotation<string | null>({
+    reducer: (_, next) => next,
+    default: () => null,
+  }),
   technicalDesigns: Annotation<Record<string, TechnicalDesignProposal[]>>({
     reducer: (curr, next) => ({ ...curr, ...next }),
     default: () => ({}),

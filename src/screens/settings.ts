@@ -171,6 +171,15 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                   </select>
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.supportsVisionHint}</p>
                 </div>
+
+                <div class="md:col-span-2">
+                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="stableToolCatalog">${i18n.settings.stableToolCatalogLabel}</label>
+                  <select id="stableToolCatalog" name="stableToolCatalog" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
+                    <option value="true" ${config.stableToolCatalog ? 'selected' : ''}>${i18n.settings.stableToolCatalogEnabled}</option>
+                    <option value="false" ${!config.stableToolCatalog ? 'selected' : ''}>${i18n.settings.stableToolCatalogDisabled}</option>
+                  </select>
+                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.stableToolCatalogHint}</p>
+                </div>
               </div>
 
               <!-- Test connection inside LLM / SLM Engine group -->
@@ -740,6 +749,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
           fd.get('supportsVision') === 'auto'
             ? undefined
             : fd.get('supportsVision') === 'true',
+        stableToolCatalog: fd.get('stableToolCatalog') === 'true',
         temperature: Number(fd.get('temperature') ?? config.temperature),
         maxTokens: Number(fd.get('maxTokens') ?? config.maxTokens),
         maxTurns: Number(fd.get('maxTurns') ?? config.maxTurns),

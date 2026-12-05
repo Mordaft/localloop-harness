@@ -160,6 +160,10 @@ export interface TranslationDictionary {
     supportsVisionAuto: string
     supportsVisionEnabled: string
     supportsVisionDisabled: string
+    stableToolCatalogLabel: string
+    stableToolCatalogHint: string
+    stableToolCatalogEnabled: string
+    stableToolCatalogDisabled: string
     codingConnEyebrow: string
     codingConnTitle: string
     codingConnDesc: string

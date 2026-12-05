@@ -13,6 +13,7 @@ import {
   node_phase1_confirm_framework,
   node_phase1_5_scaffolding,
   node_component_scheduler,
+  node_dual_pipeline_design_and_build,
   node_phase2_technical_design,
   node_phase2_gatekeeper,
   node_phase2_gatekeeper_hitl,
@@ -44,8 +45,9 @@ const workflow = new StateGraph(SDLCState)
   // Nodo Fase 1.5: Scaffolding por Proyecto (Generador Automático, Estructura WBS y Build Base)
   .addNode('phase1_5_scaffolding', withActivityTimeline('phase1_5_scaffolding', node_phase1_5_scaffolding))
 
-  // Despachador de Componentes (Fin-Inicio)
+  // Despachador de Componentes (Fin-Inicio) y Pipeline Dual (`primary` Fase 2 + `coding` Fase 3)
   .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
+  .addNode('dual_pipeline_design_and_build', node_dual_pipeline_design_and_build)
 
   // Nodos Fase 2 (Diseño Técnico + Gatekeeper + HITL) y Fase 3 (Construcción y Pruebas por Componente)
   .addNode('phase2_technical_design', withActivityTimeline('phase2_technical_design', node_phase2_technical_design))
@@ -95,13 +97,16 @@ const workflow = new StateGraph(SDLCState)
     return 'component_scheduler'
   })
 
-  // Enrutamiento del Scheduler de Componentes (Fase 1.5 Scaffolding -> Oleada Diseño Fase 2 -> Oleada Construcción Fase 3 -> Fase 4)
+  // Enrutamiento del Scheduler de Componentes (Fase 1.5 Scaffolding -> Pipeline Dual primary+coding -> Oleada Diseño Fase 2 -> Oleada Construcción Fase 3 -> Fase 4)
   .addConditionalEdges('component_scheduler', (state) => {
     if (state.currentPhase === '1_5_PROJECT_SCAFFOLDING') {
       return 'phase1_5_scaffolding'
     }
     if (state.currentPhase === '4_E2E_BUSINESS_AUDIT') {
       return 'phase4_e2e_runner'
+    }
+    if (state.parallelDesignComponentId && state.parallelBuildComponentId) {
+      return 'dual_pipeline_design_and_build'
     }
     if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && state.activeComponentId) {
       return 'phase3_implement_component'
@@ -118,6 +123,28 @@ const workflow = new StateGraph(SDLCState)
       return 'phase5_resilience'
     }
     return END
+  })
+
+  // Enrutamiento tras Pipeline Dual (`primary` Fase 2 + `coding` Fase 3):
+  // Respeta todas las interrupciones HITL y remediaciones antes de volver al scheduler.
+  .addConditionalEdges('dual_pipeline_design_and_build', (state) => {
+    if (state.pendingAssistedExecution) {
+      return 'phase3_assisted_execution'
+    }
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_gatekeeper_hitl'
+    }
+    if (state.currentPhase === '5_STRATEGIC_RESILIENCE') {
+      return 'phase5_resilience'
+    }
+    if (
+      state.activeComponentId &&
+      state.componentsGraph[state.activeComponentId]?.status === 'FAILED' &&
+      Boolean((state.phaseEphemeralContext as Record<string, unknown> | undefined)?.unitFailureRemediation)
+    ) {
+      return 'phase3_implement_component'
+    }
+    return 'component_scheduler'
   })
 
   // Fase 2 (Diseño Técnico 2.1 + Gatekeeper 2.2 + Realimentación/HITL) desacoplada de Fase 3:

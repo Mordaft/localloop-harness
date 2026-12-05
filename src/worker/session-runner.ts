@@ -17,7 +17,7 @@ import {
   restoreSavedWorkspaceDirectory,
   setActiveWorkspacePath,
 } from '../fs/workspace-fs'
-import type { ChatMessage } from '../llm/llm-client'
+import { SlmConcurrencyGate, type ChatMessage } from '../llm/llm-client'
 import { getLlmConfig } from '../llm/llm-config'
 import {
   appendSessionMessage,
@@ -56,6 +56,17 @@ export interface SessionRunHooks {
 }
 
 const activeAbortControllers = new Map<number, AbortController>()
+let activeRunningSessionId: number | null = null
+let sessionExecutionGate = new SlmConcurrencyGate(1)
+
+export function getActiveRunningSessionId(): number | null {
+  return activeRunningSessionId
+}
+
+export function resetSessionExecutionGate(): void {
+  sessionExecutionGate = new SlmConcurrencyGate(1)
+  activeRunningSessionId = null
+}
 
 export function abortRunningSession(sessionId: number): void {
   const ctrl = activeAbortControllers.get(sessionId)
@@ -315,14 +326,6 @@ export async function executeSessionTurn(
     throw new Error(`Sesión #${sessionId} no encontrada.`)
   }
 
-  // Asegurar que el Web Worker disponga del FileSystemDirectoryHandle y la ruta activa del workspace
-  if (session.workspacePath) {
-    setActiveWorkspacePath(session.workspacePath)
-  }
-  if (!getWorkspaceDirectoryHandle()) {
-    await restoreSavedWorkspaceDirectory().catch(() => undefined)
-  }
-
   // Interceptar comando explícito de reinicio / iniciar desde cero en cualquier momento
   if (
     userPrompt &&
@@ -344,6 +347,55 @@ export async function executeSessionTurn(
 
   const abortController = new AbortController()
   activeAbortControllers.set(sessionId, abortController)
+
+  // Serializar turnos entre sesiones distintas para evitar KV Cache thrashing en el modelo local
+  // y condiciones de carrera sobre el estado global del workspace (`activeWorkspacePath`) en el worker.
+  let releaseSessionGate: (() => void) | undefined
+  if (activeRunningSessionId !== null && activeRunningSessionId !== sessionId) {
+    trace('agent.session.queued', {
+      sessionId,
+      blockedBySessionId: activeRunningSessionId,
+      reason: 'preserve_kv_cache_and_workspace_isolation',
+    })
+    hooks.onThinking?.({
+      sessionId,
+      isThinking: true,
+      thought: `En cola: esperando a que finalice la sesión #${activeRunningSessionId} para preservar la caché K/V del modelo local y aislar el workspace...`,
+      phase: 'thinking',
+      updatedAt: Date.now(),
+    })
+  }
+  try {
+    releaseSessionGate = await sessionExecutionGate.acquire(abortController.signal)
+  } catch (queueErr) {
+    activeAbortControllers.delete(sessionId)
+    const isAbort =
+      abortController.signal.aborted ||
+      (queueErr instanceof Error && queueErr.name === 'AbortError')
+    if (isAbort) {
+      await updateSessionMetrics(sessionId, { status: SessionStatus.IDLE }).catch(() => undefined)
+      hooks.onThinking?.({
+        sessionId,
+        isThinking: false,
+        thought: '',
+        phase: 'completed',
+        updatedAt: Date.now(),
+      })
+      hooks.onStepUpdate?.(sessionId)
+      return SessionStatus.IDLE
+    }
+    throw queueErr
+  }
+  activeRunningSessionId = sessionId
+
+  // Asegurar que el Web Worker disponga del FileSystemDirectoryHandle y la ruta activa del workspace
+  // dentro de la sección crítica de sesión para no sobrescribir el workspace de otra sesión activa.
+  if (session.workspacePath) {
+    setActiveWorkspacePath(session.workspacePath)
+  }
+  if (!getWorkspaceDirectoryHandle()) {
+    await restoreSavedWorkspaceDirectory().catch(() => undefined)
+  }
 
   const config = getLlmConfig()
 
@@ -779,5 +831,9 @@ export async function executeSessionTurn(
   } finally {
     unregisterSessionCallbacks(sessionId)
     activeAbortControllers.delete(sessionId)
+    if (activeRunningSessionId === sessionId) {
+      activeRunningSessionId = null
+    }
+    releaseSessionGate?.()
   }
 }

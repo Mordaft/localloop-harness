@@ -116,6 +116,18 @@ export function isCodingModelConfigured(config?: LlmConfig): boolean {
   return Boolean(coding.baseUrl?.trim() && coding.model?.trim())
 }
 
+/**
+ * Indica si el modelo dedicado de programación apunta a un endpoint independiente del modelo principal,
+ * habilitando el solapamiento seguro de Fase 2 (`primary`) y Fase 3 (`coding`) con cachés K/V aisladas.
+ */
+export function isIndependentCodingRuntimeConfigured(config?: LlmConfig): boolean {
+  const cfg = config ?? getLlmConfig()
+  if (!isCodingModelConfigured(cfg) || !cfg.codingModel) return false
+  const primaryUrl = cfg.baseUrl.trim().replace(/\/$/, '').toLowerCase()
+  const codingUrl = cfg.codingModel.baseUrl.trim().replace(/\/$/, '').toLowerCase()
+  return Boolean(primaryUrl && codingUrl && primaryUrl !== codingUrl)
+}
+
 export function resolveEffectiveLlmConfig(
   profile: LlmModelProfile = 'primary',
   config?: LlmConfig,
