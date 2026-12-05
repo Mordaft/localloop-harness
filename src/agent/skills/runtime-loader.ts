@@ -185,7 +185,8 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     type: 'function',
     function: {
       name: 'create_components_dag',
-      description: 'Genera el grafo de dependencias Fin-Inicio (DAG) entre los componentes.',
+      description:
+        'Genera el grafo de dependencias Fin-Inicio (DAG) entre los componentes de la solución. Cada componente debe tener un identificador único compuesto en PascalCase con separador "." para espacios de nombres (sin duplicados y sin incluir el proyecto contenedor como componente).',
       parameters: {
         type: 'object',
         properties: {
@@ -194,10 +195,20 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
             items: {
               type: 'object',
               properties: {
-                id: { type: 'string' },
-                name: { type: 'string' },
+                id: {
+                  type: 'string',
+                  description:
+                    'Identificador único del componente en PascalCase con separador "." para espacios de nombres (ej. "Workboard.DomainCore", "Workboard.Ui.Kanban"). No se admiten duplicados.',
+                },
+                name: { type: 'string', description: 'Nombre descriptivo del componente.' },
+                description: { type: 'string', description: 'Responsabilidad arquitectónica del componente.' },
                 projectId: { type: 'string', description: 'Identificador del proyecto al que pertenece el componente.' },
-                dependsOn: { type: 'array', items: { type: 'string' } },
+                dependsOn: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Lista de IDs exactos de otros componentes declarados en este mismo DAG de los que depende (Fin-Inicio).',
+                },
               },
               required: ['id', 'name', 'dependsOn'],
             },

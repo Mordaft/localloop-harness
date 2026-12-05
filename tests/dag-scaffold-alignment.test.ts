@@ -3,8 +3,10 @@ import {
   buildUniversalScaffold,
   extractComponentsFromText,
   extractExplicitScaffoldToolPayloadFromText,
+  isNamespacedComponentId,
   ScaffoldViabilityError,
   registerScaffoldPresetProvider,
+  UniqueComponentRegistry,
 } from '../src/agent/sdlc/scaffold/scaffold-engine'
 
 async function runDagAndLldScaffoldTests(): Promise<void> {
@@ -143,6 +145,138 @@ graph TD
   assert.strictEqual(domainComp.name, 'Núcleo de Dominio')
   assert.deepStrictEqual(domainComp.dependsOn, ['comp_scaffold'], 'comp_domain debe depender de comp_scaffold')
   console.log('✓ Extracción desde bloque <tool_call> validada con éxito.')
+
+  // Test 5: Catálogo PascalCase con separador '.' + no-inferencia ante sequenceDiagram y nodos no listados
+  console.log('[Test 5] Verificando catálogo PascalCase con separador "." y regla estricta de no-inferencia...')
+  const namespacedArchitectureDoc = `
+# Arquitectura de Solución — Workboard AI
+
+### 1.3 WBS — Módulos a Desarrollar
+| WBS | Módulo | Identificador |
+|-----|--------|---------------|
+| 1.1 | Domain Core | \`Workboard.DomainCore\` |
+| 1.2 | Application Layer | \`Workboard.ApplicationLayer\` |
+| 1.3 | Persistence Adapter | \`Workboard.Persistence.Dexie\` |
+| 1.4 | Kanban UI | \`Workboard.Ui.Kanban\` |
+| 1.5 | Agent Bridge | \`Workboard.AgentBridge\` |
+
+### 3.2 Componentes
+#### Workboard.DomainCore — Núcleo de Dominio
+- Entidades y puertos de repositorio.
+
+#### Workboard.ApplicationLayer — Capa de Aplicación
+- Casos de uso orquestadores.
+
+#### Workboard.Persistence.Dexie — Adaptador IndexedDB
+- Implementación Dexie de puertos.
+
+#### Workboard.Ui.Kanban — Interfaz Kanban
+- Columnas, tarjetas y drag & drop accesible.
+
+#### Workboard.AgentBridge — Fachada de Agentes
+- Bus de comandos locales.
+
+### 4.1 Secuencia — Flujo clave
+\`\`\`mermaid
+sequenceDiagram
+    participant Agent as Agente IA
+    participant Bridge as Workboard.AgentBridge (Bridge)
+    participant UseCase as Workboard.ApplicationLayer (App)
+    participant Domain as Workboard.DomainCore (Core)
+    Agent->>Bridge: comando move(cardId, targetColumnId, order)
+    Bridge->>UseCase: MoveCard.execute(dto)
+    Domain-->>UseCase: CardMoved (evento dominio)
+    Bridge-->>Agent: confirmación (evento observable, <50ms)
+    UseCase-->>UseCase: re-render accesible (listbox)
+\`\`\`
+
+### 4.3 Grafo de Dependencias Fin-Inicio (DAG)
+\`\`\`mermaid
+graph TD
+    Workboard.DomainCore["Domain Core"]
+    Workboard.ApplicationLayer["Application Layer"]
+    Workboard.Persistence.Dexie["Persistence Adapter (Dexie)"]
+    Workboard.Ui.Kanban["Kanban UI"]
+    Workboard.AgentBridge["Agent Bridge"]
+
+    Workboard.DomainCore --> Workboard.ApplicationLayer
+    Workboard.DomainCore --> Workboard.Persistence.Dexie
+    Workboard.ApplicationLayer --> Workboard.Persistence.Dexie
+    Workboard.ApplicationLayer --> Workboard.Ui.Kanban
+    Workboard.ApplicationLayer --> Workboard.AgentBridge
+    Workboard.DomainCore --> Workboard.AgentBridge
+    Workboard.ApplicationLayer --> NodoFantasmaNoListado
+\`\`\`
+`
+
+  assert.strictEqual(isNamespacedComponentId('Workboard.DomainCore'), true)
+  assert.strictEqual(isNamespacedComponentId('Workboard.Persistence.Dexie'), true)
+  assert.strictEqual(isNamespacedComponentId('C1'), false)
+  assert.strictEqual(isNamespacedComponentId('workboard-ai-app'), false)
+  assert.strictEqual(isNamespacedComponentId('move'), false)
+
+  const extractedNamespaced = extractComponentsFromText(namespacedArchitectureDoc)
+  const extractedIds = extractedNamespaced.map((c) => c.id)
+  assert.strictEqual(
+    extractedNamespaced.length,
+    5,
+    `Debe extraer exactamente los 5 componentes declarados sin duplicados ni falsos positivos (obtenidos: ${extractedIds.join(', ')})`,
+  )
+  assert.deepStrictEqual(
+    new Set(extractedIds),
+    new Set([
+      'Workboard.DomainCore',
+      'Workboard.ApplicationLayer',
+      'Workboard.Persistence.Dexie',
+      'Workboard.Ui.Kanban',
+      'Workboard.AgentBridge',
+    ]),
+  )
+  assert.ok(!extractedIds.includes('move'), 'NO debe inferir métodos de sequenceDiagram')
+  assert.ok(!extractedIds.includes('execute'), 'NO debe inferir llamadas de sequenceDiagram')
+  assert.ok(!extractedIds.includes('n'), 'NO debe inferir fragmentos con tildes de sequenceDiagram')
+  assert.ok(!extractedIds.includes('NodoFantasmaNoListado'), 'NO debe inferir nodos ausentes del catálogo')
+
+  const dexieComp = extractedNamespaced.find((c) => c.id === 'Workboard.Persistence.Dexie')!
+  assert.deepStrictEqual(
+    dexieComp.dependsOn.sort(),
+    ['Workboard.ApplicationLayer', 'Workboard.DomainCore'],
+    'Workboard.Persistence.Dexie debe heredar sus dependencias Fin-Inicio desde el bloque graph TD',
+  )
+  const domainRoot = extractedNamespaced.find((c) => c.id === 'Workboard.DomainCore')!
+  assert.deepStrictEqual(domainRoot.dependsOn, [], 'Workboard.DomainCore debe ser raíz')
+  assert.strictEqual(domainRoot.status, 'READY')
+  console.log('✓ Catálogo PascalCase con separador ".", unicidad y regla de no-inferencia validados con éxito.')
+
+  // Test 6: UniqueComponentRegistry impide duplicados y aristas a nodos no registrados
+  console.log('[Test 6] Verificando estructura UniqueComponentRegistry sin duplicados...')
+  const reg = new UniqueComponentRegistry()
+  assert.strictEqual(
+    reg.add({
+      id: 'Workboard.DomainCore',
+      name: 'Domain Core',
+      description: 'Core',
+      targetState: 'DESIRED',
+      dependsOn: [],
+      status: 'READY',
+    }),
+    true,
+  )
+  assert.strictEqual(
+    reg.add({
+      id: 'workboard.domaincore',
+      name: 'Duplicado por case',
+      description: 'No debe entrar',
+      targetState: 'DESIRED',
+      dependsOn: [],
+      status: 'READY',
+    }),
+    false,
+    'No debe admitir duplicados por capitalización',
+  )
+  assert.strictEqual(reg.addDependency('Workboard.DomainCore', 'Workboard.NoExiste'), false)
+  assert.strictEqual(reg.size, 1)
+  console.log('✓ UniqueComponentRegistry validado con éxito.')
 
   console.log('=== ¡Todas las pruebas de alineación DAG y Soberanía LLD en Scaffolding pasaron exitosamente! ===')
 }

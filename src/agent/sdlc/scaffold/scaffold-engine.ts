@@ -39,11 +39,17 @@ import {
 import {
   extractComponentsFromText,
   extractExplicitScaffoldToolPayloadFromText,
+  isNamespacedComponentId,
+  NAMESPACED_COMPONENT_ID_REGEX,
+  UniqueComponentRegistry,
 } from './dag-parser'
 
 export {
   extractComponentsFromText,
   extractExplicitScaffoldToolPayloadFromText,
+  isNamespacedComponentId,
+  NAMESPACED_COMPONENT_ID_REGEX,
+  UniqueComponentRegistry,
 }
 
 export class ScaffoldViabilityError extends Error {

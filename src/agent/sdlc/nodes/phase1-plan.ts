@@ -28,8 +28,67 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
-import { extractComponentsFromText } from '../scaffold/scaffold-engine'
+import { extractComponentsFromText, UniqueComponentRegistry } from '../scaffold/scaffold-engine'
 import { normalizeProjectRootDir } from '../scaffold/phase1-5-runner'
+
+/**
+ * Reemplaza por completo el `componentsGraph` provisional heredado de Fase 0 con el
+ * catálogo autoritativo de Fase 1 (sin duplicados y sin inferencia de nodos ajenos),
+ * purgando también diseños técnicos y decisiones de gatekeeper huérfanas.
+ */
+function replaceComponentsGraphWithPhase1Authority(params: {
+  componentsGraph: Record<string, ComponentNode>
+  incomingComponents: ComponentNode[]
+  initialTechnicalDesigns?: Record<string, TechnicalDesignProposal[]>
+  initialGatekeeperDecisions?: Record<string, GatekeeperDecision>
+  marketArchStandard?: string
+}): void {
+  const registry = new UniqueComponentRegistry()
+  for (const comp of params.incomingComponents) {
+    registry.add(comp)
+  }
+  const authoritativeList = registry.toArray()
+  if (authoritativeList.length === 0) return
+
+  // Reemplazo limpio: Fase 1 es la autoridad de diseño sobre cualquier esbozo previo de Fase 0
+  for (const existingId of Object.keys(params.componentsGraph)) {
+    delete params.componentsGraph[existingId]
+  }
+
+  const authoritativeIds = new Set(authoritativeList.map((c) => c.id))
+  if (params.initialTechnicalDesigns) {
+    for (const designId of Object.keys(params.initialTechnicalDesigns)) {
+      if (!authoritativeIds.has(designId)) {
+        delete params.initialTechnicalDesigns[designId]
+      }
+    }
+  }
+  if (params.initialGatekeeperDecisions) {
+    for (const gkId of Object.keys(params.initialGatekeeperDecisions)) {
+      if (!authoritativeIds.has(gkId)) {
+        delete params.initialGatekeeperDecisions[gkId]
+      }
+    }
+  }
+
+  for (const comp of authoritativeList) {
+    params.componentsGraph[comp.id] = comp
+    if (params.initialTechnicalDesigns && !params.initialTechnicalDesigns[comp.id]) {
+      const gen = generateComponentDesign(comp, params.marketArchStandard || 'Clean Architecture')
+      params.initialTechnicalDesigns[comp.id] = [
+        {
+          componentId: comp.id,
+          approachName: gen.approachName,
+          isChosen: true,
+          description: gen.description,
+          contracts: gen.contracts,
+          dependencies: comp.dependsOn,
+          tradeOffAnalysis: gen.tradeOffAnalysis,
+        },
+      ]
+    }
+  }
+}
 
 function parseDeclaredSolutionProjects(
   rawProjects: unknown,
@@ -504,7 +563,7 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
     roleId: 'GovernanceProject_Planner',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automáticos y creación de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS con los módulos a desarrollar, (2) arquitectura de solución, topología de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnológico con el generador automático oficial previsto para Fase 1.5 (vía Tether), (3) diseño arquitectónico detallado por componente con trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
+      `GUARDRAIL ESTRICTO FASE 1 (ARQUITECTURA DE SOLUCIÓN — 0 LÍNEAS DE CÓDIGO Y SIN SCAFFOLDING FÍSICO): Está TERMINANTEMENTE PROHIBIDO emitir código fuente (ts/js/py/go/cs/java/html/css) o manifiestos de scaffolding en esta fase (el scaffolding con generadores automáticos y creación de carpetas WBS se ejecuta en Fase 1.5 inmediatamente tras aprobar Fase 1, antes del Diseño Técnico). Tu entrega principal y obligatoria es un documento de Arquitectura de Solución EXHAUSTIVO, DETALLADO Y RIGUROSO en Markdown (secciones 1 a 6) que servirá como base fundamental de todo el proyecto. NUNCA sustituyas la redacción del análisis arquitectónico completo por llamadas a herramientas. REGLA DE IDENTIFICADORES DE COMPONENTES (SIN DUPLICADOS): Para cada componente de cada proyecto debes definir un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`Workboard.DomainCore\`, \`Workboard.Application.UseCases\`, \`Workboard.Persistence.Dexie\`, \`Workboard.Ui.Kanban\`). Está PROHIBIDO duplicar componentes (ni por ID ni con alias diferentes) y el proyecto contenedor (\`declare_solution_projects\`) NO debe listarse como un componente más del DAG. Usa exactamente esos mismos identificadores únicos en el listado de componentes (sección 3), en el diagrama Mermaid \`graph TD\` (sección 4) y en \`create_components_dag\`. Incluye obligatoriamente: (1) análisis detallado de requerimientos funcionales/no funcionales y WBS con los módulos a desarrollar, (2) arquitectura de solución, topología de proyecto(s), estructura inicial de carpetas adaptada al WBS y stack tecnológico con el generador automático oficial previsto para Fase 1.5 (vía Tether), (3) diseño arquitectónico detallado por componente con su identificador único \`Namespace.Component\` y trade-offs, (4) diagramas Mermaid de secuencia (\`\`\`mermaid\nsequenceDiagram\n...\`\`\`) y relaciones/DAG (\`\`\`mermaid\ngraph TD\n...\`\`\`), y (5) interfaces externas anotadas exclusivamente en \`\`\`yaml o \`\`\`json según estándares de mercado (OpenAPI, AsyncAPI, JSON Schema).`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
     ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
@@ -513,10 +572,10 @@ ${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${des
 Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin código fuente) para aprobación del usuario incluyendo obligatoriamente:
 1. **Evaluación de Requerimientos y Plan de Hitos (WBS):** análisis profundo de los requisitos funcionales, no funcionales, módulos a desarrollar, riesgos arquitectónicos y criterios de calidad.
 2. **Arquitectura de Solución, Topología de Proyectos y Estructura de Carpetas WBS:** describe con claridad el funcionamiento global, indica si es mono-proyecto o multi-proyecto (con sus carpetas raíz), especifica para cada proyecto el stack tecnológico seleccionado, el generador automático oficial que se ejecutará en **Fase 1.5** (vía Tether) y la estructura inicial de carpetas adaptada al WBS que se creará por comando de línea.
-3. **Diseño Arquitectónico por Componente:** responsabilidades exactas, límites de dominio (DDD), relaciones con otros componentes, análisis de trade-offs y estrategia de evolución.
+3. **Diseño Arquitectónico por Componente:** lista explícitamente **cada componente con un identificador único compuesto en \`PascalCase\` con separador \`.\`** para espacios de nombres (ej. \`Proyecto.DomainCore\`, \`Proyecto.Application.UseCases\`, \`Proyecto.Ui.Kanban\`), responsabilidades exactas, límites de dominio (DDD), relaciones con otros componentes, análisis de trade-offs y estrategia de evolución. **No puede existir ningún componente duplicado** ni incluir el proyecto contenedor como componente del DAG.
 4. **Diagramas de Secuencia y Grafo de Dependencias Fin-Inicio (DAG):**
    - Un diagrama \`\`\`mermaid\nsequenceDiagram\n...\`\`\` explicando el orden de actividades y flujos clave.
-   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando todos los componentes, IDs únicos y dependencias Fin-Inicio (puedes acompañarlo con \`create_components_dag\` sin omitir el diagrama ni la descripción).
+   - Un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` detallando la secuencia lógica de construcción (dependencias Fin-Inicio) usando **exactamente los mismos identificadores únicos \`Namespace.Component\`** declarados en la sección 3, sin introducir nodos ni alias nuevos (y formalízalo con \`create_components_dag\` usando exactamente esos mismos IDs sin omitir el diagrama ni la descripción).
 5. **Interfaces y Contratos Estándar (YAML / JSON — 0 código):** define las interfaces externas y contratos entre componentes en bloques \`\`\`yaml o \`\`\`json (OpenAPI 3.1, AsyncAPI o JSON Schema).
     6. ** Solicitud explícita de aprobación al usuario(HITL Fase 1):** pide confirmación para pasar a ** Fase 1.5(Scaffolding por Proyecto con Generador Automático y Build Base) ** y posteriormente a Fase 2(Diseño Técnico y Diseño Externo), recordando que puede indicar * "solo detener en caso de decisiones críticas" * para acelerar el ciclo.`,
   })
@@ -559,30 +618,13 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
     } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
       const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
       if (validComps.length > 0) {
-        // Purgar los componentes canónicos de plantilla inicial si el modelo proporciona componentes específicos
-        const hasNonCanonical = validComps.some(
-          (c: any) => !['comp_core', 'comp_service', 'comp_integration'].includes(String(c.id).trim()),
-        )
-        if (hasNonCanonical) {
-          for (const existingId of Object.keys(componentsGraph)) {
-            if (
-              ['comp_core', 'comp_service', 'comp_integration'].includes(existingId) ||
-              existingId.endsWith('_core') ||
-              existingId.endsWith('_service') ||
-              existingId.endsWith('_ui')
-            ) {
-              delete componentsGraph[existingId]
-              delete initialTechnicalDesigns[existingId]
-              delete initialGatekeeperDecisions[existingId]
-            }
-          }
-        }
+        const incomingNodes: ComponentNode[] = []
         for (const rawComp of validComps) {
           const rc = rawComp as Record<string, unknown>
           const cid = String(rc.id || '').trim()
           if (!cid) continue
           const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
-          componentsGraph[cid] = {
+          incomingNodes.push({
             id: cid,
             name: String(rc.name || componentsGraph[cid]?.name || cid),
             description: String(rc.description || componentsGraph[cid]?.description || ''),
@@ -594,22 +636,15 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
             targetState: componentsGraph[cid]?.targetState || 'DESIRED',
             dependsOn: deps,
             status: deps.length > 0 ? 'BLOCKED' : 'READY',
-          }
-          if (!initialTechnicalDesigns[cid]) {
-            const gen = generateComponentDesign(componentsGraph[cid], state.marketArchStandard)
-            initialTechnicalDesigns[cid] = [
-              {
-                componentId: cid,
-                approachName: gen.approachName,
-                isChosen: true,
-                description: gen.description,
-                contracts: gen.contracts,
-                dependencies: deps,
-                tradeOffAnalysis: gen.tradeOffAnalysis,
-              },
-            ]
-          }
+          })
         }
+        replaceComponentsGraphWithPhase1Authority({
+          componentsGraph,
+          incomingComponents: incomingNodes,
+          initialTechnicalDesigns,
+          initialGatekeeperDecisions,
+          marketArchStandard: state.marketArchStandard,
+        })
       }
     } else if (tc.name === 'propose_design_options' && Array.isArray(tc.args.approaches)) {
       const targetCompId = String(
@@ -643,40 +678,13 @@ Redacta la **Arquitectura de Solución completa y detallada** en Markdown (sin c
   if (!calledCreateDag && llmPlan.content) {
     const parsedComponents = extractComponentsFromText(llmPlan.content)
     if (parsedComponents.length > 0) {
-      const hasNonCanonical = parsedComponents.some(
-        (c) => !['comp_core', 'comp_service', 'comp_integration'].includes(c.id),
-      )
-      if (hasNonCanonical) {
-        for (const existingId of Object.keys(componentsGraph)) {
-          if (
-            ['comp_core', 'comp_service', 'comp_integration'].includes(existingId) ||
-            existingId.endsWith('_core') ||
-            existingId.endsWith('_service') ||
-            existingId.endsWith('_ui')
-          ) {
-            delete componentsGraph[existingId]
-            delete initialTechnicalDesigns[existingId]
-            delete initialGatekeeperDecisions[existingId]
-          }
-        }
-      }
-      for (const comp of parsedComponents) {
-        componentsGraph[comp.id] = comp
-        if (!initialTechnicalDesigns[comp.id]) {
-          const gen = generateComponentDesign(comp, state.marketArchStandard)
-          initialTechnicalDesigns[comp.id] = [
-            {
-              componentId: comp.id,
-              approachName: gen.approachName,
-              isChosen: true,
-              description: gen.description,
-              contracts: gen.contracts,
-              dependencies: comp.dependsOn,
-              tradeOffAnalysis: gen.tradeOffAnalysis,
-            },
-          ]
-        }
-      }
+      replaceComponentsGraphWithPhase1Authority({
+        componentsGraph,
+        incomingComponents: parsedComponents,
+        initialTechnicalDesigns,
+        initialGatekeeperDecisions,
+        marketArchStandard: state.marketArchStandard,
+      })
     }
   }
 
@@ -909,13 +917,14 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
           declaredDevDependencies = { ...declaredDevDependencies, ...(tc.args.devDependencies as Record<string, string>) }
         }
       } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
+        const incomingNodes: ComponentNode[] = []
         for (const rawComp of tc.args.components) {
           if (!rawComp || typeof rawComp !== 'object') continue
           const rc = rawComp as Record<string, unknown>
           const cid = String(rc.id || '').trim()
           if (!cid) continue
           const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
-          updatedComponents[cid] = {
+          incomingNodes.push({
             id: cid,
             name: String(rc.name || updatedComponents[cid]?.name || cid),
             description: String(rc.description || updatedComponents[cid]?.description || ''),
@@ -927,7 +936,13 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
             targetState: updatedComponents[cid]?.targetState || 'DESIRED',
             dependsOn: deps,
             status: deps.length > 0 ? 'BLOCKED' : 'READY',
-          }
+          })
+        }
+        if (incomingNodes.length > 0) {
+          replaceComponentsGraphWithPhase1Authority({
+            componentsGraph: updatedComponents,
+            incomingComponents: incomingNodes,
+          })
         }
       }
     }
