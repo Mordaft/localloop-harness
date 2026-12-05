@@ -372,8 +372,10 @@ export function buildAssistedUnitExecutionPromptMarkdown(params: {
     `* **Progreso del Grafo Conservado:** **${verifiedCount} / ${totalCount}** componentes verificados (ningún avance previo se pierde).\n` +
     `* **Motivo de Inviabilidad en Sandbox:** ${request.reason}\n` +
     (request.sandboxError ? `* **Detalle Técnico del Sandbox:** \`${request.sandboxError.slice(0, 240)}\`\n` : '') +
+    (request.shell ? `* **Intérprete / Shell Recomendado:** \`${request.shell}\`${request.workingDir ? ` (directorio: \`${request.workingDir}\`)` : ''}\n` : '') +
     `* **Comando Solicitado:** \`${request.command}\`\n` +
     (request.expectedOutcome ? `* **Resultado Esperado:** ${request.expectedOutcome}\n` : '') +
+    (request.userInstructions ? `\n#### 📋 Instrucciones de Ejecución\n${request.userInstructions}\n` : '') +
     `\n#### 🔀 Caminos Alternativos Disponibles\n` +
     `1. **Conectar Tether MCP (Método Alternativo Automático):** Activa y autoriza el daemon local de **Tether MCP** en Configuración y pulsa **Reanudar con Tether MCP** para que LocalLoop ejecute automáticamente las pruebas de \`${compId}\` y del resto de componentes del grafo.\n` +
     `2. **Ejecución Manual Asistida (Herramienta HITL):** Ejecuta manualmente el comando \`${request.command}\` en la terminal de tu workspace, confirma su ejecución y pega la salida obtenida en el panel inferior. LocalLoop procesará tu salida exactamente como una herramienta equivalente a Tether CLI (validándola con el auditor LLD y realimentando la corrección si hubiera errores).`

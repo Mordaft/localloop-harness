@@ -431,6 +431,9 @@ export interface AssistedExecutionRequest {
   componentId?: string
   phase: SdlcPhase
   command: string
+  shell?: string
+  workingDir?: string
+  userInstructions?: string
   reason: string
   sandboxError?: string
   expectedOutcome?: string

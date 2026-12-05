@@ -609,6 +609,7 @@ export function buildVerificationRoutingMarkdown(ctx?: VerificationRoutingContex
       ? `ACTIVO (\`${ctx.tetherToolName || 'mcp_tether'}\`) — disponible como camino alternativo directo`
       : 'NO ACTIVO (certeza de ausencia de daemon Tether conectado)'
     }`,
+    ...(ctx.selectedShell ? [`- Intérprete / Shell seleccionado: \`${ctx.selectedShell}\`${ctx.workingDir ? ` (directorio: \`${ctx.workingDir}\`)` : ''}`] : []),
     `- Comando de verificación canónico del componente: \`${ctx.recommendedTestCommand}\``,
     `- Ruta operativa seleccionada: \`${ctx.activeRoute}\``,
     `Reglas de Reconducción por Herramientas:`,

@@ -73,9 +73,20 @@ export { node_component_scheduler } from './scheduler/component-scheduler'
 // Verificación y validación de ejecución LLD
 export {
   validateExecutionWithLld,
+  classifyCliFailureKind,
+  type LldFailureKind,
+  type LldExtractedFileCoverage,
   type LldExecutionValidationResult,
   type ValidateExecutionParams,
 } from './verification/lld-execution-validator'
+export {
+  planUnitTestExecutionWithLlm,
+  mapShellNameToInterpreter,
+  type UnitTestExecutionStrategy,
+  type UnitTestExecutionPlan,
+  type ProjectUnitTestRecipe,
+  type PlanUnitTestExecutionParams,
+} from './verification/unit-test-planner'
 export {
   verifyAndRepairApplicationCompilation,
   validateAndCleanWorkspaceImports,
@@ -162,6 +173,8 @@ export {
   node_phase3_implement_component,
   node_phase3_unit_tests,
   node_phase3_assisted_execution,
+  setUnitTestPlannerOverride,
+  setUnitTestValidatorOverride,
 } from './nodes/phase3-construction'
 
 export {

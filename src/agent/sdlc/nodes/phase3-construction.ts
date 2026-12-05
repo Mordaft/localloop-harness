@@ -26,7 +26,9 @@ import { appendSessionMessage, updateSessionMetrics } from '../../../memory/app-
 import { FsWriteMode, SessionStatus } from '../../../enums'
 import {
   executeCliViaMcp,
+  extractAvailableTetherShells,
   findCliExecutionTool,
+  getTetherEnvironment,
   isTetherAvailable,
   type McpAuthConnectContext,
 } from '../../../mcp/mcp-client'
@@ -67,7 +69,22 @@ import {
   resolveComponentProjectContext,
   scopePathToProjectRoot,
 } from '../project-paths'
-import { validateExecutionWithLld } from '../verification/lld-execution-validator'
+import {
+  validateExecutionWithLld,
+  type ValidateExecutionParams,
+} from '../verification/lld-execution-validator'
+import {
+  evaluatePerFileCoverage,
+  parseCoverageOutput,
+  type CoverageGateEvaluation,
+  type FileCoverageEntry,
+} from '../guardrails'
+import {
+  planUnitTestExecutionWithLlm,
+  type PlanUnitTestExecutionParams,
+  type ProjectUnitTestRecipe,
+  type UnitTestExecutionPlan,
+} from '../verification/unit-test-planner'
 import {
   ASSISTED_EXECUTION_TOOL_NAME,
   buildAssistedUnitExecutionPromptMarkdown,
@@ -78,6 +95,21 @@ import {
 
 const VALID_CODE_EXT_RE =
   /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html?|css|scss|less|json|webmanifest|vue|svelte|py|go|rs|cs|java|kt|rb|php|zig|ex|exs|cpp|c|h|hpp|sql|ya?ml|toml|xml|svg|sh|cmd|md)$/i
+
+let unitTestPlannerOverride: PlanUnitTestExecutionParams['customPlanner'] | null = null
+let unitTestValidatorOverride: ValidateExecutionParams['customValidator'] | null = null
+
+export function setUnitTestPlannerOverride(
+  planner: PlanUnitTestExecutionParams['customPlanner'] | null,
+): void {
+  unitTestPlannerOverride = planner
+}
+
+export function setUnitTestValidatorOverride(
+  validator: ValidateExecutionParams['customValidator'] | null,
+): void {
+  unitTestValidatorOverride = validator
+}
 
 function extractPathCandidateFromLine(line: string): string | null {
   const trimmed = line.trim()
@@ -1428,7 +1460,6 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   const defaultMethod: 'browser_iframe_sandbox' | 'js_sandbox' = isBrowserComp
     ? 'browser_iframe_sandbox'
     : 'js_sandbox'
-  const recommendedTestCmd = resolveComponentUnitTestCommand(compId, comp, state)
 
   const authContext: McpAuthConnectContext = {
     agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-unit-verifier',
@@ -1442,6 +1473,61 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   }).catch(() => null)
   const cliTool = findCliExecutionTool(mcpReport)
   const hasTether = isTetherAvailable(mcpReport) && Boolean(cliTool)
+  const availableShells = cliTool
+    ? extractAvailableTetherShells(cliTool, cliTool.serverUrl)
+    : []
+  const tetherEnv = cliTool ? getTetherEnvironment(cliTool.serverUrl) : undefined
+  const shellHints =
+    tetherEnv?.shells && tetherEnv.shells.length > 0
+      ? tetherEnv.shells.map(
+          (sh) =>
+            `${sh.name}${sh.version ? `: ${sh.version}` : ''}${sh.syntax_hint ? ` — ${sh.syntax_hint}` : ''}`,
+        )
+      : undefined
+
+  const projectRecipeKey = (
+    unitOwnerProject?.projectId ||
+    unitProjectRootDir ||
+    'default'
+  ).replace(/[^a-zA-Z0-9_-]/g, '_')
+  const cachedRecipeRec = await getLatestScopedEngramArtifact<ProjectUnitTestRecipe>({
+    sessionId: state.sessionId,
+    scope: `project_${projectRecipeKey}`,
+    artifactType: 'unit_test_recipe',
+  }).catch(() => null)
+  const cachedRecipe = cachedRecipeRec?.payload ?? null
+
+  // Planificación agnóstica apoyada en LLM: decide estrategia, tipo de shell y comando exacto
+  // (con fallback determinista transparente si no hay LLM en vivo).
+  let activePlan: UnitTestExecutionPlan = state.assistedExecutionResponse
+    ? {
+        strategy: state.assistedExecutionResponse.mode === 'tether_connected' ? 'tether_cli' : 'hitl',
+        shell: state.pendingAssistedExecution?.shell || cachedRecipe?.shell,
+        workingDir: state.pendingAssistedExecution?.workingDir || unitProjectRootDir || '.',
+        command:
+          state.assistedExecutionResponse.command ||
+          state.pendingAssistedExecution?.command ||
+          resolveComponentUnitTestCommand(compId, comp, state),
+        expectedOutcome:
+          state.pendingAssistedExecution?.expectedOutcome ||
+          `Ejecución exitosa (código 0) y validación sin errores para ${comp.name} (${compId}).`,
+        userInstructions: state.pendingAssistedExecution?.userInstructions,
+        reason: 'Reanudación tras ciclo HITL de ejecución asistida.',
+        plannedBy: 'deterministic_fallback',
+      }
+    : await planUnitTestExecutionWithLlm({
+        compId,
+        comp,
+        state,
+        tetherAvailable: hasTether,
+        availableShells,
+        shellHints,
+        defaultSandboxMethod: defaultMethod,
+        cachedRecipe,
+        customPlanner: unitTestPlannerOverride ?? undefined,
+      })
+
+  let recommendedTestCmd = activePlan.command
 
   const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
     sessionId: state.sessionId,
@@ -1464,17 +1550,48 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   const collectedGuardrails: LearnedGuardrail[] = []
   let verificationRoutingCtx: VerificationRoutingContext = {
     defaultMethod,
-    defaultMethodViable: true,
+    defaultMethodViable:
+      activePlan.strategy === 'browser_sandbox' || activePlan.strategy === 'js_sandbox',
+    unviabilityReason:
+      activePlan.strategy === 'tether_cli' || activePlan.strategy === 'hitl'
+        ? activePlan.reason
+        : undefined,
     tetherAvailable: hasTether,
     tetherToolName: cliTool?.qualifiedName,
+    selectedShell: activePlan.shell,
+    workingDir: activePlan.workingDir,
     recommendedTestCommand: recommendedTestCmd,
     assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
-    activeRoute: 'default_sandbox',
+    activeRoute:
+      activePlan.strategy === 'tether_cli'
+        ? 'tether_cli'
+        : activePlan.strategy === 'hitl'
+          ? 'assisted_hitl'
+          : 'default_sandbox',
   }
 
   let unitEvidence: any
   let progressEvent!: ProjectProgressEvent
   let verifiedSummary = ''
+
+  // Helper reutilizable para evaluar cobertura agnóstica (parser determinista + extracción LLM)
+  const evaluateUnitCoverageFromOutput = (
+    rawOutput: string,
+    lldCoverages?: Array<{ filePath: string; linePercent: number }>,
+  ): CoverageGateEvaluation | null => {
+    const parsedDeterministic = parseCoverageOutput(rawOutput)
+    const entries: FileCoverageEntry[] =
+      parsedDeterministic.length > 0
+        ? parsedDeterministic
+        : (lldCoverages || []).map((c) => ({
+            filePath: c.filePath,
+            linesCovered: Math.round(c.linePercent),
+            linesTotal: 100,
+            linePercent: c.linePercent,
+          }))
+    if (entries.length === 0) return null
+    return evaluatePerFileCoverage(entries)
+  }
 
   // Helper reutilizable para persistir archivos reparados por el LLM durante auto-reparación intra-nodo
   const persistRepairedFiles = async (
@@ -1524,59 +1641,93 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
     return modifiedPaths
   }
 
-  // Helper reutilizable para ejecutar y auto-reparar vía Tether CLI como camino alternativo
-  const executeViaTetherCliRoute = async (unviabilityReason: string) => {
+  // Helper reutilizable para ejecutar y auto-reparar vía Tether CLI (con shell explícito y re-planificación ante errores de comando/entorno)
+  const executeViaTetherCliRoute = async (
+    unviabilityReason: string,
+    planOverride?: UnitTestExecutionPlan,
+  ) => {
+    let currentPlan = planOverride || activePlan
+    recommendedTestCmd = currentPlan.command
     verificationRoutingCtx = {
       defaultMethod,
       defaultMethodViable: false,
       unviabilityReason,
       tetherAvailable: true,
       tetherToolName: cliTool!.qualifiedName,
-      recommendedTestCommand: recommendedTestCmd,
+      selectedShell: currentPlan.shell,
+      workingDir: currentPlan.workingDir,
+      recommendedTestCommand: currentPlan.command,
       assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
       activeRoute: 'tether_cli',
     }
 
     trace(
-      `[SDLCGraph] Reconduciendo validación unitaria de ${compId} hacia Tether CLI (${cliTool!.qualifiedName}): "${recommendedTestCmd}"`,
+      `[SDLCGraph] Ejecutando validación unitaria de ${compId} vía Tether CLI (${cliTool!.qualifiedName}, shell="${currentPlan.shell || 'auto'}"): "${currentPlan.command}"`,
     )
 
     let tetherPassed = false
     let lastCliOutput = ''
     let lastCliError: string | undefined
     let initialCliError = ''
+    let lastCommandEnvError = ''
+    let coverageEvaluation: CoverageGateEvaluation | null = null
 
     for (let attempt = 1; attempt <= 3 && !tetherPassed; attempt++) {
+      const execCmd = currentPlan.command
+      const execShell = currentPlan.shell
+      recommendedTestCmd = execCmd
+      verificationRoutingCtx = {
+        ...verificationRoutingCtx,
+        selectedShell: execShell,
+        workingDir: currentPlan.workingDir,
+        recommendedTestCommand: execCmd,
+      }
+
       if (callbacks && state.sessionId) {
         callbacks.onThinking?.({
           sessionId: state.sessionId,
-          thought: `[Tether CLI — Verificación Unitaria ${compId}] Ejecutando "${recommendedTestCmd}" (intento ${attempt}/3)...`,
+          thought: `[Tether CLI — Verificación Unitaria ${compId}${execShell ? ` · ${execShell}` : ''}] Ejecutando "${execCmd}" (intento ${attempt}/3)...`,
           phase: 'executing_tools',
           sdlcPhase: '3_COMPONENT_CONSTRUCTION',
           activeTool: cliTool!.qualifiedName,
         })
       }
 
-      const cliRes = await executeCliViaMcp(recommendedTestCmd, authContext, cliTool!)
+      const cliRes = await executeCliViaMcp(
+        execCmd,
+        { ...authContext, ...(execShell ? { shell: execShell } : {}) },
+        cliTool!,
+      )
       lastCliOutput = cliRes.output
       const lldVal = await validateExecutionWithLld({
-        command: recommendedTestCmd,
+        command: execCmd,
         output: cliRes.output,
         exitCode: cliRes.exitCode,
-        expectedPurpose: `Prueba unitaria y verificación TypeScript del componente ${comp.name} (${compId})`,
+        expectedPurpose:
+          currentPlan.expectedOutcome ||
+          `Prueba unitaria y verificación del componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
         modelProfile: 'coding',
+        customValidator: unitTestValidatorOverride ?? undefined,
       })
 
       tetherPassed = cliRes.ok && lldVal.isValid
       lastCliError = tetherPassed ? undefined : lldVal.reason
+
+      if (tetherPassed) {
+        coverageEvaluation = evaluateUnitCoverageFromOutput(cliRes.output, lldVal.fileCoverages)
+        if (coverageEvaluation && coverageEvaluation.status === 'HARD_FAIL') {
+          tetherPassed = false
+          lastCliError = coverageEvaluation.summary
+        }
+      }
 
       if (state.sessionId) {
         await appendSessionMessage({
           sessionId: state.sessionId,
           role: 'tool',
           toolName: cliTool!.qualifiedName,
-          content: `[Tether CLI — Fase 3 (${compId})] Comando: "${recommendedTestCmd}" (intento ${attempt}/3) | Código: ${cliRes.exitCode} | Dictamen LLD: ${tetherPassed ? 'PASS' : 'FAIL'}\nMotivo LLD: ${lldVal.reason}\n\n${cliRes.output.slice(0, 1500)}`,
+          content: `[Tether CLI — Fase 3 (${compId})] Shell: "${execShell || 'auto'}" | Comando: "${execCmd}" (intento ${attempt}/3) | Código: ${cliRes.exitCode} | Dictamen LLD: ${tetherPassed ? 'PASS' : 'FAIL'}\nMotivo LLD: ${lastCliError || lldVal.reason}${coverageEvaluation ? `\nCobertura: ${coverageEvaluation.summary}` : ''}\n\n${cliRes.output.slice(0, 1500)}`,
         }).catch(() => {})
         callbacks?.onStepUpdate?.(state.sessionId)
       }
@@ -1586,11 +1737,13 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
           sessionId: state.sessionId,
           scopeHint: 'verification_routing',
           componentId: compId,
-          errorText: unviabilityReason,
+          errorText: lastCommandEnvError
+            ? `Shell/comando corregido para ${compId}: shell="${execShell || 'auto'}", cmd="${execCmd}" tras fallo "${lastCommandEnvError}"`
+            : unviabilityReason,
         })
         if (routingLesson) collectedGuardrails.push(routingLesson)
 
-        if (attempt > 1 && initialCliError) {
+        if (attempt > 1 && initialCliError && !lastCommandEnvError) {
           const codeLesson = await recordAndPersistLearnedGuardrail({
             sessionId: state.sessionId,
             scopeHint: 'unit_test',
@@ -1600,11 +1753,68 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
           })
           if (codeLesson) collectedGuardrails.push(codeLesson)
         }
+
+        // Cachear receta probada de ejecución unitaria por proyecto en Engram
+        await upsertScopedEngramArtifact<ProjectUnitTestRecipe>({
+          sessionId: state.sessionId,
+          scope: `project_${projectRecipeKey}`,
+          artifactType: 'unit_test_recipe',
+          title: `Receta Verificación Unitaria (${projectRecipeKey})`,
+          payload: {
+            projectKey: projectRecipeKey,
+            strategy: 'tether_cli',
+            shell: execShell,
+            workingDir: currentPlan.workingDir,
+            commandTemplate: execCmd,
+            coverageCommand: currentPlan.coverageCommand,
+            updatedAt: new Date().toISOString(),
+          },
+          tags: [`project:${projectRecipeKey}`, 'unit_test_recipe', 'tether_cli'],
+        }).catch(() => {})
         break
       }
 
       if (!initialCliError) {
-        initialCliError = `${lldVal.reason}\n${cliRes.output}`
+        initialCliError = `${lastCliError || lldVal.reason}\n${cliRes.output}`
+      }
+
+      // Si el fallo es de comando/shell/entorno, re-planificar shell y comando con LLM SIN tocar el código fuente
+      if (attempt < 3 && lldVal.failureKind === 'COMMAND_OR_ENV_ERROR') {
+        lastCommandEnvError = `${lldVal.reason} | shell=${execShell || 'auto'} | cmd=${execCmd}`
+        trace(
+          `[SDLCGraph] Fallo COMMAND_OR_ENV_ERROR en ${compId} (intento ${attempt}). Re-planificando shell y comando con LLM...`,
+        )
+        const replanned = await planUnitTestExecutionWithLlm({
+          compId,
+          comp,
+          state,
+          tetherAvailable: true,
+          availableShells,
+          shellHints,
+          defaultSandboxMethod: defaultMethod,
+          excludeStrategies: ['browser_sandbox', 'js_sandbox'],
+          priorFailureContext: {
+            command: execCmd,
+            shell: execShell,
+            error: lldVal.reason,
+            output: cliRes.output,
+          },
+          cachedRecipe,
+          customPlanner: unitTestPlannerOverride ?? undefined,
+        })
+        recordRepairAttempt(activeRepairLedger, {
+          attempt,
+          errorText: `COMMAND_OR_ENV_ERROR: ${lldVal.reason}`,
+          filesModified: [],
+          changeSummary: `Re-planificado comando/shell: "${execCmd}" (${execShell || 'auto'}) -> "${replanned.command}" (${replanned.shell || 'auto'})`,
+          resolved: false,
+        })
+        const changedPlan =
+          replanned.command !== execCmd || (replanned.shell || '') !== (execShell || '')
+        currentPlan = replanned
+        activePlan = replanned
+        if (!changedPlan) break
+        continue
       }
 
       if (attempt < 3) {
@@ -1618,14 +1828,14 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
           sdlcPhase: '3_COMPONENT_CONSTRUCTION',
           roleId: 'Component_Implementer',
           rolePrologue: repairRoleCtx.rolePrologue,
-          roleAddendum: `Modo Auto-Reparación Unitaria con Tether CLI (intento ${attempt}/2): Corrige los errores de compilación TypeScript o aserciones unitarias en "${compId}" (${comp.name}).`,
+          roleAddendum: `Modo Auto-Reparación Unitaria con Tether CLI (intento ${attempt}/2): Corrige los errores de compilación, cobertura o aserciones unitarias en "${compId}" (${comp.name}).`,
           validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
           allowedToolNames: repairTools.map((t) => t.function.name),
           componentId: compId,
           engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
           verificationRouting: verificationRoutingCtx,
-          ephemeralTaskPrompt: `La validación unitaria ejecutada con Tether CLI ("${recommendedTestCmd}") para ${comp.name} (${compId}) ha fallado:
-Dictamen LLD: ${lldVal.reason}
+          ephemeralTaskPrompt: `La validación unitaria ejecutada con Tether CLI (shell: "${execShell || 'auto'}", comando: "${execCmd}") para ${comp.name} (${compId}) ha fallado:
+Dictamen LLD: ${lastCliError || lldVal.reason}
 Salida de terminal:
 \`\`\`
 ${cliRes.output.slice(0, 3000)}
@@ -1661,7 +1871,7 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
         )
         recordRepairAttempt(activeRepairLedger, {
           attempt,
-          errorText: `${lldVal.reason} | ${cliRes.output.slice(0, 280)}`,
+          errorText: `${lastCliError || lldVal.reason} | ${cliRes.output.slice(0, 280)}`,
           filesModified: modified,
           changeSummary:
             modified.length > 0 ? `Actualizados ${modified.join(', ')}` : 'Sin archivos modificados',
@@ -1675,14 +1885,17 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
       ejecutada: true,
       exito: tetherPassed,
       modo: 'tether_cli' as const,
+      shell: currentPlan.shell,
       logs: lastCliOutput ? lastCliOutput.split(/\r?\n/).slice(-40) : [],
-      returnValue: recommendedTestCmd,
+      returnValue: currentPlan.command,
+      coverageSummary: coverageEvaluation?.summary,
+      coverageStatus: coverageEvaluation?.status,
       error: lastCliError,
       reporteAgente: tetherPassed
-        ? `Verificación unitaria reconducida y superada mediante Tether CLI (\`${recommendedTestCmd}\`).`
-        : `Fallo en verificación unitaria vía Tether CLI (\`${recommendedTestCmd}\`): ${lastCliError || 'Error'}.`,
+        ? `Verificación unitaria superada mediante Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`, comando: \`${currentPlan.command}\`).${coverageEvaluation ? ` ${coverageEvaluation.summary}` : ''}`
+        : `Fallo en verificación unitaria vía Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`, comando: \`${currentPlan.command}\`): ${lastCliError || 'Error'}.`,
       resumen: tetherPassed
-        ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Tether CLI tras reconducción desde sandbox.`
+        ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Tether CLI (${currentPlan.shell || 'auto'}).`
         : `Fallo en verificación unitaria de ${comp.name} (${compId}) mediante Tether CLI: ${lastCliError || 'Aserciones fallidas'}.`,
     }
 
@@ -1692,7 +1905,7 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
       type: tetherPassed ? 'UNIT_TEST_PASS' : 'UNIT_TEST_FAIL',
       componentId: compId,
       evidenceSummary: tetherPassed
-        ? `Componente ${compId} verificado mediante Tether CLI (${recommendedTestCmd}).`
+        ? `Componente ${compId} verificado mediante Tether CLI (${currentPlan.shell || 'auto'}: ${currentPlan.command}).`
         : `Fallo en pruebas unitarias de ${compId} vía Tether CLI: ${lastCliError || 'Aserciones no superadas'}.`,
     }
     verifiedSummary = tetherPassed
@@ -1704,7 +1917,10 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
   const triggerAssistedExecutionPause = async (
     reason: string,
     sandboxError?: string,
+    planOverride?: UnitTestExecutionPlan,
   ): Promise<Partial<SDLCStateType>> => {
+    const effectivePlan = planOverride || activePlan
+    recommendedTestCmd = effectivePlan.command
     const compGraph = { ...state.componentsGraph }
     compGraph[compId] = { ...compGraph[compId], status: 'UNIT_TESTING', files: comp.files }
 
@@ -1712,10 +1928,15 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
       requestId: `assist_${compId}_${Date.now().toString(36)}`,
       componentId: compId,
       phase: '3_COMPONENT_CONSTRUCTION',
-      command: recommendedTestCmd,
+      command: effectivePlan.command,
+      shell: effectivePlan.shell,
+      workingDir: effectivePlan.workingDir,
+      userInstructions: effectivePlan.userInstructions,
       reason,
       sandboxError,
-      expectedOutcome: `Ejecución exitosa (código 0) y validación sin errores de compilación ni tests fallidos para ${comp.name} (${compId}).`,
+      expectedOutcome:
+        effectivePlan.expectedOutcome ||
+        `Ejecución exitosa (código 0) y validación sin errores de compilación ni tests fallidos para ${comp.name} (${compId}).`,
       requestedAt: new Date().toISOString(),
     }
 
@@ -1800,12 +2021,21 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
         expectedPurpose: `Prueba unitaria asistida por humano (HITL) para el componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
         modelProfile: 'coding',
+        customValidator: unitTestValidatorOverride ?? undefined,
       })
 
-      const manualPassed = Boolean(assistedRes.confirmed && assistedRes.exitCode === 0 && lldVal.isValid)
-      const manualErr = manualPassed
+      let manualPassed = Boolean(assistedRes.confirmed && assistedRes.exitCode === 0 && lldVal.isValid)
+      let manualErr = manualPassed
         ? undefined
         : lldVal.reason || `El comando manual finalizó con código ${assistedRes.exitCode}`
+
+      const manualCoverage = manualPassed
+        ? evaluateUnitCoverageFromOutput(assistedRes.output, lldVal.fileCoverages)
+        : null
+      if (manualCoverage && manualCoverage.status === 'HARD_FAIL') {
+        manualPassed = false
+        manualErr = manualCoverage.summary
+      }
 
       if (manualPassed) {
         const routingLesson = await recordAndPersistLearnedGuardrail({
@@ -1857,9 +2087,19 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
         'Se solicitó reanudar con Tether MCP, pero el servidor Tether sigue sin estar conectado o autorizado.',
       )
     }
-  } else if (isBrowserComp) {
+  } else if (activePlan.strategy === 'tether_cli' && hasTether && cliTool) {
     // =========================================================================
-    // RAMA 2: Ejecución por defecto en Browser Iframe Sandbox (con reconducción adaptativa)
+    // RAMA 1B: Estrategia prioritaria Tether CLI planificada por LLM (shell + comando explícitos)
+    // =========================================================================
+    await executeViaTetherCliRoute(activePlan.reason, activePlan)
+  } else if (activePlan.strategy === 'hitl') {
+    // =========================================================================
+    // RAMA 1C: Estrategia HITL directa planificada por LLM (sin fallo artificial en sandbox)
+    // =========================================================================
+    return await triggerAssistedExecutionPause(activePlan.reason, undefined, activePlan)
+  } else if (activePlan.strategy === 'browser_sandbox') {
+    // =========================================================================
+    // RAMA 2: Ejecución en Browser Iframe Sandbox (con reconducción adaptativa)
     // =========================================================================
     trace(`[SDLCGraph] Ejecutando pruebas de ${compId} en Browser Iframe Sandbox (con Evidencias Visuales)...`)
     let browserOptions = composeBrowserSandboxPayload(compId, comp, state, defaultGen)
@@ -1878,10 +2118,23 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
 
       if (viability.unviable) {
         trace(`[SDLCGraph] Browser Sandbox no viable para ${compId}: ${viability.reason}`)
+        const replannedNoSandbox = await planUnitTestExecutionWithLlm({
+          compId,
+          comp,
+          state,
+          tetherAvailable: hasTether,
+          availableShells,
+          shellHints,
+          defaultSandboxMethod: defaultMethod,
+          excludeStrategies: ['browser_sandbox', 'js_sandbox'],
+          cachedRecipe,
+          customPlanner: unitTestPlannerOverride ?? undefined,
+        })
+        activePlan = replannedNoSandbox
         if (hasTether && cliTool) {
-          await executeViaTetherCliRoute(viability.reason)
+          await executeViaTetherCliRoute(viability.reason, replannedNoSandbox)
         } else {
-          return await triggerAssistedExecutionPause(viability.reason, execError)
+          return await triggerAssistedExecutionPause(viability.reason, execError, replannedNoSandbox)
         }
       } else {
         trace(`[SDLCGraph] Fallo en Browser Sandbox para ${compId}. Intentando auto-reparación...`)
@@ -2061,10 +2314,23 @@ Corrige el archivo o archivos necesarios.`,
 
       if (viability.unviable) {
         trace(`[SDLCGraph] Sandbox JS no viable para ${compId}: ${viability.reason}`)
+        const replannedNoSandbox = await planUnitTestExecutionWithLlm({
+          compId,
+          comp,
+          state,
+          tetherAvailable: hasTether,
+          availableShells,
+          shellHints,
+          defaultSandboxMethod: defaultMethod,
+          excludeStrategies: ['browser_sandbox', 'js_sandbox'],
+          cachedRecipe,
+          customPlanner: unitTestPlannerOverride ?? undefined,
+        })
+        activePlan = replannedNoSandbox
         if (hasTether && cliTool) {
-          await executeViaTetherCliRoute(viability.reason)
+          await executeViaTetherCliRoute(viability.reason, replannedNoSandbox)
         } else {
-          return await triggerAssistedExecutionPause(viability.reason, execError)
+          return await triggerAssistedExecutionPause(viability.reason, execError, replannedNoSandbox)
         }
       } else {
         trace(`[SDLCGraph] Prueba unitaria fallida para ${compId}. Intentando auto-reparación...`)

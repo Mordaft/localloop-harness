@@ -161,6 +161,8 @@ export interface VerificationRoutingContext {
   unviabilityReason?: string
   tetherAvailable: boolean
   tetherToolName?: string
+  selectedShell?: string
+  workingDir?: string
   recommendedTestCommand: string
   assistedHitlToolName: string
   activeRoute: 'default_sandbox' | 'tether_cli' | 'assisted_hitl'
