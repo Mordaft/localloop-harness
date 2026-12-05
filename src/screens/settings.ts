@@ -242,16 +242,6 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                     </select>
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingEnableThinkingHint}</p>
                   </div>
-
-                  <div class="md:col-span-2">
-                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingSupportsVision">${i18n.settings.codingSupportsVisionLabel}</label>
-                    <select id="codingSupportsVision" name="codingSupportsVision" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
-                      <option value="auto" ${codingConfig.supportsVision === undefined ? 'selected' : ''}>${i18n.settings.supportsVisionAuto}</option>
-                      <option value="true" ${codingConfig.supportsVision === true ? 'selected' : ''}>${i18n.settings.supportsVisionEnabled}</option>
-                      <option value="false" ${codingConfig.supportsVision === false ? 'selected' : ''}>${i18n.settings.supportsVisionDisabled}</option>
-                    </select>
-                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingSupportsVisionHint}</p>
-                  </div>
                 </div>
 
                 <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-4">
@@ -764,10 +754,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
           model: String(fd.get('codingModel') ?? codingConfig.model),
           maxConcurrency: Number(fd.get('codingMaxConcurrency') ?? codingConfig.maxConcurrency),
           enableThinking: fd.get('codingEnableThinking') === 'true',
-          supportsVision:
-            fd.get('codingSupportsVision') === 'auto'
-              ? undefined
-              : fd.get('codingSupportsVision') === 'true',
+          supportsVision: false,
         },
       })
       syncWorkerEnvironment()

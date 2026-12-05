@@ -440,8 +440,11 @@ export async function streamLlmPhase(params: {
   }
 
   try {
+    const allowImagesForTurn =
+      !effectiveLlm.usesDedicatedCodingModel &&
+      Boolean(params.images && params.images.length > 0)
     const userContent: MessageContent =
-      params.images && params.images.length > 0
+      allowImagesForTurn && params.images
         ? [
           { type: 'text', text: userPrompt },
           ...params.images.map((img) => ({

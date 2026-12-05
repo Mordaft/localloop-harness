@@ -370,6 +370,17 @@ export async function streamChatCompletion(params: {
 
     resetInactivityTimer()
 
+    const sanitizedMessages = messages.map(({ thought: _t, ...rest }) => {
+      if (config.usesDedicatedCodingModel && Array.isArray(rest.content)) {
+        const textOnly = rest.content
+          .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+          .map((part) => part.text)
+          .join('\n')
+        return { ...rest, content: textOnly }
+      }
+      return rest
+    })
+
     const requestBody: Record<string, unknown> = {
       model: config.model,
       temperature: config.temperature,
@@ -379,7 +390,7 @@ export async function streamChatCompletion(params: {
       chat_template_kwargs: {
         enable_thinking: config.enableThinking,
       },
-      messages: messages.map(({ thought: _t, ...rest }) => rest),
+      messages: sanitizedMessages,
     }
 
     if (hasTools) {

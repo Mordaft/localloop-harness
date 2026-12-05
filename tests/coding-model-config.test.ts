@@ -375,6 +375,59 @@ async function runTests() {
     assert.strictEqual(writtenBatches[1], 'data: [DONE]\n\n')
   }
 
+  // 8. El modelo de programación NUNCA debe recibir bloques image_url
+  {
+    saveLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'primary-vision',
+      maxConcurrency: 1,
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://coder.local:1234/v1',
+        model: 'local-coder-text-only',
+        maxConcurrency: 2,
+      },
+    })
+    resetProfileConcurrencyGates()
+
+    let sentMessages: Array<{ role: string; content: unknown }> = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages?: Array<{ role: string; content: unknown }>
+      }
+      sentMessages = body.messages ?? []
+      return createMockSseResponse('ok-no-images')
+    }) as typeof fetch
+
+    try {
+      await streamChatCompletion({
+        scopeId: 'coding_strip_images',
+        modelProfile: 'coding',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Implementa el componente UI según el contrato.' },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } },
+            ],
+          },
+        ],
+      })
+
+      assert.strictEqual(sentMessages.length, 1)
+      assert.strictEqual(
+        typeof sentMessages[0].content,
+        'string',
+        'El contenido enviado al modelo de programación debe ser texto plano sin image_url',
+      )
+      assert.strictEqual(sentMessages[0].content, 'Implementa el componente UI según el contrato.')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
   console.log('✓ Todas las pruebas de Modelo Dedicado de Programación y Pruebas Unitarias pasaron exitosamente.')
 }
 

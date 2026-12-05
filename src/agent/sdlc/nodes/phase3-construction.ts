@@ -349,7 +349,6 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
       (comp.targetPath && /\.(ts|tsx)$/.test(comp.targetPath)),
   )
   const chosenDesign = state.technicalDesigns?.[compId]?.[0]
-  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
 
   // Recuperar slice determinista de scaffolding/contratos del componente desde Engram
   const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
@@ -399,7 +398,6 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     }
   }
 
-  const isUiComponent = hasUI || comp.id.includes('ui') || comp.name.toLowerCase().includes('interfaz') || comp.name.toLowerCase().includes('visual')
   const implTools =
     resolvedSkill.tools.length > 0
       ? resolvedSkill.tools
@@ -541,7 +539,6 @@ Guarda los archivos completos y transpilables/interpretables en el workspace EXC
     projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
     projectId: ownerProject?.projectId || comp.projectId,
     maxToolIterations: 8,
-    images: isUiComponent && designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     assembledContext: phase3ImplAssembled,
     systemPrompt: phase3ImplAssembled.systemPrompt,
     userPrompt: phase3ImplAssembled.userPrompt,
