@@ -56,8 +56,39 @@ export interface ScaffoldingCursorState {
   interpreter?: ShellInterpreter
   lastAttemptedCommand?: string
   lastFailureOutput?: string
+  lastFailureExitCode?: number
+  lastFailureReason?: string
   hitlTrigger?: 'tether_missing' | 'no_noninteractive_command' | 'tether_failed' | 'mandatory_initial_build'
   lastHitlInstructions?: string
+}
+
+export interface ScaffoldingStepEvidence {
+  status: 'verified' | 'not_needed' | 'pending'
+  via: 'tether' | 'hitl' | 'inspection'
+  /** Paso A: comando o evaluación automática intentada previamente antes de escalar a HITL (si aplica). */
+  attemptedAutoCommand?: string
+  /** Paso B: resultado / salida del intento automático previo. */
+  attemptedAutoExitCode?: number
+  attemptedAutoSummary?: string
+  attemptedAutoOutput?: string
+  /** Justificación explícita de por qué se accedió (o no) al flujo HITL. */
+  hitlEntryReason?: string
+  /** Paso C: comando definitivo con el que se confirmó el resultado OK. */
+  command?: string
+  /** Paso D: resultado definitivo confirmado OK. */
+  exitCode?: number
+  summary: string
+  output?: string
+  directorySnapshot?: string
+  /** Paso E: lección aprendida registrada en Engram (scope: scaffolding), si corresponde. */
+  learnedLessonSummary?: string
+  completedAt: string
+}
+
+export interface ProjectScaffoldingEvidences {
+  baseScaffold?: ScaffoldingStepEvidence
+  extraDirs?: ScaffoldingStepEvidence
+  initialBuild?: ScaffoldingStepEvidence
 }
 
 export interface ProjectWorkspaceSpec {
@@ -100,6 +131,8 @@ export interface ProjectWorkspaceSpec {
   initialBuildValidated?: boolean
   scaffoldValidated?: boolean
   scaffoldValidationOutput?: string
+  /** Evidencias acumuladas de los 3 puntos de Fase 1.5 (persisten entre pausas HITL en checkpoint). */
+  scaffoldingEvidences?: ProjectScaffoldingEvidences
 }
 
 export interface FileImplementationSpec {

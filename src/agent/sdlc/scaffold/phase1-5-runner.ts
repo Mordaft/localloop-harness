@@ -496,8 +496,9 @@ export async function planBaseScaffoldWithLlm(params: {
 }
 
 /**
- * Paso B: Analiza si es viable y necesario crear carpetas adicionales sugeridas en Fase 1
- * dentro de la carpeta del proyecto (`rootDir`), generando los comandos exactos para el intérprete.
+ * Paso B: Analiza si es viable y necesario crear carpetas adicionales dentro de la carpeta del proyecto
+ * (`rootDir`), inspeccionando siempre lo generado en disco y teniendo en cuenta tanto una estructura
+ * sugerida (si existe) como los módulos/componentes planificados para el proyecto.
  */
 export async function planExtraDirsWithLlm(params: {
   state: Partial<SDLCStateType>
@@ -513,12 +514,21 @@ export async function planExtraDirsWithLlm(params: {
       ? project.wbsDirectories.join('\n')
       : '')
 
-  if (!suggestedText) {
+  const projectComponents = Object.values(state.componentsGraph || {}).filter(
+    (c) =>
+      c.projectId === project.projectId ||
+      (project.componentIds && project.componentIds.includes(c.id)),
+  )
+  const componentsSummary = projectComponents
+    .map((c) => `- ${c.id}: ${c.name}${c.description ? ` (${c.description.slice(0, 120)})` : ''}`)
+    .join('\n')
+
+  if (!suggestedText && projectComponents.length === 0) {
     return {
       needed: false,
       interpreter,
       userInstructions: '',
-      reason: 'Fase 1 no sugirió estructura de carpetas adicional para este proyecto.',
+      reason: `Estructura inspeccionada en "${project.rootDir}": el generador oficial ya creó la base del proyecto y no existen carpetas adicionales requeridas.`,
     }
   }
 
@@ -527,7 +537,7 @@ export async function planExtraDirsWithLlm(params: {
     sdlcPhase: '1_5_PROJECT_SCAFFOLDING',
     roleId: 'Project_Scaffolder',
     rolePrologue:
-      'Eres el especialista de Fase 1.5 (Scaffolding). Analizas si la estructura de carpetas sugerida en Fase 1 es viable dentro del proyecto ya inicializado y generas comandos exactos para crear las carpetas que falten.',
+      'Eres el especialista de Fase 1.5 (Scaffolding). Inspeccionas el contenido real creado por el generador dentro del proyecto y determinas si hace falta crear carpetas adicionales (sin crear ficheros de código) o si la estructura inicial ya es suficiente.',
     scaffoldingLessonsMarkdown,
     ephemeralTaskPrompt:
       `Proyecto: ${project.name} (${project.projectId}) — Stack: ${project.frameworkTitle}\n` +
@@ -535,12 +545,16 @@ export async function planExtraDirsWithLlm(params: {
       `Intérprete del host: ${interpreter}\n\n` +
       `Contenido actual detectado dentro de "${project.rootDir}":\n` +
       `\`\`\`\n${existingEntriesOutput.slice(0, 2000) || '(no disponible)'}\n\`\`\`\n\n` +
-      `Estructura de carpetas sugerida en Fase 1:\n` +
-      `${suggestedText}\n\n` +
+      (suggestedText
+        ? `Estructura de carpetas sugerida:\n${suggestedText}\n\n`
+        : '') +
+      (componentsSummary
+        ? `Módulos y componentes planificados para este proyecto (Fase 1):\n${componentsSummary}\n\n`
+        : '') +
       `Instrucciones:\n` +
       `1. La carpeta raíz "${project.rootDir}" YA EXISTE (fue creada por el generador). NUNCA generes comandos para crear "${project.rootDir}" ni dupliques el prefijo "${project.rootDir}/" en las rutas.\n` +
       `2. NO solicites crear carpetas que ya existan en "Contenido actual detectado dentro de ${project.rootDir}".\n` +
-      `3. Evalúa si es viable y necesario crear únicamente carpetas adicionales faltantes dentro de "${project.rootDir}" respetando la estructura del generador. Si ya existen todas las necesarias, responde "needed": false.\n` +
+      `3. Evalúa de forma pragmática si es necesario crear únicamente carpetas adicionales faltantes (p. ej. \`tests\` o carpetas base de módulos que el generador no creó) respetando las convenciones del generador. Si la estructura generada ya es suficiente, responde "needed": false explicando brevemente por qué.\n` +
       `4. Si aplica, genera una instrucción CLI idempotente válida para el intérprete "${interpreter}" (sin crear archivos de código, solo carpetas) respetando las lecciones aprendidas de Engram.\n` +
       `5. Devuelve ÚNICAMENTE un JSON válido:\n` +
       `{\n` +
@@ -548,7 +562,7 @@ export async function planExtraDirsWithLlm(params: {
       `  "interpreter": "${interpreter}",\n` +
       `  "command": "comandos para crear las carpetas adicionales (solo si needed=true)",\n` +
       `  "userInstructions": "instrucciones claras para el usuario si debe ejecutarlo manualmente en ${project.rootDir}",\n` +
-      `  "reason": "justificación breve"\n` +
+      `  "reason": "justificación breve indicando qué se evaluó en ${project.rootDir}"\n` +
       `}`,
   })
 
@@ -617,8 +631,61 @@ export async function planExtraDirsWithLlm(params: {
     needed: false,
     interpreter,
     userInstructions: '',
-    reason: 'No se determinaron carpetas adicionales obligatorias.',
+    reason: `Estructura inspeccionada en "${project.rootDir}": la estructura base generada es suficiente y no requiere carpetas adicionales obligatorias.`,
   }
+}
+
+const INSTALL_ONLY_CMD_RE =
+  /^\s*(?:(?:cd|set-location|push-location)\s+[^;&\n]+\s*(?:&&|;)\s*)*(?:pnpm|npm|yarn|bun)\s+(?:install|i|ci)(?:\s+--[a-z0-9-]+)*\s*$/i
+
+const BUILD_EVIDENCE_IN_OUTPUT_RE =
+  /\b(?:built\s+in\s+\d|building\s+(?:client|server|for\s+production|project|bundle)|transforming\.\.\.|rendering\s+chunks|dist[\\/]|vite\s+v\d[\d.]*\s+(?:building|built)|webpack\s+\d[\d.]*\s+compiled|build\s+succeeded|compilation\s+succeeded|compiled\s+successfully|finished\s+`?(?:dev|release)`?\s+profile|dotnet\s+build|go\s+build|cargo\s+build|mvn\s+(?:compile|package)|gradle\s+build|0\s+warning\(s\)|0\s+error\(s\))\b/i
+
+/**
+ * Detecta si una ejecución del Paso 3 (build inicial) consistió únicamente en instalar
+ * dependencias (`pnpm install` / `npm install` / `yarn install`) sin ejecutar realmente
+ * la compilación/build del proyecto.
+ */
+export function isInstallOnlyWithoutBuild(command: string, output: string): boolean {
+  const cleanCmd = (command || '').trim()
+  const cleanOut = (output || '').trim()
+  const cmdIsInstallOnly = INSTALL_ONLY_CMD_RE.test(cleanCmd)
+  const cmdExplicitlyRunsBuild =
+    /\b(?:build|compile|tsc|vite\s+build|webpack|rollup|esbuild|next\s+build|nuxt\s+build|astro\s+build|ng\s+build|go\s+build|cargo\s+(?:build|check)|dotnet\s+build|mvn\s+(?:compile|package)|gradle\s+build)\b/i.test(
+      cleanCmd,
+    )
+  const outHasBuildSignal = BUILD_EVIDENCE_IN_OUTPUT_RE.test(cleanOut)
+  const outLooksLikeInstallOnly =
+    /\b(?:packages:\s*\+\d+|added\s+\d+\s+packages|up\s+to\s+date\s+in|content-addressable\s+store|done\s+in\s+\d+(?:\.\d+)?m?s\s+using\s+pnpm)\b/i.test(
+      cleanOut,
+    )
+
+  if (cmdIsInstallOnly && !outHasBuildSignal) {
+    return true
+  }
+  if (!cmdExplicitlyRunsBuild && outLooksLikeInstallOnly && !outHasBuildSignal) {
+    return true
+  }
+  return false
+}
+
+function ensureBuildCommandIncludesRealBuild(
+  rawCommand: string,
+  project: ProjectWorkspaceSpec,
+  interpreter: ShellInterpreter,
+): string {
+  const trimmed = (rawCommand || '').trim()
+  if (!trimmed) return project.buildCmd?.trim() || 'build'
+  if (!INSTALL_ONLY_CMD_RE.test(trimmed)) return trimmed
+
+  const pmMatch = trimmed.match(/\b(pnpm|npm|yarn|bun)\b/i)
+  const pm = (pmMatch?.[1] || project.packageManager || 'pnpm').toLowerCase()
+  const sep = interpreter === 'powershell' ? '; ' : ' && '
+  const explicitBuild =
+    project.buildCmd?.trim() && !INSTALL_ONLY_CMD_RE.test(project.buildCmd.trim())
+      ? project.buildCmd.trim()
+      : `${pm} run build`
+  return `${trimmed}${sep}${explicitBuild}`
 }
 
 /**
@@ -631,9 +698,10 @@ export async function planInitialBuildHitlWithLlm(params: {
   scaffoldingLessonsMarkdown: string
 }): Promise<InitialBuildHitlPlan> {
   const { state, project, interpreter, scaffoldingLessonsMarkdown } = params
-  const suggestedBuild = [project.setupCmd, project.buildCmd].filter((s) => s && s.trim()).join(
-    interpreter === 'powershell' ? '; ' : ' && ',
-  )
+  const sep = interpreter === 'powershell' ? '; ' : ' && '
+  const suggestedBuild = [project.setupCmd, project.buildCmd]
+    .filter((s) => s && s.trim())
+    .join(sep)
 
   const assembled = assemblePhaseContext({
     state,
@@ -647,11 +715,15 @@ export async function planInitialBuildHitlWithLlm(params: {
       `Carpeta de trabajo: ${project.rootDir}\n` +
       `Intérprete: ${interpreter}\n` +
       (suggestedBuild ? `Comando de referencia: ${suggestedBuild}\n` : '') +
+      `\nReglas OBLIGATORIAS:\n` +
+      `1. El comando DEBE ejecutar realmente la compilación/build del proyecto (ej. \`pnpm install; pnpm run build\` en PowerShell, \`pnpm install && pnpm run build\` en bash, \`go build ./...\`, \`dotnet build\`, \`cargo build\`).\n` +
+      `2. NUNCA devuelvas únicamente \`pnpm install\`, \`npm install\` o \`yarn install\` sin encadenar el comando de build real.\n` +
+      `3. Usa el separador compatible con "${interpreter}" (\`;\` en PowerShell, \`&&\` en bash/cmd).\n` +
       `\nDevuelve ÚNICAMENTE un JSON válido:\n` +
       `{\n` +
       `  "interpreter": "${interpreter}",\n` +
-      `  "command": "comando de instalación/build básico a ejecutar dentro de ${project.rootDir}",\n` +
-      `  "userInstructions": "mensaje claro al usuario indicando que ejecute el build básico dentro de ${project.rootDir} y pegue la salida completa de consola para confirmar el paso a Fase 2"\n` +
+      `  "command": "comando de instalación (si aplica) + build real a ejecutar dentro de ${project.rootDir}",\n` +
+      `  "userInstructions": "mensaje claro al usuario indicando que ejecute la instalación (si falta) y el build real dentro de ${project.rootDir} y pegue la salida completa de consola para confirmar el paso a Fase 2"\n` +
       `}`,
   })
 
@@ -661,13 +733,19 @@ export async function planInitialBuildHitlWithLlm(params: {
     userPrompt: assembled.userPrompt,
   })
 
-  const command = parsed?.command?.trim() || suggestedBuild || 'build'
+  const resolvedInterpreter = parsed?.interpreter || interpreter
+  const command = ensureBuildCommandIncludesRealBuild(
+    parsed?.command?.trim() || suggestedBuild || 'build',
+    project,
+    resolvedInterpreter,
+  )
   const userInstructions =
-    parsed?.userInstructions?.trim() ||
-    `Sitúate en la carpeta \`${project.rootDir}\` y ejecuta el build básico inicial:\n\`\`\`${interpreter}\n${command}\n\`\`\`\nPega aquí **toda la salida generada en la línea de comandos** para confirmar que el proyecto está listo para iniciar Fase 2.`
+    parsed?.userInstructions?.trim() && !INSTALL_ONLY_CMD_RE.test(parsed?.command?.trim() || '')
+      ? parsed.userInstructions.trim()
+      : `Sitúate en la carpeta \`${project.rootDir}\` y ejecuta el build básico inicial (asegurando que se ejecute la compilación/build real, no solo la instalación de dependencias):\n\`\`\`${resolvedInterpreter}\n${command}\n\`\`\`\nPega aquí **toda la salida generada en la línea de comandos** para confirmar que el proyecto compila y está listo para iniciar Fase 2.`
 
   return {
-    interpreter: parsed?.interpreter || interpreter,
+    interpreter: resolvedInterpreter,
     command,
     userInstructions,
   }
@@ -683,15 +761,32 @@ export async function analyzeCommandOutputWithLlm(params: {
   output: string
   exitCode?: number
   project: ProjectWorkspaceSpec
+  /** Cuando es true (Paso 3: initial_build), rechaza salidas que solo sean instalación de paquetes sin compilación/build. */
+  requireBuildVerification?: boolean
 }): Promise<CliOutputAnalysis> {
-  const { purpose, command, output, exitCode, project } = params
+  const { purpose, command, output, exitCode, project, requireBuildVerification } = params
+
+  // Guardrail determinista para Paso 3: nunca aprobar un simple `pnpm install` / `npm install` como si fuera un build
+  if (requireBuildVerification && isInstallOnlyWithoutBuild(command, output)) {
+    const pm = project.packageManager || (/\bnpm\b/i.test(command) ? 'npm' : /\byarn\b/i.test(command) ? 'yarn' : 'pnpm')
+    const suggestedBuild = project.buildCmd?.trim() || `${pm} run build`
+    return {
+      ok: false,
+      scaffoldCompleted: false,
+      summary: 'Solo se detectó la instalación de dependencias; falta ejecutar el comando real de compilación/build.',
+      errorDetails: `La salida corresponde únicamente a la instalación de paquetes ("${command}"), sin evidencia de compilación/build. Ejecuta ahora \`${suggestedBuild}\` dentro de "${project.rootDir}" y pega la salida completa del build.`,
+    }
+  }
 
   const parsed = await askJsonLlm<Partial<CliOutputAnalysis>>({
     scopeId: `p15_analyze_${project.projectId}_${Date.now().toString(36)}`,
     systemPrompt:
       'Eres un auditor técnico estricto pero pragmático de salidas de línea de comandos para Fase 1.5 (Scaffolding). ' +
       'Evalúa si la salida obtenida confirma que la operación terminó correctamente sin errores bloqueantes. ' +
-      'IMPORTANTE: Si el usuario ejecutó un generador oficial (ej. vite, create-next-app, dotnet new, cargo new, uv init) que ya creó la carpeta del proyecto e inicializó los archivos base sin errores fatales (exit code 0), debes marcar "ok": true y "scaffoldCompleted": true. Ignora avisos informativos o nombres de paquetes que contengan la palabra error. ' +
+      (requireBuildVerification
+        ? 'REGLA ESTRICTA DE BUILD INICIAL: Estás validando el PRIMER BUILD del proyecto. NO aceptes una ejecución que únicamente haya instalado paquetes (`pnpm install`, `npm install`, `yarn install`) sin evidencia real de compilación/build (`vite build`, `tsc`, `go build`, `dotnet build`, `cargo build`, etc.). Si solo hubo instalación de dependencias sin build, devuelve "ok": false indicando que falta ejecutar el build. '
+        : 'IMPORTANTE: Si el usuario ejecutó un generador oficial (ej. vite, create-next-app, dotnet new, cargo new, uv init) que ya creó la carpeta del proyecto e inicializó los archivos base sin errores fatales (exit code 0), debes marcar "ok": true y "scaffoldCompleted": true. ') +
+      'Ignora avisos informativos o nombres de paquetes que contengan la palabra error. ' +
       'Responde ÚNICAMENTE con JSON válido: { "ok": true | false, "scaffoldCompleted": true | false, "summary": "...", "errorDetails": "..." }.',
     userPrompt:
       `Proyecto: ${project.name} (${project.frameworkTitle}, carpeta: ${project.rootDir})\n` +

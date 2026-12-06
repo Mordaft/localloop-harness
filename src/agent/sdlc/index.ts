@@ -158,6 +158,7 @@ export {
   planBaseScaffoldWithLlm,
   planExtraDirsWithLlm,
   planInitialBuildHitlWithLlm,
+  isInstallOnlyWithoutBuild,
   analyzeCommandOutputWithLlm,
   extractAndPersistScaffoldingLesson,
   type BaseScaffoldPlan,

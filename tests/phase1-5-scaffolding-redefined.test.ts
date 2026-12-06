@@ -9,11 +9,13 @@ import {
   alignProjectsWithComponentNamespaces,
   analyzeCommandOutputWithLlm,
   buildCreateProjectDirCommand,
+  isInstallOnlyWithoutBuild,
   normalizeProjectRootDir,
   pascalCaseToKebabCase,
   planExtraDirsWithLlm,
   wrapCommandInProjectDir,
 } from '../src/agent/sdlc/scaffold/phase1-5-runner'
+import { getVirtualFile } from '../src/fs/workspace-fs'
 import { resolveStalledSdlcRecovery } from '../src/worker/session-runner'
 import {
   node_phase1_confirm_framework,
@@ -530,6 +532,167 @@ async function runTests() {
     assert.strictEqual(alignedMulti[0].rootDir, 'workboard-web')
     assert.strictEqual(alignedMulti[1].rootDir, 'workboard-api')
     console.log('✓ Test 6: Derivación de projectId/rootDir desde namespace PascalCase de componentes (kebab-case) verificada.')
+  }
+
+  // 10. Regresión: Evidencias completas de los 3 pasos en EVIDENCIA_SCAFFOLDING.md + rechazo de `pnpm install` sin build real en Paso 3
+  {
+    const webEvidenceMd = getVirtualFile('.localloop/apps/web/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md') || ''
+    assert.ok(
+      webEvidenceMd.includes('## 1. Creación del Proyecto con Generador (Scaffolding Base)'),
+      'EVIDENCIA_SCAFFOLDING.md (web) debe incluir la evidencia del Paso 1 (Generador)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('Intento realizado (A):') &&
+        webEvidenceMd.includes('pnpm create vite . --template react-ts && pnpm install'),
+      'La evidencia del Paso 1 (web) debe documentar el intento automático previo (A)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('Resultado del intento previo (B):') &&
+        webEvidenceMd.includes("The token '&&' is not a valid statement separator"),
+      'La evidencia del Paso 1 (web) debe documentar el resultado de fallo previo (B)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('Justificación de acceso a HITL:') &&
+        webEvidenceMd.includes('se accedió al flujo HITL'),
+      'La evidencia del Paso 1 (web) debe incluir la justificación explícita de acceso a HITL',
+    )
+    assert.ok(
+      webEvidenceMd.includes('Ejecución confirmada (C):') &&
+        webEvidenceMd.includes('pnpm create vite . --template react-ts; pnpm install'),
+      'La evidencia del Paso 1 (web) debe conservar el comando ejecutado en HITL (C)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('Resultado confirmado (D):') &&
+        webEvidenceMd.includes('Scaffolding project in apps/web... Done.'),
+      'La evidencia del Paso 1 (web) debe conservar el resultado confirmado OK en HITL (D)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('### Lecciones aprendidas (E)') &&
+        webEvidenceMd.includes('Usar ; en lugar de && para encadenar comandos en PowerShell'),
+      'La evidencia del Paso 1 (web) debe registrar la lección aprendida anotada en Engram (E)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('## 2. Evaluación y Creación de Carpetas Adicionales'),
+      'EVIDENCIA_SCAFFOLDING.md (web) debe incluir la evidencia del Paso 2 (Carpetas adicionales)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('New-Item -ItemType Directory -Force -Path "src\\domain","src\\application"') &&
+        webEvidenceMd.includes('Acceso a HITL:** No requerido'),
+      'La evidencia del Paso 2 (web) debe conservar el comando automático y confirmar que no requirió HITL',
+    )
+    assert.ok(
+      webEvidenceMd.includes('## 3. Primer Build de la Estructura Inicial (HITL)'),
+      'EVIDENCIA_SCAFFOLDING.md (web) debe incluir la evidencia del Paso 3 (Primer build)',
+    )
+    assert.ok(
+      webEvidenceMd.includes('HITL obligatorio por política de Fase 1.5') &&
+        webEvidenceMd.includes('vite v5 built in 420ms'),
+      'La evidencia del Paso 3 (web) debe justificar el HITL obligatorio e incluir la salida del build inicial',
+    )
+
+    const apiEvidenceMd = getVirtualFile('.localloop/services/api/doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md') || ''
+    assert.ok(
+      apiEvidenceMd.includes('## 1. Creación del Proyecto con Generador (Scaffolding Base)') &&
+        apiEvidenceMd.includes('go mod init billing-api'),
+      'EVIDENCIA_SCAFFOLDING.md (api) debe incluir la evidencia del Paso 1 ejecutado por Tether',
+    )
+    assert.ok(
+      apiEvidenceMd.includes('## 2. Evaluación y Creación de Carpetas Adicionales') &&
+        apiEvidenceMd.includes('no fue necesario crear carpetas adicionales'),
+      'EVIDENCIA_SCAFFOLDING.md (api) debe documentar explícitamente la evaluación del Paso 2 incluso cuando no se requieren carpetas',
+    )
+    assert.ok(
+      apiEvidenceMd.includes('## 3. Primer Build de la Estructura Inicial (HITL)') &&
+        apiEvidenceMd.includes('go build ./...'),
+      'EVIDENCIA_SCAFFOLDING.md (api) debe incluir la evidencia del Paso 3',
+    )
+
+    // Guardrail Paso 3: rechazar salida de solo `pnpm install` (caso real Prueba 29)
+    const installOnlyOut =
+      'Packages: +18\n++++++++++++++++++\ndevDependencies:\n+ typescript 7.0.2\n+ vite 8.4.1\nDone in 710ms using pnpm v12.16.1'
+    assert.strictEqual(
+      isInstallOnlyWithoutBuild('cd personal-workboard/ && pnpm install', installOnlyOut),
+      true,
+      'Debe detectar que `pnpm install` sin compilación NO es un build real',
+    )
+    assert.strictEqual(
+      isInstallOnlyWithoutBuild('pnpm run build', 'vite v8.4.1 building for production...\ndist/index.html\nbuilt in 520ms'),
+      false,
+      'Debe aceptar una salida de build real de Vite',
+    )
+
+    const installRejectedAnalysis = await analyzeCommandOutputWithLlm({
+      purpose: 'Build básico inicial',
+      command: 'cd personal-workboard/ && pnpm install',
+      output: installOnlyOut,
+      exitCode: 0,
+      requireBuildVerification: true,
+      project: {
+        projectId: 'personal-workboard',
+        name: 'PersonalWorkboard',
+        rootDir: 'personal-workboard',
+        runtime: 'node',
+        archetype: 'WEB_APP',
+        frameworkTitle: 'Vanilla TypeScript + Vite',
+        hasUI: true,
+        packageManager: 'pnpm',
+        buildCmd: 'pnpm run build',
+      },
+    })
+    assert.strictEqual(
+      installRejectedAnalysis.ok,
+      false,
+      'analyzeCommandOutputWithLlm con requireBuildVerification=true debe rechazar una salida de solo pnpm install',
+    )
+
+    // También en runPhase1_5Scaffolding: enviar solo `pnpm install` en initial_build debe re-pausar en HITL (no marcar completado)
+    const buildState = createBaseState({
+      projects: [
+        {
+          projectId: 'personal-workboard',
+          name: 'PersonalWorkboard',
+          rootDir: 'personal-workboard',
+          runtime: 'node',
+          archetype: 'WEB_APP',
+          frameworkTitle: 'Vanilla TypeScript + Vite',
+          hasUI: true,
+          packageManager: 'pnpm',
+          buildCmd: 'pnpm run build',
+          baseScaffoldValidated: true,
+          extraDirsValidated: true,
+        },
+      ],
+      scaffoldingCursor: {
+        projectIndex: 0,
+        step: 'initial_build',
+        interpreter: 'powershell',
+        hitlTrigger: 'mandatory_initial_build',
+      },
+      assistedExecutionResponse: {
+        mode: 'manual_output',
+        confirmed: true,
+        command: 'cd personal-workboard/ && pnpm install',
+        output: installOnlyOut,
+        exitCode: 0,
+        respondedAt: new Date().toISOString(),
+      },
+    })
+    const rejectedBuildRes = await runPhase1_5Scaffolding(buildState, {
+      ...deps,
+      // Incluso si el analizador LLM devolviera ok:true, la salvaguarda determinista lo bloquea
+      analyzeOutput: async () => ({ ok: true, summary: 'Install ok' }),
+    })
+    assert.strictEqual(
+      rejectedBuildRes.phase1_5ScaffoldingCompleted,
+      false,
+      'No debe completar Fase 1.5 si el usuario solo ejecutó pnpm install sin build',
+    )
+    assert.strictEqual(
+      rejectedBuildRes.scaffoldingCursor?.step,
+      'initial_build',
+      'Debe permanecer en initial_build solicitando el build real',
+    )
+    console.log('✓ Test 7: Evidencia completa de los 3 pasos en EVIDENCIA_SCAFFOLDING.md y rechazo de install-only en Paso 3 verificados.')
   }
 
   console.log('--- Todas las pruebas de Fase 1.5 redefinida pasaron con éxito ---')

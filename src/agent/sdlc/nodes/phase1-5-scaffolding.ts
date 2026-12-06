@@ -17,6 +17,7 @@ import type {
   ProjectWorkspaceSpec,
   SDLCStateType,
   ScaffoldingCursorState,
+  ScaffoldingStepEvidence,
   ShellInterpreter,
 } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
@@ -34,6 +35,7 @@ import {
   buildListProjectDirCommand,
   detectHostInterpreter,
   extractAndPersistScaffoldingLesson,
+  isInstallOnlyWithoutBuild,
   normalizeProjectRootDir,
   planBaseScaffoldWithLlm,
   planExtraDirsWithLlm,
@@ -64,23 +66,174 @@ export interface Phase1_5Dependencies {
   engramStore?: MemoryStore
 }
 
+function formatEvidenceViaLabel(via: ScaffoldingStepEvidence['via']): string {
+  if (via === 'tether') return 'Tether CLI automático'
+  if (via === 'hitl') return 'HITL manual (confirmado por usuario)'
+  return 'Inspección automática vía Tether CLI'
+}
+
+function buildHitlEntryReason(cursor: ScaffoldingCursorState, fallback: string): string {
+  if (cursor.hitlTrigger === 'tether_failed') {
+    const detail = cursor.lastFailureReason?.trim()
+    return detail
+      ? `No fue posible completarlo automáticamente vía Tether (${detail}); se accedió al flujo HITL.`
+      : 'El intento automático vía Tether falló; al no ser posible completarlo automáticamente, se accedió al flujo HITL.'
+  }
+  if (cursor.hitlTrigger === 'no_noninteractive_command') {
+    const detail = cursor.lastFailureReason?.trim()
+    return detail
+      ? `No existe comando 100% no interactivo para ejecutar vía Tether (${detail}); se accedió directamente al flujo HITL.`
+      : 'No existe comando 100% no interactivo para ejecutar vía Tether; se accedió al flujo HITL.'
+  }
+  if (cursor.hitlTrigger === 'mandatory_initial_build') {
+    return cursor.lastFailureReason?.trim()
+      ? `HITL obligatorio por política de Fase 1.5 para confirmar el primer build (nota previa: ${cursor.lastFailureReason.trim()}).`
+      : 'HITL obligatorio por política de Fase 1.5 para confirmar compilación limpia antes de iniciar Fase 2.'
+  }
+  return cursor.lastFailureReason?.trim() || fallback
+}
+
+function formatLearnedLessonSummary(
+  learned: ScaffoldingLesson | null | undefined,
+  hadPriorAutoFailure: boolean,
+): string {
+  if (learned) {
+    return `Anotada en Engram (\`scope: scaffolding\`, intérprete \`${learned.interpreter}\`): **${learned.fixRule}** *(Problema detectado: ${learned.problem})*.`
+  }
+  if (hadPriorAutoFailure) {
+    return 'Evaluado el fallo automático previo: no se detectó una regla nueva generalizable que anotar en Engram.'
+  }
+  return 'No aplica (no hubo fallo automático previo en Tether).'
+}
+
+function renderScaffoldingStepSection(
+  title: string,
+  evidence: ScaffoldingStepEvidence | undefined,
+  fallbackStatusText: string,
+): string {
+  if (!evidence) {
+    return `## ${title}\n\n- **Estado:** ${fallbackStatusText}`
+  }
+
+  const statusText =
+    evidence.status === 'verified'
+      ? '✅ Verificado'
+      : evidence.status === 'not_needed'
+        ? '✅ Evaluado (no fue necesario crear carpetas adicionales)'
+        : '⏳ Pendiente'
+
+  const lines: string[] = [
+    `## ${title}`,
+    '',
+    `- **Estado:** ${statusText}`,
+    `- **Vía de resolución:** ${formatEvidenceViaLabel(evidence.via)}`,
+    `- **Fecha de verificación:** ${evidence.completedAt}`,
+  ]
+
+  if (evidence.via === 'hitl') {
+    lines.push('', '### Intento previo y justificación de entrada a HITL')
+    if (evidence.attemptedAutoCommand) {
+      lines.push(`- **Intento realizado (A):** \`${evidence.attemptedAutoCommand}\``)
+    } else {
+      lines.push('- **Intento realizado (A):** No se ejecutó comando automático previo (entrada directa a HITL).')
+    }
+    if (evidence.attemptedAutoSummary || typeof evidence.attemptedAutoExitCode === 'number') {
+      const codeStr =
+        typeof evidence.attemptedAutoExitCode === 'number'
+          ? ` (exit code \`${evidence.attemptedAutoExitCode}\`)`
+          : ''
+      lines.push(
+        `- **Resultado del intento previo (B):** ${evidence.attemptedAutoSummary || 'Ejecución no satisfactoria'}${codeStr}`,
+      )
+    }
+    if (evidence.attemptedAutoOutput?.trim()) {
+      lines.push(`\`\`\`\n${evidence.attemptedAutoOutput.trim().slice(0, 1200)}\n\`\`\``)
+    }
+    lines.push(
+      `- **Justificación de acceso a HITL:** ${evidence.hitlEntryReason || 'Escalado al usuario en flujo HITL para confirmar el paso.'}`,
+    )
+
+    lines.push('', '### Confirmación OK en HITL')
+    if (evidence.command) {
+      lines.push(`- **Ejecución confirmada (C):** \`${evidence.command}\``)
+    }
+    const finalCodeStr =
+      typeof evidence.exitCode === 'number' ? ` (exit code \`${evidence.exitCode}\`)` : ''
+    lines.push(`- **Resultado confirmado (D):** ${evidence.summary}${finalCodeStr}`)
+    if (evidence.output?.trim()) {
+      lines.push(`\`\`\`\n${evidence.output.trim().slice(0, 2000)}\n\`\`\``)
+    }
+
+    lines.push('', '### Lecciones aprendidas (E)')
+    lines.push(`- **Registro en Engram:** ${evidence.learnedLessonSummary || 'No aplica.'}`)
+  } else {
+    lines.push('', '### Ejecución automática vía Tether')
+    if (evidence.command) {
+      lines.push(`- **Acción ejecutada (A):** \`${evidence.command}\``)
+    }
+    const autoCodeStr =
+      typeof evidence.exitCode === 'number' ? ` (exit code \`${evidence.exitCode}\`)` : ''
+    lines.push(`- **Resultado (B):** ${evidence.summary}${autoCodeStr}`)
+    lines.push(
+      `- **Acceso a HITL:** ${evidence.hitlEntryReason || 'No requerido (completado automáticamente vía Tether sin errores).'}`,
+    )
+    if (evidence.output?.trim()) {
+      lines.push(`\`\`\`\n${evidence.output.trim().slice(0, 2000)}\n\`\`\``)
+    }
+  }
+
+  if (evidence.directorySnapshot?.trim()) {
+    lines.push(
+      '',
+      '### Estructura detectada en el directorio del proyecto',
+      `\`\`\`\n${evidence.directorySnapshot.trim().slice(0, 1500)}\n\`\`\``,
+    )
+  }
+
+  return lines.join('\n')
+}
+
 async function persistProjectScaffoldingEvidence(
   project: ProjectWorkspaceSpec,
-  sections: string[],
 ): Promise<string> {
   const evidencePath = resolveLocalloopDocPath(
     'doc/fase-1-5-scaffolding/EVIDENCIA_SCAFFOLDING.md',
     project.rootDir || project.projectId,
   )
+  const ev = project.scaffoldingEvidences || {}
+  const extraDirsHeaderStatus = project.extraDirsValidated
+    ? ev.extraDirs?.status === 'not_needed'
+      ? '✅ Evaluado (no necesarias)'
+      : '✅ Verificado (creadas)'
+    : '⏳ Pendiente'
+
+  const sections = [
+    renderScaffoldingStepSection(
+      '1. Creación del Proyecto con Generador (Scaffolding Base)',
+      ev.baseScaffold,
+      project.baseScaffoldValidated ? '✅ Verificado' : '⏳ Pendiente',
+    ),
+    renderScaffoldingStepSection(
+      '2. Evaluación y Creación de Carpetas Adicionales',
+      ev.extraDirs,
+      extraDirsHeaderStatus,
+    ),
+    renderScaffoldingStepSection(
+      '3. Primer Build de la Estructura Inicial (HITL)',
+      ev.initialBuild,
+      project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente',
+    ),
+  ]
+
   const content =
     `# Fase 1.5: Evidencia de Scaffolding — Proyecto \`${project.name}\` (\`${project.projectId}\`)\n\n` +
     `- **Carpeta de trabajo:** \`${project.rootDir}\`\n` +
     `- **Stack:** \`${project.frameworkTitle}\`\n` +
     `- **Intérprete:** \`${project.interpreter || 'powershell'}\`\n` +
-    `- **Scaffolding base:** ${project.baseScaffoldValidated ? '✅ Verificado' : '⏳ Pendiente'}\n` +
-    `- **Carpetas adicionales:** ${project.extraDirsValidated ? '✅ Verificado' : '⏳ Pendiente'}\n` +
-    `- **Build básico inicial (HITL):** ${project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente'}\n\n` +
-    sections.join('\n\n')
+    `- **1. Scaffolding base (generador):** ${project.baseScaffoldValidated ? '✅ Verificado' : '⏳ Pendiente'}\n` +
+    `- **2. Carpetas adicionales:** ${extraDirsHeaderStatus}\n` +
+    `- **3. Build básico inicial (HITL):** ${project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente'}\n\n` +
+    sections.join('\n\n---\n\n')
   try {
     await writeWorkspaceFileDirect(evidencePath, content)
   } catch (err) {
@@ -296,7 +449,12 @@ export async function runPhase1_5Scaffolding(
 
   // Bucle secuencial sobre cada proyecto (1..N)
   while (cursor.projectIndex < projects.length) {
-    const project = { ...projects[cursor.projectIndex], interpreter }
+    const existingProj = projects[cursor.projectIndex]
+    const project: ProjectWorkspaceSpec = {
+      ...existingProj,
+      interpreter,
+      scaffoldingEvidences: { ...(existingProj.scaffoldingEvidences || {}) },
+    }
     projects[cursor.projectIndex] = project
     const projectLabel = `**${project.name}** (\`${project.rootDir}\`) [${cursor.projectIndex + 1}/${projects.length}]`
 
@@ -313,11 +471,14 @@ export async function runPhase1_5Scaffolding(
       const mkdirCmd = buildCreateProjectDirCommand(project.rootDir, interpreter)
 
       if (incomingHitlResponse && incomingHitlResponse.confirmed) {
+        const hitlCmd = incomingHitlResponse.command || mkdirCmd
+        const hitlOut = incomingHitlResponse.output || ''
+        const hitlExitCode = incomingHitlResponse.exitCode
         const analysis = await analyzeOutputFn({
           purpose: `Creación de carpeta raíz "${project.rootDir}" para ${project.name}`,
-          command: incomingHitlResponse.command || mkdirCmd,
-          output: incomingHitlResponse.output,
-          exitCode: incomingHitlResponse.exitCode,
+          command: hitlCmd,
+          output: hitlOut,
+          exitCode: hitlExitCode,
           project,
         })
         incomingHitlResponse = null
@@ -342,9 +503,31 @@ export async function runPhase1_5Scaffolding(
         }
 
         // Si el usuario ya ejecutó el generador oficial creando tanto la carpeta como el proyecto base,
-        // marcar `baseScaffoldValidated` y avanzar directamente a `extra_dirs`.
+        // marcar `baseScaffoldValidated`, guardar la evidencia del Paso 1 y avanzar directamente a `extra_dirs`.
         if (analysis.scaffoldCompleted) {
           project.baseScaffoldValidated = true
+          project.scaffoldingEvidences = {
+            ...(project.scaffoldingEvidences || {}),
+            baseScaffold: {
+              status: 'verified',
+              via: 'hitl',
+              attemptedAutoCommand: cursor.lastAttemptedCommand,
+              attemptedAutoExitCode: cursor.lastFailureExitCode,
+              attemptedAutoSummary: cursor.lastFailureReason,
+              attemptedAutoOutput: cursor.lastFailureOutput?.slice(0, 1200),
+              hitlEntryReason: buildHitlEntryReason(
+                cursor,
+                `No se pudo crear automáticamente la carpeta "${project.rootDir}" vía Tether; el usuario resolvió la creación y el generador en HITL.`,
+              ),
+              command: hitlCmd,
+              exitCode: hitlExitCode,
+              summary: analysis.summary,
+              output: hitlOut.slice(0, 2000),
+              learnedLessonSummary: formatLearnedLessonSummary(null, false),
+              completedAt: new Date().toISOString(),
+            },
+          }
+          await persistProjectScaffoldingEvidence(project)
           cursor = { projectIndex: cursor.projectIndex, step: 'extra_dirs', interpreter }
         } else {
           cursor = { projectIndex: cursor.projectIndex, step: 'base_scaffold', interpreter }
@@ -375,6 +558,8 @@ export async function runPhase1_5Scaffolding(
             interpreter,
             lastAttemptedCommand: mkdirCmd,
             lastFailureOutput: mkdirRes.output,
+            lastFailureExitCode: mkdirRes.exitCode,
+            lastFailureReason: `Fallo al crear la carpeta del proyecto "${project.rootDir}" mediante Tether.`,
             hitlTrigger: 'tether_failed',
           },
           command: mkdirCmd,
@@ -401,11 +586,12 @@ export async function runPhase1_5Scaffolding(
       if (incomingHitlResponse && incomingHitlResponse.confirmed) {
         const userCmd = incomingHitlResponse.command || cursor.lastAttemptedCommand || '(manual)'
         const userOut = incomingHitlResponse.output || ''
+        const userExitCode = incomingHitlResponse.exitCode
         const analysis: CliOutputAnalysis = await analyzeOutputFn({
           purpose: `Scaffolding base del proyecto "${project.name}" (${project.frameworkTitle}) dentro de "${project.rootDir}"`,
           command: userCmd,
           output: userOut,
-          exitCode: incomingHitlResponse.exitCode,
+          exitCode: userExitCode,
           project,
         })
         incomingHitlResponse = null
@@ -428,8 +614,10 @@ export async function runPhase1_5Scaffolding(
         }
 
         // Aprendizaje en Engram (`scope: scaffolding`) si hubo un fallo previo en Tether
-        if (cursor.lastAttemptedCommand && cursor.lastFailureOutput) {
-          const learned = await extractLessonFn({
+        const hadPriorAutoFailure = Boolean(cursor.lastAttemptedCommand && cursor.lastFailureOutput)
+        let learnedBaseLesson: ScaffoldingLesson | null = null
+        if (hadPriorAutoFailure && cursor.lastAttemptedCommand && cursor.lastFailureOutput) {
+          learnedBaseLesson = await extractLessonFn({
             project,
             interpreter,
             failedCommand: cursor.lastAttemptedCommand,
@@ -438,13 +626,35 @@ export async function runPhase1_5Scaffolding(
             workingOutput: userOut,
             store: deps?.engramStore,
           }).catch(() => null)
-          if (learned) {
-            learnedLessonsThisRun.push(learned)
+          if (learnedBaseLesson) {
+            learnedLessonsThisRun.push(learnedBaseLesson)
             await refreshLessonsMarkdown()
           }
         }
 
         project.baseScaffoldValidated = true
+        project.scaffoldingEvidences = {
+          ...(project.scaffoldingEvidences || {}),
+          baseScaffold: {
+            status: 'verified',
+            via: 'hitl',
+            attemptedAutoCommand: cursor.lastAttemptedCommand,
+            attemptedAutoExitCode: cursor.lastFailureExitCode,
+            attemptedAutoSummary: cursor.lastFailureReason,
+            attemptedAutoOutput: cursor.lastFailureOutput?.slice(0, 1200),
+            hitlEntryReason: buildHitlEntryReason(
+              cursor,
+              `Se requirió ejecución asistida HITL para completar el generador base de "${project.name}".`,
+            ),
+            command: userCmd,
+            exitCode: userExitCode,
+            summary: analysis.summary,
+            output: userOut.slice(0, 2000),
+            learnedLessonSummary: formatLearnedLessonSummary(learnedBaseLesson, hadPriorAutoFailure),
+            completedAt: new Date().toISOString(),
+          },
+        }
+        await persistProjectScaffoldingEvidence(project)
         cursor = { projectIndex: cursor.projectIndex, step: 'extra_dirs', interpreter }
         continue
       }
@@ -467,6 +677,7 @@ export async function runPhase1_5Scaffolding(
             projectIndex: cursor.projectIndex,
             step: 'base_scaffold',
             interpreter: plan.interpreter,
+            lastFailureReason: plan.reason,
             hitlTrigger: 'no_noninteractive_command',
             lastHitlInstructions: plan.userInstructions,
           },
@@ -514,6 +725,8 @@ export async function runPhase1_5Scaffolding(
             interpreter: plan.interpreter,
             lastAttemptedCommand: scopedCmd,
             lastFailureOutput: execRes.output || analysis.errorDetails || analysis.summary,
+            lastFailureExitCode: execRes.exitCode,
+            lastFailureReason: analysis.errorDetails || analysis.summary,
             hitlTrigger: 'tether_failed',
             lastHitlInstructions: plan.userInstructions,
           },
@@ -533,22 +746,37 @@ export async function runPhase1_5Scaffolding(
       }
 
       project.baseScaffoldValidated = true
+      project.scaffoldingEvidences = {
+        ...(project.scaffoldingEvidences || {}),
+        baseScaffold: {
+          status: 'verified',
+          via: 'tether',
+          command: scopedCmd,
+          exitCode: execRes.exitCode,
+          summary: analysis.summary,
+          output: (execRes.output || '').slice(0, 2000),
+          hitlEntryReason: 'No requerido (el generador oficial completó el scaffolding automáticamente vía Tether).',
+          completedAt: new Date().toISOString(),
+        },
+      }
+      await persistProjectScaffoldingEvidence(project)
       cursor = { projectIndex: cursor.projectIndex, step: 'extra_dirs', interpreter: plan.interpreter }
       continue
     }
 
     // -------------------------------------------------------------------------
-    // PASO B: Estructura de carpetas adicional sugerida en Fase 1 (dentro de `project.rootDir`)
+    // PASO B: Evaluación y creación de carpetas adicionales (dentro de `project.rootDir`)
     // -------------------------------------------------------------------------
     if (cursor.step === 'extra_dirs') {
       if (incomingHitlResponse && incomingHitlResponse.confirmed) {
         const userCmd = incomingHitlResponse.command || cursor.lastAttemptedCommand || '(manual)'
         const userOut = incomingHitlResponse.output || ''
+        const userExitCode = incomingHitlResponse.exitCode
         const analysis = await analyzeOutputFn({
           purpose: `Creación de carpetas adicionales de arquitectura para "${project.name}" dentro de "${project.rootDir}"`,
           command: userCmd,
           output: userOut,
-          exitCode: incomingHitlResponse.exitCode,
+          exitCode: userExitCode,
           project,
         })
         incomingHitlResponse = null
@@ -571,8 +799,10 @@ export async function runPhase1_5Scaffolding(
         }
 
         // Aprendizaje en Engram (`scope: scaffolding`) tras fallo previo en Tether
-        if (cursor.lastAttemptedCommand && cursor.lastFailureOutput) {
-          const learned = await extractLessonFn({
+        const hadPriorDirsFailure = Boolean(cursor.lastAttemptedCommand && cursor.lastFailureOutput)
+        let learnedDirsLesson: ScaffoldingLesson | null = null
+        if (hadPriorDirsFailure && cursor.lastAttemptedCommand && cursor.lastFailureOutput) {
+          learnedDirsLesson = await extractLessonFn({
             project,
             interpreter,
             failedCommand: cursor.lastAttemptedCommand,
@@ -581,41 +811,90 @@ export async function runPhase1_5Scaffolding(
             workingOutput: userOut,
             store: deps?.engramStore,
           }).catch(() => null)
-          if (learned) {
-            learnedLessonsThisRun.push(learned)
+          if (learnedDirsLesson) {
+            learnedLessonsThisRun.push(learnedDirsLesson)
             await refreshLessonsMarkdown()
           }
         }
 
+        const postHitlListCmd = buildListProjectDirCommand(project.rootDir, interpreter)
+        const postHitlList = await tether.executeCli(postHitlListCmd, interpreter).catch(() => ({ ok: false, output: '', exitCode: 1 }))
+
         project.extraDirsValidated = true
+        project.scaffoldingEvidences = {
+          ...(project.scaffoldingEvidences || {}),
+          extraDirs: {
+            status: 'verified',
+            via: 'hitl',
+            attemptedAutoCommand: cursor.lastAttemptedCommand,
+            attemptedAutoExitCode: cursor.lastFailureExitCode,
+            attemptedAutoSummary: cursor.lastFailureReason,
+            attemptedAutoOutput: cursor.lastFailureOutput?.slice(0, 1200),
+            hitlEntryReason: buildHitlEntryReason(
+              cursor,
+              `No se pudieron crear automáticamente las carpetas adicionales en "${project.rootDir}"; se accedió a HITL.`,
+            ),
+            command: userCmd,
+            exitCode: userExitCode,
+            summary: analysis.summary,
+            output: userOut.slice(0, 2000),
+            directorySnapshot: postHitlList.ok ? (postHitlList.output || '').trim() : undefined,
+            learnedLessonSummary: formatLearnedLessonSummary(learnedDirsLesson, hadPriorDirsFailure),
+            completedAt: new Date().toISOString(),
+          },
+        }
+        await persistProjectScaffoldingEvidence(project)
         cursor = { projectIndex: cursor.projectIndex, step: 'initial_build', interpreter }
         continue
       }
 
-      const hasSuggestedStructure =
-        Boolean(project.suggestedStructure?.trim()) ||
-        Boolean(project.wbsDirectories && project.wbsDirectories.length > 0)
-
-      if (!hasSuggestedStructure) {
-        project.extraDirsValidated = true
-        cursor = { projectIndex: cursor.projectIndex, step: 'initial_build', interpreter }
-        continue
-      }
-
-      // Inspeccionar qué carpetas/ficheros existen ya dentro de `project.rootDir`
+      // Inspeccionar SIEMPRE qué carpetas/ficheros existen ya dentro de `project.rootDir`
+      // para dejar evidencia real del Punto 2 (ya sea creando carpetas o documentando por qué no hacen falta).
       const listCmd = buildListProjectDirCommand(project.rootDir, interpreter)
       const listRes = await tether.executeCli(listCmd, interpreter).catch(() => ({ ok: false, output: '', exitCode: 1 }))
+      const existingEntriesSnapshot = (listRes.output || '').trim()
+
+      // Enriquecer la evidencia del Paso 1 con el listado inicial real del generador si aún no lo tenía
+      if (
+        existingEntriesSnapshot &&
+        project.scaffoldingEvidences?.baseScaffold &&
+        !project.scaffoldingEvidences.baseScaffold.directorySnapshot
+      ) {
+        project.scaffoldingEvidences = {
+          ...(project.scaffoldingEvidences || {}),
+          baseScaffold: {
+            ...project.scaffoldingEvidences.baseScaffold,
+            directorySnapshot: existingEntriesSnapshot,
+          },
+        }
+      }
 
       const dirsPlan: ExtraDirsPlan = await planExtraFn({
         state,
         project,
         interpreter,
-        existingEntriesOutput: listRes.output || '',
+        existingEntriesOutput: existingEntriesSnapshot,
         scaffoldingLessonsMarkdown,
       })
 
       if (!dirsPlan.needed || !dirsPlan.command) {
         project.extraDirsValidated = true
+        project.scaffoldingEvidences = {
+          ...(project.scaffoldingEvidences || {}),
+          extraDirs: {
+            status: 'not_needed',
+            via: 'inspection',
+            command: listCmd,
+            exitCode: listRes.exitCode,
+            summary:
+              dirsPlan.reason?.trim() ||
+              `Inspección completada en "${project.rootDir}": la estructura creada por el generador es suficiente y no requiere carpetas adicionales.`,
+            hitlEntryReason: 'No requerido (la inspección automática confirmó que no faltan carpetas adicionales).',
+            directorySnapshot: existingEntriesSnapshot || '(sin entradas listadas)',
+            completedAt: new Date().toISOString(),
+          },
+        }
+        await persistProjectScaffoldingEvidence(project)
         cursor = { projectIndex: cursor.projectIndex, step: 'initial_build', interpreter }
         continue
       }
@@ -641,6 +920,8 @@ export async function runPhase1_5Scaffolding(
             interpreter: dirsPlan.interpreter,
             lastAttemptedCommand: scopedDirsCmd,
             lastFailureOutput: dirsExec.output || dirsAnalysis.errorDetails || dirsAnalysis.summary,
+            lastFailureExitCode: dirsExec.exitCode,
+            lastFailureReason: dirsAnalysis.errorDetails || dirsAnalysis.summary,
             hitlTrigger: 'tether_failed',
             lastHitlInstructions: dirsPlan.userInstructions,
           },
@@ -649,7 +930,7 @@ export async function runPhase1_5Scaffolding(
           expectedOutcome: `Carpetas adicionales creadas dentro de "${project.rootDir}".`,
           assistantMessage:
             `### ⚠️ Fase 1.5 — Fallo al Crear Carpetas Adicionales (HITL Requerido) — ${projectLabel}\n\n` +
-            `No se pudieron crear automáticamente las carpetas adicionales sugeridas en Fase 1 dentro de \`${project.rootDir}\`.\n` +
+            `No se pudieron crear automáticamente las carpetas adicionales dentro de \`${project.rootDir}\`.\n` +
             `* **Comando ejecutado (${dirsPlan.interpreter}):**\n\`\`\`${dirsPlan.interpreter}\n${scopedDirsCmd}\n\`\`\`\n` +
             `* **Diagnóstico:** ${dirsAnalysis.summary}\n` +
             `* **Salida obtenida:**\n\`\`\`\n${(dirsExec.output || '').slice(0, 1500)}\n\`\`\`\n\n` +
@@ -659,7 +940,23 @@ export async function runPhase1_5Scaffolding(
         })
       }
 
+      const postDirsList = await tether.executeCli(listCmd, dirsPlan.interpreter).catch(() => listRes)
       project.extraDirsValidated = true
+      project.scaffoldingEvidences = {
+        ...(project.scaffoldingEvidences || {}),
+        extraDirs: {
+          status: 'verified',
+          via: 'tether',
+          command: scopedDirsCmd,
+          exitCode: dirsExec.exitCode,
+          summary: dirsAnalysis.summary || dirsPlan.reason,
+          output: (dirsExec.output || '').slice(0, 2000),
+          hitlEntryReason: 'No requerido (carpetas adicionales creadas automáticamente vía Tether).',
+          directorySnapshot: (postDirsList.output || existingEntriesSnapshot).trim() || undefined,
+          completedAt: new Date().toISOString(),
+        },
+      }
+      await persistProjectScaffoldingEvidence(project)
       cursor = { projectIndex: cursor.projectIndex, step: 'initial_build', interpreter: dirsPlan.interpreter }
       continue
     }
@@ -671,28 +968,48 @@ export async function runPhase1_5Scaffolding(
       if (incomingHitlResponse && incomingHitlResponse.confirmed) {
         const userCmd = incomingHitlResponse.command || project.buildCmd || 'build'
         const userOut = incomingHitlResponse.output || ''
-        const analysis = await analyzeOutputFn({
+        const userExitCode = incomingHitlResponse.exitCode
+        let analysis = await analyzeOutputFn({
           purpose: `Build básico inicial del proyecto "${project.name}" (${project.frameworkTitle}) en "${project.rootDir}" para confirmar disposición para Fase 2`,
           command: userCmd,
           output: userOut,
-          exitCode: incomingHitlResponse.exitCode,
+          exitCode: userExitCode,
           project,
+          requireBuildVerification: true,
         })
+        // Salvaguarda determinista adicional: nunca aceptar un mero `pnpm install` / `npm install` sin build real
+        if (analysis.ok && isInstallOnlyWithoutBuild(userCmd, userOut)) {
+          const pm = project.packageManager || (/\bnpm\b/i.test(userCmd) ? 'npm' : /\byarn\b/i.test(userCmd) ? 'yarn' : 'pnpm')
+          const suggestedBuild = project.buildCmd?.trim() || `${pm} run build`
+          analysis = {
+            ok: false,
+            scaffoldCompleted: false,
+            summary: 'Solo se detectó la instalación de dependencias; falta ejecutar la compilación/build real.',
+            errorDetails: `El comando "${userCmd}" únicamente instaló paquetes sin compilar el proyecto. Ejecuta \`${suggestedBuild}\` dentro de "${project.rootDir}" y pega la salida completa del build.`,
+          }
+        }
         incomingHitlResponse = null
 
         if (!analysis.ok) {
           return pauseForHitl({
             state,
             projects,
-            cursor,
-            command: userCmd,
+            cursor: {
+              ...cursor,
+              lastAttemptedCommand: userCmd,
+              lastFailureOutput: userOut.slice(0, 1200),
+              lastFailureExitCode: userExitCode,
+              lastFailureReason: analysis.errorDetails || analysis.summary,
+              hitlTrigger: 'mandatory_initial_build',
+            },
+            command: project.buildCmd || userCmd,
             reason: analysis.errorDetails || analysis.summary,
             expectedOutcome: `Build básico inicial sin errores para confirmar el paso a Fase 2.`,
             assistantMessage:
-              `### ⚠️ Fase 1.5 — Build Básico Inicial con Errores (HITL) — ${projectLabel}\n\n` +
+              `### ⚠️ Fase 1.5 — Build Básico Inicial Incompleto o con Errores (HITL) — ${projectLabel}\n\n` +
               `* **Análisis de tu salida:** ${analysis.summary}\n` +
-              (analysis.errorDetails ? `* **Error detectado:** ${analysis.errorDetails}\n` : '') +
-              `\n> **El éxito depende 100% de tu ejecución manual.** Resuelve el fallo de build dentro de \`${project.rootDir}\` y pega **toda la salida completa de la línea de comandos** para confirmar que podemos iniciar Fase 2.`,
+              (analysis.errorDetails ? `* **Detalle detectado:** ${analysis.errorDetails}\n` : '') +
+              `\n> **El éxito depende 100% de tu ejecución manual.** Ejecuta el build real dentro de \`${project.rootDir}\` (no solo la instalación de dependencias) y pega **toda la salida completa de la línea de comandos** para confirmar que podemos iniciar Fase 2.`,
             progressLabel: `Build básico inicial de ${project.name} requiere nueva confirmación HITL...`,
           })
         }
@@ -700,13 +1017,29 @@ export async function runPhase1_5Scaffolding(
         project.initialBuildValidated = true
         project.scaffoldValidated = true
         project.scaffoldValidationOutput = userOut.slice(0, 1500)
+        project.scaffoldingEvidences = {
+          ...(project.scaffoldingEvidences || {}),
+          initialBuild: {
+            status: 'verified',
+            via: 'hitl',
+            attemptedAutoCommand: cursor.lastAttemptedCommand,
+            attemptedAutoExitCode: cursor.lastFailureExitCode,
+            attemptedAutoSummary: cursor.lastFailureReason,
+            attemptedAutoOutput: cursor.lastFailureOutput?.slice(0, 1200),
+            hitlEntryReason: buildHitlEntryReason(
+              cursor,
+              'HITL obligatorio por política de Fase 1.5 para confirmar compilación limpia antes de iniciar Fase 2.',
+            ),
+            command: userCmd,
+            exitCode: userExitCode,
+            summary: analysis.summary,
+            output: userOut.slice(0, 2000),
+            learnedLessonSummary: formatLearnedLessonSummary(null, false),
+            completedAt: new Date().toISOString(),
+          },
+        }
 
-        await persistProjectScaffoldingEvidence(project, [
-          `## Resultado del Build Básico Inicial (HITL)`,
-          `- **Comando ejecutado:** \`${userCmd}\``,
-          `- **Resumen del análisis:** ${analysis.summary}`,
-          `\`\`\`\n${userOut.slice(0, 2000)}\n\`\`\``,
-        ])
+        await persistProjectScaffoldingEvidence(project)
 
         // Avanzar al siguiente proyecto (1..N)
         cursor = {
