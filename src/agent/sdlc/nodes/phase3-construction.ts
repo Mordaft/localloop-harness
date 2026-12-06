@@ -38,6 +38,7 @@ import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
   buildComponentScaffoldContract,
+  extractPublicImportedPackagesFromFiles,
   formatComponentScaffoldContractMarkdown,
   formatE2eInterfaceAtlasMarkdown,
 } from '../../context/context-assembler'
@@ -59,7 +60,6 @@ import type {
   LearnedGuardrail,
   ProjectProgressEvent,
   SDLCStateType,
-  VerificationRoutingContext,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
@@ -81,13 +81,13 @@ import {
   type FileCoverageEntry,
 } from '../guardrails'
 import {
+  buildUnitTestCommandTemplate,
   planUnitTestExecutionWithLlm,
   type PlanUnitTestExecutionParams,
   type ProjectUnitTestRecipe,
   type UnitTestExecutionPlan,
 } from '../verification/unit-test-planner'
 import {
-  ASSISTED_EXECUTION_TOOL_NAME,
   buildAssistedUnitExecutionPromptMarkdown,
   detectSandboxUnviability,
   parseAssistedExecutionUserResponse,
@@ -431,10 +431,87 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     }
   }
 
+  // Filtrar herramientas de codificación en Paso 3.1:
+  // Eliminamos delegación a sub-agentes individuales (`plan_and_delegate_tasks`/`delegate_subagent_scope`)
+  // para evitar múltiples prefills por fichero en un componente acotado.
+  const fsWriteOnlyTool = getFileSystemToolSpecs().find((t) => t.function.name === 'fs_write_file')
   const implTools =
     resolvedSkill.tools.length > 0
-      ? resolvedSkill.tools
+      ? resolvedSkill.tools.filter(
+          (t) =>
+            t.function.name !== 'plan_and_delegate_tasks' &&
+            t.function.name !== 'delegate_subagent_scope',
+        )
       : [...getFileSystemToolSpecs(), getBrowserSandboxToolSpec(), getSandboxToolSpec()]
+
+  // Pre-cargar en memoria la Especificación Técnica de Fase 2 y el inventario cerrado de ficheros
+  // para que el modelo de programación NO necesite rondas previas de fs_list_dir / fs_read_file.
+  const techSpecArtifact = state.technicalSpecArtifacts?.[compId]
+  const fileInventory =
+    (comp.fileInventory && comp.fileInventory.length > 0
+      ? comp.fileInventory
+      : techSpecArtifact?.fileInventory) || []
+  let preloadedPhase2SpecMd = techSpecArtifact?.specMarkdown?.trim() || ''
+  if (!preloadedPhase2SpecMd && comp.specFilePath) {
+    const specFromDisk = await readWorkspaceFile(comp.specFilePath).catch(() => null)
+    if (specFromDisk?.content?.trim()) {
+      preloadedPhase2SpecMd = specFromDisk.content.trim()
+    }
+  }
+  const plannedTargetFiles: Array<{ path: string; description: string; isTest: boolean }> = []
+  const seenPlannedPaths = new Set<string>()
+  for (const fi of fileInventory) {
+    if (!fi.path || !hasExplicitFileExtension(fi.path)) continue
+    const scoped = scopePathToProjectRoot(fi.path, projectRootDir)
+    if (!scoped || seenPlannedPaths.has(scoped)) continue
+    seenPlannedPaths.add(scoped)
+    const symbolsNote =
+      fi.classesOrSymbols && fi.classesOrSymbols.length > 0
+        ? ` [símbolos: ${fi.classesOrSymbols.join(', ')}]`
+        : ''
+    const layerNote = fi.dddLayer ? ` (${fi.dddLayer})` : ''
+    plannedTargetFiles.push({
+      path: scoped,
+      description: `${fi.responsibility || scoped}${layerNote}${symbolsNote}`,
+      isTest: fi.dddLayer === 'test' || isTestFilePath(scoped, testDir),
+    })
+  }
+  for (const df of defaultFiles) {
+    const scoped = scopePathToProjectRoot(df.path, projectRootDir)
+    if (!scoped || seenPlannedPaths.has(scoped)) continue
+    seenPlannedPaths.add(scoped)
+    plannedTargetFiles.push({
+      path: scoped,
+      description: df.description || scoped,
+      isTest: isTestFilePath(scoped, testDir),
+    })
+  }
+  if (!plannedTargetFiles.some((f) => f.isTest)) {
+    plannedTargetFiles.push({
+      path: expectedTestPath,
+      description: `Suite de pruebas unitarias para ${comp.name} (cobertura >85% por fichero)`,
+      isTest: true,
+    })
+  }
+  const phase2SpecContextBlocks: string[] = []
+  if (fileInventory.length > 0) {
+    phase2SpecContextBlocks.push(
+      `[INVENTARIO CERRADO DE FICHEROS DE FASE 2 — ${compId}]\n` +
+        plannedTargetFiles
+          .map((f) => `- \`${f.path}\`${f.isTest ? ' [TEST UNITARIO]' : ''}: ${f.description}`)
+          .join('\n'),
+    )
+  }
+  if (preloadedPhase2SpecMd) {
+    const truncatedSpec =
+      preloadedPhase2SpecMd.length > 9000
+        ? `${preloadedPhase2SpecMd.slice(0, 9000)}\n... [Especificación truncada para preservar presupuesto de contexto]`
+        : preloadedPhase2SpecMd
+    phase2SpecContextBlocks.push(
+      `[ESPECIFICACIÓN TÉCNICA APROBADA DE FASE 2 (PRE-CARGADA — NO NECESITAS LEERLA CON fs_read_file)]\n${truncatedSpec}`,
+    )
+  }
+  const phase2SpecContextMd = phase2SpecContextBlocks.join('\n\n')
 
   const unitFailureRemedy = (state.phaseEphemeralContext as Record<string, any> | undefined)
     ?.unitFailureRemediation as
@@ -511,11 +588,11 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
     roleId: 'Component_Implementer',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
-      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente EXCLUSIVAMENTE mediante la herramienta "fs_write_file". Usa "fs_read_file" si necesitas inspeccionar otros archivos del proyecto antes de modificarlos. NO emitas explicaciones, resúmenes ni bloques de código en la conversación.`
-      : `Modos de abordaje disponibles para "${comp.name}" (\`${compId}\`) — GUARDRAIL DDD Y PRUEBAS OBLIGATORIAS:
-${projectRootDir ? `0. **Visibilidad Acotada al Proyecto**: Este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || projectRootDir}" dentro de \`${projectRootDir}/\`. TODOS los archivos que leas o escribas DEBEN permanecer dentro de \`${projectRootDir}/\` sin mezclar desarrollos de otros proyectos.\n` : ''}1. **Construcción Directa DDD (Solo Herramientas)**: Aplica diseño DDD (dominio, aplicación, puertos e infraestructura) respetando la especificación técnica revisable${comp.specFilePath ? ` (\`${comp.specFilePath}\`)` : ''} y el inventario cerrado de ficheros/clases de Fase 2. Guarda TODOS los archivos completos y funcionales EXCLUSIVAMENTE mediante llamadas a la herramienta "fs_write_file". NO añadas explicaciones ni pegues código fuente en la conversación.
-2. **Descomposición Previa en Subtareas**: Invocar "plan_and_delegate_tasks" (o "delegate_subagent_scope") definiendo subtareas y su "acceptanceTest" antes de consolidar los archivos del componente.
-3. **Pruebas Automatizadas Obligatorias y Cobertura**: NO puedes omitir las pruebas automatizadas. Objetivo obligatorio: cobertura >85% de líneas en CADA fichero (entre 75% y 85% solo con justificación de complejidad para aprobación HITL; <75% es fallo bloqueante).
+      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 3): Esta iteración NO está ligada al alcance de un único componente. Tu único objetivo es resolver de forma coordinada TODOS los errores detectados en el Gate de Producción de Fase 4 editando los archivos afectados de cualquier componente EXCLUSIVAMENTE mediante la herramienta "fs_write_file". Usa "fs_read_file" solo si algún archivo afectado no figura ya en el contexto. NO emitas explicaciones, resúmenes ni bloques de código en la conversación.`
+      : `PASO 3.1 — CODIFICACIÓN INTEGRAL EN UN SOLO PASO para "${comp.name}" (\`${compId}\`) — GUARDRAIL DDD Y PRUEBAS OBLIGATORIAS:
+${projectRootDir ? `0. **Visibilidad Acotada al Proyecto**: Este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || projectRootDir}" dentro de \`${projectRootDir}/\`. TODOS los archivos que leas o escribas DEBEN permanecer dentro de \`${projectRootDir}/\` sin mezclar desarrollos de otros proyectos.\n` : ''}1. **Construcción Completa en un Único Paso (Implementación + Tests Unitarios)**: Dado que esta tarea está acotada a un único módulo/componente, implementa DE UNA SOLA VEZ todos los ficheros de código DDD y su(s) fichero(s) de pruebas unitarias emitiendo TODAS las llamadas a "fs_write_file" en el mismo turno (lote paralelo). NO descompongas en sub-agentes ni lances rondas de "fs_list_dir"/"fs_read_file" sobre información ya proporcionada en este contexto.
+2. **NO Ejecutes Pruebas ni Comandos CLI en este Paso (pero garantiza código compilable/buildable)**: Tu única responsabilidad en Paso 3.1 es dejar codificados y guardados en disco los archivos completos (implementación + tests unitarios) asegurando que compilan/construyen sin errores de tipos ni imports rotos y que solo usan librerías públicas válidas del ecosistema. En el Paso 3.2 se validará obligatoriamente la instalación previa de librerías públicas (si aplica), el build/compilación y las pruebas unitarias.
+3. **Pruebas Automatizadas Obligatorias y Cobertura**: NO puedes omitir las pruebas automatizadas. Incluye la suite de pruebas unitarias en este mismo paso con objetivo de cobertura >85% de líneas en CADA fichero (entre 75% y 85% solo con justificación de complejidad para aprobación HITL; <75% es fallo bloqueante). NO añadas explicaciones ni pegues código fuente en la conversación.
 ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vida respetando el Diseño Externo y las convenciones de ${frameworkName}.` : '- Enfoque Lógica/Servicios: Implementa los contratos de servicio, entidades DDD y modelos de datos acordados.'}`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: implTools.map((t) => t.function.name),
@@ -524,7 +601,9 @@ ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vi
       ? [crossComponentAtlasMd, formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)]
           .filter(Boolean)
           .join('\n\n')
-      : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+      : [formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests), phase2SpecContextMd]
+          .filter(Boolean)
+          .join('\n\n'),
     repairLedgerMarkdown: activeUnitRemedy?.repairLedgerMarkdown,
     ephemeralTaskPrompt: `${
       activeUnitRemedy
@@ -534,7 +613,7 @@ ${hasUI ? `- Enfoque UI: Implementa el renderizado, interactividad y ciclo de vi
 ${activeUnitRemedy.logs && activeUnitRemedy.logs.length > 0 ? `- Salida / Logs de ejecución:\n\`\`\`\n${activeUnitRemedy.logs.slice(-20).join('\n')}\n\`\`\`\n` : ''}- Archivos actuales del componente a corregir:
 ${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
-Corrige de forma completa y quirúrgica los errores detectados en los archivos del componente para superar la validación unitaria.\n\n`
+Corrige de forma completa y quirúrgica los errores detectados en los archivos del componente en un solo paso usando "fs_write_file" (sin leer ficheros que ya están arriba ni ejecutar comandos CLI).\n\n`
         : ''
     }${
       state.rcaDiagnosis
@@ -554,25 +633,25 @@ ${phase4GateRemedy?.approvedRemediationPlan ? `- Plan quirúrgico aprobado en Fa
     }${
       isCrossComponentRemediation
         ? `Aplica las correcciones coordinadas multi-componente para: ${comp.name} (\`${compId}\`). Guarda únicamente los archivos que necesiten corrección con su contenido completo mediante fs_write_file, sin emitir explicaciones ni código en la conversación.`
-        : `Implementa el componente: ${comp.name} (\`${compId}\`)
+        : `Implementa en UN SOLO PASO el componente completo (código fuente + pruebas unitarias): ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
 
-Archivos sugeridos para esta funcionalidad:
-${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
+Archivos objetivo a crear/actualizar en este paso (código + pruebas unitarias):
+${plannedTargetFiles.map((f) => `- "${f.path}"${f.isTest ? ' [PRUEBA UNITARIA OBLIGATORIA]' : ''}: ${f.description}`).join('\n')}
 
-Guarda los archivos completos y transpilables/interpretables en el workspace EXCLUSIVAMENTE mediante "fs_write_file", respetando estrictamente las rutas y contratos indicados en el slice de scaffolding. NO escribas explicaciones ni bloques de código en la conversación.`
+Guarda TODOS los archivos completos y transpilables/interpretables (implementación + pruebas unitarias) en el workspace EXCLUSIVAMENTE mediante llamadas "fs_write_file" en el mismo turno, respetando estrictamente las rutas y contratos del slice de scaffolding y la especificación técnica pre-cargada. NO ejecutes comandos CLI ni leas ficheros ya presentes en el contexto; NO escribas explicaciones ni bloques de código en la conversación.`
     }`,
   })
 
   const llmCode = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 3: Construcción Iterativa — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: `Fase 3: Construcción Integral (Código + Tests) — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
     roleId: 'Component_Implementer',
     workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
     projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
     projectId: ownerProject?.projectId || comp.projectId,
-    maxToolIterations: 8,
+    maxToolIterations: 6,
     assembledContext: phase3ImplAssembled,
     systemPrompt: phase3ImplAssembled.systemPrompt,
     userPrompt: phase3ImplAssembled.userPrompt,
@@ -651,27 +730,29 @@ Guarda los archivos completos y transpilables/interpretables en el workspace EXC
     }
 
     try {
-      const fallbackTools =
-        resolvedSkill.tools.length > 0
-          ? resolvedSkill.tools
-          : [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+      const fallbackTools = fsWriteOnlyTool ? [fsWriteOnlyTool] : implTools
       const fallbackAssembled = assemblePhaseContext({
         state,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
         rolePrologue: resolvedSkill.rolePrologue,
-        roleAddendum: `Fallback de Autocorrección de Construcción: Tu turno anterior no produjo código fuente completo o válido para "${comp.name}" (\`${compId}\`). Guarda los archivos completos y transpilables EXCLUSIVAMENTE usando la herramienta "fs_write_file", sin añadir explicaciones ni código en la conversación.`,
-        validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+        roleAddendum: `Fallback de Autocorrección de Construcción: Tu turno anterior no produjo código fuente completo o válido para "${comp.name}" (\`${compId}\`). Guarda TODOS los archivos completos (implementación + pruebas unitarias) de una sola vez EXCLUSIVAMENTE usando "fs_write_file", sin leer ficheros ni añadir explicaciones o código en la conversación.`,
+        validatedMcpSupplement: '',
         allowedToolNames: fallbackTools.map((t) => t.function.name),
         componentId: compId,
-        engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-        ephemeralTaskPrompt: `Implementa el componente: ${comp.name} (\`${compId}\`)
+        engramSliceMarkdown: [
+          formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
+          phase2SpecContextMd,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        ephemeralTaskPrompt: `Implementa en un solo paso el componente: ${comp.name} (\`${compId}\`)
 Responsabilidad: ${comp.description}
 
-Archivos requeridos para esta funcionalidad:
-${defaultFiles.map((f) => `- "${f.path}": ${f.description || f.path}`).join('\n')}
+Archivos requeridos para esta funcionalidad (implementación + pruebas unitarias):
+${plannedTargetFiles.map((f) => `- "${f.path}": ${f.description}`).join('\n')}
 
-IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EXCLUSIVAMENTE mediante "fs_write_file". NO emitas explicaciones ni bloques de código en la conversación.`,
+IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EXCLUSIVAMENTE mediante "fs_write_file" en el mismo turno. NO emitas explicaciones ni bloques de código en la conversación.`,
       })
 
       const repairLlm = await streamLlmPhase({
@@ -679,10 +760,11 @@ IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EX
         phaseName: `Fase 3: Fallback de Construcción — Autocorrección de ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
         roleId: 'Component_Implementer',
+        modelProfile: 'coding',
         workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
         projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
         projectId: ownerProject?.projectId || comp.projectId,
-        maxToolIterations: 6,
+        maxToolIterations: 3,
         assembledContext: fallbackAssembled,
         systemPrompt: fallbackAssembled.systemPrompt,
         userPrompt: fallbackAssembled.userPrompt,
@@ -761,43 +843,40 @@ IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EX
       isValidSourceCodeForPath(f.path, f.content),
   )
 
-  if (!hasValidTestFile && !llmCode.usedFallback && isTypeScriptStack) {
-    trace(`[SDLCGraph] Fallback activo: Archivo de test faltante para ${compId} en "${testDir}/". Solicitando generación de pruebas al LLM...`)
+  if (!hasValidTestFile && !llmCode.usedFallback && !isCrossComponentRemediation && hasValidCodeFile) {
+    trace(`[SDLCGraph] Fallback de cierre en Paso 3.1: Archivo de test faltante para ${compId} en "${testDir}/". Generando suite unitaria en un único turno sin lecturas de ficheros...`)
     try {
-      const primaryImpl = Array.from(finalFilesMap.values()).find(
-        (f) => !isTestFilePath(f.path, testDir) && !f.path.includes('/types/'),
+      const implFilesForTests = Array.from(finalFilesMap.values()).filter(
+        (f) => !isTestFilePath(f.path, testDir),
       )
-      const testSkillCtx = RuntimeSkillLoader.resolveContext({
-        ...state,
-        activeSkill: 'UnitTest_Engineer',
-      })
-      const testGenTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+      const testGenTools = fsWriteOnlyTool ? [fsWriteOnlyTool] : implTools
       const testGenAssembled = assemblePhaseContext({
         state,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-        roleId: 'UnitTest_Engineer',
-        rolePrologue: testSkillCtx.rolePrologue,
-        roleAddendum: `Genera la suite de pruebas unitarias para "${compId}" (${comp.name}) conforme a "${frameworkName}".${projectRootDir ? ` OBLIGATORIO: guarda el archivo de pruebas EXCLUSIVAMENTE dentro del proyecto en "${testDir}/" (nunca en la raíz del workspace).` : ''} Guarda el archivo EXCLUSIVAMENTE usando la herramienta "fs_write_file" en "${expectedTestPath}". NO añadas explicaciones ni pegues código en la conversación.`,
-        validatedMcpSupplement: testSkillCtx.mcpPromptSupplement,
+        roleId: 'Component_Implementer',
+        rolePrologue: resolvedSkill.rolePrologue,
+        roleAddendum: `Cierre de Codificación en Paso 3.1: Todo el código de implementación de "${compId}" (${comp.name}) ya está incluido abajo. Genera su suite completa de pruebas unitarias (cobertura >85% por fichero) conforme a "${frameworkName}" en UN SOLO TURNO.${projectRootDir ? ` OBLIGATORIO: guarda el archivo de pruebas EXCLUSIVAMENTE dentro del proyecto en "${testDir}/" (nunca en la raíz del workspace).` : ''} Guarda el archivo EXCLUSIVAMENTE usando "fs_write_file" en "${expectedTestPath}". NO leas ficheros ni añadas explicaciones en la conversación.`,
+        validatedMcpSupplement: '',
         allowedToolNames: testGenTools.map((t) => t.function.name),
         componentId: compId,
         engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
-        ephemeralTaskPrompt: `Genera las pruebas unitarias para el componente ${comp.name} (${compId}) y guárdalas EXCLUSIVAMENTE mediante "fs_write_file" en la ruta "${expectedTestPath}".
-Código de implementación existente:
---- "${primaryImpl?.path || defaultTarget}" ---
-${primaryImpl?.content || ''}
+        ephemeralTaskPrompt: `Genera la suite completa de pruebas unitarias para el componente ${comp.name} (${compId}) y guárdala EXCLUSIVAMENTE mediante "fs_write_file" en la ruta "${expectedTestPath}".
+Código de implementación completo recién generado para este componente:
+${implFilesForTests.map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
 
-Asegura aserciones claras que validen el contrato y funcionamiento del componente usando imports relativos correctos desde "${expectedTestPath}". NO emitas explicaciones ni bloques de código en la conversación.`,
+Asegura aserciones claras que validen el contrato y cubran >85% de líneas usando imports relativos exactos desde "${expectedTestPath}". NO emitas explicaciones ni bloques de código en la conversación.`,
       })
 
       const testLlm = await streamLlmPhase({
         sessionId: state.sessionId,
-        phaseName: `Fase 3: Generación de Pruebas Unitarias — ${compId}`,
+        phaseName: `Fase 3: Cierre de Pruebas Unitarias — ${compId}`,
         sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-        roleId: 'UnitTest_Engineer',
+        roleId: 'Component_Implementer',
+        modelProfile: 'coding',
         workspacePath: state.workspacePath || getActiveWorkspacePath() || undefined,
-        projectRootDir: isCrossComponentRemediation ? undefined : projectRootDir || undefined,
+        projectRootDir: projectRootDir || undefined,
         projectId: ownerProject?.projectId || comp.projectId,
+        maxToolIterations: 2,
         assembledContext: testGenAssembled,
         systemPrompt: testGenAssembled.systemPrompt,
         userPrompt: testGenAssembled.userPrompt,
@@ -1322,13 +1401,153 @@ function composeJsSandboxScript(
 }
 
 /**
- * NODO 3.2: Pruebas Unitarias Adaptativas del Componente, Reconducción por Herramientas & Evidencias
- * - Ejecuta pruebas en Sandbox JS o Browser Iframe Sandbox cuando es viable.
- * - Si el sandbox no es viable (ej. código TypeScript modular, imports externos, TSX, colisión de módulos):
- *   1) Si Tether MCP está activo -> reconduce automáticamente la validación por CLI real (`vitest`/`tsc`).
- *   2) Si existe certeza de que Tether MCP NO está activo -> solicita asistencia HITL al usuario ofreciendo
- *      conectar Tether MCP o ejecutar manualmente el comando y pegar la salida (tratada como herramienta equivalente a Tether).
- * - Si falla por defecto real de código/contrato -> activa realimentación de autorecuperación en Fase 3 / Fase 5.
+ * Genera de forma determinista (0 llamadas LLM, 0 lecturas de ficheros) el informe formal
+ * de verificación unitaria de Paso 3.2 a partir de las evidencias reales de ejecución y el
+ * dictamen emitido por el modelo principal (`primary`).
+ */
+function buildDeterministicUnitVerificationReportMarkdown(params: {
+  compId: string
+  comp: ComponentNode
+  projectLabel: string
+  verificationEnvLabel: string
+  passed: boolean
+  unitEvidence: {
+    modo: string
+    shell?: string
+    logs?: string[]
+    returnValue?: string
+    domSnapshot?: string
+    screenshotDataUrl?: string
+    coverageSummary?: string
+    coverageStatus?: string
+    error?: string
+    reporteAgente?: string
+    resumen?: string
+    validationStages?: Array<{
+      stage: 'install' | 'build' | 'unit_test'
+      command: string
+      ok: boolean
+      reason: string
+    }>
+  }
+  filePaths: string[]
+  isBrowserComp: boolean
+  nextComponentRepairs: number
+  componentStatus: string
+  plannedBy?: UnitTestExecutionPlan['plannedBy']
+  workingDir?: string
+}): string {
+  const {
+    compId,
+    comp,
+    projectLabel,
+    verificationEnvLabel,
+    passed,
+    unitEvidence,
+    filePaths,
+    isBrowserComp,
+    nextComponentRepairs,
+    componentStatus,
+    plannedBy,
+    workingDir,
+  } = params
+
+  const filesBullets = (filePaths.length > 0 ? filePaths : [comp.targetPath || `src/modules/${compId}.ts`])
+    .map((p) => `* \`${p}\``)
+    .join('\n')
+
+  const logsText =
+    unitEvidence.logs && unitEvidence.logs.length > 0
+      ? unitEvidence.logs.slice(-30).join('\n')
+      : passed
+        ? 'Aserciones de contratos y pruebas unitarias superadas sin incidencias.'
+        : `Fallo detectado: ${unitEvidence.error || 'Aserciones no superadas'}`
+
+  const nextActionText = passed
+    ? `Componente \`${compId}\` en estado \`${componentStatus}\`. Desbloqueando componentes dependientes en el DAG Fin-Inicio.`
+    : nextComponentRepairs <= 2
+      ? `Componente \`${compId}\` en estado \`${componentStatus}\`. Realimentando directamente al Paso 3.1 (codificación en modelo de programación, intento #${nextComponentRepairs}/2) para corrección quirúrgica.`
+      : `Componente \`${compId}\` en estado \`${componentStatus}\`. Escalando a Fase 5 (Resiliencia & RCA) para diagnóstico estructural.`
+
+  const resultBadge = passed ? '✅ PASS' : '❌ FAIL'
+  const plannerLabel =
+    plannedBy === 'cached_project_recipe'
+      ? 'Receta cacheada de proyecto (0 prefills)'
+      : plannedBy === 'llm'
+        ? 'Modelo principal (contexto acotado de Fase 1)'
+        : 'Fallback determinista'
+
+  const tableRows: string[] = []
+  let rowIndex = 1
+  if (unitEvidence.validationStages && unitEvidence.validationStages.length > 0) {
+    for (const st of unitEvidence.validationStages) {
+      const stLabel =
+        st.stage === 'install'
+          ? `Instalación previa de librerías públicas (\`${st.command}\`)`
+          : st.stage === 'build'
+            ? `Build / Compilación obligatoria del entregable (\`${st.command}\`)`
+            : `Ejecución de pruebas unitarias de \`${compId}\` (\`${st.command}\`)`
+      const stBadge = st.ok ? '✅ PASS' : '❌ FAIL'
+      tableRows.push(
+        `| UT-0${rowIndex++} | ${stLabel.replace(/\|/g, '/')} | ${stBadge} | ${st.reason.replace(/\|/g, '/').replace(/\r?\n/g, ' ').slice(0, 220)} |`,
+      )
+    }
+  } else {
+    tableRows.push(
+      `| UT-0${rowIndex++} | Ejecución de pruebas unitarias de \`${compId}\` (\`${unitEvidence.modo}\`) | ${resultBadge} | ${(unitEvidence.reporteAgente || unitEvidence.resumen || (passed ? 'Superado' : unitEvidence.error || 'Fallo')).replace(/\|/g, '/').replace(/\r?\n/g, ' ').slice(0, 220)} |`,
+    )
+  }
+  if (unitEvidence.coverageSummary) {
+    const covBadge = unitEvidence.coverageStatus === 'HARD_FAIL' ? '❌ FAIL' : '✅ PASS'
+    tableRows.push(
+      `| UT-0${rowIndex++} | Cobertura de líneas por fichero | ${covBadge} | ${unitEvidence.coverageSummary.replace(/\|/g, '/').replace(/\r?\n/g, ' ').slice(0, 220)} |`,
+    )
+  } else if (isBrowserComp && unitEvidence.modo === 'browser_iframe_sandbox') {
+    tableRows.push(
+      `| UT-0${rowIndex++} | Integridad DOM y renderizado en Browser Sandbox | ${resultBadge} | ${passed ? 'Elementos DOM y layout validados' : (unitEvidence.error || 'Fallo visual').replace(/\|/g, '/').slice(0, 220)} |`,
+    )
+  }
+
+  return (
+    `### Informe de Verificación Unitaria: \`${compId}\`\n\n` +
+    `* **Cliente:** LocalLoop\n` +
+    `* **Proyecto:** ${projectLabel}\n` +
+    `* **Responsable de QA:** UnitTest_Engineer (Paso 3.2 — Modelo Principal)\n` +
+    `* **Estado del Componente:** ${passed ? '✅ **PASS**' : '❌ **FAIL**'}\n\n` +
+    `### 1. Resumen Ejecutivo\n\n` +
+    `${unitEvidence.resumen || (passed ? `Componente ${comp.name} (${compId}) verificado correctamente.` : `Fallo en validación unitaria de ${comp.name} (${compId}): ${unitEvidence.error || 'Error'}.`)}\n\n` +
+    `### 2. Detalles del Entorno de Pruebas\n\n` +
+    `* **Entorno de Verificación:** ${verificationEnvLabel}\n` +
+    `* **Modo:** \`${unitEvidence.modo}\`${unitEvidence.shell ? ` · **Shell:** \`${unitEvidence.shell}\`` : ''}${workingDir ? ` · **Directorio:** \`${workingDir}\`` : ''}\n` +
+    `* **Planificación:** ${plannerLabel}\n` +
+    (unitEvidence.coverageSummary ? `* **Cobertura:** ${unitEvidence.coverageSummary}\n` : '') +
+    `\n#### Archivos del Componente (${filePaths.length || 1} ficheros)\n` +
+    `${filesBullets}\n\n` +
+    `### 3. Resultados de las Pruebas\n\n` +
+    `| ID | Descripción de la Prueba | Resultado | Observaciones |\n` +
+    `| --- | --- | --- | --- |\n` +
+    `${tableRows.join('\n')}\n\n` +
+    `### 4. Evidencia y Logs de Ejecución\n\n` +
+    `\`\`\`log\n${logsText}\n\`\`\`\n` +
+    (unitEvidence.domSnapshot
+      ? `\n#### Snapshot DOM Capturado\n\`\`\`html\n${unitEvidence.domSnapshot.slice(0, 500)}\n\`\`\`\n`
+      : '') +
+    (unitEvidence.screenshotDataUrl
+      ? `\n* **Evidencia Visual:** Captura visual registrada en artefacto de sesión (Screenshot SVG/DataURL).\n`
+      : '') +
+    `\n### 5. Conclusiones y Siguiente Paso\n\n` +
+    `* **Estado en Grafo Fin-Inicio:** ${nextActionText}`
+  )
+}
+
+/**
+ * NODO 3.2: Solo Validación mediante Ejecución de Pruebas Unitarias (Modelo Principal)
+ * - Utiliza el modelo principal (`primary`) con contexto acotado exclusivamente a la parte de Fase 1
+ *   del componente concreto (sin leer ficheros individuales ni editar código fuente).
+ * - Ejecuta pruebas vía Tether CLI (prioritario), Sandbox JS/Browser o HITL asistido.
+ * - Ante un error de comando/shell (`COMMAND_OR_ENV_ERROR`), re-planifica comando/shell sin tocar código.
+ * - Ante un defecto real de código/test (`CODE_OR_TEST_DEFECT`), devuelve `FAILED` + `unitFailureRemediation`
+ *   para que el grafo realimente limpiamente al Paso 3.1 (`phase3_implement_component`, modelo `coding`).
  */
 export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const compId = state.activeComponentId!
@@ -1505,13 +1724,15 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
   }).catch(() => null)
   const cachedRecipe = cachedRecipeRec?.payload ?? null
 
-  // Planificación agnóstica apoyada en LLM: decide estrategia, tipo de shell y comando exacto
-  // (con fallback determinista transparente si no hay LLM en vivo).
+  // Planificación agnóstica apoyada en LLM: decide estrategia, tipo de shell y comandos ordenados
+  // (instalación previa de librerías públicas -> build obligatorio -> pruebas unitarias).
   let activePlan: UnitTestExecutionPlan = state.assistedExecutionResponse
     ? {
         strategy: state.assistedExecutionResponse.mode === 'tether_connected' ? 'tether_cli' : 'hitl',
         shell: state.pendingAssistedExecution?.shell || cachedRecipe?.shell,
         workingDir: state.pendingAssistedExecution?.workingDir || unitProjectRootDir || '.',
+        installCommand: state.pendingAssistedExecution?.installCommand,
+        buildCommand: state.pendingAssistedExecution?.buildCommand || cachedRecipe?.buildCommand,
         command:
           state.assistedExecutionResponse.command ||
           state.pendingAssistedExecution?.command ||
@@ -1536,47 +1757,9 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
       })
 
   let recommendedTestCmd = activePlan.command
-
-  const storedScaffoldRec = await getLatestScopedEngramArtifact<ComponentScaffoldContract>({
-    sessionId: state.sessionId,
-    scope: `component_${compId}`,
-    artifactType: 'component_scaffold_contract',
-  }).catch(() => null)
-  const scaffoldContract =
-    storedScaffoldRec?.payload ??
-    buildComponentScaffoldContract({
-      component: comp,
-      phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-      scaffold: state.projectScaffold,
-      projects: state.projects,
-      frameworkConfig: state.frameworkConfig,
-      declaredDependencies: state.declaredDependencies,
-      chosenDesign: state.technicalDesigns?.[compId]?.[0],
-    })
-
   const activeRepairLedger = createRepairAttemptLedger('unit_test', compId)
   const collectedGuardrails: LearnedGuardrail[] = []
-  let verificationRoutingCtx: VerificationRoutingContext = {
-    defaultMethod,
-    defaultMethodViable:
-      activePlan.strategy === 'browser_sandbox' || activePlan.strategy === 'js_sandbox',
-    unviabilityReason:
-      activePlan.strategy === 'tether_cli' || activePlan.strategy === 'hitl'
-        ? activePlan.reason
-        : undefined,
-    tetherAvailable: hasTether,
-    tetherToolName: cliTool?.qualifiedName,
-    selectedShell: activePlan.shell,
-    workingDir: activePlan.workingDir,
-    recommendedTestCommand: recommendedTestCmd,
-    assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
-    activeRoute:
-      activePlan.strategy === 'tether_cli'
-        ? 'tether_cli'
-        : activePlan.strategy === 'hitl'
-          ? 'assisted_hitl'
-          : 'default_sandbox',
-  }
+  const primaryTestFile = (comp.files || []).find((f) => isTestFilePath(f.path, unitTestDir))
 
   let unitEvidence: any
   let progressEvent!: ProjectProgressEvent
@@ -1601,100 +1784,261 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
     return evaluatePerFileCoverage(entries)
   }
 
-  // Helper reutilizable para persistir archivos reparados por el LLM durante auto-reparación intra-nodo
-  const persistRepairedFiles = async (
-    repairedList: GeneratedComponentFile[],
-    reasonPrefix: string,
-  ): Promise<string[]> => {
-    const modifiedPaths: string[] = []
-    for (const rawRf of repairedList) {
-      const cleanPath = sanitizeWorkspacePath(rawRf.path)
-      if (!cleanPath || !hasExplicitFileExtension(cleanPath)) continue
-      const targetPath =
-        unitProjectRootDir && !cleanPath.startsWith(`${unitProjectRootDir}/`) && !cleanPath.startsWith('.localloop/')
-          ? isTestFilePath(cleanPath, unitTestDir)
-            ? `${unitTestDir}/${cleanPath.split('/').pop()}`
-            : scopePathToProjectRoot(cleanPath, unitProjectRootDir)
-          : cleanPath
-      const rf = { ...rawRf, path: targetPath }
-      try {
-        await executeFileSystemTool(
-          'fs_write_file',
-          {
-            path: rf.path,
-            content: rf.content,
-            reason: `${reasonPrefix} de ${comp.name} (${compId}): ${rf.path}`,
-          },
-          {
-            sessionId: state.sessionId || 0,
-            fsWriteMode: FsWriteMode.AUTO,
-            onProposalCreated: callbacks?.onProposalCreated,
-            guardrailContext: {
-              roleId: 'Component_Implementer',
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-              projectRootDir: unitProjectRootDir || undefined,
-              projectId: unitOwnerProject?.projectId || comp.projectId,
-            },
-          },
-        )
-      } catch {
-        await writeWorkspaceFileDirect(rf.path, rf.content)
-      }
-      if (!comp.files) comp.files = []
-      const existingF = comp.files.find((f) => f.path === rf.path)
-      if (existingF) existingF.content = rf.content
-      else comp.files.push({ path: rf.path, content: rf.content, description: rf.description })
-      if (!modifiedPaths.includes(rf.path)) modifiedPaths.push(rf.path)
-    }
-    return modifiedPaths
-  }
-
-  // Helper reutilizable para ejecutar y auto-reparar vía Tether CLI (con shell explícito y re-planificación ante errores de comando/entorno)
+  // Helper reutilizable para ejecutar y validar vía Tether CLI en 3 etapas estrictas:
+  // (1) Instalación previa de librerías públicas si aplica (`installCommand`),
+  // (2) Build / Compilación obligatoria del entregable (`buildCommand`),
+  // (3) Ejecución de pruebas unitarias (`command`).
+  // Solo re-planifica shell/comando ante `COMMAND_OR_ENV_ERROR`; cualquier defecto de código/build/test se devuelve al Paso 3.1.
   const executeViaTetherCliRoute = async (
     unviabilityReason: string,
     planOverride?: UnitTestExecutionPlan,
   ) => {
     let currentPlan = planOverride || activePlan
     recommendedTestCmd = currentPlan.command
-    verificationRoutingCtx = {
-      defaultMethod,
-      defaultMethodViable: false,
-      unviabilityReason,
-      tetherAvailable: true,
-      tetherToolName: cliTool!.qualifiedName,
-      selectedShell: currentPlan.shell,
-      workingDir: currentPlan.workingDir,
-      recommendedTestCommand: currentPlan.command,
-      assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
-      activeRoute: 'tether_cli',
-    }
 
     trace(
-      `[SDLCGraph] Ejecutando validación unitaria de ${compId} vía Tether CLI (${cliTool!.qualifiedName}, shell="${currentPlan.shell || 'auto'}"): "${currentPlan.command}"`,
+      `[SDLCGraph] Ejecutando validación de ${compId} vía Tether CLI (${cliTool!.qualifiedName}, shell="${currentPlan.shell || 'auto'}"):` +
+        `${currentPlan.installCommand ? ` install="${currentPlan.installCommand}" ->` : ''}` +
+        `${currentPlan.buildCommand ? ` build="${currentPlan.buildCommand}" ->` : ''}` +
+        ` test="${currentPlan.command}"`,
     )
 
     let tetherPassed = false
     let lastCliOutput = ''
     let lastCliError: string | undefined
-    let initialCliError = ''
     let lastCommandEnvError = ''
     let coverageEvaluation: CoverageGateEvaluation | null = null
+    let completedInstallCmd: string | undefined
+    let completedBuildCmd: string | undefined
+    const validationStages: Array<{
+      stage: 'install' | 'build' | 'unit_test'
+      command: string
+      ok: boolean
+      reason: string
+    }> = []
 
-    for (let attempt = 1; attempt <= 3 && !tetherPassed; attempt++) {
-      const execCmd = currentPlan.command
+    const upsertStageResult = (entry: {
+      stage: 'install' | 'build' | 'unit_test'
+      command: string
+      ok: boolean
+      reason: string
+    }) => {
+      const idx = validationStages.findIndex((s) => s.stage === entry.stage)
+      if (idx >= 0) validationStages[idx] = entry
+      else validationStages.push(entry)
+    }
+
+    for (let attempt = 1; attempt <= 2 && !tetherPassed; attempt++) {
       const execShell = currentPlan.shell
+      const installCmd = currentPlan.installCommand?.trim()
+      const buildCmd = currentPlan.buildCommand?.trim()
+      const execCmd = currentPlan.command
       recommendedTestCmd = execCmd
-      verificationRoutingCtx = {
-        ...verificationRoutingCtx,
-        selectedShell: execShell,
-        workingDir: currentPlan.workingDir,
-        recommendedTestCommand: execCmd,
+
+      // =====================================================================
+      // ETAPA 1: Instalación previa de librerías públicas (si aplica)
+      // =====================================================================
+      if (installCmd && completedInstallCmd !== installCmd) {
+        if (callbacks && state.sessionId) {
+          callbacks.onThinking?.({
+            sessionId: state.sessionId,
+            thought: `[Tether CLI — Instalación de Dependencias ${compId}${execShell ? ` · ${execShell}` : ''}] Ejecutando "${installCmd}"...`,
+            phase: 'executing_tools',
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            activeTool: cliTool!.qualifiedName,
+          })
+        }
+
+        const installCliRes = await executeCliViaMcp(
+          installCmd,
+          { ...authContext, ...(execShell ? { shell: execShell } : {}) },
+          cliTool!,
+        )
+        lastCliOutput = installCliRes.output
+        const installVal = await validateExecutionWithLld({
+          command: installCmd,
+          output: installCliRes.output,
+          exitCode: installCliRes.exitCode,
+          expectedPurpose: `Instalación previa de librerías públicas requeridas por el componente ${comp.name} (${compId}) antes de build y tests`,
+          sessionId: state.sessionId ? String(state.sessionId) : undefined,
+          modelProfile: 'primary',
+          customValidator: unitTestValidatorOverride ?? undefined,
+        })
+        const installOk = installCliRes.ok && installVal.isValid
+
+        if (state.sessionId) {
+          await appendSessionMessage({
+            sessionId: state.sessionId,
+            role: 'tool',
+            toolName: cliTool!.qualifiedName,
+            content: `[Tether CLI — Fase 3.2 Instalación (${compId})] Shell: "${execShell || 'auto'}" | Comando: "${installCmd}" | Código: ${installCliRes.exitCode} | Dictamen LLD (primary): ${installOk ? 'PASS' : 'FAIL'}\nMotivo LLD: ${installVal.reason}\n\n${installCliRes.output.slice(0, 1500)}`,
+          }).catch(() => {})
+          callbacks?.onStepUpdate?.(state.sessionId)
+        }
+
+        upsertStageResult({
+          stage: 'install',
+          command: installCmd,
+          ok: installOk,
+          reason: installVal.reason,
+        })
+
+        if (!installOk) {
+          lastCliError = `[Instalación de librerías públicas] ${installVal.reason}`
+          if (attempt < 2 && installVal.failureKind === 'COMMAND_OR_ENV_ERROR') {
+            lastCommandEnvError = `${installVal.reason} | stage=install | shell=${execShell || 'auto'} | cmd=${installCmd}`
+            const replanned = await planUnitTestExecutionWithLlm({
+              compId,
+              comp,
+              state,
+              tetherAvailable: true,
+              availableShells,
+              shellHints,
+              defaultSandboxMethod: defaultMethod,
+              excludeStrategies: ['browser_sandbox', 'js_sandbox'],
+              priorFailureContext: {
+                stage: 'install',
+                command: installCmd,
+                shell: execShell,
+                error: installVal.reason,
+                output: installCliRes.output,
+              },
+              cachedRecipe,
+              customPlanner: unitTestPlannerOverride ?? undefined,
+            })
+            recordRepairAttempt(activeRepairLedger, {
+              attempt,
+              errorText: `COMMAND_OR_ENV_ERROR (install): ${installVal.reason}`,
+              filesModified: [],
+              changeSummary: `Re-planificada instalación: "${installCmd}" -> "${replanned.installCommand || '(ninguna)'}"`,
+              resolved: false,
+            })
+            const changedPlan =
+              (replanned.installCommand || '') !== installCmd ||
+              (replanned.shell || '') !== (execShell || '')
+            currentPlan = replanned
+            activePlan = replanned
+            if (!changedPlan) break
+            continue
+          }
+          recordRepairAttempt(activeRepairLedger, {
+            attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+            errorText: `${lastCliError} | ${installCliRes.output.slice(0, 280)}`,
+            filesModified: [],
+            changeSummary: `Instalación de librerías públicas fallida ("${installCmd}") — derivando a Paso 3.1`,
+            resolved: false,
+          })
+          break
+        }
+        completedInstallCmd = installCmd
       }
 
+      // =====================================================================
+      // ETAPA 2: Build / Compilación obligatoria del entregable (si aplica)
+      // =====================================================================
+      if (buildCmd && completedBuildCmd !== buildCmd) {
+        if (callbacks && state.sessionId) {
+          callbacks.onThinking?.({
+            sessionId: state.sessionId,
+            thought: `[Tether CLI — Build Obligatorio ${compId}${execShell ? ` · ${execShell}` : ''}] Ejecutando "${buildCmd}"...`,
+            phase: 'executing_tools',
+            sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+            activeTool: cliTool!.qualifiedName,
+          })
+        }
+
+        const buildCliRes = await executeCliViaMcp(
+          buildCmd,
+          { ...authContext, ...(execShell ? { shell: execShell } : {}) },
+          cliTool!,
+        )
+        lastCliOutput = buildCliRes.output
+        const buildVal = await validateExecutionWithLld({
+          command: buildCmd,
+          output: buildCliRes.output,
+          exitCode: buildCliRes.exitCode,
+          expectedPurpose: `Build / compilación obligatoria del entregable del componente ${comp.name} (${compId}) antes de lanzar los tests unitarios`,
+          sessionId: state.sessionId ? String(state.sessionId) : undefined,
+          modelProfile: 'primary',
+          customValidator: unitTestValidatorOverride ?? undefined,
+        })
+        const buildOk = buildCliRes.ok && buildVal.isValid
+
+        if (state.sessionId) {
+          await appendSessionMessage({
+            sessionId: state.sessionId,
+            role: 'tool',
+            toolName: cliTool!.qualifiedName,
+            content: `[Tether CLI — Fase 3.2 Build (${compId})] Shell: "${execShell || 'auto'}" | Comando: "${buildCmd}" | Código: ${buildCliRes.exitCode} | Dictamen LLD (primary): ${buildOk ? 'PASS' : 'FAIL'}\nMotivo LLD: ${buildVal.reason}\n\n${buildCliRes.output.slice(0, 1500)}`,
+          }).catch(() => {})
+          callbacks?.onStepUpdate?.(state.sessionId)
+        }
+
+        upsertStageResult({
+          stage: 'build',
+          command: buildCmd,
+          ok: buildOk,
+          reason: buildVal.reason,
+        })
+
+        if (!buildOk) {
+          lastCliError = `[Build / Compilación] ${buildVal.reason}`
+          if (attempt < 2 && buildVal.failureKind === 'COMMAND_OR_ENV_ERROR') {
+            lastCommandEnvError = `${buildVal.reason} | stage=build | shell=${execShell || 'auto'} | cmd=${buildCmd}`
+            const replanned = await planUnitTestExecutionWithLlm({
+              compId,
+              comp,
+              state,
+              tetherAvailable: true,
+              availableShells,
+              shellHints,
+              defaultSandboxMethod: defaultMethod,
+              excludeStrategies: ['browser_sandbox', 'js_sandbox'],
+              priorFailureContext: {
+                stage: 'build',
+                command: buildCmd,
+                shell: execShell,
+                error: buildVal.reason,
+                output: buildCliRes.output,
+              },
+              cachedRecipe,
+              customPlanner: unitTestPlannerOverride ?? undefined,
+            })
+            recordRepairAttempt(activeRepairLedger, {
+              attempt,
+              errorText: `COMMAND_OR_ENV_ERROR (build): ${buildVal.reason}`,
+              filesModified: [],
+              changeSummary: `Re-planificado build: "${buildCmd}" -> "${replanned.buildCommand || '(ninguno)'}"`,
+              resolved: false,
+            })
+            const changedPlan =
+              (replanned.buildCommand || '') !== buildCmd ||
+              (replanned.shell || '') !== (execShell || '')
+            currentPlan = replanned
+            activePlan = replanned
+            if (!changedPlan) break
+            continue
+          }
+          // Error real de compilación/tipos/build: no lanzamos tests unitarios y devolvemos al Paso 3.1
+          recordRepairAttempt(activeRepairLedger, {
+            attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+            errorText: `${lastCliError} | ${buildCliRes.output.slice(0, 280)}`,
+            filesModified: [],
+            changeSummary: `Build obligatorio fallido ("${buildCmd}") — derivando a Paso 3.1 para corrección`,
+            resolved: false,
+          })
+          break
+        }
+        completedBuildCmd = buildCmd
+      }
+
+      // =====================================================================
+      // ETAPA 3: Ejecución de Pruebas Unitarias del Componente
+      // =====================================================================
       if (callbacks && state.sessionId) {
         callbacks.onThinking?.({
           sessionId: state.sessionId,
-          thought: `[Tether CLI — Verificación Unitaria ${compId}${execShell ? ` · ${execShell}` : ''}] Ejecutando "${execCmd}" (intento ${attempt}/3)...`,
+          thought: `[Tether CLI — Verificación Unitaria ${compId}${execShell ? ` · ${execShell}` : ''}] Ejecutando "${execCmd}" (intento ${attempt}/2)...`,
           phase: 'executing_tools',
           sdlcPhase: '3_COMPONENT_CONSTRUCTION',
           activeTool: cliTool!.qualifiedName,
@@ -1715,7 +2059,7 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
           currentPlan.expectedOutcome ||
           `Prueba unitaria y verificación del componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
-        modelProfile: 'coding',
+        modelProfile: 'primary',
         customValidator: unitTestValidatorOverride ?? undefined,
       })
 
@@ -1730,12 +2074,19 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
         }
       }
 
+      upsertStageResult({
+        stage: 'unit_test',
+        command: execCmd,
+        ok: tetherPassed,
+        reason: lastCliError || lldVal.reason,
+      })
+
       if (state.sessionId) {
         await appendSessionMessage({
           sessionId: state.sessionId,
           role: 'tool',
           toolName: cliTool!.qualifiedName,
-          content: `[Tether CLI — Fase 3 (${compId})] Shell: "${execShell || 'auto'}" | Comando: "${execCmd}" (intento ${attempt}/3) | Código: ${cliRes.exitCode} | Dictamen LLD: ${tetherPassed ? 'PASS' : 'FAIL'}\nMotivo LLD: ${lastCliError || lldVal.reason}${coverageEvaluation ? `\nCobertura: ${coverageEvaluation.summary}` : ''}\n\n${cliRes.output.slice(0, 1500)}`,
+          content: `[Tether CLI — Fase 3.2 (${compId})] Shell: "${execShell || 'auto'}" | Comando: "${execCmd}" (intento ${attempt}/2) | Código: ${cliRes.exitCode} | Dictamen LLD (primary): ${tetherPassed ? 'PASS' : 'FAIL'}\nMotivo LLD: ${lastCliError || lldVal.reason}${coverageEvaluation ? `\nCobertura: ${coverageEvaluation.summary}` : ''}\n\n${cliRes.output.slice(0, 1500)}`,
         }).catch(() => {})
         callbacks?.onStepUpdate?.(state.sessionId)
       }
@@ -1751,18 +2102,25 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
         })
         if (routingLesson) collectedGuardrails.push(routingLesson)
 
-        if (attempt > 1 && initialCliError && !lastCommandEnvError) {
-          const codeLesson = await recordAndPersistLearnedGuardrail({
-            sessionId: state.sessionId,
-            scopeHint: 'unit_test',
-            componentId: compId,
-            errorText: initialCliError,
-            repairedFiles: (comp.files || []).map((f) => f.path),
-          })
-          if (codeLesson) collectedGuardrails.push(codeLesson)
-        }
-
-        // Cachear receta probada de ejecución unitaria por proyecto en Engram
+        // Cachear receta parametrizada ({{TEST_FILE}}) + buildCommand + knownPackages por proyecto en Engram
+        const parameterizedCmd = buildUnitTestCommandTemplate(
+          execCmd,
+          primaryTestFile?.path,
+          unitProjectRootDir,
+        )
+        const parameterizedCoverage = currentPlan.coverageCommand
+          ? buildUnitTestCommandTemplate(
+              currentPlan.coverageCommand,
+              primaryTestFile?.path,
+              unitProjectRootDir,
+            )
+          : undefined
+        const updatedKnownPackages = Array.from(
+          new Set([
+            ...(cachedRecipe?.knownPackages || []),
+            ...extractPublicImportedPackagesFromFiles(comp.files || []),
+          ]),
+        ).sort()
         await upsertScopedEngramArtifact<ProjectUnitTestRecipe>({
           sessionId: state.sessionId,
           scope: `project_${projectRecipeKey}`,
@@ -1773,8 +2131,10 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
             strategy: 'tether_cli',
             shell: execShell,
             workingDir: currentPlan.workingDir,
-            commandTemplate: execCmd,
-            coverageCommand: currentPlan.coverageCommand,
+            ...(currentPlan.buildCommand ? { buildCommand: currentPlan.buildCommand } : {}),
+            commandTemplate: parameterizedCmd,
+            coverageCommand: parameterizedCoverage,
+            ...(updatedKnownPackages.length > 0 ? { knownPackages: updatedKnownPackages } : {}),
             updatedAt: new Date().toISOString(),
           },
           tags: [`project:${projectRecipeKey}`, 'unit_test_recipe', 'tether_cli'],
@@ -1782,15 +2142,11 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
         break
       }
 
-      if (!initialCliError) {
-        initialCliError = `${lastCliError || lldVal.reason}\n${cliRes.output}`
-      }
-
-      // Si el fallo es de comando/shell/entorno, re-planificar shell y comando con LLM SIN tocar el código fuente
-      if (attempt < 3 && lldVal.failureKind === 'COMMAND_OR_ENV_ERROR') {
+      // Si el fallo es de comando/shell/entorno, re-planificar shell y comando con el modelo principal SIN tocar el código fuente
+      if (attempt < 2 && lldVal.failureKind === 'COMMAND_OR_ENV_ERROR') {
         lastCommandEnvError = `${lldVal.reason} | shell=${execShell || 'auto'} | cmd=${execCmd}`
         trace(
-          `[SDLCGraph] Fallo COMMAND_OR_ENV_ERROR en ${compId} (intento ${attempt}). Re-planificando shell y comando con LLM...`,
+          `[SDLCGraph] Fallo COMMAND_OR_ENV_ERROR en ${compId} (intento ${attempt}). Re-planificando shell y comando con modelo principal...`,
         )
         const replanned = await planUnitTestExecutionWithLlm({
           compId,
@@ -1802,6 +2158,7 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
           defaultSandboxMethod: defaultMethod,
           excludeStrategies: ['browser_sandbox', 'js_sandbox'],
           priorFailureContext: {
+            stage: 'unit_test',
             command: execCmd,
             shell: execShell,
             error: lldVal.reason,
@@ -1825,69 +2182,16 @@ export async function node_phase3_unit_tests(state: SDLCStateType): Promise<Part
         continue
       }
 
-      if (attempt < 3) {
-        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
-          ...state,
-          activeSkill: 'Component_Implementer',
-        })
-        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
-        const repairAssembled = assemblePhaseContext({
-          state,
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          roleId: 'Component_Implementer',
-          rolePrologue: repairRoleCtx.rolePrologue,
-          roleAddendum: `Modo Auto-Reparación Unitaria con Tether CLI (intento ${attempt}/2): Corrige los errores de compilación, cobertura o aserciones unitarias en "${compId}" (${comp.name}).`,
-          validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
-          allowedToolNames: repairTools.map((t) => t.function.name),
-          componentId: compId,
-          engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
-          verificationRouting: verificationRoutingCtx,
-          ephemeralTaskPrompt: `La validación unitaria ejecutada con Tether CLI (shell: "${execShell || 'auto'}", comando: "${execCmd}") para ${comp.name} (${compId}) ha fallado:
-Dictamen LLD: ${lastCliError || lldVal.reason}
-Salida de terminal:
-\`\`\`
-${cliRes.output.slice(0, 3000)}
-\`\`\`
-Archivos actuales del componente:
-${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
-
-Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herramienta "fs_write_file", sin añadir explicaciones ni código en la conversación.`,
-          repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
-        })
-
-        const repairLlm = await streamLlmPhase({
-          sessionId: state.sessionId,
-          phaseName: `Fase 3: Auto-reparación Tether CLI de ${compId} (intento ${attempt})`,
-          sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-          roleId: 'Component_Implementer',
-          workspacePath: authContext.workspace || undefined,
-          projectRootDir: unitProjectRootDir || undefined,
-          projectId: unitOwnerProject?.projectId || comp.projectId,
-          assembledContext: repairAssembled,
-          systemPrompt: repairAssembled.systemPrompt,
-          userPrompt: repairAssembled.userPrompt,
-          tools: repairTools,
-          defaultFallback: () => ({ content: '', thought: 'Sin fallback de reparación.' }),
-        })
-
-        const modified = await persistRepairedFiles(
-          extractCodeFilesFromLlmTurn({
-            content: repairLlm.content,
-            toolCalls: repairLlm.toolCalls,
-            subagentDeliverables: repairLlm.subagentDeliverables,
-          }),
-          'Auto-reparación CLI',
-        )
-        recordRepairAttempt(activeRepairLedger, {
-          attempt,
-          errorText: `${lastCliError || lldVal.reason} | ${cliRes.output.slice(0, 280)}`,
-          filesModified: modified,
-          changeSummary:
-            modified.length > 0 ? `Actualizados ${modified.join(', ')}` : 'Sin archivos modificados',
-          resolved: false,
-        })
-        if (modified.length === 0) break
-      }
+      // Defecto real de código, compilación, aserciones o cobertura:
+      // Paso 3.2 NO edita código ni lee ficheros; registra el fallo y devuelve control al Paso 3.1 (modelo coding).
+      recordRepairAttempt(activeRepairLedger, {
+        attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+        errorText: `${lastCliError || lldVal.reason} | ${cliRes.output.slice(0, 280)}`,
+        filesModified: [],
+        changeSummary: `Validación Tether CLI fallida en "${execCmd}" — derivando a Paso 3.1 para corrección`,
+        resolved: false,
+      })
+      break
     }
 
     unitEvidence = {
@@ -1900,12 +2204,13 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
       coverageSummary: coverageEvaluation?.summary,
       coverageStatus: coverageEvaluation?.status,
       error: lastCliError,
+      validationStages,
       reporteAgente: tetherPassed
-        ? `Verificación unitaria superada mediante Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`, comando: \`${currentPlan.command}\`).${coverageEvaluation ? ` ${coverageEvaluation.summary}` : ''}`
-        : `Fallo en verificación unitaria vía Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`, comando: \`${currentPlan.command}\`): ${lastCliError || 'Error'}.`,
+        ? `Validación completada mediante Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`${currentPlan.installCommand ? `, install: \`${currentPlan.installCommand}\`` : ''}${currentPlan.buildCommand ? `, build: \`${currentPlan.buildCommand}\`` : ''}, test: \`${currentPlan.command}\`).${coverageEvaluation ? ` ${coverageEvaluation.summary}` : ''}`
+        : `Fallo en validación vía Tether CLI (shell: \`${currentPlan.shell || 'auto'}\`): ${lastCliError || 'Error'}.`,
       resumen: tetherPassed
-        ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Tether CLI (${currentPlan.shell || 'auto'}).`
-        : `Fallo en verificación unitaria de ${comp.name} (${compId}) mediante Tether CLI: ${lastCliError || 'Aserciones fallidas'}.`,
+        ? `Componente ${comp.name} (${compId}) verificado con éxito mediante Tether CLI (${currentPlan.shell || 'auto'})${currentPlan.buildCommand ? ' con build y pruebas en verde' : ''}.`
+        : `Fallo en validación de ${comp.name} (${compId}) mediante Tether CLI: ${lastCliError || 'Aserciones fallidas'}.`,
     }
 
     progressEvent = {
@@ -1937,6 +2242,8 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
       requestId: `assist_${compId}_${Date.now().toString(36)}`,
       componentId: compId,
       phase: '3_COMPONENT_CONSTRUCTION',
+      ...(effectivePlan.installCommand ? { installCommand: effectivePlan.installCommand } : {}),
+      ...(effectivePlan.buildCommand ? { buildCommand: effectivePlan.buildCommand } : {}),
       command: effectivePlan.command,
       shell: effectivePlan.shell,
       workingDir: effectivePlan.workingDir,
@@ -2011,17 +2318,6 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
         'Reanudación solicitada por el usuario tras conectar Tether MCP como método alternativo al sandbox del navegador.',
       )
     } else if (assistedRes.mode === 'manual_output') {
-      verificationRoutingCtx = {
-        defaultMethod,
-        defaultMethodViable: false,
-        unviabilityReason: 'Validación reconducida mediante herramienta de Ejecución Manual Asistida HITL.',
-        tetherAvailable: hasTether,
-        tetherToolName: cliTool?.qualifiedName,
-        recommendedTestCommand: assistedRes.command || recommendedTestCmd,
-        assistedHitlToolName: ASSISTED_EXECUTION_TOOL_NAME,
-        activeRoute: 'assisted_hitl',
-      }
-
       const effectiveCmd = assistedRes.command || recommendedTestCmd
       const lldVal = await validateExecutionWithLld({
         command: effectiveCmd,
@@ -2029,7 +2325,7 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
         exitCode: assistedRes.exitCode,
         expectedPurpose: `Prueba unitaria asistida por humano (HITL) para el componente ${comp.name} (${compId})`,
         sessionId: state.sessionId ? String(state.sessionId) : undefined,
-        modelProfile: 'coding',
+        modelProfile: 'primary',
         customValidator: unitTestValidatorOverride ?? undefined,
       })
 
@@ -2146,129 +2442,15 @@ Guarda el archivo o archivos corregidos completos EXCLUSIVAMENTE usando la herra
           return await triggerAssistedExecutionPause(viability.reason, execError, replannedNoSandbox)
         }
       } else {
-        trace(`[SDLCGraph] Fallo en Browser Sandbox para ${compId}. Intentando auto-reparación...`)
-        const initialErrorText = execError || 'Error de renderizado en Browser Sandbox'
-        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
-          ...state,
-          activeSkill: 'Component_Implementer',
+        // Defecto funcional o visual real: Paso 3.2 registra evidencia y deriva al Paso 3.1 (coding)
+        trace(`[SDLCGraph] Fallo funcional en Browser Sandbox para ${compId}: ${execError || 'Error de renderizado'}. Derivando a Paso 3.1 para corrección.`)
+        recordRepairAttempt(activeRepairLedger, {
+          attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+          errorText: execError || 'Error de renderizado en Browser Sandbox',
+          filesModified: [],
+          changeSummary: 'Fallo en Browser Sandbox — derivando a Paso 3.1 para corrección',
+          resolved: false,
         })
-        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
-
-        for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
-          if (callbacks && state.sessionId) {
-            callbacks.onThinking?.({
-              sessionId: state.sessionId,
-              thought: `Fallo visual detectado en ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Intentando auto-reparación...`,
-              phase: 'thinking',
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            })
-          }
-
-          try {
-            const repairAssembled = assemblePhaseContext({
-              state,
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-              roleId: 'Component_Implementer',
-              rolePrologue: repairRoleCtx.rolePrologue,
-              roleAddendum: `Modo Auto-Reparación Visual (Browser Sandbox): Corrige el código o plantilla del componente "${compId}" (${comp.name}) para que supere la renderización y aserciones. Guarda los archivos completos EXCLUSIVAMENTE con "fs_write_file", sin emitir explicaciones ni código en la conversación.`,
-              validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
-              allowedToolNames: repairTools.map((t) => t.function.name),
-              componentId: compId,
-              engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
-              verificationRouting: verificationRoutingCtx,
-              ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en la verificación del navegador con el siguiente error:
-\`\`\`
-${execError || 'Error de renderizado'}
-\`\`\`
-Logs:
-\`\`\`
-${browserExec.logs.join('\n')}
-\`\`\`
-Archivos actuales completos del componente:
-${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
-
-Corrige el archivo o archivos necesarios.`,
-              repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
-            })
-
-            const repairLlm = await streamLlmPhase({
-              sessionId: state.sessionId,
-              phaseName: `Fase 3: Auto-reparación visual de ${compId} (intento ${repairAttempt})`,
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-              roleId: 'Component_Implementer',
-              workspacePath: authContext.workspace || undefined,
-              projectRootDir: unitProjectRootDir || undefined,
-              projectId: unitOwnerProject?.projectId || comp.projectId,
-              assembledContext: repairAssembled,
-              systemPrompt: repairAssembled.systemPrompt,
-              userPrompt: repairAssembled.userPrompt,
-              tools: repairTools,
-              defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-            })
-
-            const modifiedPaths = await persistRepairedFiles(
-              extractCodeFilesFromLlmTurn({
-                content: repairLlm.content,
-                toolCalls: repairLlm.toolCalls,
-                subagentDeliverables: repairLlm.subagentDeliverables,
-              }),
-              'Auto-reparación visual',
-            )
-
-            if (modifiedPaths.length === 0) {
-              break
-            }
-
-            // Reconstruir íntegramente el payload (incluyendo effectiveCode desde los .ts recién reparados)
-            browserOptions = composeBrowserSandboxPayload(compId, comp, state, defaultGen)
-            const reExec = await executeBrowserSandbox(browserOptions)
-
-            recordRepairAttempt(activeRepairLedger, {
-              attempt: repairAttempt,
-              errorText: reExec.ok ? initialErrorText : (reExec.error || execError || 'Error persistente'),
-              filesModified: modifiedPaths,
-              changeSummary: `Actualizados ${modifiedPaths.join(', ')} en Browser Sandbox`,
-              resolved: Boolean(reExec.ok),
-            })
-
-            if (reExec.ok) {
-              browserExec = reExec
-              passed = true
-              execError = undefined
-              trace(`[SDLCGraph] ✅ Auto-reparación visual exitosa para ${compId} en intento ${repairAttempt}.`)
-              const learned = await recordAndPersistLearnedGuardrail({
-                sessionId: state.sessionId,
-                scopeHint: 'unit_test',
-                componentId: compId,
-                errorText: initialErrorText,
-                repairedFiles: modifiedPaths,
-              })
-              if (learned) collectedGuardrails.push(learned)
-              break
-            } else {
-              browserExec = reExec
-              execError = reExec.error
-              const postRepairViability = detectSandboxUnviability({
-                files: comp.files || [],
-                sandboxOk: false,
-                sandboxError: execError,
-                sandboxLogs: reExec.logs,
-                runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
-              })
-              if (postRepairViability.unviable) {
-                if (hasTether && cliTool) {
-                  await executeViaTetherCliRoute(postRepairViability.reason)
-                  break
-                } else {
-                  return await triggerAssistedExecutionPause(postRepairViability.reason, execError)
-                }
-              }
-            }
-          } catch (err) {
-            trace(`[SDLCGraph] Error en auto-reparación visual de ${compId}: ${err}`)
-            break
-          }
-        }
       }
     }
 
@@ -2343,127 +2525,15 @@ Corrige el archivo o archivos necesarios.`,
           return await triggerAssistedExecutionPause(viability.reason, execError, replannedNoSandbox)
         }
       } else {
-        trace(`[SDLCGraph] Prueba unitaria fallida para ${compId}. Intentando auto-reparación...`)
-        const initialErrorText = execError || 'Aserciones unitarias no superadas'
-        const repairRoleCtx = RuntimeSkillLoader.resolveContext({
-          ...state,
-          activeSkill: 'Component_Implementer',
+        // Defecto funcional real: Paso 3.2 registra evidencia y deriva al Paso 3.1 (coding)
+        trace(`[SDLCGraph] Fallo funcional en Sandbox JS para ${compId}: ${execError || 'Aserciones no superadas'}. Derivando a Paso 3.1 para corrección.`)
+        recordRepairAttempt(activeRepairLedger, {
+          attempt: (state.componentRepairCounts?.[compId] ?? 0) + 1,
+          errorText: execError || 'Aserciones unitarias no superadas en Sandbox JS',
+          filesModified: [],
+          changeSummary: 'Fallo en Sandbox JS — derivando a Paso 3.1 para corrección',
+          resolved: false,
         })
-        const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
-
-        for (let repairAttempt = 1; repairAttempt <= 2 && !passed; repairAttempt++) {
-          if (callbacks && state.sessionId) {
-            callbacks.onThinking?.({
-              sessionId: state.sessionId,
-              thought: `Fallo detectado en pruebas de ${compId} (intento ${repairAttempt}/2): "${execError || 'Error'}". Iniciando auto-reparación...`,
-              phase: 'thinking',
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-            })
-          }
-
-          try {
-            const repairAssembled = assemblePhaseContext({
-              state,
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-              roleId: 'Component_Implementer',
-              rolePrologue: repairRoleCtx.rolePrologue,
-              roleAddendum: `Modo Auto-Reparación Unitaria (JS Sandbox): Corrige el código del componente "${compId}" (${comp.name}) para que supere sus pruebas unitarias y aserciones. Guarda los archivos completos EXCLUSIVAMENTE con "fs_write_file", sin emitir explicaciones ni código en la conversación.`,
-              validatedMcpSupplement: repairRoleCtx.mcpPromptSupplement,
-              allowedToolNames: repairTools.map((t) => t.function.name),
-              componentId: compId,
-              engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract),
-              verificationRouting: verificationRoutingCtx,
-              ephemeralTaskPrompt: `El componente ${comp.name} (${compId}) ha fallado en sus pruebas unitarias con el siguiente error:
-\`\`\`
-${execError || 'Aserciones no superadas'}
-\`\`\`
-Logs de ejecución:
-\`\`\`
-${sandboxExec.logs.join('\n')}
-\`\`\`
-Archivos actuales completos del componente:
-${(comp.files || []).map((f) => `--- "${f.path}" ---\n${f.content}`).join('\n\n')}
-
-Corrige el archivo o archivos necesarios para resolver este fallo.`,
-              repairLedgerMarkdown: formatRepairAttemptLedgerMarkdown(activeRepairLedger),
-            })
-
-            const repairLlm = await streamLlmPhase({
-              sessionId: state.sessionId,
-              phaseName: `Fase 3: Auto-reparación de ${compId} (intento ${repairAttempt})`,
-              sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-              roleId: 'Component_Implementer',
-              workspacePath: authContext.workspace || undefined,
-              projectRootDir: unitProjectRootDir || undefined,
-              projectId: unitOwnerProject?.projectId || comp.projectId,
-              assembledContext: repairAssembled,
-              systemPrompt: repairAssembled.systemPrompt,
-              userPrompt: repairAssembled.userPrompt,
-              tools: repairTools,
-              defaultFallback: () => ({ content: '', thought: 'No se generó corrección en fallback.' }),
-            })
-
-            const modifiedPaths = await persistRepairedFiles(
-              extractCodeFilesFromLlmTurn({
-                content: repairLlm.content,
-                toolCalls: repairLlm.toolCalls,
-                subagentDeliverables: repairLlm.subagentDeliverables,
-              }),
-              'Auto-reparación unitaria',
-            )
-
-            if (modifiedPaths.length === 0) {
-              break
-            }
-
-            scriptToRun = composeJsSandboxScript(compId, comp, defaultGen)
-            const reTest = await executeSandboxedJs(scriptToRun)
-            recordRepairAttempt(activeRepairLedger, {
-              attempt: repairAttempt,
-              errorText: reTest.ok ? initialErrorText : (reTest.error || execError || 'Aserciones fallidas'),
-              filesModified: modifiedPaths,
-              changeSummary: `Actualizados ${modifiedPaths.join(', ')} en JS Sandbox`,
-              resolved: Boolean(reTest.ok),
-            })
-
-            if (reTest.ok) {
-              sandboxExec = reTest
-              passed = true
-              execError = undefined
-              trace(`[SDLCGraph] ✅ Auto-reparación exitosa para ${compId}. Pruebas unitarias superadas en intento ${repairAttempt}.`)
-              const learned = await recordAndPersistLearnedGuardrail({
-                sessionId: state.sessionId,
-                scopeHint: 'unit_test',
-                componentId: compId,
-                errorText: initialErrorText,
-                repairedFiles: modifiedPaths,
-              })
-              if (learned) collectedGuardrails.push(learned)
-              break
-            } else {
-              sandboxExec = reTest
-              execError = reTest.error
-              const postRepairViability = detectSandboxUnviability({
-                files: comp.files || [],
-                sandboxOk: false,
-                sandboxError: execError,
-                sandboxLogs: reTest.logs,
-                runtime: state.projectScaffold?.runtime || state.frameworkConfig?.runtime,
-              })
-              if (postRepairViability.unviable) {
-                if (hasTether && cliTool) {
-                  await executeViaTetherCliRoute(postRepairViability.reason)
-                  break
-                } else {
-                  return await triggerAssistedExecutionPause(postRepairViability.reason, execError)
-                }
-              }
-            }
-          } catch (repairErr) {
-            trace(`[SDLCGraph] Error durante auto-reparación de ${compId}: ${repairErr}`)
-            break
-          }
-        }
       }
     }
 
@@ -2512,7 +2582,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     [compId]: passed ? 0 : nextComponentRepairs,
   }
 
-  if (!passed && nextComponentRepairs >= 3) {
+  if (!passed && nextComponentRepairs >= 4) {
     return {
       ...(await triggerAssistedExecutionPause(
         `El componente ${comp.name} (${compId}) mantiene errores tras ${prevComponentRepairs} ciclos automáticos de reparación y RCA (${unitEvidence.error || 'fallo persistente'}). Se solicita asistencia para validar o corregir la ejecución.`,
@@ -2523,21 +2593,6 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     }
   }
 
-  const resolvedSkill = RuntimeSkillLoader.resolveContext({
-    ...state,
-    activeSkill: 'UnitTest_Engineer',
-  })
-
-  const unitScaffoldContract = buildComponentScaffoldContract({
-    component: compGraph[compId],
-    phaseOrigin: '2_TECHNICAL_DESIGN_GATE',
-    scaffold: state.projectScaffold,
-    projects: state.projects,
-    frameworkConfig: state.frameworkConfig,
-    declaredDependencies: state.declaredDependencies,
-    chosenDesign: state.technicalDesigns?.[compId]?.[0],
-  })
-
   const verificationEnvLabel =
     unitEvidence.modo === 'tether_cli'
       ? `Tether CLI (${recommendedTestCmd})`
@@ -2547,105 +2602,34 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
           ? 'Browser Iframe Sandbox (DOM, CSS y Renderizado Visual)'
           : 'Sandbox JS Seguro'
 
-  const unitReportAssembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-    roleId: 'UnitTest_Engineer',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum:
-      `Redacta el informe formal de verificación unitaria en Markdown estructurado y profesional conforme a las siguientes pautas estrictas:\n` +
-      `1. Encabezado principal: ### Informe de Verificación Unitaria: \`${compId}\`\n` +
-      `2. Metadatos del informe en líneas separadas:\n` +
-      `   * **Cliente:** LocalLoop\n` +
-      `   * **Proyecto:** ${state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle || state.marketArchStandard || 'Arquitectura LocalLoop'}\n` +
-      `   * **Responsable de QA:** UnitTest_Engineer\n` +
-      `   * **Estado del Componente:** ${passed ? '✅ **PASS**' : '❌ **FAIL**'}\n` +
-      `3. Secciones numeradas con encabezados Markdown claros (ej. ### 1. Resumen Ejecutivo, ### 2. Detalles del Entorno de Pruebas, ### 3. Resultados de las Pruebas, ### 4. Evidencia Visual, ### 5. Conclusiones y Recomendaciones).\n` +
-      `4. Resultados de las pruebas: DEBEN presentarse en una tabla Markdown estándar GFM con columnas (| ID | Descripción de la Prueba | Resultado | Observaciones |), incluyendo saltos de línea normales entre filas y usando ${passed ? '✅ PASS' : '❌ FAIL'} en la columna Resultado.\n` +
-      `5. Logs y capturas DOM: DEBEN envolverse en bloques de código cercados con triple acento grave (\`\`\`log y \`\`\`html).\n` +
-      `6. NO generes etiquetas HTML crudas ni estilos en línea (no uses <span style="..."> ni <div align="...">); usa exclusivamente Markdown estándar puro.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-    componentId: compId,
-    engramSliceMarkdown: formatComponentScaffoldContractMarkdown(scaffoldContract ?? unitScaffoldContract),
-    verificationRouting: verificationRoutingCtx,
-    ephemeralTaskPrompt:
-      `Componente: ${comp.name} (\`${compId}\`)\n` +
-      `Entorno de Verificación: ${verificationEnvLabel}\n` +
-      `Resultado General: ${passed ? 'Superado (PASS)' : 'Fallo en Pruebas (FAIL)'}.\n` +
-      (unitEvidence.error ? `Error detectado: ${unitEvidence.error}\n` : '') +
-      `\nLogs de Ejecución:\n` +
-      `\`\`\`log\n` +
-      `${unitEvidence.logs?.join('\n') || (passed ? 'Aserciones de contratos y lógica superadas sin incidencias.' : `Fallo: ${unitEvidence.error || 'Aserciones fallidas'}`)}\n` +
-      `\`\`\`\n` +
-      (unitEvidence.domSnapshot
-        ? `\nSnapshot del DOM Capturado:\n\`\`\`html\n${unitEvidence.domSnapshot.slice(0, 500)}\n\`\`\`\n`
-        : '') +
-      `\nGenera el informe formal de verificación unitaria en Markdown siguiendo rigurosamente las pautas de formato.`,
-  })
+  const projectLabel =
+    unitOwnerProject?.frameworkTitle ||
+    state.frameworkConfig?.framework ||
+    state.projectScaffold?.frameworkTitle ||
+    state.marketArchStandard ||
+    'Arquitectura LocalLoop'
 
-  const llmUnitReport = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: `Fase 3: Pruebas Unitarias — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
-    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-    roleId: 'UnitTest_Engineer',
-    workspacePath: authContext.workspace || undefined,
-    modelProfile: 'primary',
-    assembledContext: unitReportAssembled,
-    systemPrompt: unitReportAssembled.systemPrompt,
-    userPrompt: unitReportAssembled.userPrompt,
-    tools: resolvedSkill.tools,
-    defaultFallback: () => ({
-      content:
-        `### ${passed ? '🔨' : '❌'} Fase 3: Construcción & Pruebas Unitarias — \`${compId}\`\n\n` +
-        `#### 1. Archivos Fuente Generados (${compGraph[compId].targetPaths?.length || 1} ficheros)\n` +
-        (compGraph[compId].targetPaths || [compGraph[compId].targetPath || `src/modules/${compId}.ts`])
-          .map((p) => `* \`${p}\``)
-          .join('\n') +
-        `\n\n#### 2. Evidencias de Pruebas Unitarias (${verificationEnvLabel})\n` +
-        `* **Resultado:** ${passed ? '✅ **SUPERADO (Aserciones y Contratos Exitosos)**' : `❌ **FALLIDO (${unitEvidence.error || 'Error en ejecución de pruebas'})**`}\n` +
-        `* **Modo de Verificación:** \`${unitEvidence.modo}\`\n` +
-        `* **Aserciones Verificadas:**\n` +
-        (passed
-          ? `  - \`[PASS]\` Instanciación e integridad de contratos conforme a \`${state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle || state.marketArchStandard}\`.\n` +
-            `  - \`[PASS]\` Validación defensiva y manejo de eventos/excepciones.\n` +
-            (isBrowserComp && unitEvidence.modo === 'browser_iframe_sandbox'
-              ? `  - \`[PASS]\` Integridad de elementos DOM, layout visual y renderizado en navegador.\n`
-              : `  - \`[PASS]\` Happy path: Ejecución de lógica de negocio y verificación de contratos.\n`)
-          : `  - \`[FAIL]\` Ejecución fallida: ${unitEvidence.error || 'Aserciones no superadas'}.\n` +
-            `  - \`[RECOVERY]\` Activando camino de autorecuperación sobre \`${compId}\` (intento #${nextComponentRepairs}).\n`) +
-        (unitEvidence.domSnapshot
-          ? `\n* **Snapshot DOM de Navegador:**\n\`\`\`html\n${unitEvidence.domSnapshot.slice(0, 400)}...\n\`\`\`\n`
-          : '') +
-        (unitEvidence.screenshotDataUrl
-          ? `* **Evidencia Visual:** Captura visual registrada en artefacto de sesión (Screenshot SVG/DataURL).\n`
-          : '') +
-        `* **Estado en Grafo Fin-Inicio:** Componente \`${compId}\` en estado \`${compGraph[compId].status}\`. ${
-          passed
-            ? 'Desbloqueando componentes dependientes.'
-            : nextComponentRepairs === 1
-              ? 'Realimentando directamente a construcción de Fase 3 para autocorrección.'
-              : 'Escalando a Fase 5 (Resiliencia & RCA) para diagnóstico estructural.'
-        }`,
-      thought: `Validando aserciones en ${verificationEnvLabel} para ${comp.name}... Resultado: ${passed ? 'PASS' : 'FAIL'}`,
-    }),
+  const reportMarkdown = buildDeterministicUnitVerificationReportMarkdown({
+    compId,
+    comp: compGraph[compId],
+    projectLabel,
+    verificationEnvLabel,
+    passed,
+    unitEvidence,
+    filePaths:
+      compGraph[compId].targetPaths ||
+      (compGraph[compId].files || []).map((f) => f.path),
+    isBrowserComp,
+    nextComponentRepairs,
+    componentStatus: compGraph[compId].status,
+    plannedBy: activePlan.plannedBy,
+    workingDir: activePlan.workingDir,
   })
-
-  // Si el propio LLM de UnitTest_Engineer invocó explícitamente `request_assisted_execution` durante su turno
-  const explicitAssistCall = llmUnitReport.toolCalls.find(
-    (tc) => tc.name === ASSISTED_EXECUTION_TOOL_NAME,
-  )
-  if (!passed && explicitAssistCall && !hasTether) {
-    return await triggerAssistedExecutionPause(
-      String(explicitAssistCall.args.reason || 'Solicitada ejecución asistida por UnitTest_Engineer.'),
-      unitEvidence.error,
-    )
-  }
 
   const phase3Msg = {
     role: 'assistant' as const,
-    content: llmUnitReport.content,
-    thought: llmUnitReport.thought,
+    content: reportMarkdown,
+    thought: `Validación unitaria (Paso 3.2) completada en ${verificationEnvLabel} para ${comp.name}: ${passed ? 'PASS' : 'FAIL'}.`,
   }
 
   await emitSDLCProgress(
@@ -2653,7 +2637,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     phase3Msg,
     verifiedSummary,
     '3_COMPONENT_CONSTRUCTION',
-    llmUnitReport.tokenUsage,
+    undefined,
     `Fase 3: Verificación Unitaria (${compId})`,
   )
 
@@ -2725,12 +2709,12 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
 
   // Determinar ruta de salida:
   // - Si passed: liberar activeComponentId (null) para que component_scheduler despache el siguiente componente del DAG.
-  // - Si !passed y nextComponentRepairs === 1: mantener activeComponentId e inyectar realimentación efímera hacia phase3_implement_component.
-  // - Si !passed y nextComponentRepairs === 2: escalar a phase5_resilience (RCA) para diagnóstico de causa raíz y remediación.
-  const nextPhase = !passed && nextComponentRepairs === 2 ? '5_STRATEGIC_RESILIENCE' : '3_COMPONENT_CONSTRUCTION'
+  // - Si !passed y nextComponentRepairs <= 2: mantener activeComponentId e inyectar realimentación efímera hacia phase3_implement_component (Paso 3.1, modelo coding).
+  // - Si !passed y nextComponentRepairs === 3: escalar a phase5_resilience (RCA) para diagnóstico de causa raíz y remediación.
+  const nextPhase = !passed && nextComponentRepairs === 3 ? '5_STRATEGIC_RESILIENCE' : '3_COMPONENT_CONSTRUCTION'
   const nextActiveCompId = passed ? null : compId
   const nextEphemeralContext =
-    !passed && nextComponentRepairs === 1
+    !passed && nextComponentRepairs <= 2
       ? {
           unitFailureRemediation: {
             componentId: compId,
@@ -2756,7 +2740,7 @@ Corrige el archivo o archivos necesarios para resolver este fallo.`,
     activeComponentId: nextActiveCompId,
     activeSkill: passed
       ? 'UnitTest_Engineer'
-      : nextComponentRepairs === 2
+      : nextComponentRepairs === 3
         ? 'RootCause_Analyzer'
         : 'Component_Implementer',
     currentPhase: nextPhase,

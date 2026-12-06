@@ -13,6 +13,7 @@ import type {
 } from '../sdlc-state'
 import {
   hasExplicitFileExtension,
+  isTestFilePath,
   resolveComponentProjectContext,
   scopePathToProjectRoot,
 } from '../sdlc/project-paths'
@@ -33,7 +34,7 @@ export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOO
    - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), y (C) build básico inicial mediante HITL obligatorio analizando la salida completa antes de pasar a Fase 2. Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
    - Fase 2.1 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
    - Fase 2.2 (Validación Gatekeeper): Validador estricto y breve del diseño generado en Fase 2.1. TERMINANTEMENTE PROHIBIDO rediseñar, redactar interfaces, diagramas de secuencia/flujo, tablas de datos o inventarios de ficheros. Su única responsabilidad es dictaminar si el diseño de Fase 2.1 cumple o no con la funcionalidad solicitada, la arquitectura de solución de Fase 1 y las integraciones con sus dependencias, generando realimentación accionable hacia Fase 2.1 ante incumplimientos.
-   - Fase 3 (Desarrollo DDD y Pruebas): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas, con visibilidad acotada a la carpeta de cada proyecto. Enfoque DDD obligatorio, nunca se omiten pruebas y se exige cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%).
+   - Fase 3 (Desarrollo DDD y Validación Unitaria en 2 Pasos): Paso 3.1 (Codificación Integral): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas del componente completo en un solo paso, con visibilidad acotada a la carpeta de cada proyecto, enfoque DDD obligatorio y cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%). Paso 3.2 (Validación Unitaria): valida exclusivamente con el modelo principal y el contexto acotado de Fase 1 del componente ejecutando en orden estricto: (1) instalación previa de librerías públicas si el componente las requiere, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias, sin lecturas individuales de ficheros ni edición de código.
    - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
 2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
 3. Persistencia Controlada en Workspace: Toda escritura con \`fs_write_file\` está sujeta a la política de rutas de tu rol/fase. La documentación de LocalLoop se almacena bajo \`.localloop/[proyecto(opcional)]/doc/...\`.
@@ -736,5 +737,293 @@ export function assemblePhaseContext(params: AssemblePhaseContextParams): Assemb
     roleId: params.roleId,
     allowedToolNames: params.allowedToolNames ? [...params.allowedToolNames].sort() : undefined,
     breakdown,
+  }
+}
+
+export interface ScopedPhase1ComponentTestContext {
+  componentId: string
+  projectRootDir: string
+  projectName: string
+  stackTitle: string
+  runtime: string
+  archetype: string
+  packageManager: string
+  testRunner: string
+  testDir: string
+  declaredSetupCmd: string
+  declaredTestCmd: string
+  declaredBuildCmd: string
+  declaredCoverageCmd: string
+  declaredDependencies: string[]
+  externalPackagesImported: string[]
+  missingDeclaredPackages: string[]
+  componentBlueprint: string
+  implFilePaths: string[]
+  testFilePaths: string[]
+  contextMarkdown: string
+}
+
+const NODE_BUILTIN_MODULES_SET = new Set([
+  'assert', 'async_hooks', 'buffer', 'child_process', 'cluster', 'console', 'constants',
+  'crypto', 'dgram', 'diagnostics_channel', 'dns', 'domain', 'events', 'fs', 'http',
+  'http2', 'https', 'inspector', 'module', 'net', 'os', 'path', 'perf_hooks', 'process',
+  'punycode', 'querystring', 'readline', 'repl', 'stream', 'string_decoder', 'sys',
+  'test', 'timers', 'tls', 'trace_events', 'tty', 'url', 'util', 'v8', 'vm', 'wasi',
+  'worker_threads', 'zlib',
+])
+
+const PYTHON_STDLIB_SET = new Set([
+  'abc', 'argparse', 'asyncio', 'base64', 'collections', 'contextlib', 'copy', 'csv',
+  'dataclasses', 'datetime', 'decimal', 'enum', 'functools', 'glob', 'hashlib', 'hmac',
+  'http', 'importlib', 'inspect', 'io', 'itertools', 'json', 'logging', 'math', 'os',
+  'pathlib', 'pickle', 'platform', 'queue', 'random', 're', 'secrets', 'shutil', 'signal',
+  'socket', 'sqlite3', 'ssl', 'statistics', 'string', 'struct', 'subprocess', 'sys',
+  'tempfile', 'threading', 'time', 'traceback', 'typing', 'unittest', 'urllib', 'uuid',
+  'warnings', 'weakref', 'xml', 'zipfile',
+])
+
+function normalizeJsPackageName(specifier: string): string | null {
+  const clean = specifier.trim()
+  if (!clean || clean.startsWith('.') || clean.startsWith('/') || clean.startsWith('#') || clean.startsWith('node:')) {
+    return null
+  }
+  if (/^(?:virtual:|@\/|~\/|src\/|app\/|lib\/|tests\/)/i.test(clean)) return null
+  if (clean.startsWith('@')) {
+    const parts = clean.split('/')
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : null
+  }
+  const pkg = clean.split('/')[0]
+  if (!pkg || NODE_BUILTIN_MODULES_SET.has(pkg) || /^(?:dom|html|browser|std)$/i.test(pkg)) {
+    return null
+  }
+  return pkg
+}
+
+/**
+ * Extrae de forma determinista (0 llamadas LLM) los nombres de librerías/paquetes públicos
+ * importados por los ficheros (implementación y tests) de un componente para validar
+ * si requieren instalación previa desde repositorios públicos antes de build y tests.
+ */
+export function extractPublicImportedPackagesFromFiles(
+  files: Array<{ path: string; content: string }>,
+): string[] {
+  const pkgs = new Set<string>()
+
+  for (const file of files || []) {
+    const path = (file.path || '').toLowerCase()
+    const content = file.content || ''
+    if (!content.trim()) continue
+
+    // JS / TS / JSX / TSX / Vue / Svelte
+    if (/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte)$/i.test(path)) {
+      const importFromRe = /\b(?:import|export)\s+(?:type\s+)?[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/g
+      let m: RegExpExecArray | null
+      while ((m = importFromRe.exec(content)) !== null) {
+        const pkg = normalizeJsPackageName(m[1])
+        if (pkg) pkgs.add(pkg)
+      }
+      const sideEffectImportRe = /^\s*import\s+['"]([^'"]+)['"]/gm
+      while ((m = sideEffectImportRe.exec(content)) !== null) {
+        const pkg = normalizeJsPackageName(m[1])
+        if (pkg) pkgs.add(pkg)
+      }
+      const requireRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+      while ((m = requireRe.exec(content)) !== null) {
+        const pkg = normalizeJsPackageName(m[1])
+        if (pkg) pkgs.add(pkg)
+      }
+      continue
+    }
+
+    // Python
+    if (path.endsWith('.py')) {
+      const pyImportRe = /^\s*(?:from\s+([a-zA-Z0-9_]+)(?:\.[a-zA-Z0-9_.]+)?\s+import|import\s+([a-zA-Z0-9_]+))/gm
+      let m: RegExpExecArray | null
+      while ((m = pyImportRe.exec(content)) !== null) {
+        const mod = (m[1] || m[2] || '').trim()
+        if (mod && !mod.startsWith('_') && !PYTHON_STDLIB_SET.has(mod) && mod !== 'app' && mod !== 'src') {
+          pkgs.add(mod)
+        }
+      }
+      continue
+    }
+
+    // Go (módulos externos con dominio tipo github.com/..., golang.org/...)
+    if (path.endsWith('.go')) {
+      const goImportRe = /"([a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\/[^"]+)"/g
+      let m: RegExpExecArray | null
+      while ((m = goImportRe.exec(content)) !== null) {
+        if (m[1]) pkgs.add(m[1])
+      }
+      continue
+    }
+
+    // Dart / Flutter
+    if (path.endsWith('.dart')) {
+      const dartPkgRe = /^\s*import\s+['"]package:([a-zA-Z0-9_]+)\//gm
+      let m: RegExpExecArray | null
+      while ((m = dartPkgRe.exec(content)) !== null) {
+        const pkg = m[1]?.trim()
+        if (pkg && pkg !== 'flutter' && pkg !== 'flutter_test') {
+          pkgs.add(pkg)
+        }
+      }
+    }
+  }
+
+  return Array.from(pkgs).sort()
+}
+
+/**
+ * Construye un slice mínimo y acotado del contexto de Fase 1 correspondiente EXCLUSIVAMENTE
+ * al componente concreto a validar en Paso 3.2 (Validación mediante instalación previa, build y tests).
+ * Evita inyectar Fase 0 completa, architectureOverview global o blueprints de otros componentes,
+ * minimizando drásticamente el prefill en el modelo principal (`primary`).
+ */
+export function buildScopedPhase1ComponentTestContext(params: {
+  state: Partial<SDLCStateType>
+  compId: string
+  comp: ComponentNode
+}): ScopedPhase1ComponentTestContext {
+  const { state, compId, comp } = params
+  const projectCtx = resolveComponentProjectContext(comp, {
+    projects: state.projects || [],
+    projectScaffold: state.projectScaffold ?? null,
+  })
+  const ownerProject = projectCtx.ownerProject
+  const projectRootDir = projectCtx.projectRootDir || '.'
+  const projectName = ownerProject?.name || 'principal'
+
+  const phase1Anchor = state.globalPhase1Anchor
+  const p1Stack = phase1Anchor?.stackAndConventions
+
+  const stackTitle =
+    ownerProject?.frameworkTitle ||
+    state.frameworkConfig?.framework ||
+    state.projectScaffold?.frameworkTitle ||
+    p1Stack?.framework ||
+    state.marketArchStandard ||
+    'Stack del proyecto'
+  const runtime =
+    ownerProject?.runtime ||
+    state.projectScaffold?.runtime ||
+    state.frameworkConfig?.runtime ||
+    p1Stack?.runtime ||
+    'desconocido'
+  const archetype =
+    ownerProject?.archetype ||
+    state.projectScaffold?.archetype ||
+    state.frameworkConfig?.archetype ||
+    p1Stack?.archetype ||
+    'GENERAL'
+  const packageManager =
+    ownerProject?.packageManager ||
+    state.frameworkConfig?.packageManager ||
+    state.projectScaffold?.packageManager ||
+    p1Stack?.packageManager ||
+    ''
+  const testRunner =
+    state.projectScaffold?.testing?.unitTestRunner ||
+    state.frameworkConfig?.testRunner ||
+    p1Stack?.testRunner ||
+    ''
+  const declaredSetupCmd =
+    ownerProject?.setupCmd ||
+    state.projectScaffold?.lifecycle?.setupCmd ||
+    p1Stack?.lifecycleCommands?.setup ||
+    ''
+  const declaredTestCmd =
+    ownerProject?.testCmd ||
+    state.projectScaffold?.lifecycle?.testCmd ||
+    state.frameworkConfig?.testCommand ||
+    p1Stack?.lifecycleCommands?.test ||
+    ''
+  const declaredBuildCmd =
+    ownerProject?.buildCmd ||
+    state.frameworkConfig?.buildCommand ||
+    state.projectScaffold?.lifecycle?.buildCmd ||
+    ''
+  const declaredCoverageCmd =
+    ownerProject?.coverageCmd ||
+    state.projectScaffold?.lifecycle?.coverageCmd ||
+    ''
+
+  const declaredDepsSet = new Set<string>([
+    ...Object.keys(state.projectScaffold?.dependencies?.runtime || {}),
+    ...Object.keys(state.projectScaffold?.dependencies?.devOrTest || {}),
+    ...Object.keys(state.declaredDependencies || {}),
+    ...Object.keys(state.declaredDevDependencies || {}),
+    ...Object.keys(p1Stack?.declaredDependencies || {}),
+    ...Object.keys(p1Stack?.declaredDevDependencies || {}),
+  ])
+  const declaredDependencies = Array.from(declaredDepsSet).sort()
+
+  const compFiles = comp.files || []
+  const testFilePaths = compFiles
+    .filter((f) => isTestFilePath(f.path, projectCtx.testDir))
+    .map((f) => f.path)
+  const implFilePaths = compFiles
+    .filter((f) => !isTestFilePath(f.path, projectCtx.testDir))
+    .map((f) => f.path)
+
+  const externalPackagesImported = extractPublicImportedPackagesFromFiles(compFiles)
+  const declaredLower = new Set(declaredDependencies.map((d) => d.toLowerCase()))
+  const missingDeclaredPackages = externalPackagesImported.filter(
+    (pkg) => !declaredLower.has(pkg.toLowerCase()),
+  )
+
+  const componentBlueprint =
+    phase1Anchor?.componentBlueprints?.[compId] ||
+    `${comp.name} (${compId}) | Responsabilidad: ${comp.description}${
+      comp.dependsOn && comp.dependsOn.length > 0
+        ? ` | Depende de: ${comp.dependsOn.join(', ')}`
+        : ''
+    }`
+
+  const hitlDirectives = phase1Anchor?.userHitlDirectives?.trim()
+  const lines: string[] = [
+    `[CONTEXTO ACOTADO DE FASE 1 — COMPONENTE \`${compId}\`]`,
+    `- Componente: ${comp.name} (\`${compId}\`)`,
+    `- Alcance de Fase 1 del componente: ${componentBlueprint}`,
+    `- Proyecto propietario: ${projectName} | Carpeta raíz (\`workingDir\`): \`${projectRootDir}\``,
+    `- Stack / Tecnología: ${stackTitle} | Runtime: ${runtime} | Arquetipo: ${archetype}${packageManager ? ` | Gestor: ${packageManager}` : ''}${testRunner ? ` | TestRunner: ${testRunner}` : ''}`,
+    `- Directorio de pruebas: \`${projectCtx.testDir}\``,
+    ...(declaredSetupCmd ? [`- Comando de instalación/setup declarado: \`${declaredSetupCmd}\``] : []),
+    ...(declaredBuildCmd ? [`- Comando de build/compilación declarado (OBLIGATORIO antes de tests): \`${declaredBuildCmd}\``] : []),
+    ...(declaredTestCmd ? [`- Comando de test declarado: \`${declaredTestCmd}\``] : []),
+    ...(declaredCoverageCmd ? [`- Comando de cobertura declarado: \`${declaredCoverageCmd}\``] : []),
+    ...(declaredDependencies.length > 0
+      ? [`- Librerías declaradas en manifiestos del proyecto: ${declaredDependencies.join(', ')}`]
+      : []),
+    `- Librerías externas/públicas importadas por este componente (código + tests): ${externalPackagesImported.length > 0 ? externalPackagesImported.join(', ') : '(ninguna detectada)'}`,
+    ...(missingDeclaredPackages.length > 0
+      ? [`- ⚠️ Librerías públicas importadas NO presentes aún en manifiestos (requieren instalación previa antes de build y tests): ${missingDeclaredPackages.join(', ')}`]
+      : []),
+    ...(hitlDirectives ? [`- Directrices HITL Fase 1: ${hitlDirectives.slice(0, 320)}`] : []),
+    `- Ficheros de implementación del componente: ${implFilePaths.map((p) => `\`${p}\``).join(', ') || '(ninguno registrado)'}`,
+    `- Ficheros de pruebas unitarias del componente: ${testFilePaths.map((p) => `\`${p}\``).join(', ') || '(ninguno registrado)'}`,
+  ]
+
+  return {
+    componentId: compId,
+    projectRootDir,
+    projectName,
+    stackTitle,
+    runtime,
+    archetype,
+    packageManager,
+    testRunner,
+    testDir: projectCtx.testDir,
+    declaredSetupCmd,
+    declaredTestCmd,
+    declaredBuildCmd,
+    declaredCoverageCmd,
+    declaredDependencies,
+    externalPackagesImported,
+    missingDeclaredPackages,
+    componentBlueprint,
+    implFilePaths,
+    testFilePaths,
+    contextMarkdown: lines.join('\n'),
   }
 }

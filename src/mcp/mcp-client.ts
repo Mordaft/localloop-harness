@@ -367,7 +367,7 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
   },
   {
     roleId: 'Component_Implementer',
-    description: 'Fase 3.1 - Implementador de Componentes y Construcción',
+    description: 'Fase 3.1 - Codificación Integral de Componente (Código + Tests Unitarios en un Paso)',
     primaryCategories: [
       'CLI_EXECUTION_AND_BUILD',
       'FILESYSTEM_AND_WORKSPACE',
@@ -376,20 +376,19 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
     ],
     secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
     usageDirective:
-      'Prioriza el uso de las herramientas MCP de ejecución CLI, construcción y sistema de archivos para compilar, instalar dependencias, escribir código y verificar que el componente construye sin errores. Utiliza Context7 activamente para la documentación oficial y ejemplos de código vigentes de librerías.',
+      'Implementa en un solo paso todo el código DDD y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas CLI en este paso, ya que se validan en Fase 3.2). Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
   },
   {
     roleId: 'UnitTest_Engineer',
-    description: 'Fase 3.2 - Ingeniero de Pruebas Unitarias y Verificación Técnica',
+    description: 'Fase 3.2 - Validación mediante Ejecución de Pruebas Unitarias (Modelo Principal)',
     primaryCategories: [
       'TESTING_AND_VALIDATION',
       'CLI_EXECUTION_AND_BUILD',
-      'FILESYSTEM_AND_WORKSPACE',
       'DOCUMENTATION_AND_KNOWLEDGE',
     ],
     secondaryCategories: ['OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
     usageDirective:
-      'Invoca las herramientas MCP de testing y CLI para ejecutar suites de pruebas unitarias, compilación de tipos y cobertura real sobre el componente implementado. Emplea Context7 para APIs de testing actualizadas.',
+      'Valida el componente lanzando exclusivamente sus pruebas unitarias vía Tether CLI (o Sandbox/HITL) a partir del contexto acotado de Fase 1, sin lecturas individuales de ficheros ni edición de código.',
   },
   {
     roleId: 'E2EAutomation_Runner',

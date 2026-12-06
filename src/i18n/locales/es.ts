@@ -170,7 +170,7 @@ export const es: TranslationDictionary = {
     stableToolCatalogDisabled: 'Deshabilitado (Solo herramientas del rol activo)',
     codingConnEyebrow: 'MODELO DEDICADO DE PROGRAMACIÓN Y PRUEBAS UNITARIAS (OPCIONAL)',
     codingConnTitle: 'Runtime SLM/LLM para código y pruebas unitarias',
-    codingConnDesc: 'Opcional. Se utiliza exclusivamente para generación/reparación de código y pruebas unitarias (Fase 3 y sub-agentes de programación). Si no se activa, se usa el modelo principal.',
+    codingConnDesc: 'Opcional. Se utiliza exclusivamente para la codificación y reparación de código y pruebas unitarias (Paso 3.1 y sub-agentes de programación). La validación mediante ejecución de tests (Paso 3.2) utiliza siempre el modelo principal. Si no se activa, todo usa el modelo principal.',
     codingEnabledLabel: 'Usar modelo dedicado para programación y pruebas unitarias',
     codingEnabledHint: 'Cuando está desactivado, todas las fases operan únicamente con el modelo principal.',
     codingBadgeActive: 'Activo (Programación y Unit Tests)',

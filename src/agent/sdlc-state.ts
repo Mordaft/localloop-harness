@@ -463,6 +463,10 @@ export interface AssistedExecutionRequest {
   requestId: string
   componentId?: string
   phase: SdlcPhase
+  /** Comando previo opcional para instalar librerías públicas requeridas antes de build y tests */
+  installCommand?: string
+  /** Comando obligatorio de compilación/build previo a las pruebas unitarias (si aplica al stack) */
+  buildCommand?: string
   command: string
   shell?: string
   workingDir?: string

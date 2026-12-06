@@ -170,7 +170,7 @@ export const en: TranslationDictionary = {
     stableToolCatalogDisabled: 'Disabled (Active role tools only)',
     codingConnEyebrow: 'DEDICATED CODING & UNIT TESTING MODEL (OPTIONAL)',
     codingConnTitle: 'SLM/LLM runtime for coding & unit tests',
-    codingConnDesc: 'Optional. Used exclusively for code implementation/repair and unit testing (Phase 3 and coding sub-agents). If disabled or unconfigured, the primary model is used.',
+    codingConnDesc: 'Optional. Used exclusively for writing and repairing source code and unit tests (Phase 3.1 and coding sub-agents). Test execution validation (Phase 3.2) always runs on the primary model. If disabled or unconfigured, everything uses the primary model.',
     codingEnabledLabel: 'Use dedicated model for programming and unit tests',
     codingEnabledHint: 'When disabled, all phases run using the primary model only.',
     codingBadgeActive: 'Active (Coding & Unit Tests)',

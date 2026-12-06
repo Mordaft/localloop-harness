@@ -83,6 +83,9 @@ export {
 export {
   planUnitTestExecutionWithLlm,
   mapShellNameToInterpreter,
+  buildUnitTestCommandTemplate,
+  tryInstantiateCachedUnitTestRecipe,
+  UNIT_TEST_FILE_PLACEHOLDER,
   type UnitTestExecutionStrategy,
   type UnitTestExecutionPlan,
   type ProjectUnitTestRecipe,

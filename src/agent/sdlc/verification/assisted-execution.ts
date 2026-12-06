@@ -373,7 +373,9 @@ export function buildAssistedUnitExecutionPromptMarkdown(params: {
     `* **Motivo de Inviabilidad en Sandbox:** ${request.reason}\n` +
     (request.sandboxError ? `* **Detalle Técnico del Sandbox:** \`${request.sandboxError.slice(0, 240)}\`\n` : '') +
     (request.shell ? `* **Intérprete / Shell Recomendado:** \`${request.shell}\`${request.workingDir ? ` (directorio: \`${request.workingDir}\`)` : ''}\n` : '') +
-    `* **Comando Solicitado:** \`${request.command}\`\n` +
+    (request.installCommand ? `* **1. Instalación Previa de Librerías Públicas:** \`${request.installCommand}\`\n` : '') +
+    (request.buildCommand ? `* **${request.installCommand ? '2' : '1'}. Build / Compilación Obligatoria:** \`${request.buildCommand}\`\n` : '') +
+    `* **${request.installCommand || request.buildCommand ? `${(request.installCommand ? 1 : 0) + (request.buildCommand ? 1 : 0) + 1}. Comando de Pruebas Unitarias` : 'Comando Solicitado'}:** \`${request.command}\`\n` +
     (request.expectedOutcome ? `* **Resultado Esperado:** ${request.expectedOutcome}\n` : '') +
     (request.userInstructions ? `\n#### 📋 Instrucciones de Ejecución\n${request.userInstructions}\n` : '') +
     `\n#### 🔀 Caminos Alternativos Disponibles\n` +

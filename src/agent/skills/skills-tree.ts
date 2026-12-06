@@ -138,17 +138,15 @@ export const SKILL_TREE: SkillBranch[] = [
         id: 'Component_Implementer',
         branch: 'branch_3_engineering',
         name: 'Implementador de Componente',
-        title: 'Construcción Iterativa de Componente (Directa o con Descomposición)',
+        title: 'Paso 3.1 — Codificación Integral del Componente (Código + Pruebas Unitarias en un Paso)',
         description:
-          'Construye cada componente tras la aprobación de la solución técnica, bien de forma directa o realizando una descomposición previa en subtareas con pruebas de aceptación.',
+          'Construye en un único paso todo el código fuente DDD del componente y su suite completa de pruebas unitarias, sin delegación por fichero ni lecturas redundantes.',
         allowedTools: [
           'fs_read_file',
           'fs_write_file',
           'fs_list_files',
           'search_web_guidance',
           'read_web_guidance_doc',
-          'plan_and_delegate_tasks',
-          'delegate_subagent_scope',
         ],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
@@ -156,23 +154,20 @@ export const SKILL_TREE: SkillBranch[] = [
         }),
         buildSystemPrompt: (state) => {
           const fw = state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle
-          return `[SKILL: Component_Implementer] Eres el Desarrollador DDD de LocalLoop (ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas) construyendo el componente ${state.activeComponentId}. Sigue estrictamente la especificación técnica revisable y el inventario de ficheros/clases cerrados en Fase 2. Aplica diseño DDD (dominio, aplicación, puertos e infraestructura), genera código ${fw ? `conforme al marco acordado (${fw})` : 'conforme al marco acordado'} completo y sin placeholders, e IMPLEMENTA OBLIGATORIAMENTE sus pruebas automatizadas con objetivo de cobertura >85% de líneas por cada fichero (nunca <75%; entre 75% y 85% solo con justificación de complejidad para aprobación HITL).`
+          return `[SKILL: Component_Implementer] Eres el Desarrollador DDD de LocalLoop (Paso 3.1 — ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas) construyendo el componente ${state.activeComponentId}. Sigue estrictamente la especificación técnica y el inventario de ficheros/clases cerrados en Fase 2 (pre-cargados en tu contexto). Implementa en UN SOLO PASO todo el código DDD ${fw ? `conforme al marco acordado (${fw})` : 'conforme al marco acordado'} completo y sin placeholders JUNTO CON su suite de pruebas unitarias (cobertura >85% por fichero; nunca <75%) guardando todos los ficheros mediante llamadas "fs_write_file" en el mismo turno. NO ejecutes pruebas ni comandos CLI en este paso (se lanzan en el Paso 3.2).`
         },
       },
       {
         id: 'UnitTest_Engineer',
         branch: 'branch_3_engineering',
-        name: 'Ingeniero de Pruebas Unitarias',
-        title: 'Verificación Automatizada Unitaria y Reconducción Adaptativa',
+        name: 'Validador de Pruebas Unitarias',
+        title: 'Paso 3.2 — Validación mediante Ejecución de Tests (Modelo Principal)',
         description:
-          'Ejecuta suites unitarias en Sandbox JS, Browser Iframe Sandbox o caminos alternativos (Tether CLI / Ejecución Manual Asistida HITL cuando el sandbox no es viable).',
+          'Valida el componente exclusivamente mediante la ejecución de sus pruebas unitarias (Tether CLI, Sandbox o HITL) usando el modelo principal y el contexto acotado de Fase 1, sin lecturas individuales de ficheros.',
         allowedTools: [
           'run_sandboxed_js',
           'run_browser_sandbox',
           'request_assisted_execution',
-          'fs_read_file',
-          'search_web_guidance',
-          'read_web_guidance_doc',
           'emit_unit_evidence',
         ],
         resolveEngramFilter: (state) => ({
@@ -180,7 +175,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['unit_tests', 'spec_contracts'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: UnitTest_Engineer] Eres el verificador de pruebas automatizadas y cobertura DDD de ${state.activeComponentId}. GUARDRAIL OBLIGATORIO: no se puede saltar la implementación de pruebas; verifica cobertura de líneas >85% por cada fichero (suelo mínimo infranqueable 75%; entre 75% y 85% exige justificación para dispensa HITL). Prioriza Tether CLI; si no está disponible, solicita ejecución asistida HITL (o informa visualmente si se relaja para stack simple compatible con navegador).`,
+          `[SKILL: UnitTest_Engineer] Eres el validador de entregable y pruebas unitarias (Paso 3.2) de ${state.activeComponentId}. Tu única responsabilidad es planificar y validar la ejecución real en orden estricto usando el contexto acotado de Fase 1 de este componente (sin leer ficheros individuales ni modificar código): (1) instalación previa de librerías públicas si el componente importa paquetes que requieren instalarse, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias con cobertura >85% por fichero (suelo mínimo 75%). Prioriza Tether CLI y ante defectos de build o tests devuelve el error al Paso 3.1.`,
       },
     ],
   },

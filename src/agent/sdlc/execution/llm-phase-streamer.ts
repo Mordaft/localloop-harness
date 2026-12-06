@@ -920,12 +920,17 @@ export async function streamLlmPhase(params: {
       // En Fase 3 (construcción), si se escribió al menos un archivo nuevo con fs_write_file,
       // permitimos continuar iterando para que el LLD escriba el resto de ficheros del componente
       // (el bucle terminará naturalmente cuando el modelo responda sin tool_calls o no escriba ficheros nuevos).
+      // En Paso 3.1 (Component_Implementer) NO inyectamos un turno extra de Tether CLI tras fs_write_file:
+      // toda la ejecución y validación de pruebas pertenece exclusivamente al Paso 3.2 (phase3_unit_tests).
       if (!hasIterativeQueryTool) {
         if (hasNewConstructionWrite && iteration < maxToolIterations - 1) {
           continue
         }
+        const isPhase3CodeStep =
+          sdlcPhase === '3_COMPONENT_CONSTRUCTION' && effectiveRoleId === 'Component_Implementer'
         const cliTool = findCliExecutionTool(mcpReport)
         if (
+          !isPhase3CodeStep &&
           cliTool &&
           iteration === 0 &&
           allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file')
