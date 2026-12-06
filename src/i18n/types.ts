@@ -151,6 +151,10 @@ export interface TranslationDictionary {
     loadingModels: string
     modelsAvailable: string
     modelsError: string
+    enableThinkingLabel: string
+    enableThinkingHint: string
+    enableThinkingEnabled: string
+    enableThinkingDisabled: string
     renderThinkingLabel: string
     renderThinkingHint: string
     renderThinkingEnabled: string
@@ -181,6 +185,8 @@ export interface TranslationDictionary {
     codingEnableThinkingHint: string
     codingEnableThinkingDisabled: string
     codingEnableThinkingEnabled: string
+    codingTempLabel: string
+    codingTempHint: string
     codingSupportsVisionLabel: string
     codingSupportsVisionHint: string
     codingTestBtn: string
@@ -189,6 +195,7 @@ export interface TranslationDictionary {
     budgetDesc: string
     tempLabel: string
     tempHint: string
+    tempAutoPlaceholder: string
     maxTokensLabel: string
     maxTokensHint: string
     maxTurnsLabel: string

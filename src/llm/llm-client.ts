@@ -374,6 +374,7 @@ export async function streamChatCompletion(params: {
       modelProfile: config.profile,
       model: config.model,
       baseUrl: config.baseUrl,
+      temperature: config.temperature ?? 'runtime-default',
       maxTokens: config.maxTokens,
       maxConcurrency: config.maxConcurrency,
       enableThinking: config.enableThinking,
@@ -395,7 +396,9 @@ export async function streamChatCompletion(params: {
 
     const requestBody: Record<string, unknown> = {
       model: config.model,
-      temperature: config.temperature,
+      ...(typeof config.temperature === 'number' && Number.isFinite(config.temperature)
+        ? { temperature: config.temperature }
+        : {}),
       max_tokens: config.maxTokens,
       max_completion_tokens: config.maxTokens,
       stream: true,

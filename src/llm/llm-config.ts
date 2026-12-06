@@ -2,6 +2,21 @@ import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
 
 export type LlmModelProfile = 'primary' | 'coding'
 
+export const DEFAULT_THINKING_TEMPERATURE = 0.6
+export const DEFAULT_INSTRUCT_TEMPERATURE = 0.2
+
+export function getRecommendedTemperatureForThinking(enableThinking: boolean): number {
+  return enableThinking ? DEFAULT_THINKING_TEMPERATURE : DEFAULT_INSTRUCT_TEMPERATURE
+}
+
+function normalizeOptionalTemperature(raw: unknown, fallback: number): number | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw === 'string' && raw.trim() === '') return undefined
+  const num = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(num)) return fallback
+  return Math.round(Math.max(0, Math.min(2, num)) * 100) / 100
+}
+
 /**
  * Configuración opcional de modelo local SLM/LLM dedicado exclusivamente
  * a operaciones de programación (implementación/reparación de código) y pruebas unitarias.
@@ -12,6 +27,12 @@ export interface CodingLlmConfig {
   baseUrl: string
   model: string
   maxConcurrency: number
+  /**
+   * Temperatura independiente para el modelo de programación.
+   * Por defecto `0.2` cuando `enableThinking` es `false` (instruct/precisión) o `0.6` si es `true`.
+   * Si es `undefined`, se omite `temperature` en la petición para delegar al preset del runtime local.
+   */
+  temperature?: number
   /** Por defecto `false` para modelos rápidos/instruct de programación y pruebas unitarias. */
   enableThinking?: boolean
   supportsVision?: boolean
@@ -20,7 +41,12 @@ export interface CodingLlmConfig {
 export interface LlmConfig {
   baseUrl: string
   model: string
-  temperature: number
+  /**
+   * Temperatura del modelo principal.
+   * Por defecto `0.6` cuando `enableThinking` es `true` o `0.2` cuando es `false`.
+   * Si es `undefined`, se omite `temperature` en la petición para delegar al preset del runtime local.
+   */
+  temperature?: number
   maxTokens: number
   maxTurns: number
   maxTokenBudget: number
@@ -28,6 +54,8 @@ export interface LlmConfig {
   maxConcurrency: number
   fsWriteMode: FsWriteModeType
   systemPrompt: string
+  /** Por defecto `true` para el modelo principal orientado a diseño/razonamiento. */
+  enableThinking?: boolean
   renderThinking: boolean
   supportsVision?: boolean
   /**
@@ -48,7 +76,8 @@ export interface ResolvedLlmEndpointConfig {
   usesDedicatedCodingModel: boolean
   baseUrl: string
   model: string
-  temperature: number
+  /** `undefined` indica delegar el muestreo al preset del runtime local. */
+  temperature?: number
   maxTokens: number
   maxConcurrency: number
   enableThinking: boolean
@@ -71,6 +100,7 @@ export const defaultCodingLlmConfig: CodingLlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
   model: '',
   maxConcurrency: 2,
+  temperature: DEFAULT_INSTRUCT_TEMPERATURE,
   enableThinking: false,
   supportsVision: undefined,
 }
@@ -78,14 +108,15 @@ export const defaultCodingLlmConfig: CodingLlmConfig = {
 export const defaultLlmConfig: LlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
   model: 'llama3.2',
-  temperature: 0.2,
-  maxTokens: 8192,
+  temperature: DEFAULT_THINKING_TEMPERATURE,
+  maxTokens: 32768,
   maxTurns: 12,
-  maxTokenBudget: 64000,
+  maxTokenBudget: 65536,
   maxDepth: 3,
   maxConcurrency: 2,
   fsWriteMode: FsWriteMode.CONFIRM,
   systemPrompt: defaultSystemPrompt,
+  enableThinking: true,
   renderThinking: false,
   supportsVision: false,
   stableToolCatalog: false,
@@ -134,28 +165,40 @@ export function resolveEffectiveLlmConfig(
 ): ResolvedLlmEndpointConfig {
   const cfg = config ?? getLlmConfig()
   if (profile === 'coding' && isCodingModelConfigured(cfg) && cfg.codingModel) {
+    const codingEnableThinking = Boolean(cfg.codingModel.enableThinking)
+    const codingTempFallback = getRecommendedTemperatureForThinking(codingEnableThinking)
+    const codingTemperature =
+      'temperature' in cfg.codingModel
+        ? normalizeOptionalTemperature(cfg.codingModel.temperature, codingTempFallback)
+        : codingTempFallback
     return {
       profile: 'coding',
       usesDedicatedCodingModel: true,
       baseUrl: cfg.codingModel.baseUrl,
       model: cfg.codingModel.model,
-      temperature: cfg.temperature,
+      temperature: codingTemperature,
       maxTokens: cfg.maxTokens,
       maxConcurrency: cfg.codingModel.maxConcurrency,
-      enableThinking: Boolean(cfg.codingModel.enableThinking),
+      enableThinking: codingEnableThinking,
       renderThinking: cfg.renderThinking,
       supportsVision: cfg.codingModel.supportsVision,
     }
   }
+  const primaryEnableThinking = cfg.enableThinking !== false
+  const primaryTempFallback = getRecommendedTemperatureForThinking(primaryEnableThinking)
+  const primaryTemperature =
+    'temperature' in cfg
+      ? normalizeOptionalTemperature(cfg.temperature, primaryTempFallback)
+      : primaryTempFallback
   return {
     profile: 'primary',
     usesDedicatedCodingModel: false,
     baseUrl: cfg.baseUrl,
     model: cfg.model,
-    temperature: cfg.temperature,
+    temperature: primaryTemperature,
     maxTokens: cfg.maxTokens,
     maxConcurrency: cfg.maxConcurrency,
-    enableThinking: true,
+    enableThinking: primaryEnableThinking,
     renderThinking: cfg.renderThinking,
     supportsVision: cfg.supportsVision,
   }
@@ -237,12 +280,17 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
   const model = typeof candidate.model === 'string' ? candidate.model.trim() : ''
   const maxConcurrency =
     Number.isInteger(candidate.maxConcurrency) &&
-    (candidate.maxConcurrency as number) >= 1 &&
-    (candidate.maxConcurrency as number) <= 6
+      (candidate.maxConcurrency as number) >= 1 &&
+      (candidate.maxConcurrency as number) <= 6
       ? (candidate.maxConcurrency as number)
       : defaultCodingLlmConfig.maxConcurrency
   const enableThinking =
     typeof candidate.enableThinking === 'boolean' ? candidate.enableThinking : false
+  const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
+  const temperature =
+    'temperature' in candidate
+      ? normalizeOptionalTemperature(candidate.temperature, recommendedTemp)
+      : recommendedTemp
   const supportsVision =
     typeof candidate.supportsVision === 'boolean' ? candidate.supportsVision : undefined
 
@@ -251,6 +299,7 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
     baseUrl: normalizedBaseUrl || defaultCodingLlmConfig.baseUrl,
     model,
     maxConcurrency,
+    temperature,
     enableThinking,
     supportsVision,
   }
@@ -265,6 +314,11 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
     ? Math.min(6, Math.max(1, raw.maxConcurrency))
     : defaultCodingLlmConfig.maxConcurrency
   const enableThinking = Boolean(raw.enableThinking)
+  const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
+  const temperature =
+    'temperature' in raw
+      ? normalizeOptionalTemperature(raw.temperature, recommendedTemp)
+      : recommendedTemp
   const supportsVision = typeof raw.supportsVision === 'boolean' ? raw.supportsVision : undefined
 
   if (enabled) {
@@ -283,6 +337,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
       baseUrl: url.toString().replace(/\/$/, ''),
       model,
       maxConcurrency,
+      temperature,
       enableThinking,
       supportsVision,
     }
@@ -305,6 +360,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
     baseUrl: normalizedBaseUrl,
     model,
     maxConcurrency,
+    temperature,
     enableThinking,
     supportsVision,
   }
@@ -322,7 +378,14 @@ export function getLlmConfig(): LlmConfig {
   const saved = localStorage.getItem(STORAGE_KEY)
   if (!saved) return cloneLlmConfig(defaultLlmConfig)
   try {
-    const parsed = { ...defaultLlmConfig, ...(JSON.parse(saved) as Partial<LlmConfig>) }
+    const rawParsed = JSON.parse(saved) as Partial<LlmConfig>
+    const parsed = { ...defaultLlmConfig, ...rawParsed }
+    parsed.enableThinking = typeof rawParsed.enableThinking === 'boolean' ? rawParsed.enableThinking : true
+    const primaryTempFallback = getRecommendedTemperatureForThinking(parsed.enableThinking)
+    parsed.temperature =
+      'temperature' in rawParsed
+        ? normalizeOptionalTemperature(rawParsed.temperature, primaryTempFallback)
+        : primaryTempFallback
     if (!parsed.maxTokens || parsed.maxTokens < 256) parsed.maxTokens = defaultLlmConfig.maxTokens
     if (!Number.isInteger(parsed.maxTurns) || parsed.maxTurns < 1 || parsed.maxTurns > 50) {
       parsed.maxTurns = defaultLlmConfig.maxTurns
@@ -360,12 +423,18 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
   if (!config.model.trim()) {
     throw new Error('Debes indicar el nombre del modelo LLM/SLM.')
   }
+  const enableThinking = typeof config.enableThinking === 'boolean' ? config.enableThinking : true
+  const primaryTempFallback = getRecommendedTemperatureForThinking(enableThinking)
+  const temperature =
+    'temperature' in config
+      ? normalizeOptionalTemperature(config.temperature, primaryTempFallback)
+      : primaryTempFallback
   const normalizedCodingModel = normalizeCodingModelForSave(config.codingModel)
   const normalized: LlmConfig = {
     baseUrl: url.toString().replace(/\/$/, ''),
     model: config.model.trim(),
-    temperature: Number.isFinite(config.temperature) ? Math.max(0, Math.min(2, config.temperature)) : 0.2,
-    maxTokens: Number.isInteger(config.maxTokens) ? Math.max(256, config.maxTokens) : 8192,
+    temperature,
+    maxTokens: Number.isInteger(config.maxTokens) ? Math.max(256, config.maxTokens) : 32768,
     maxTurns: Number.isInteger(config.maxTurns) ? Math.min(50, Math.max(1, config.maxTurns)) : 12,
     maxTokenBudget: Number.isInteger(config.maxTokenBudget)
       ? Math.max(1024, config.maxTokenBudget)
@@ -376,6 +445,7 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
       : 2,
     fsWriteMode: config.fsWriteMode === FsWriteMode.AUTO ? FsWriteMode.AUTO : FsWriteMode.CONFIRM,
     systemPrompt: config.systemPrompt?.trim() ? config.systemPrompt.trim() : defaultSystemPrompt,
+    enableThinking,
     renderThinking: Boolean(config.renderThinking),
     supportsVision: typeof config.supportsVision === 'boolean' ? config.supportsVision : undefined,
     stableToolCatalog: Boolean(config.stableToolCatalog),
@@ -383,7 +453,17 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
   }
   workerConfigOverride = cloneLlmConfig(normalized)
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized))
+    const serializedForStorage = {
+      ...normalized,
+      temperature: normalized.temperature ?? null,
+      codingModel: normalized.codingModel
+        ? {
+            ...normalized.codingModel,
+            temperature: normalized.codingModel.temperature ?? null,
+          }
+        : undefined,
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(serializedForStorage))
   }
   return cloneLlmConfig(normalized)
 }

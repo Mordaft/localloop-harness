@@ -1038,8 +1038,21 @@ export function filterVisibleSessionMessages(messages: StoredChatMessage[]): Sto
   return result
 }
 
+export function formatUserMessageForDisplay(content: string): string {
+  const trimmed = content.trim()
+  if (trimmed === PHASE1_DIRECT_APPROVAL_MARKER) {
+    return 'Aprobación de la propuesta técnica y DAG (Fase 1). Continuar con Fase 1.5 (Scaffolding) y construcción.'
+  }
+  const cleaned = trimmed
+    .replace(PHASE1_DIRECT_APPROVAL_MARKER, '')
+    .replace(TETHER_CONNECTED_RETRY_MARKER, '')
+    .trim()
+  return cleaned || trimmed
+}
+
 export function renderMessageItem(msg: StoredChatMessage): string {
   if (msg.role === 'user') {
+    const displayContent = formatUserMessageForDisplay(msg.content)
     return `
       <div data-message-role="user" data-message-content="${escapeHtmlAttr(msg.content)}" class="ml-auto max-w-3xl w-full rounded-2xl rounded-tr-sm border border-primary/30 bg-primary/[0.06] dark:bg-primary/[0.12] p-5 text-xs text-text-primary shadow-sm space-y-3 transition-all">
         <div class="flex items-center justify-between border-b border-primary/20 pb-2 text-[11px]">
@@ -1052,7 +1065,7 @@ export function renderMessageItem(msg: StoredChatMessage): string {
           </span>
         </div>
         <div class="leading-relaxed space-y-2 text-text-primary">
-          ${renderFormattedMarkdown(msg.content)}
+          ${renderFormattedMarkdown(displayContent)}
         </div>
       </div>
     `
@@ -1514,7 +1527,7 @@ interface QueuedChunk {
  * Cola de Streaming selectiva que acumula los deltas de SSE y actualiza
  * el DOM cada 1000 ms de forma quirúrgica sin alterar la responsividad general.
  */
-class StreamingQueueBatcher {
+export class StreamingQueueBatcher {
   private latestChunk: QueuedChunk | null = null
   private timer: any = null
   private root: HTMLElement | null = null
@@ -1524,12 +1537,23 @@ class StreamingQueueBatcher {
   readonly INTERVAL_MS = 1000
 
   start(sessionId: number, root: HTMLElement) {
-    this.stop()
+    if (this.timer) {
+      clearInterval(this.timer)
+      this.timer = null
+    }
+    const isSameSession = this.sessionId === sessionId
+    const pendingChunk = isSameSession && this.isDirty ? this.latestChunk : null
     this.sessionId = sessionId
     this.root = root
-    this.latestChunk = null
-    this.isDirty = false
+    this.latestChunk = pendingChunk
+    this.isDirty = Boolean(pendingChunk)
     this.currentPhaseKey = ''
+
+    // Si llegó un chunk de la misma sesión mientras se repintaba el DOM,
+    // mostrarlo una única vez como burbuja activa (En curso) sin sellar tarjetas vacías.
+    if (pendingChunk) {
+      this.flush()
+    }
 
     this.timer = setInterval(() => {
       this.flush()
@@ -1652,6 +1676,21 @@ class StreamingQueueBatcher {
     }
   }
 
+  private hasVisibleStreamingContent(bubble: HTMLElement): boolean {
+    const contentBox = bubble.querySelector<HTMLElement>('#stream-content-box')
+    if (contentBox && contentBox.innerHTML.trim().length > 0) {
+      return true
+    }
+    const thoughtBox = bubble.querySelector<HTMLElement>('#stream-thought-box')
+    if (thoughtBox && !thoughtBox.classList.contains('hidden')) {
+      const thoughtPre = thoughtBox.querySelector<HTMLElement>('pre')
+      if (thoughtPre && (thoughtPre.textContent || '').trim().length > 0) {
+        return true
+      }
+    }
+    return false
+  }
+
   private sealStreamingBubble(bubble: HTMLElement) {
     bubble.removeAttribute('id')
     bubble.setAttribute('data-sealed-phase', 'true')
@@ -1684,10 +1723,16 @@ class StreamingQueueBatcher {
     if (this.root) {
       const bubble = this.root.querySelector<HTMLElement>(`#live-streaming-bubble-${this.sessionId}`)
       if (bubble) {
-        this.sealStreamingBubble(bubble)
+        if (this.hasVisibleStreamingContent(bubble)) {
+          this.sealStreamingBubble(bubble)
+        } else {
+          bubble.remove()
+        }
       }
       void renderMermaidInDom(this.root)
     }
+    this.latestChunk = null
+    this.isDirty = false
     this.currentPhaseKey = ''
   }
 }
@@ -3390,12 +3435,8 @@ async function renderWorkspaceScreenImpl(
         )
         .join('\n')
 
-    // 4. Reanudar el ciclo agéntico con la especificación completa
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, promptMessage, phase0ThreeStepPayload)
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    // 4. Mostrar inmediatamente la respuesta humana en la conversación antes de iniciar cualquier actividad del agente
+    await dispatchHumanTurnAndRun(promptMessage, phase0ThreeStepPayload)
   }
 
   // Conmutar entre pestaña de Conversación y Mapa & Timeline SDLC
@@ -3428,14 +3469,26 @@ async function renderWorkspaceScreenImpl(
     }
   }
 
-  // Reanudar ejecución SDLC desde el último checkpoint guardado
-  root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', async () => {
+  // Persiste la respuesta humana en IndexedDB y repinta la conversación inmediatamente
+  // ANTES de despachar cualquier actividad al Web Worker o al grafo SDLC.
+  const dispatchHumanTurnAndRun = async (
+    userPrompt: string,
+    phase0Payload?: Phase0ThreeStepData,
+  ) => {
     await ensureWorkspaceHandleForUserAction()
     activeStreamBatcher?.stop()
     updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, '/resume')
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    void runAgentSessionTurn(sessionId, userPrompt, phase0Payload, {
+      beforeDispatch: async () => {
+        await renderWorkspaceScreen(root, sessionId, rerender)
+      },
+    })
+  }
+
+  // Reanudar ejecución SDLC desde el último checkpoint guardado
+  root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', async () => {
+    await dispatchHumanTurnAndRun('/resume')
   })
 
   // Vincular carpeta desde el banner de advertencia si no estaba vinculada
@@ -3522,12 +3575,7 @@ async function renderWorkspaceScreenImpl(
       componentId: compId,
       generalNotes: notesVal || undefined,
     })
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, formatted)
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun(formatted)
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-phase2-send-instructions-btn')?.addEventListener('click', async () => {
@@ -3560,12 +3608,7 @@ async function renderWorkspaceScreenImpl(
       instructionsByConflict,
       generalNotes: notesVal || undefined,
     })
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, formatted)
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun(formatted)
   })
 
   // Handlers HITL Fase 3: Conexión Tether alternativa o Ejecución Manual Asistida
@@ -3583,15 +3626,9 @@ async function renderWorkspaceScreenImpl(
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-phase3-tether-btn')?.addEventListener('click', async () => {
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(
-      sessionId,
+    await dispatchHumanTurnAndRun(
       `${TETHER_CONNECTED_RETRY_MARKER}\nHe conectado y autorizado Tether MCP como método alternativo. Reanuda la validación unitaria automática.`,
     )
-    await renderWorkspaceScreen(root, sessionId, rerender)
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-phase3-submit-output-btn')?.addEventListener('click', async () => {
@@ -3630,12 +3667,7 @@ async function renderWorkspaceScreenImpl(
       componentId: phase3RequestedCompId || undefined,
     })
 
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, formattedSubmission)
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun(formattedSubmission)
   })
 
   // Submit interactivo HITL 1.5: FASE 1 (Marco de Referencia y Propuesta Técnica)
@@ -3643,29 +3675,18 @@ async function renderWorkspaceScreenImpl(
     const input = root.querySelector<HTMLInputElement>('#chat-prompt-input')
     const customText = input?.value.trim()
     if (input) input.value = ''
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(
-      sessionId,
+    await dispatchHumanTurnAndRun(
       customText && customText.length > 0
         ? customText
         : isScaffoldAssistanceWaiting
           ? 'He resuelto el bloqueo manualmente en el entorno local. Revalida el scaffolding existente preservando la definición y continúa con la construcción.'
           : PHASE1_DIRECT_APPROVAL_MARKER,
     )
-    await renderWorkspaceScreen(root, sessionId, rerender)
   })
 
   // Relanzamiento forzado de Fase 4 (cabecera y tarjeta HITL de Fase 4)
   const handleForceRerunPhase4 = async () => {
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, '/rerun-phase4')
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun('/rerun-phase4')
   }
 
   root.querySelector<HTMLButtonElement>('#header-rerun-phase4-btn')?.addEventListener('click', () => {
@@ -3678,21 +3699,11 @@ async function renderWorkspaceScreenImpl(
 
   // Submit interactivo HITL 2: FASE 4 (Aprobación Formal)
   root.querySelector<HTMLButtonElement>('#hitl-approve-btn')?.addEventListener('click', async () => {
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, 'Aprobación formal de negocio concedida.')
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun('Aprobación formal de negocio concedida.')
   })
 
   root.querySelector<HTMLButtonElement>('#hitl-reject-btn')?.addEventListener('click', async () => {
-    await ensureWorkspaceHandleForUserAction()
-    activeStreamBatcher?.stop()
-    updateHeaderStatusInDom(root, SessionStatus.RUNNING)
-    updateLifecycleStepperInDom(root, sessionId)
-    void runAgentSessionTurn(sessionId, 'Rechazo de negocio: Activar análisis de causa raíz (RCA).')
-    await renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun('Rechazo de negocio: Activar análisis de causa raíz (RCA).')
   })
 
   // Formulario libre de chat
@@ -3814,14 +3825,11 @@ async function renderWorkspaceScreenImpl(
           featureComponentMappings: p0State.components.filter((c) => c.name.trim().length > 0),
         },
       }
-      void runAgentSessionTurn(sessionId, text, chatPhase0Payload)
-      void renderWorkspaceScreen(root, sessionId, rerender)
+      await dispatchHumanTurnAndRun(text, chatPhase0Payload)
       return
     }
 
-    await ensureWorkspaceHandleForUserAction()
-    void runAgentSessionTurn(sessionId, text)
-    void renderWorkspaceScreen(root, sessionId, rerender)
+    await dispatchHumanTurnAndRun(text)
   })
 
   // Botón detener ejecución
@@ -3897,7 +3905,10 @@ async function renderWorkspaceScreenImpl(
   // Restaurar scroll o enfocar la propuesta más reciente y el bloque HITL sin saltar arriba
   const newScrollEl = root.querySelector<HTMLElement>('#chat-messages-scroll')
   if (newScrollEl) {
-    if (hadLiveBubble || wasNearBottom || isPhase1Waiting || isPhase3Waiting || isPhase4Waiting) {
+    const lastVisibleIsUser = visibleMessages[visibleMessages.length - 1]?.role === 'user'
+    if (running && lastVisibleIsUser) {
+      newScrollEl.scrollTop = newScrollEl.scrollHeight
+    } else if (hadLiveBubble || wasNearBottom || isPhase1Waiting || isPhase3Waiting || isPhase4Waiting) {
       // Mostrar el inicio de la última pastilla del agente si existe para que el usuario pueda revisarla antes de confirmar
       const assistantCards = newScrollEl.querySelectorAll<HTMLElement>('[data-message-role="assistant"]')
       const lastAssistantCard = assistantCards.length > 0 ? assistantCards[assistantCards.length - 1] : null

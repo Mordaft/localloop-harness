@@ -311,6 +311,35 @@ export function isForceRerunPhase4Command(prompt: string | undefined): boolean {
  * Runs a complete cyclic LangGraph turn for a given session, persisting checkpoints
  * in IndexedDBSaver and messages in Dexie (`localloop-app-db`).
  */
+export async function persistUserTurnMessage(
+  sessionId: number,
+  userPrompt?: string,
+): Promise<boolean> {
+  if (!userPrompt || userPrompt.trim().length === 0) return false
+  const trimmedUserPrompt = userPrompt.trim()
+  const normPrompt = trimmedUserPrompt.replace(/\s+/g, ' ')
+  const existingBeforeAppend = await listSessionMessages(sessionId)
+  const isFormalPhase0Prompt = /definici[oó]n formal de fase 0/i.test(trimmedUserPrompt)
+  const lastExisting = existingBeforeAppend[existingBeforeAppend.length - 1]
+  const isDuplicateConsecutive =
+    lastExisting?.role === 'user' && lastExisting.content.trim().replace(/\s+/g, ' ') === normPrompt
+  const isDuplicateFormalPhase0 =
+    isFormalPhase0Prompt &&
+    existingBeforeAppend.some(
+      (m) => m.role === 'user' && m.content.trim().replace(/\s+/g, ' ') === normPrompt,
+    )
+
+  if (!isDuplicateConsecutive && !isDuplicateFormalPhase0) {
+    await appendSessionMessage({
+      sessionId,
+      role: 'user',
+      content: trimmedUserPrompt,
+    })
+    return true
+  }
+  return false
+}
+
 export async function executeSessionTurn(
   sessionId: number,
   userPrompt: string | undefined,
@@ -399,28 +428,7 @@ export async function executeSessionTurn(
 
   const config = getLlmConfig()
 
-  if (userPrompt && userPrompt.trim().length > 0) {
-    const trimmedUserPrompt = userPrompt.trim()
-    const normPrompt = trimmedUserPrompt.replace(/\s+/g, ' ')
-    const existingBeforeAppend = await listSessionMessages(sessionId)
-    const isFormalPhase0Prompt = /definici[oó]n formal de fase 0/i.test(trimmedUserPrompt)
-    const lastExisting = existingBeforeAppend[existingBeforeAppend.length - 1]
-    const isDuplicateConsecutive =
-      lastExisting?.role === 'user' && lastExisting.content.trim().replace(/\s+/g, ' ') === normPrompt
-    const isDuplicateFormalPhase0 =
-      isFormalPhase0Prompt &&
-      existingBeforeAppend.some(
-        (m) => m.role === 'user' && m.content.trim().replace(/\s+/g, ' ') === normPrompt,
-      )
-
-    if (!isDuplicateConsecutive && !isDuplicateFormalPhase0) {
-      await appendSessionMessage({
-        sessionId,
-        role: 'user',
-        content: trimmedUserPrompt,
-      })
-    }
-  }
+  await persistUserTurnMessage(sessionId, userPrompt)
 
   const storedMessages = await listSessionMessages(sessionId)
   const historyMessages: ChatMessage[] = storedMessages.map((m) => ({

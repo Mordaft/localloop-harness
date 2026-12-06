@@ -10,6 +10,7 @@ import {
   abortRunningSession,
   executeSessionTurn,
   isSessionCurrentlyRunning,
+  persistUserTurnMessage,
   type AgentThinkingState,
 } from './session-runner'
 
@@ -187,19 +188,37 @@ export function isSessionRunning(sessionId: number): boolean {
   return runningSessionsInUi.has(sessionId) || isSessionCurrentlyRunning(sessionId)
 }
 
+export interface RunAgentSessionTurnOptions {
+  /**
+   * Hook ejecutado tras persistir el mensaje del usuario y marcar la sesión como RUNNING,
+   * pero estrictamente ANTES de despachar cualquier actividad al Web Worker o al grafo.
+   */
+  beforeDispatch?: () => Promise<void> | void
+}
+
 export async function runAgentSessionTurn(
   sessionId: number,
   userPrompt?: string,
   phase0Data?: Phase0ThreeStepData,
+  options?: RunAgentSessionTurnOptions,
 ): Promise<void> {
   if (isSessionRunning(sessionId)) return
 
   runningSessionsInUi.add(sessionId)
   try {
+    if (userPrompt && userPrompt.trim().length > 0) {
+      await persistUserTurnMessage(sessionId, userPrompt)
+    }
     await updateSessionMetrics(sessionId, { status: SessionStatus.RUNNING })
-    notifyProgress(sessionId)
+    if (options?.beforeDispatch) {
+      await options.beforeDispatch()
+    } else {
+      notifyProgress(sessionId)
+    }
   } catch (err) {
-    trace(`[AgentBridge] Error actualizando estado a RUNNING: ${err}`)
+    runningSessionsInUi.delete(sessionId)
+    trace(`[AgentBridge] Error preparando turno de sesión RUNNING: ${err}`)
+    return
   }
   syncWorkerEnvironment()
 

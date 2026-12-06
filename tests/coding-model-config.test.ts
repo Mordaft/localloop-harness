@@ -3,8 +3,11 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type http from 'node:http'
 import {
+  DEFAULT_INSTRUCT_TEMPERATURE,
+  DEFAULT_THINKING_TEMPERATURE,
   defaultLlmConfig,
   getLlmConfig,
+  getRecommendedTemperatureForThinking,
   isCodingModelConfigured,
   isCodingOperation,
   resolveEffectiveLlmConfig,
@@ -109,12 +112,14 @@ async function runTests() {
     assert.strictEqual(primaryResolved.baseUrl, 'http://localhost:11434/v1')
     assert.strictEqual(primaryResolved.maxConcurrency, 1)
     assert.strictEqual(primaryResolved.enableThinking, true)
+    assert.strictEqual(primaryResolved.temperature, DEFAULT_THINKING_TEMPERATURE)
     assert.strictEqual(primaryResolved.usesDedicatedCodingModel, false)
 
     assert.strictEqual(codingResolved.model, 'qwen2.5-coder-32b')
     assert.strictEqual(codingResolved.baseUrl, 'http://127.0.0.1:1234/v1')
     assert.strictEqual(codingResolved.maxConcurrency, 4)
     assert.strictEqual(codingResolved.enableThinking, false, 'enableThinking debe ser false por defecto en modelo de programación')
+    assert.strictEqual(codingResolved.temperature, DEFAULT_INSTRUCT_TEMPERATURE, 'La temperatura de coding debe alinearse a 0.2 cuando enableThinking es false')
     assert.strictEqual(codingResolved.usesDedicatedCodingModel, true)
   }
 
@@ -148,19 +153,23 @@ async function runTests() {
       /HTTP o HTTPS/i,
     )
 
-    // Clamping de maxConcurrency independiente (1..6)
+    // Clamping de maxConcurrency (1..6) y temperature (0..2) independientes por perfil
     const clamped = saveLlmConfig({
       ...defaultLlmConfig,
       maxConcurrency: 99,
+      temperature: 5,
       codingModel: {
         enabled: true,
         baseUrl: 'http://127.0.0.1:1234/v1',
         model: 'qwen2.5-coder',
         maxConcurrency: 0,
+        temperature: -1,
       },
     })
     assert.strictEqual(clamped.maxConcurrency, 6)
+    assert.strictEqual(clamped.temperature, 2)
     assert.strictEqual(clamped.codingModel?.maxConcurrency, 1)
+    assert.strictEqual(clamped.codingModel?.temperature, 0)
   }
 
   // 5. Enrutamiento real en streamChatCompletion y gates HTTP independientes
@@ -169,11 +178,13 @@ async function runTests() {
       ...defaultLlmConfig,
       baseUrl: 'http://primary.local:11434/v1',
       model: 'primary-architect',
+      temperature: 0.7,
       maxConcurrency: 1,
       codingModel: {
         enabled: true,
         baseUrl: 'http://coder.local:1234/v1',
         model: 'local-coder-slm',
+        temperature: 0.15,
         maxConcurrency: 3,
       },
     })
@@ -185,7 +196,13 @@ async function runTests() {
     assert.strictEqual(primaryGate.getLimit(), 1)
     assert.strictEqual(codingGate.getLimit(), 3)
 
-    const recordedCalls: Array<{ url: string; model: string; enableThinking?: boolean }> = []
+    const recordedCalls: Array<{
+      url: string
+      model: string
+      enableThinking?: boolean
+      hasTemperature: boolean
+      temperature?: number
+    }> = []
     let activePrimary = 0
     let maxPrimary = 0
     let activeCoding = 0
@@ -196,12 +213,15 @@ async function runTests() {
       const url = String(input)
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         model?: string
+        temperature?: number
         chat_template_kwargs?: { enable_thinking?: boolean }
       }
       recordedCalls.push({
         url,
         model: body.model ?? '',
         enableThinking: body.chat_template_kwargs?.enable_thinking,
+        hasTemperature: Object.prototype.hasOwnProperty.call(body, 'temperature'),
+        temperature: body.temperature,
       })
 
       const isCoding = url.includes('coder.local')
@@ -268,15 +288,85 @@ async function runTests() {
       assert.strictEqual(codingCalls.length, 3)
       assert.ok(primaryCalls.every((c) => c.model === 'primary-architect'))
       assert.ok(primaryCalls.every((c) => c.enableThinking === true), 'El modelo principal debe enviar enable_thinking: true')
+      assert.ok(primaryCalls.every((c) => c.temperature === 0.7), 'El modelo principal debe enviar su temperatura independiente (0.7)')
       assert.ok(codingCalls.every((c) => c.model === 'local-coder-slm'))
       assert.ok(codingCalls.every((c) => c.enableThinking === false), 'El modelo de programación debe enviar enable_thinking: false por defecto')
+      assert.ok(codingCalls.every((c) => c.temperature === 0.15), 'El modelo de programación debe enviar su temperatura independiente (0.15)')
 
-      // Deshabilitar modelo de programación -> las llamadas 'coding' vuelven automáticamente al modelo principal
+      // Delegación al preset del runtime local (temperature: undefined -> omitir clave en el payload)
       saveLlmConfig({
         ...getLlmConfig(),
+        temperature: undefined,
         codingModel: {
           ...getLlmConfig().codingModel!,
+          enabled: true,
+          temperature: undefined,
+        },
+      })
+      recordedCalls.length = 0
+
+      await Promise.all([
+        streamChatCompletion({
+          scopeId: 'primary_runtime_temp',
+          modelProfile: 'primary',
+          messages: [{ role: 'user', content: 'Usa preset del runtime' }],
+        }),
+        streamChatCompletion({
+          scopeId: 'coding_runtime_temp',
+          modelProfile: 'coding',
+          messages: [{ role: 'user', content: 'Usa preset del runtime coding' }],
+        }),
+      ])
+      assert.strictEqual(recordedCalls.length, 2)
+      assert.ok(
+        recordedCalls.every((c) => c.hasTemperature === false),
+        'Cuando temperature es undefined, no debe enviarse en el payload para delegar al runtime local',
+      )
+
+      // Alineación automática por defecto con enableThinking cuando no se especifica temperature
+      const alignedSaved = saveLlmConfig({
+        baseUrl: 'http://primary.local:11434/v1',
+        model: 'primary-instruct',
+        maxTokens: defaultLlmConfig.maxTokens,
+        maxTurns: defaultLlmConfig.maxTurns,
+        maxTokenBudget: defaultLlmConfig.maxTokenBudget,
+        maxDepth: defaultLlmConfig.maxDepth,
+        maxConcurrency: 1,
+        fsWriteMode: defaultLlmConfig.fsWriteMode,
+        systemPrompt: defaultLlmConfig.systemPrompt,
+        enableThinking: false,
+        renderThinking: false,
+        codingModel: {
+          enabled: true,
+          baseUrl: 'http://coder.local:1234/v1',
+          model: 'thinking-coder',
+          maxConcurrency: 2,
+          enableThinking: true,
+        },
+      })
+      assert.strictEqual(alignedSaved.temperature, getRecommendedTemperatureForThinking(false))
+      assert.strictEqual(alignedSaved.codingModel?.temperature, getRecommendedTemperatureForThinking(true))
+
+      const alignedPrimary = resolveEffectiveLlmConfig('primary', alignedSaved)
+      const alignedCoding = resolveEffectiveLlmConfig('coding', alignedSaved)
+      assert.strictEqual(alignedPrimary.enableThinking, false)
+      assert.strictEqual(alignedPrimary.temperature, DEFAULT_INSTRUCT_TEMPERATURE)
+      assert.strictEqual(alignedCoding.enableThinking, true)
+      assert.strictEqual(alignedCoding.temperature, DEFAULT_THINKING_TEMPERATURE)
+
+      // Restaurar primary-architect y deshabilitar modelo de programación -> fallback al modelo principal
+      saveLlmConfig({
+        ...defaultLlmConfig,
+        baseUrl: 'http://primary.local:11434/v1',
+        model: 'primary-architect',
+        temperature: 0.7,
+        maxConcurrency: 1,
+        codingModel: {
           enabled: false,
+          baseUrl: 'http://coder.local:1234/v1',
+          model: 'local-coder-slm',
+          temperature: 0.15,
+          maxConcurrency: 3,
         },
       })
       recordedCalls.length = 0
@@ -290,6 +380,7 @@ async function runTests() {
       assert.strictEqual(recordedCalls.length, 1)
       assert.ok(recordedCalls[0].url.includes('primary.local'))
       assert.strictEqual(recordedCalls[0].model, 'primary-architect')
+      assert.strictEqual(recordedCalls[0].temperature, 0.7)
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -299,17 +390,23 @@ async function runTests() {
   {
     setLanguage('es')
     const es = t()
+    assert.ok(es.settings.enableThinkingLabel)
     assert.ok(es.settings.codingConnTitle)
     assert.ok(es.settings.codingEnabledLabel)
     assert.ok(es.settings.codingMaxConcurrencyLabel)
+    assert.ok(es.settings.codingTempLabel)
+    assert.ok(es.settings.tempAutoPlaceholder)
     assert.ok(es.settings.codingTestBtn)
 
     setLanguage('en')
     const en = t()
+    assert.ok(en.settings.enableThinkingLabel)
     assert.ok(en.settings.codingConnTitle)
     assert.ok(en.settings.codingEnabledLabel)
     assert.ok(en.settings.codingMaxConcurrencyLabel)
     assert.ok(en.settings.codingEnableThinkingLabel)
+    assert.ok(en.settings.codingTempLabel)
+    assert.ok(en.settings.tempAutoPlaceholder)
     assert.ok(en.settings.codingTestBtn)
     setLanguage('es')
   }

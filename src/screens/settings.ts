@@ -10,8 +10,11 @@ import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
 import { verifyActiveWorkspaceExistsOnDisk } from '../fs/workspace-fs'
 import { formatText, t } from '../i18n'
 import {
+  DEFAULT_INSTRUCT_TEMPERATURE,
+  DEFAULT_THINKING_TEMPERATURE,
   defaultCodingLlmConfig,
   getLlmConfig,
+  getRecommendedTemperatureForThinking,
   saveLlmConfig,
   testLlmConnection,
 } from '../llm/llm-config'
@@ -153,6 +156,21 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxConcurrencyHint}</p>
                 </div>
 
+                <div>
+                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="enableThinking">${i18n.settings.enableThinkingLabel}</label>
+                  <select id="enableThinking" name="enableThinking" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
+                    <option value="true" ${config.enableThinking !== false ? 'selected' : ''}>${i18n.settings.enableThinkingEnabled}</option>
+                    <option value="false" ${config.enableThinking === false ? 'selected' : ''}>${i18n.settings.enableThinkingDisabled}</option>
+                  </select>
+                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.enableThinkingHint}</p>
+                </div>
+
+                <div>
+                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="temperature">${i18n.settings.tempLabel}</label>
+                  <input id="temperature" name="temperature" type="number" min="0" max="2" step="0.05" value="${config.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
+                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.tempHint}</p>
+                </div>
+
                 <div class="md:col-span-2">
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="renderThinking">${i18n.settings.renderThinkingLabel}</label>
                   <select id="renderThinking" name="renderThinking" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
@@ -243,13 +261,19 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingMaxConcurrencyHint}</p>
                   </div>
 
-                  <div class="md:col-span-2">
+                  <div>
                     <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingEnableThinking">${i18n.settings.codingEnableThinkingLabel}</label>
                     <select id="codingEnableThinking" name="codingEnableThinking" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary">
                       <option value="false" ${!codingConfig.enableThinking ? 'selected' : ''}>${i18n.settings.codingEnableThinkingDisabled}</option>
                       <option value="true" ${codingConfig.enableThinking ? 'selected' : ''}>${i18n.settings.codingEnableThinkingEnabled}</option>
                     </select>
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingEnableThinkingHint}</p>
+                  </div>
+
+                  <div>
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingTemperature">${i18n.settings.codingTempLabel}</label>
+                    <input id="codingTemperature" name="codingTemperature" type="number" min="0" max="2" step="0.05" value="${codingConfig.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
+                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingTempHint}</p>
                   </div>
                 </div>
 
@@ -288,14 +312,8 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                 </div>
 
                 <div>
-                  <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="temperature">${i18n.settings.tempLabel}</label>
-                  <input id="temperature" name="temperature" type="number" min="0" max="1" step="0.05" value="${config.temperature}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
-                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.tempHint}</p>
-                </div>
-
-                <div>
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxTokens">${i18n.settings.maxTokensLabel}</label>
-                  <input id="maxTokens" name="maxTokens" type="number" min="256" max="32768" step="128" value="${config.maxTokens}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
+                  <input id="maxTokens" name="maxTokens" type="number" min="256" max="131072" step="128" value="${config.maxTokens}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxTokensHint}</p>
                 </div>
 
@@ -574,6 +592,8 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   const runtimeUrlInput = root.querySelector<HTMLInputElement>('#runtimeUrl')!
   const modelSelect = root.querySelector<HTMLSelectElement>('#model')!
   const modelHint = root.querySelector<HTMLElement>('#model-hint')!
+  const primaryEnableThinkingSelect = root.querySelector<HTMLSelectElement>('#enableThinking')
+  const primaryTemperatureInput = root.querySelector<HTMLInputElement>('#temperature')
   const codingEnabledCheckbox = root.querySelector<HTMLInputElement>('#codingModelEnabled')
   const codingFieldsContainer = root.querySelector<HTMLElement>('#coding-model-fields')
   const codingBadgeEl = root.querySelector<HTMLElement>('#coding-model-badge')
@@ -581,6 +601,8 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   const codingModelSelect = root.querySelector<HTMLSelectElement>('#codingModel')
   const codingModelHint = root.querySelector<HTMLElement>('#coding-model-hint')
   const codingMaxConcurrencyInput = root.querySelector<HTMLInputElement>('#codingMaxConcurrency')
+  const codingEnableThinkingSelect = root.querySelector<HTMLSelectElement>('#codingEnableThinking')
+  const codingTemperatureInput = root.querySelector<HTMLInputElement>('#codingTemperature')
   const testCodingLlmBtn = root.querySelector<HTMLButtonElement>('#test-coding-llm-btn')
   const testCodingLlmStatus = root.querySelector<HTMLElement>('#test-coding-llm-status')
   const headerStatusEl = root.querySelector<HTMLElement>('#header-status')
@@ -640,6 +662,28 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   if (isCodingEnabled) {
     void populateCodingModelsList(codingConfig.model)
   }
+
+  function bindThinkingTemperatureSync(
+    thinkingSelect: HTMLSelectElement | null,
+    tempInput: HTMLInputElement | null,
+  ) {
+    if (!thinkingSelect || !tempInput) return
+    thinkingSelect.addEventListener('change', () => {
+      const trimmed = tempInput.value.trim()
+      if (!trimmed) return
+      const currentNum = Number(trimmed)
+      if (
+        currentNum === DEFAULT_THINKING_TEMPERATURE ||
+        currentNum === DEFAULT_INSTRUCT_TEMPERATURE
+      ) {
+        const nextThinking = thinkingSelect.value === 'true'
+        tempInput.value = String(getRecommendedTemperatureForThinking(nextThinking))
+      }
+    })
+  }
+
+  bindThinkingTemperatureSync(primaryEnableThinkingSelect, primaryTemperatureInput)
+  bindThinkingTemperatureSync(codingEnableThinkingSelect, codingTemperatureInput)
 
   codingEnabledCheckbox?.addEventListener('change', () => {
     const enabled = Boolean(codingEnabledCheckbox.checked)
@@ -740,17 +784,25 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   root.querySelector<HTMLFormElement>('#llm-settings-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault()
     const fd = new FormData(ev.currentTarget as HTMLFormElement)
+    const parseOptionalTemperature = (raw: FormDataEntryValue | null): number | undefined => {
+      if (raw === null) return undefined
+      const trimmed = String(raw).trim()
+      if (!trimmed) return undefined
+      const parsed = Number(trimmed)
+      return Number.isFinite(parsed) ? parsed : undefined
+    }
     try {
       saveLlmConfig({
         baseUrl: String(fd.get('runtimeUrl') ?? config.baseUrl),
         model: String(fd.get('model') ?? config.model),
+        enableThinking: fd.get('enableThinking') !== 'false',
         renderThinking: fd.get('renderThinking') === 'true',
         supportsVision:
           fd.get('supportsVision') === 'auto'
             ? undefined
             : fd.get('supportsVision') === 'true',
         stableToolCatalog: fd.get('stableToolCatalog') === 'true',
-        temperature: Number(fd.get('temperature') ?? config.temperature),
+        temperature: parseOptionalTemperature(fd.get('temperature')),
         maxTokens: Number(fd.get('maxTokens') ?? config.maxTokens),
         maxTurns: Number(fd.get('maxTurns') ?? config.maxTurns),
         maxTokenBudget: Number(fd.get('maxTokenBudget') ?? config.maxTokenBudget),
@@ -763,6 +815,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
           baseUrl: String(fd.get('codingRuntimeUrl') ?? codingConfig.baseUrl),
           model: String(fd.get('codingModel') ?? codingConfig.model),
           maxConcurrency: Number(fd.get('codingMaxConcurrency') ?? codingConfig.maxConcurrency),
+          temperature: parseOptionalTemperature(fd.get('codingTemperature')),
           enableThinking: fd.get('codingEnableThinking') === 'true',
           supportsVision: false,
         },

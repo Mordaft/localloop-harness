@@ -2,16 +2,21 @@ import assert from 'node:assert'
 import {
   computeSdlcPhasesState,
   filterVisibleSessionMessages,
+  formatUserMessageForDisplay,
   renderLifecycleStepperHtml,
   renderMessageItem,
+  StreamingQueueBatcher,
   updateHeaderStatusInDom,
 } from '../src/screens/workspace'
+import { PHASE1_DIRECT_APPROVAL_MARKER, TETHER_CONNECTED_RETRY_MARKER } from '../src/agent/sdlc'
+import { persistUserTurnMessage } from '../src/worker/session-runner'
 import { renderSessionCard } from '../src/screens/dashboard'
 import { SessionStatus } from '../src/enums'
 import {
   createSession,
   getSessionById,
   appendSessionMessage,
+  listSessionMessages,
   type StoredChatMessage,
 } from '../src/memory/app-db'
 
@@ -400,10 +405,264 @@ assert.strictEqual(
   'Debe deduplicar mensajes de usuario idénticos consecutivos',
 )
 
-testTokenAccumulation().then(() => {
-  console.log('✅ Todas las pruebas de Stepper Dinámico, Resiliencia de Iteraciones y Telemetría de Tokens pasaron exitosamente.')
-}).catch((err) => {
-  console.error('❌ Error en pruebas:', err)
-  process.exit(1)
+// 15. Prueba de formateo legible de marcadores HITL internos en mensajes de usuario
+assert.strictEqual(
+  formatUserMessageForDisplay(PHASE1_DIRECT_APPROVAL_MARKER).includes('[LOCALLOOP_PHASE1_APPROVE]'),
+  false,
+  'No debe mostrar el marcador interno [LOCALLOOP_PHASE1_APPROVE] en bruto al usuario',
+)
+assert(
+  formatUserMessageForDisplay(PHASE1_DIRECT_APPROVAL_MARKER).includes('Fase 1'),
+  'Debe mostrar una confirmación humana legible para la aprobación directa de Fase 1',
+)
+const renderedPhase1ApprovalHtml = renderMessageItem({
+  sessionId: 99,
+  role: 'user',
+  content: PHASE1_DIRECT_APPROVAL_MARKER,
+  createdAt: new Date().toISOString(),
 })
+assert(
+  renderedPhase1ApprovalHtml.includes('data-message-content="[LOCALLOOP_PHASE1_APPROVE]"'),
+  'Debe conservar el contenido original en data-message-content',
+)
+assert(
+  !renderedPhase1ApprovalHtml.includes('>[LOCALLOOP_PHASE1_APPROVE]<'),
+  'El cuerpo renderizado debe mostrar texto humano legible',
+)
+assert.strictEqual(
+  formatUserMessageForDisplay(`${TETHER_CONNECTED_RETRY_MARKER}\nHe conectado Tether MCP.`),
+  'He conectado Tether MCP.',
+  'Debe limpiar el prefijo interno TETHER_CONNECTED_RETRY_MARKER en la visualización',
+)
+
+// 16. Prueba de regresión: StreamingQueueBatcher NO duplica Fase 1 ni sella tarjetas vacías tras repintar el DOM
+{
+  class MockDomNode {
+    id = ''
+    className = ''
+    textContent = ''
+    attributes: Record<string, string> = {}
+    children: MockDomNode[] = []
+    parent: MockDomNode | null = null
+    scrollTop = 0
+    scrollHeight = 100
+    clientHeight = 100
+    private _innerHTML = ''
+
+    get classList() {
+      return {
+        contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+      }
+    }
+
+    get innerHTML(): string {
+      return this._innerHTML
+    }
+
+    set innerHTML(val: string) {
+      this._innerHTML = val
+      this.children = []
+      // Crear subnodos clave cuando se inicializa una burbuja de streaming
+      if (val.includes('stream-phase-title')) {
+        const title = new MockDomNode()
+        title.id = 'stream-phase-title'
+        const badge = new MockDomNode()
+        badge.id = 'stream-status-badge'
+        badge.textContent = 'En curso'
+        const ping = new MockDomNode()
+        ping.className = 'animate-ping'
+        const contentBox = new MockDomNode()
+        contentBox.id = 'stream-content-box'
+        this.appendChild(ping)
+        this.appendChild(title)
+        this.appendChild(badge)
+        this.appendChild(contentBox)
+      }
+    }
+
+    setAttribute(k: string, v: string) {
+      this.attributes[k] = v
+    }
+
+    removeAttribute(k: string) {
+      if (k === 'id') this.id = ''
+      delete this.attributes[k]
+    }
+
+    appendChild(child: MockDomNode) {
+      child.parent = this
+      this.children.push(child)
+      return child
+    }
+
+    insertBefore(child: MockDomNode, ref: MockDomNode) {
+      child.parent = this
+      const idx = this.children.indexOf(ref)
+      if (idx >= 0) this.children.splice(idx, 0, child)
+      else this.children.push(child)
+      return child
+    }
+
+    remove() {
+      if (!this.parent) return
+      const idx = this.parent.children.indexOf(this)
+      if (idx >= 0) this.parent.children.splice(idx, 1)
+      this.parent = null
+    }
+
+    querySelector(selector: string): MockDomNode | null {
+      const all = this.querySelectorAll(selector)
+      return all[0] ?? null
+    }
+
+    querySelectorAll(selector: string): MockDomNode[] {
+      const matches: MockDomNode[] = []
+      const visit = (node: MockDomNode) => {
+        for (const child of node.children) {
+          let ok = false
+          if (selector.startsWith('#')) {
+            ok = child.id === selector.slice(1)
+          } else if (selector.startsWith('.')) {
+            const cls = selector.slice(1).split(':')[0]
+            ok = child.className.split(/\s+/).includes(cls)
+          } else if (selector.startsWith('[data-sealed-phase="true"]')) {
+            ok = child.attributes['data-sealed-phase'] === 'true'
+          } else if (selector.startsWith('[data-thinking-pill=')) {
+            ok = Boolean(child.attributes['data-thinking-pill'])
+          }
+          if (ok) matches.push(child)
+          visit(child)
+        }
+      }
+      visit(this)
+      return matches
+    }
+  }
+
+  const origDoc = (globalThis as any).document
+  ;(globalThis as any).document = {
+    createElement: () => new MockDomNode(),
+  }
+
+  try {
+    const createMockRoot = () => {
+      const root = new MockDomNode()
+      const scroll = new MockDomNode()
+      scroll.id = 'chat-messages-scroll'
+      root.appendChild(scroll)
+      return { root, scroll }
+    }
+
+    const batcher = new StreamingQueueBatcher()
+    const phase1Title =
+      'Fase 1: Propuesta de Solución Técnica y DAG —[Skill: Arquitecto de Solución Técnica y Planificador DAG]'
+
+    // 1. Sesión activa en root1; llega un chunk inicial vacío de Fase 1 justo mientras se repinta la pantalla
+    const { root: root1 } = createMockRoot()
+    batcher.start(77, root1 as unknown as HTMLElement)
+    batcher.enqueue({
+      sessionId: 77,
+      contentSoFar: '',
+      delta: '',
+      phase: phase1Title,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+    })
+
+    // 2. renderWorkspaceScreen repinta root2 y vuelve a llamar a batcher.start(77, root2)
+    const { root: root2, scroll: scroll2 } = createMockRoot()
+    batcher.start(77, root2 as unknown as HTMLElement)
+
+    // 3. Llega un segundo chunk de Fase 1 (pensando, todavía sin texto de salida)
+    batcher.enqueue({
+      sessionId: 77,
+      contentSoFar: '',
+      delta: '',
+      phase: phase1Title,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+    })
+    batcher.flush()
+
+    assert.strictEqual(
+      scroll2.children.length,
+      1,
+      'Debe existir UNA sola tarjeta de Fase 1 tras un repintado mid-stream (nunca una vacía Completado + otra En curso)',
+    )
+    assert.strictEqual(
+      scroll2.querySelectorAll('[data-sealed-phase="true"]').length,
+      0,
+      'No debe haberse sellado ninguna tarjeta vacía como Completado',
+    )
+    assert.strictEqual(
+      scroll2.querySelector('#stream-status-badge')?.textContent,
+      'En curso',
+      'La única tarjeta de Fase 1 debe permanecer En curso',
+    )
+
+    // 4. Si se llama a stop() mientras la tarjeta sigue vacía, debe eliminarse en vez de quedar como "Completado" vacía
+    batcher.stop()
+    assert.strictEqual(
+      scroll2.children.length,
+      0,
+      'stop() no debe dejar una tarjeta vacía marcada como Completado',
+    )
+
+    // 5. Si la tarjeta sí tiene contenido, stop() la sella correctamente como "Completado"
+    batcher.start(77, root2 as unknown as HTMLElement)
+    batcher.enqueue({
+      sessionId: 77,
+      contentSoFar: '## Arquitectura de Solución\nContenido real de Fase 1.',
+      delta: 'Contenido real',
+      phase: phase1Title,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+    })
+    batcher.flush()
+    batcher.stop()
+    assert.strictEqual(scroll2.children.length, 1, 'Con contenido real, stop() conserva la tarjeta sellada')
+    assert.strictEqual(scroll2.querySelectorAll('[data-sealed-phase="true"]').length, 1)
+    assert.strictEqual(scroll2.querySelector('#stream-status-badge')?.textContent, 'Completado')
+  } finally {
+    if (origDoc === undefined) delete (globalThis as any).document
+    else (globalThis as any).document = origDoc
+  }
+}
+
+// 17. Prueba de persistencia previa inmediata y deduplicación de respuestas humanas HITL
+async function testHitlImmediatePersistence() {
+  const sessionId = await createSession({
+    title: 'Sesión HITL Inmediata',
+    goal: 'Definición y elaboración de software con SDLC Graph',
+  })
+  assert.ok(sessionId, 'La sesión HITL debe tener ID')
+
+  const reply = 'Aprobación de Fase 1 con ajuste en la persistencia.'
+  const insertedFirst = await persistUserTurnMessage(sessionId, reply)
+  assert.strictEqual(insertedFirst, true, 'La respuesta HITL debe persistirse inmediatamente antes de iniciar el Worker')
+
+  const msgsBeforeWorker = await listSessionMessages(sessionId)
+  assert.strictEqual(
+    msgsBeforeWorker[msgsBeforeWorker.length - 1]?.content,
+    reply,
+    'La conversación ya debe contener la respuesta humana antes de cualquier actividad del Worker',
+  )
+
+  // Cuando el Worker invoca persistUserTurnMessage con el mismo prompt, debe deduplicar
+  const insertedSecond = await persistUserTurnMessage(sessionId, reply)
+  assert.strictEqual(insertedSecond, false, 'El Worker no debe duplicar el mensaje humano ya persistido por la UI')
+
+  const msgsAfterWorker = await listSessionMessages(sessionId)
+  assert.strictEqual(
+    msgsAfterWorker.filter((m) => m.role === 'user' && m.content === reply).length,
+    1,
+    'La respuesta humana debe aparecer exactamente una vez en el historial',
+  )
+}
+
+Promise.all([testTokenAccumulation(), testHitlImmediatePersistence()])
+  .then(() => {
+    console.log('✅ Todas las pruebas de Stepper Dinámico, Resiliencia de Iteraciones, HITL Inmediato y Telemetría de Tokens pasaron exitosamente.')
+  })
+  .catch((err) => {
+    console.error('❌ Error en pruebas:', err)
+    process.exit(1)
+  })
 
