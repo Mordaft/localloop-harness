@@ -6,6 +6,7 @@ export const ENGRAM_GLOBAL_LESSONS_SCOPE = 'global_lessons'
 export type ScopedArtifactType =
   | 'phase0_anchor'
   | 'phase1_design_anchor'
+  | 'phase1_5_coding_rules_anchor'
   | 'component_scaffold_contract'
   | 'component_interface_digest'
   | 'learned_guardrail'
@@ -71,6 +72,37 @@ export interface GlobalPhase1DesignAnchor {
   userHitlDirectives: string
   /** Blueprints de alto nivel por componente procedentes de la propuesta aprobada */
   componentBlueprints: Record<string, string>
+}
+
+/**
+ * Perfil de reglas de codificación, compilación y pruebas extraído automáticamente en Fase 1.5
+ * a partir de los ficheros reales generados por el scaffolder de cada proyecto.
+ * Se congela en el bloque fijo `[S5]` exclusivamente para Fase 3 (programación y pruebas unitarias).
+ */
+export interface ProjectCodingRulesProfile {
+  projectId: string
+  projectName: string
+  projectRootDir: string
+  stackTitle: string
+  analyzedAt: string
+  /** True si el proyecto dispone de reglas estrictas de compilador/tipado/lint/pruebas; false si no aplica en su tecnología */
+  applicable: boolean
+  /** Resumen breve del stack inspeccionado y por qué aplican o no reglas específicas */
+  summary: string
+  /** Ficheros reales de configuración/manifiesto inspeccionados dentro de `projectRootDir` */
+  sourceConfigFiles: string[]
+  /** Reglas obligatorias de compilador, lenguaje y tipado (citando fichero y flag) */
+  compilerAndLanguageRules: string[]
+  /** Patrones explícitamente prohibidos que provocan fallos de compilación/build */
+  forbiddenPatterns: string[]
+  /** Convenciones de módulos, resolución de imports, extensiones y aliases */
+  moduleAndImportConventions: string[]
+  /** Reglas de linter o análisis estático que bloquean build o calidad */
+  lintAndQualityRules: string[]
+  /** Reglas específicas de pruebas unitarias (globals, inclusión en typecheck, runner, entorno DOM) */
+  testingRules: string[]
+  /** Herramientas y librerías clave observadas en los manifiestos reales del proyecto */
+  observedToolchain?: string[]
 }
 
 export interface ComponentScaffoldContract {
@@ -176,6 +208,7 @@ export interface ContextTokenBreakdown {
   systemGlobalLessonsTokens: number
   systemPhase0Tokens: number
   systemPhase1Tokens: number
+  systemCodingRulesTokens: number
   userRolePrologueTokens: number
   userSessionLessonsTokens: number
   userEngramSliceTokens: number

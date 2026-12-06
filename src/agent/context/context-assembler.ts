@@ -25,16 +25,17 @@ import type {
   GlobalPhase0Anchor,
   GlobalPhase1DesignAnchor,
   LearnedGuardrail,
+  ProjectCodingRulesProfile,
   VerificationRoutingContext,
 } from './types'
 
 export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP — GUARDRAILS ESTRICTOS SDLC]
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
    - Fase 1 (Planificación de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente, definir contratos/interfaces, definir estructuras de datos o crear/definir carpetas de proyectos. Su alcance se limita exclusivamente a planificar las fases posteriores: proyectos (añadiendo su tecnología específica si aplica), módulos y componentes justificando para qué se define cada elemento, sus relaciones y el orden lógico de implementación (DAG Fin-Inicio en Mermaid \`graph TD\`). Su aprobación HITL es únicamente formal (coherencia y completitud), sin solicitar ejecuciones.
-   - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), y (C) build básico inicial mediante HITL obligatorio analizando la salida completa antes de pasar a Fase 2. Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
+   - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), (C) build básico inicial mediante HITL obligatorio analizando la salida completa, y (D) análisis automático de los ficheros de configuración generados para congelar las reglas de codificación y pruebas del proyecto en \`[S5]\` (exclusivo para Fase 3). Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
    - Fase 2.1 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
    - Fase 2.2 (Validación Gatekeeper): Validador estricto y breve del diseño generado en Fase 2.1. TERMINANTEMENTE PROHIBIDO rediseñar, redactar interfaces, diagramas de secuencia/flujo, tablas de datos o inventarios de ficheros. Su única responsabilidad es dictaminar si el diseño de Fase 2.1 cumple o no con la funcionalidad solicitada, la arquitectura de solución de Fase 1 y las integraciones con sus dependencias, generando realimentación accionable hacia Fase 2.1 ante incumplimientos.
-   - Fase 3 (Desarrollo DDD y Validación Unitaria en 2 Pasos): Paso 3.1 (Codificación Integral): ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas del componente completo en un solo paso, con visibilidad acotada a la carpeta de cada proyecto, enfoque DDD obligatorio y cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%). Paso 3.2 (Validación Unitaria): valida exclusivamente con el modelo principal y el contexto acotado de Fase 1 del componente ejecutando en orden estricto: (1) instalación previa de librerías públicas si el componente las requiere, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias, sin lecturas individuales de ficheros ni edición de código.
+   - Fase 3 (Desarrollo DDD y Validación Unitaria en 2 Pasos): Paso 3.1 (Codificación Integral): ÚNICO perfil autorizado a escribir o modificar código funcional y pruebas automatizadas del componente completo en un solo paso, cumpliendo estrictamente las reglas de compilador, lenguaje, linting y pruebas congeladas en \`[S5]\` (cuando apliquen), con visibilidad acotada a la carpeta de cada proyecto, enfoque DDD obligatorio y cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%). Paso 3.2 (Validación Unitaria): valida exclusivamente con el modelo principal y el contexto acotado de Fase 1 del componente ejecutando en orden estricto: (1) instalación previa de librerías públicas si el componente las requiere, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias, sin lecturas individuales de ficheros ni edición de código.
    - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
 2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
 3. Persistencia Controlada en Workspace: Toda escritura con \`fs_write_file\` está sujeta a la política de rutas de tu rol/fase. La documentación de LocalLoop se almacena bajo \`.localloop/[proyecto(opcional)]/doc/...\`.
@@ -397,18 +398,112 @@ function renderPhase1AnchorSection(anchor: GlobalPhase1DesignAnchor): string {
   return parts.join('\n')
 }
 
+export function resolveProjectCodingRulesMap(
+  state: Partial<SDLCStateType>,
+): Record<string, ProjectCodingRulesProfile> {
+  const merged: Record<string, ProjectCodingRulesProfile> = {}
+  for (const p of state.projects || []) {
+    if (p.codingRules) {
+      merged[p.projectId] = p.codingRules
+    }
+  }
+  for (const [projectId, profile] of Object.entries(state.projectCodingRules || {})) {
+    if (profile) {
+      merged[projectId] = profile
+    }
+  }
+  return merged
+}
+
 /**
- * Construye MESSAGE 0 (role: 'system') 100% determinista e inmutable post-Fase 1
- * para maximizar el Prefix / KV Cache y el estado recurrente de Gated DeltaNet.
+ * Renderiza el bloque fijo `[S5]` con las reglas de codificación, compilación y pruebas
+ * extraídas automáticamente en Fase 1.5. Se inyecta EXCLUSIVAMENTE en Fase 3 (`3_COMPONENT_CONSTRUCTION`),
+ * sustituyendo a `[S4]` para mantener separado e inmutable el KV-cache del modelo de programación.
  */
-export function buildFixedSystemPrefix(state: Partial<SDLCStateType>): {
+export function renderProjectCodingRulesSection(
+  rulesByProject: Record<string, ProjectCodingRulesProfile>,
+): string {
+  const projectIds = Object.keys(rulesByProject).sort((a, b) => a.localeCompare(b))
+  if (projectIds.length === 0) return ''
+
+  const blocks: string[] = [
+    '[S5: REGLAS DE CODIFICACIÓN, COMPILACIÓN Y PRUEBAS DEL PROYECTO (FASE 1.5)]',
+    'Cumplimiento OBLIGATORIO para todo archivo de implementación y pruebas unitarias generado o modificado en Fase 3:',
+  ]
+
+  for (const pid of projectIds) {
+    const profile = rulesByProject[pid]
+    if (!profile) continue
+
+    if (!profile.applicable) {
+      blocks.push(
+        `- Proyecto \`${profile.projectId}\` (${profile.projectName}, carpeta \`${profile.projectRootDir}/\` | ${profile.stackTitle}): Sin restricciones adicionales de compilador/linter detectadas (${profile.summary}).`,
+      )
+      continue
+    }
+
+    const projLines: string[] = [
+      `### Proyecto \`${profile.projectId}\` — ${profile.projectName} (\`${profile.projectRootDir}/\` | ${profile.stackTitle})`,
+      `- Resumen: ${profile.summary}`,
+      ...(profile.sourceConfigFiles.length > 0
+        ? [`- Ficheros de configuración analizados: ${profile.sourceConfigFiles.map((f) => `\`${f}\``).join(', ')}`]
+        : []),
+    ]
+
+    if (profile.compilerAndLanguageRules.length > 0) {
+      projLines.push(
+        `Reglas obligatorias de compilador y lenguaje:\n${profile.compilerAndLanguageRules.map((r) => `  - ${r}`).join('\n')}`,
+      )
+    }
+    if (profile.forbiddenPatterns.length > 0) {
+      projLines.push(
+        `PATRONES PROHIBIDOS (rompen build/compilación):\n${profile.forbiddenPatterns.map((r) => `  - ${r}`).join('\n')}`,
+      )
+    }
+    if (profile.moduleAndImportConventions.length > 0) {
+      projLines.push(
+        `Convenciones de módulos e imports:\n${profile.moduleAndImportConventions.map((r) => `  - ${r}`).join('\n')}`,
+      )
+    }
+    if (profile.lintAndQualityRules.length > 0) {
+      projLines.push(
+        `Reglas de linter y calidad estática:\n${profile.lintAndQualityRules.map((r) => `  - ${r}`).join('\n')}`,
+      )
+    }
+    if (profile.testingRules.length > 0) {
+      projLines.push(
+        `Reglas obligatorias para pruebas unitarias:\n${profile.testingRules.map((r) => `  - ${r}`).join('\n')}`,
+      )
+    }
+    if (profile.observedToolchain && profile.observedToolchain.length > 0) {
+      projLines.push(`- Toolchain observado: ${profile.observedToolchain.join(' | ')}`)
+    }
+
+    blocks.push(projLines.join('\n'))
+  }
+
+  return blocks.join('\n\n')
+}
+
+/**
+ * Construye MESSAGE 0 (role: 'system') 100% determinista e inmutable por perfil de modelo
+ * para maximizar el Prefix / KV Cache y el estado recurrente de Gated DeltaNet:
+ * - Fases de Diseño/Auditoría/Razonamiento (2, 4, 5, 6): `[S1] + [S2] + [S3] + [S4]` (sin `[S5]`).
+ * - Fase 3 (Programación y Pruebas Unitarias): `[S1] + [S2] + [S3] + [S5]` (sin `[S4]`, preservando un KV-cache dedicado para el modelo de programación).
+ */
+export function buildFixedSystemPrefix(
+  state: Partial<SDLCStateType>,
+  options?: { sdlcPhase?: SdlcPhase },
+): {
   systemPrompt: string
   systemHarnessTokens: number
   systemGlobalLessonsTokens: number
   systemPhase0Tokens: number
   systemPhase1Tokens: number
+  systemCodingRulesTokens: number
   systemPrefixFingerprint: string
 } {
+  const isCodingPhase = options?.sdlcPhase === '3_COMPONENT_CONSTRUCTION'
   const s1 = HARNESS_FIXED_GLOBAL_RULES
   const s2 = renderGlobalLessonsSection(state.initialGlobalLessons || [])
 
@@ -419,9 +514,10 @@ export function buildFixedSystemPrefix(state: Partial<SDLCStateType>): {
   )
   const effectivePhase0 = state.globalPhase0Anchor ?? (hasPhase0Source ? buildGlobalPhase0Anchor(state) : null)
   const s3 = effectivePhase0 ? renderPhase0AnchorSection(effectivePhase0) : ''
-  const s4 = state.globalPhase1Anchor ? renderPhase1AnchorSection(state.globalPhase1Anchor) : ''
+  const s4 = !isCodingPhase && state.globalPhase1Anchor ? renderPhase1AnchorSection(state.globalPhase1Anchor) : ''
+  const s5 = isCodingPhase ? renderProjectCodingRulesSection(resolveProjectCodingRulesMap(state)) : ''
 
-  const systemPrompt = [s1, s2, s3, s4].filter(Boolean).join('\n\n')
+  const systemPrompt = [s1, s2, s3, s4, s5].filter(Boolean).join('\n\n')
 
   return {
     systemPrompt,
@@ -429,6 +525,7 @@ export function buildFixedSystemPrefix(state: Partial<SDLCStateType>): {
     systemGlobalLessonsTokens: estimateTextTokens(s2),
     systemPhase0Tokens: estimateTextTokens(s3),
     systemPhase1Tokens: estimateTextTokens(s4),
+    systemCodingRulesTokens: estimateTextTokens(s5),
     systemPrefixFingerprint: computePrefixFingerprint(systemPrompt),
   }
 }
@@ -647,11 +744,11 @@ export interface AssemblePhaseContextParams {
 
 /**
  * Ensamblador central `cache-first` de LocalLoop:
- * - MESSAGE 0 (`systemPrompt`): Prefijo global inmutable ([S1] + [S2] + [S3] + [S4])
+ * - MESSAGE 0 (`systemPrompt`): Prefijo global inmutable por perfil (`[S1]+[S2]+[S3]+[S4]` en Diseño/Auditoría; `[S1]+[S2]+[S3]+[S5]` en Fase 3 Programación)
  * - MESSAGE 1 (`userPrompt`): Prólogo de Rol efímero ([U1]) + Delta Lecciones ([U2]) + Slice Engram ([U3]) + Tarea ([U4])
  */
 export function assemblePhaseContext(params: AssemblePhaseContextParams): AssembledPhaseContext {
-  const fixed = buildFixedSystemPrefix(params.state)
+  const fixed = buildFixedSystemPrefix(params.state, { sdlcPhase: params.sdlcPhase })
 
   // [U1] Prólogo de rol efímero (nunca propagable entre fases)
   const prologueParts: string[] = [
@@ -713,6 +810,7 @@ export function assemblePhaseContext(params: AssemblePhaseContextParams): Assemb
     systemGlobalLessonsTokens: fixed.systemGlobalLessonsTokens,
     systemPhase0Tokens: fixed.systemPhase0Tokens,
     systemPhase1Tokens: fixed.systemPhase1Tokens,
+    systemCodingRulesTokens: fixed.systemCodingRulesTokens,
     userRolePrologueTokens,
     userSessionLessonsTokens,
     userEngramSliceTokens,
@@ -722,6 +820,7 @@ export function assemblePhaseContext(params: AssemblePhaseContextParams): Assemb
       fixed.systemGlobalLessonsTokens +
       fixed.systemPhase0Tokens +
       fixed.systemPhase1Tokens +
+      fixed.systemCodingRulesTokens +
       userRolePrologueTokens +
       userSessionLessonsTokens +
       userEngramSliceTokens +
@@ -760,6 +859,7 @@ export interface ScopedPhase1ComponentTestContext {
   componentBlueprint: string
   implFilePaths: string[]
   testFilePaths: string[]
+  codingRules?: ProjectCodingRulesProfile
   contextMarkdown: string
 }
 
@@ -980,6 +1080,12 @@ export function buildScopedPhase1ComponentTestContext(params: {
         : ''
     }`
 
+  const codingRulesMap = resolveProjectCodingRulesMap(state)
+  const ownerCodingRules =
+    (ownerProject?.projectId ? codingRulesMap[ownerProject.projectId] : undefined) ||
+    (comp.projectId ? codingRulesMap[comp.projectId] : undefined) ||
+    ownerProject?.codingRules
+
   const hitlDirectives = phase1Anchor?.userHitlDirectives?.trim()
   const lines: string[] = [
     `[CONTEXTO ACOTADO DE FASE 1 — COMPONENTE \`${compId}\`]`,
@@ -1004,6 +1110,20 @@ export function buildScopedPhase1ComponentTestContext(params: {
     `- Ficheros de pruebas unitarias del componente: ${testFilePaths.map((p) => `\`${p}\``).join(', ') || '(ninguno registrado)'}`,
   ]
 
+  if (ownerCodingRules?.applicable) {
+    const testAndBuildRules = [
+      ...ownerCodingRules.testingRules,
+      ...ownerCodingRules.compilerAndLanguageRules.slice(0, 3),
+    ]
+    if (testAndBuildRules.length > 0) {
+      lines.push(
+        '',
+        `[REGLAS DE PRUEBAS Y COMPILACIÓN DEL PROYECTO (FASE 1.5 — \`${ownerCodingRules.projectId}\`)]`,
+        ...testAndBuildRules.map((r) => `- ${r}`),
+      )
+    }
+  }
+
   return {
     componentId: compId,
     projectRootDir,
@@ -1024,6 +1144,7 @@ export function buildScopedPhase1ComponentTestContext(params: {
     componentBlueprint,
     implFilePaths,
     testFilePaths,
+    ...(ownerCodingRules ? { codingRules: ownerCodingRules } : {}),
     contextMarkdown: lines.join('\n'),
   }
 }

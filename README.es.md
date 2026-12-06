@@ -22,12 +22,13 @@ LocalLoop orquesta iniciativas mono-proyecto y multi-proyecto mediante un DAG es
 
 - **Fase 0 — Descubrimiento y Rigor Arquitectónico**: Captura estructurada en 3 pasos de Necesidades de Negocio, Alineación de Arquitectura Empresarial (As-Is / To-Be / Transición), Componentes de Solución, casos de uso BDD y documento visual de diseño opcional (soporte multimodal/visión).
 - **Fase 1 — Arquitectura de Solución, WBS Multi-Proyecto y DAG**: Genera documentación arquitectónica (`.localloop/doc/fase-1-arquitectura/`), diagramas Mermaid de secuencia y DAG, contratos estándar (OpenAPI, AsyncAPI, JSON Schema) y declaración explícita de los 1..N proyectos. *Guardrail estricto de cero código fuente*. Pausa para aprobación HITL.
-- **Fase 1.5 — Scaffolding Universal por Proyecto**: Crea la carpeta raíz de cada proyecto, ejecuta generadores oficiales en modo no interactivo vía **Tether CLI** (o reconducción asistida HITL), materializa carpetas WBS, valida el build inicial y persiste lecciones reutilizables de scaffolding en Engram.
+- **Fase 1.5 — Scaffolding Universal por Proyecto**: Crea la carpeta raíz de cada proyecto, ejecuta generadores oficiales en modo no interactivo vía **Tether CLI** (o reconducción asistida HITL), materializa carpetas WBS, valida el build inicial (HITL), persiste lecciones reutilizables de scaffolding en Engram y ejecuta un **análisis automático (sin HITL) mediante LLM de la configuración real generada** (`tsconfig*.json` incluyendo `references`, `package.json`, linters, `go.mod`, `Cargo.toml`, `pyproject.toml`, `*.csproj`, etc.) para extraer de forma agnóstica de tecnología las **reglas de codificación, compilación, linting y pruebas unitarias** del proyecto (persistidas en `.localloop/[proyecto/]doc/fase-1-5-scaffolding/REGLAS_CODIFICACION.md`, `EVIDENCIA_SCAFFOLDING.md` y Engram).
 - **Fase 2 — Diseño Técnico (2.1) y Gatekeeper Arquitectónico (2.2)**:
   - **2.1 Diseño Técnico y Diseño Externo UI**: Genera especificaciones revisables por componente (`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/`) con inventario cerrado de ficheros, clases, contratos e inventario visual. *Guardrail estricto de cero código fuente*.
   - **2.2 Validación Gatekeeper Breve**: Audita el cumplimiento frente a Fase 1 y dependencias sin rediseñar; realimenta a Fase 2.1 ante incumplimientos o escala a **HITL de Gatekeeper** (aceptar anotando deuda técnica formal o aportar instrucciones humanas puntuales).
 - **Fase 3 — Construcción DDD de Componentes y Verificación Unitaria**:
-  - **Única fase** autorizada a escribir código fuente funcional y pruebas automatizadas, con visibilidad acotada a la carpeta raíz de cada proyecto.
+  - **Única fase** autorizada a escribir o modificar código fuente funcional y pruebas automatizadas (incluidas las iteraciones de remediación identificadas en Fase 4), con visibilidad acotada a la carpeta raíz de cada proyecto y gobernada por el bloque fijo **`[S5]` de reglas de codificación y pruebas** extraído en Fase 1.5.
+  - **Ejecución en 2 Pasos**: el Paso 3.1 codifica implementación DDD + pruebas unitarias en un solo turno sobre el perfil de programación; el Paso 3.2 planifica y valida en orden estricto (**instalación de librerías públicas → build/compilación obligatoria → pruebas unitarias**) combinando el contexto acotado del componente con las reglas de pruebas de Fase 1.5.
   - **Reconducción Adaptativa de Verificación**: Selecciona automáticamente entre **Sandbox JS / Navegador Iframe**, ejecución en anfitrión vía **Tether CLI** o **Ejecución Asistida HITL** cuando el sandbox de navegador no es viable (runtimes nativos, TypeScript modular, dependencias externas).
   - **Puerta de Cobertura por Fichero**: Exige `>85 %` de cobertura de líneas por fichero (dispensa HITL justificada entre `75 %` y `85 %`; suelo estricto del `75 %`).
   - **Bucle de Auto-reparación y Aprendizaje de Errores**: Registra intentos en `RepairAttemptLedger` y destila `LearnedGuardrails` reutilizables en Engram.
@@ -37,8 +38,10 @@ LocalLoop orquesta iniciativas mono-proyecto y multi-proyecto mediante un DAG es
 
 ### 2. Ingeniería de Contexto `cache-first` y Optimización de Caché K/V
 Diseñado específicamente para acelerar la inferencia local y maximizar la tasa de acierto de Prefix / KV Cache:
-- **`MESSAGE 0` (`system`) 100 % inmutable**: Construido de forma determinista post-Fase 1 (`[S1]` Reglas Globales del Harness + `[S2]` Lecciones Globales Iniciales + `[S3]` Ancla Congelada de Fase 0 + `[S4]` Ancla Congelada de Fase 1) con huella `systemPrefixFingerprint`. Permanece intacto entre las Fases 2–6 y en sub-agentes.
-- **`MESSAGE 1` (`user`) efímero**: Contiene exclusivamente el contexto del turno (`[U1]` Prólogo de Rol y capacidades MCP validadas + `[U2]` Delta de Lecciones de Sesión + `[U3]` Slice Engram / Atlas E2E / Reconducción de Verificación + `[U4]` Tarea Efímera y Repair Ledger).
+- **`MESSAGE 0` (`system`) 100 % inmutable y separado por perfil de modelo**: Construido de forma determinista con una huella `systemPrefixFingerprint` estable por perfil para mantener cachés K/V calientes e independientes entre razonamiento y programación:
+  - **Fases de Diseño, Auditoría y Razonamiento (Fases 2, 4, 5 y 6 — modelo `primary`)**: `[S1]` Reglas Globales del Harness + `[S2]` Lecciones Globales Iniciales + `[S3]` Ancla Congelada de Fase 0 + `[S4]` Ancla Congelada de Fase 1 (sin consumir tokens en `[S5]`).
+  - **Fase de Programación y Pruebas Unitarias (Fase 3 — modelo dedicado `coding`)**: `[S1]` + `[S2]` + `[S3]` + **`[S5]` Reglas Congeladas de Codificación, Compilación, Linting y Pruebas del Proyecto (Fase 1.5)** — omitiendo `[S4]` para preservar un prefijo K/V dedicado e inmutable entre todos los componentes y rondas de auto-reparación.
+- **`MESSAGE 1` (`user`) efímero y variable por tarea**: Contiene exclusivamente el contexto dinámico del turno (`[U1]` Prólogo de Rol y capacidades MCP validadas + `[U2]` Delta de Lecciones de Sesión + `[U3]` Contrato de Scaffolding del componente, **Diseño Técnico aprobado en Fase 2 e inventario cerrado de ficheros**, firmas reales de dependencias / Atlas E2E / Reconducción de Verificación + `[U4]` Tarea Efímera y Repair Ledger).
 - **Catálogo Estable de Herramientas (`stableToolCatalog`)**: Opción configurable en Ajustes que mantiene el array `tools` fijo y ordenado entre fases (y lo conserva con `tool_choice: "none"` en pasos de síntesis y corrección de guardrails) para no invalidar el prefijo K/V en motores donde `<tools>` precede a `system` (p. ej. Qwen / llama.cpp). El aislamiento de rol se aplica en runtime.
 - **Afinidad y Telemetría de Caché**: Envía `cache_prompt: true` y `prompt_cache_key` (`systemPrefixFingerprint`), y registra `cachedPromptTokens` y `cacheHitRatio` reales desde OpenAI/vLLM (`usage.prompt_tokens_details.cached_tokens`) y llama.cpp (`timings.cache_n`).
 - **Serialización FIFO entre Sesiones**: Evita que dos sesiones distintas compitan sobre el mismo modelo local (eliminando *KV cache thrashing* y condiciones de carrera sobre el workspace activo en el Web Worker).
@@ -188,7 +191,7 @@ localloop/
 │   │   │   ├── execution/              # llm-phase-streamer.ts (streaming, catálogo estable, compactación)
 │   │   │   ├── guardrails/             # role-policy.ts, output-validator.ts, coverage-guardrail.ts
 │   │   │   ├── nodes/                  # Nodos del grafo para Fases 0, 1, 1.5, 2, 3, 4 y 5
-│   │   │   ├── scaffold/               # Scaffolding universal multi-proyecto y parser DAG
+│   │   │   ├── scaffold/               # Scaffolding universal multi-proyecto, parser DAG y extractor de reglas de codificación
 │   │   │   ├── scheduler/              # component-scheduler.ts y dual-pipeline-executor.ts
 │   │   │   ├── timeline/               # live-timeline-projector.ts (actividad en vivo y solapamiento)
 │   │   │   ├── verification/           # compilation-verifier, unit-test-planner, assisted-execution
@@ -208,5 +211,5 @@ localloop/
 │   ├── diagnostics.ts                  # Telemetría estructurada en memoria (__localloop_diagnostics)
 │   └── main.ts                         # Enrutador SPA y gestor de actualizaciones PWA
 ├── vite.config.ts                      # Build Vite, versionado PWA y proxy MCP local
-└── tests/                              # +45 suites de pruebas unitarias y de integración automatizadas
+└── tests/                              # 47 suites de pruebas unitarias y de integración automatizadas
 ```

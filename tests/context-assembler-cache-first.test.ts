@@ -123,12 +123,35 @@ async function runContextAssemblerCacheFirstTests(): Promise<void> {
     createdAt: '2026-01-01T00:00:00.000Z',
   }
 
+  const projectCodingRules = {
+    'workboard-app': {
+      projectId: 'workboard-app',
+      projectName: 'Workboard App',
+      projectRootDir: 'workboard-app',
+      stackTitle: 'TypeScript + Vite',
+      analyzedAt: '2026-01-01T00:00:00.000Z',
+      applicable: true,
+      summary: 'Proyecto TypeScript estricto con verbatimModuleSyntax y erasableSyntaxOnly.',
+      sourceConfigFiles: ['tsconfig.json', 'package.json'],
+      compilerAndLanguageRules: [
+        'Usa siempre `import type { ... }` para tipos (tsconfig.json: verbatimModuleSyntax: true).',
+      ],
+      forbiddenPatterns: [
+        'PROHIBIDO usar `enum` o parameter properties (tsconfig.json: erasableSyntaxOnly: true).',
+      ],
+      moduleAndImportConventions: ['ESM con moduleResolution: bundler.'],
+      lintAndQualityRules: ['Sin variables ni parámetros sin usar (noUnusedLocals, noUnusedParameters).'],
+      testingRules: ['`tests/` incluido en tsconfig.json con `vitest/globals`.'],
+    },
+  }
+
   const sharedState: Partial<SDLCStateType> = {
     sessionId: 901,
     activeComponentId: 'comp_core',
     initialGlobalLessons: [initialGlobalLesson],
     globalPhase0Anchor: phase0Anchor,
     globalPhase1Anchor: phase1Anchor,
+    projectCodingRules,
     learnedGuardrails: [],
     componentsGraph: baseComponents,
   }
@@ -166,6 +189,15 @@ async function runContextAssemblerCacheFirstTests(): Promise<void> {
     ],
   }
 
+  const ctxPhase3ImplBase = assemblePhaseContext({
+    state: sharedState,
+    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+    roleId: 'Component_Implementer',
+    rolePrologue: '[SKILL: Component_Implementer] Implementa comp_core.',
+    componentId: 'comp_core',
+    ephemeralTaskPrompt: 'Escribe los archivos de comp_core.',
+  })
+
   const ctxPhase3Impl = assemblePhaseContext({
     state: stateWithLiveLesson,
     sdlcPhase: '3_COMPONENT_CONSTRUCTION',
@@ -191,24 +223,52 @@ async function runContextAssemblerCacheFirstTests(): Promise<void> {
     ephemeralTaskPrompt: 'Diagnostica el fallo de integración.',
   })
 
-  // Invariancia 100% byte a byte de MESSAGE 0
+  // Invariancia 100% byte a byte de MESSAGE 0 en el perfil de Diseño/Auditoría (Fases 2, 4 y 5: [S1]+[S2]+[S3]+[S4], sin [S5])
   assert.strictEqual(ctxPhase2Design.systemPrompt, ctxPhase2Gate.systemPrompt, 'MESSAGE 0 debe ser idéntico entre Diseño y Gatekeeper')
-  assert.strictEqual(ctxPhase2Design.systemPrompt, ctxPhase3Impl.systemPrompt, 'MESSAGE 0 no debe mutar al añadir una lección en vivo durante la sesión')
   assert.strictEqual(ctxPhase2Design.systemPrompt, ctxPhase4E2e.systemPrompt, 'MESSAGE 0 debe ser idéntico en Fase 4 E2E')
   assert.strictEqual(ctxPhase2Design.systemPrompt, ctxPhase5Rca.systemPrompt, 'MESSAGE 0 debe ser idéntico en Fase 5 RCA')
   assert.strictEqual(
     ctxPhase2Design.breakdown.systemPrefixFingerprint,
     ctxPhase5Rca.breakdown.systemPrefixFingerprint,
-    'systemPrefixFingerprint debe permanecer invariante entre todas las fases post-Fase 1',
+    'systemPrefixFingerprint debe permanecer invariante entre Fases 2, 4 y 5',
   )
 
-  // Verificar contenido de MESSAGE 0: contiene [S1], [S2], [S3], [S4] y NUNCA contiene el rol ni MCP
+  // Invariancia 100% byte a byte de MESSAGE 0 en el perfil dedicado de Programación (Fase 3: [S1]+[S2]+[S3]+[S5], sin [S4])
+  assert.strictEqual(
+    ctxPhase3ImplBase.systemPrompt,
+    ctxPhase3Impl.systemPrompt,
+    'MESSAGE 0 de Fase 3 no debe mutar entre componentes ni al añadir una lección en vivo en [U2]',
+  )
+  assert.strictEqual(
+    ctxPhase3ImplBase.breakdown.systemPrefixFingerprint,
+    ctxPhase3Impl.breakdown.systemPrefixFingerprint,
+    'systemPrefixFingerprint de Fase 3 debe permanecer invariante para el KV-cache del modelo de programación',
+  )
+  assert.notStrictEqual(
+    ctxPhase2Design.breakdown.systemPrefixFingerprint,
+    ctxPhase3Impl.breakdown.systemPrefixFingerprint,
+    'El prefijo KV-cache de Diseño ([S1..S4]) y Programación ([S1..S3]+[S5]) deben permanecer separados',
+  )
+
+  // Verificar contenido de MESSAGE 0 de Diseño/Auditoría: [S1], [S2], [S3], [S4], SIN [S5] ni rol/MCP
   assert(ctxPhase2Design.systemPrompt.includes('[S2: LECCIONES APRENDIDAS GLOBALES DE INGENIERÍA]'), 'MESSAGE 0 debe contener lecciones globales previas [S2]')
   assert(ctxPhase2Design.systemPrompt.includes('No importar HTMLElement'), 'MESSAGE 0 debe contener la lección global inicial')
   assert(ctxPhase2Design.systemPrompt.includes('[S3: BASE GLOBAL FASE 0'), 'MESSAGE 0 debe contener ancla Fase 0 [S3]')
-  assert(ctxPhase2Design.systemPrompt.includes('[S4: DISEÑO DETALLADO DE ALTO NIVEL APROBADO (FASE 1)]'), 'MESSAGE 0 debe contener ancla Fase 1 [S4]')
+  assert(ctxPhase2Design.systemPrompt.includes('[S4: DISEÑO DETALLADO DE ALTO NIVEL APROBADO (FASE 1)]'), 'MESSAGE 0 de Diseño debe contener ancla Fase 1 [S4]')
+  assert(!ctxPhase2Design.systemPrompt.includes('[S5: REGLAS DE CODIFICACIÓN'), 'MESSAGE 0 de Fase 2 NO debe incluir reglas de codificación [S5]')
+  assert(!ctxPhase4E2e.systemPrompt.includes('[S5: REGLAS DE CODIFICACIÓN'), 'MESSAGE 0 de Fase 4 NO debe incluir reglas de codificación [S5]')
+  assert.strictEqual(ctxPhase2Design.breakdown.systemCodingRulesTokens, 0, 'Fase 2 no debe consumir tokens en [S5]')
   assert(!ctxPhase2Design.systemPrompt.includes('ComponentTechnical_Designer'), 'MESSAGE 0 NO debe contener identidad de rol')
   assert(!ctxPhase2Design.systemPrompt.includes('mcp_context7_query_docs'), 'MESSAGE 0 NO debe contener suplementos MCP de rol')
+
+  // Verificar contenido de MESSAGE 0 de Fase 3 Programación: [S1], [S2], [S3], [S5], SIN [S4]
+  assert(ctxPhase3Impl.systemPrompt.includes('[S2: LECCIONES APRENDIDAS GLOBALES DE INGENIERÍA]'), 'Fase 3 debe preservar [S2]')
+  assert(ctxPhase3Impl.systemPrompt.includes('[S3: BASE GLOBAL FASE 0'), 'Fase 3 debe preservar [S3]')
+  assert(!ctxPhase3Impl.systemPrompt.includes('[S4: DISEÑO DETALLADO DE ALTO NIVEL APROBADO (FASE 1)]'), 'Fase 3 NO debe incluir [S4]')
+  assert.strictEqual(ctxPhase3Impl.breakdown.systemPhase1Tokens, 0, 'Fase 3 no debe consumir tokens en [S4]')
+  assert(ctxPhase3Impl.systemPrompt.includes('[S5: REGLAS DE CODIFICACIÓN, COMPILACIÓN Y PRUEBAS DEL PROYECTO (FASE 1.5)]'), 'Fase 3 debe incluir el bloque fijo [S5]')
+  assert(ctxPhase3Impl.systemPrompt.includes('verbatimModuleSyntax'), 'Fase 3 [S5] debe contener las reglas extraídas en Fase 1.5')
+  assert(ctxPhase3Impl.breakdown.systemCodingRulesTokens > 0, 'Fase 3 debe contabilizar tokens de [S5]')
 
   // Verificar no propagación de rol y ubicación de lección delta en MESSAGE 1 [U1]/[U2]
   assert(ctxPhase2Design.userPrompt.includes('[U1: PRÓLOGO DE ROL DE FASE'), 'Prólogo de rol debe vivir en MESSAGE 1 [U1]')

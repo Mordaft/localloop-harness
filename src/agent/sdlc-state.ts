@@ -6,6 +6,7 @@ import type {
   GlobalPhase0Anchor,
   GlobalPhase1DesignAnchor,
   LearnedGuardrail,
+  ProjectCodingRulesProfile,
 } from './context/types'
 
 export type {
@@ -17,6 +18,7 @@ export type {
   GlobalPhase0Anchor,
   GlobalPhase1DesignAnchor,
   LearnedGuardrail,
+  ProjectCodingRulesProfile,
   RepairAttemptEntry,
   RepairAttemptLedger,
   ScopedArtifactType,
@@ -49,6 +51,7 @@ export type Phase1_5Step =
   | 'base_scaffold'
   | 'extra_dirs'
   | 'initial_build'
+  | 'coding_rules_analysis'
 
 export interface ScaffoldingCursorState {
   projectIndex: number
@@ -89,6 +92,7 @@ export interface ProjectScaffoldingEvidences {
   baseScaffold?: ScaffoldingStepEvidence
   extraDirs?: ScaffoldingStepEvidence
   initialBuild?: ScaffoldingStepEvidence
+  codingRulesAnalysis?: ScaffoldingStepEvidence
 }
 
 export interface ProjectWorkspaceSpec {
@@ -129,9 +133,12 @@ export interface ProjectWorkspaceSpec {
   baseScaffoldValidated?: boolean
   extraDirsValidated?: boolean
   initialBuildValidated?: boolean
+  codingRulesValidated?: boolean
   scaffoldValidated?: boolean
   scaffoldValidationOutput?: string
-  /** Evidencias acumuladas de los 3 puntos de Fase 1.5 (persisten entre pausas HITL en checkpoint). */
+  /** Reglas de codificación, compilación y pruebas extraídas automáticamente tras el build inicial de Fase 1.5 */
+  codingRules?: ProjectCodingRulesProfile
+  /** Evidencias acumuladas de los puntos de Fase 1.5 (persisten entre pausas HITL en checkpoint). */
   scaffoldingEvidences?: ProjectScaffoldingEvidences
 }
 
@@ -718,6 +725,11 @@ export const SDLCState = Annotation.Root({
   globalPhase1Anchor: Annotation<GlobalPhase1DesignAnchor | null>({
     reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
+  }),
+  /** Reglas de codificación/compilación/pruebas por proyecto congeladas al cierre de Fase 1.5 para bloque fijo [S5] de Fase 3 */
+  projectCodingRules: Annotation<Record<string, ProjectCodingRulesProfile>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
   }),
   componentInterfaceDigests: Annotation<Record<string, ComponentInterfaceDigest>>({
     reducer: (curr, next) => ({ ...curr, ...next }),

@@ -22,12 +22,13 @@ LocalLoop orchestrates multi-project and multi-component initiatives through a s
 
 - **Phase 0 — Discovery & Architectural Rigor**: 3-step structured capture of Business Needs, Enterprise Architecture alignment (As-Is / To-Be / Transition), Solution Components, BDD use cases, and optional visual design documents (multimodal vision support).
 - **Phase 1 — Solution Architecture, Multi-Project WBS & DAG**: Produces solution architecture docs (`.localloop/doc/fase-1-arquitectura/`), Mermaid sequence/DAG diagrams, OpenAPI/AsyncAPI/JSON Schema contracts, and multi-project declarations. *Strict zero-source-code guardrail*. Pauses for HITL approval.
-- **Phase 1.5 — Universal Multi-Project Scaffolding**: Materializes project root folders, runs official non-interactive generators via **Tether CLI** (or HITL-assisted fallback), creates WBS directory structures, validates an initial base build, and records reusable scaffolding lessons in Engram.
+- **Phase 1.5 — Universal Multi-Project Scaffolding**: Materializes project root folders, runs official non-interactive generators via **Tether CLI** (or HITL-assisted fallback), creates WBS directory structures, validates an initial base build (HITL), records reusable scaffolding lessons in Engram, and runs an **automatic (non-HITL) LLM analysis of the generated project configuration** (`tsconfig*.json` including `references`, `package.json`, linters, `go.mod`, `Cargo.toml`, `pyproject.toml`, `*.csproj`, etc.) to extract stack-agnostic **coding, compiler, linting, and unit-testing rules** (persisted to `.localloop/[project/]doc/fase-1-5-scaffolding/REGLAS_CODIFICACION.md`, `EVIDENCIA_SCAFFOLDING.md`, and Engram).
 - **Phase 2 — Technical Design (2.1) & Architectural Gatekeeper (2.2)**:
   - **2.1 Technical & External UI Design**: Generates reviewable per-component specs (`.localloop/[project/]doc/fase-2-diseno-tecnico/`) with closed file inventories, class/module contracts, and UI inventories. *Strict zero-source-code guardrail*.
   - **2.2 Brief Gatekeeper Validation**: Audits compliance against Phase 1 architecture and dependencies without redesigning; loops back to 2.1 on conflicts or escalates to **Gatekeeper HITL** (accept with formal technical debt or provide targeted human instructions).
 - **Phase 3 — DDD Component Construction & Unit Verification**:
-  - The **only** phase authorized to write functional source code and automated tests, scoped strictly to each project's root directory.
+  - The **only** phase authorized to write or modify functional source code and automated tests (including remediation cycles triggered from Phase 4), scoped strictly to each project's root directory and governed by the frozen **`[S5]` project coding & testing rules** from Phase 1.5.
+  - **Two-Step Execution**: Step 3.1 writes complete DDD implementation + unit tests in a single turn using the dedicated coding profile; Step 3.2 plans and runs validation in strict order (**public dependency install → mandatory build/typecheck → unit tests**) using scoped component context + Phase 1.5 testing rules.
   - **Adaptive Verification Routing**: Automatically chooses between isolated **JS / Browser Iframe Sandboxes**, **Tether CLI** host execution, or **Assisted HITL** execution when browser sandboxes are not viable (e.g., native runtimes, TypeScript builds, external packages).
   - **Per-File Coverage Gate**: Enforces `>85%` line coverage per file (justifiable HITL waiver between `75%` and `85%`; hard floor at `75%`).
   - **Automated Repair Loop & Error Learning**: Captures compilation/test failures in a `RepairAttemptLedger` and distills reusable `LearnedGuardrails` into Engram.
@@ -37,8 +38,10 @@ LocalLoop orchestrates multi-project and multi-component initiatives through a s
 
 ### 2. Cache-First Context Engineering & KV Cache Optimization
 LocalLoop is engineered specifically for local LLM/SLM inference speed and high KV/Prefix Cache hit rates:
-- **Immutable `MESSAGE 0` (`system`)**: Built deterministically post-Phase 1 (`[S1]` Fixed Harness Rules + `[S2]` Initial Global Lessons + `[S3]` Frozen Phase 0 Anchor + `[S4]` Frozen Phase 1 Anchor) with a stable `systemPrefixFingerprint`. Never mutated across Phases 2–6 or sub-agents.
-- **Ephemeral `MESSAGE 1` (`user`)**: Carries phase-specific content (`[U1]` Role Prologue & validated MCP notice + `[U2]` Live Session Delta Lessons + `[U3]` Scoped Engram Slice / E2E Atlas / Verification Routing + `[U4]` Ephemeral Task & Repair Ledger).
+- **Immutable, Profile-Separated `MESSAGE 0` (`system`)**: Built deterministically with an invariant `systemPrefixFingerprint` per model profile so design and coding runtimes maintain separate, warm KV caches:
+  - **Design, Audit & Reasoning Phases (Phases 2, 4, 5, 6 — `primary` model)**: `[S1]` Fixed Harness Rules + `[S2]` Initial Global Lessons + `[S3]` Frozen Phase 0 Anchor + `[S4]` Frozen Phase 1 Anchor (never polluted with `[S5]` coding rules).
+  - **Programming & Unit Testing Phase (Phase 3 — dedicated `coding` model)**: `[S1]` + `[S2]` + `[S3]` + **`[S5]` Frozen Project Coding, Compiler, Linting & Testing Rules (from Phase 1.5)** — omitting `[S4]` so the coding model keeps a compact, dedicated immutable KV prefix across every component and repair turn.
+- **Ephemeral `MESSAGE 1` (`user`)**: Carries turn- and component-specific context (`[U1]` Role Prologue & validated MCP notice + `[U2]` Live Session Delta Lessons + `[U3]` Component Scaffold Contract, Approved Phase 2 Technical Design & Closed File Inventory, Verified Dependency Digests / E2E Atlas / Verification Routing + `[U4]` Ephemeral Task & Repair Ledger).
 - **Stable Tool Catalog (`stableToolCatalog`)**: Optional setting that keeps the published `tools` array sorted and fixed across phases (and preserves it with `tool_choice: "none"` during synthesis/guardrail passes) so engines where `<tools>` precedes `system` (e.g., Qwen / llama.cpp) do not invalidate the KV prefix. Role restrictions are enforced at runtime.
 - **Cache Affinity & Telemetry**: Sends `cache_prompt: true` and `prompt_cache_key` (`systemPrefixFingerprint`), and captures real `cachedPromptTokens` and `cacheHitRatio` from OpenAI/vLLM (`usage.prompt_tokens_details.cached_tokens`) and llama.cpp (`timings.cache_n`).
 - **Session-Level FIFO Serialization**: Prevents distinct browser sessions from competing on the same local model (eliminating KV cache thrashing and global workspace path races in the Web Worker).
@@ -188,7 +191,7 @@ localloop/
 │   │   │   ├── execution/              # llm-phase-streamer.ts (streaming, stable tools, compaction)
 │   │   │   ├── guardrails/             # role-policy.ts, output-validator.ts, coverage-guardrail.ts
 │   │   │   ├── nodes/                  # Phase 0, 1, 1.5, 2, 3, 4, 5 graph nodes
-│   │   │   ├── scaffold/               # Universal multi-project scaffolding & DAG parser
+│   │   │   ├── scaffold/               # Universal multi-project scaffolding, DAG parser & coding-rules extractor
 │   │   │   ├── scheduler/              # component-scheduler.ts & dual-pipeline-executor.ts
 │   │   │   ├── timeline/               # live-timeline-projector.ts (live activity & overlap map)
 │   │   │   ├── verification/           # compilation-verifier, unit-test-planner, assisted-execution
@@ -208,5 +211,5 @@ localloop/
 │   ├── diagnostics.ts                  # Structured ring-buffer telemetry (__localloop_diagnostics)
 │   └── main.ts                         # SPA hash router & PWA update banner
 ├── vite.config.ts                      # Vite build, PWA versioning & local MCP proxy
-└── tests/                              # 45+ automated unit & integration test suites
+└── tests/                              # 47 automated unit & integration test suites
 ```

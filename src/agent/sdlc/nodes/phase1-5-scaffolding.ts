@@ -9,10 +9,14 @@ import {
   type McpAuthConnectContext,
 } from '../../../mcp/mcp-client'
 import { updateSessionMetrics } from '../../../memory/app-db'
-import { saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import {
+  saveSdlcPhaseArtifact,
+  upsertScopedEngramArtifact,
+} from '../../../memory/engram-memory'
 import type {
   AssistedExecutionRequest,
   ComponentNode,
+  ProjectCodingRulesProfile,
   ProjectFrameworkConfig,
   ProjectWorkspaceSpec,
   SDLCStateType,
@@ -51,6 +55,11 @@ import {
   loadScaffoldingLessons,
   type ScaffoldingLesson,
 } from '../scaffold/scaffolding-lessons'
+import {
+  collectProjectConfigFiles,
+  extractProjectCodingRulesWithLlm,
+  renderProjectCodingRulesMarkdown,
+} from '../scaffold/project-coding-rules-extractor'
 
 export interface Phase1_5Dependencies {
   checkTether?: (state: SDLCStateType) => Promise<{
@@ -63,6 +72,8 @@ export interface Phase1_5Dependencies {
   planInitialBuild?: typeof planInitialBuildHitlWithLlm
   analyzeOutput?: typeof analyzeCommandOutputWithLlm
   extractLesson?: typeof extractAndPersistScaffoldingLesson
+  collectProjectConfigFiles?: typeof collectProjectConfigFiles
+  extractProjectCodingRules?: typeof extractProjectCodingRulesWithLlm
   engramStore?: MemoryStore
 }
 
@@ -206,6 +217,11 @@ async function persistProjectScaffoldingEvidence(
       ? '✅ Evaluado (no necesarias)'
       : '✅ Verificado (creadas)'
     : '⏳ Pendiente'
+  const codingRulesHeaderStatus = project.codingRulesValidated
+    ? project.codingRules?.applicable
+      ? '✅ Extraídas para Fase 3 (`[S5]`)'
+      : 'ℹ️ Evaluado (no aplican restricciones adicionales)'
+    : '⏳ Pendiente'
 
   const sections = [
     renderScaffoldingStepSection(
@@ -223,6 +239,11 @@ async function persistProjectScaffoldingEvidence(
       ev.initialBuild,
       project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente',
     ),
+    renderScaffoldingStepSection(
+      '4. Análisis Automático de Reglas de Codificación y Pruebas (Fase 3 [S5])',
+      ev.codingRulesAnalysis,
+      codingRulesHeaderStatus,
+    ),
   ]
 
   const content =
@@ -232,7 +253,8 @@ async function persistProjectScaffoldingEvidence(
     `- **Intérprete:** \`${project.interpreter || 'powershell'}\`\n` +
     `- **1. Scaffolding base (generador):** ${project.baseScaffoldValidated ? '✅ Verificado' : '⏳ Pendiente'}\n` +
     `- **2. Carpetas adicionales:** ${extraDirsHeaderStatus}\n` +
-    `- **3. Build básico inicial (HITL):** ${project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente'}\n\n` +
+    `- **3. Build básico inicial (HITL):** ${project.initialBuildValidated ? '✅ Confirmado' : '⏳ Pendiente'}\n` +
+    `- **4. Reglas de codificación (Fase 3 [S5]):** ${codingRulesHeaderStatus}\n\n` +
     sections.join('\n\n---\n\n')
   try {
     await writeWorkspaceFileDirect(evidencePath, content)
@@ -240,6 +262,22 @@ async function persistProjectScaffoldingEvidence(
     trace(`[Phase1.5] Aviso guardando evidencia (${evidencePath}): ${err}`)
   }
   return evidencePath
+}
+
+async function persistProjectCodingRulesDoc(
+  project: ProjectWorkspaceSpec,
+  profile: ProjectCodingRulesProfile,
+): Promise<string> {
+  const rulesPath = resolveLocalloopDocPath(
+    'doc/fase-1-5-scaffolding/REGLAS_CODIFICACION.md',
+    project.rootDir || project.projectId,
+  )
+  try {
+    await writeWorkspaceFileDirect(rulesPath, renderProjectCodingRulesMarkdown(profile))
+  } catch (err) {
+    trace(`[Phase1.5] Aviso guardando reglas de codificación (${rulesPath}): ${err}`)
+  }
+  return rulesPath
 }
 
 function normalizeProjectsOrder(state: SDLCStateType): ProjectWorkspaceSpec[] {
@@ -392,6 +430,8 @@ export async function runPhase1_5Scaffolding(
   const planBuildFn = deps?.planInitialBuild ?? planInitialBuildHitlWithLlm
   const analyzeOutputFn = deps?.analyzeOutput ?? analyzeCommandOutputWithLlm
   const extractLessonFn = deps?.extractLesson ?? extractAndPersistScaffoldingLesson
+  const collectConfigFn = deps?.collectProjectConfigFiles ?? collectProjectConfigFiles
+  const extractCodingRulesFn = deps?.extractProjectCodingRules ?? extractProjectCodingRulesWithLlm
 
   let cursor: ScaffoldingCursorState = state.scaffoldingCursor
     ? { ...state.scaffoldingCursor }
@@ -1041,10 +1081,10 @@ export async function runPhase1_5Scaffolding(
 
         await persistProjectScaffoldingEvidence(project)
 
-        // Avanzar al siguiente proyecto (1..N)
+        // Avanzar al Paso D automático: extracción de reglas de codificación y pruebas del proyecto generado
         cursor = {
-          projectIndex: cursor.projectIndex + 1,
-          step: 'mkdir_root',
+          projectIndex: cursor.projectIndex,
+          step: 'coding_rules_analysis',
           interpreter,
         }
         continue
@@ -1078,6 +1118,82 @@ export async function runPhase1_5Scaffolding(
           `> **Importante:** El éxito de esta verificación depende **100% de tu ejecución manual**. Pega aquí **la salida completa generada en la línea de comandos** para confirmar que estamos en disposición de comenzar **Fase 2 (Diseño Técnico)**.`,
         progressLabel: `Esperando HITL de build básico inicial para ${project.name}...`,
       })
+    }
+
+    // -------------------------------------------------------------------------
+    // PASO D: Análisis automático de reglas de codificación y pruebas (sin HITL)
+    // Inspecciona los ficheros de configuración reales generados en `project.rootDir`
+    // para construir el bloque fijo `[S5]` exclusivo de Fase 3 (programación y pruebas unitarias).
+    // -------------------------------------------------------------------------
+    if (cursor.step === 'coding_rules_analysis') {
+      const snapshot = await collectConfigFn({
+        project,
+        interpreter,
+        executeCli: tether.executeCli,
+      }).catch(() => ({
+        directoryTree: '',
+        files: [],
+        source: 'empty' as const,
+      }))
+
+      const profile = await extractCodingRulesFn({
+        project,
+        snapshot,
+      }).catch(
+        (): ProjectCodingRulesProfile => ({
+          projectId: project.projectId,
+          projectName: project.name,
+          projectRootDir: project.rootDir,
+          stackTitle: project.frameworkTitle,
+          analyzedAt: new Date().toISOString(),
+          applicable: false,
+          summary: `No se pudieron extraer reglas adicionales de configuración para "${project.name}" (${project.frameworkTitle}).`,
+          sourceConfigFiles: snapshot.files.map((f) => f.path),
+          compilerAndLanguageRules: [],
+          forbiddenPatterns: [],
+          moduleAndImportConventions: [],
+          lintAndQualityRules: [],
+          testingRules: [],
+        }),
+      )
+
+      const rulesDocPath = await persistProjectCodingRulesDoc(project, profile)
+      const rulesCount =
+        profile.compilerAndLanguageRules.length +
+        profile.forbiddenPatterns.length +
+        profile.moduleAndImportConventions.length +
+        profile.lintAndQualityRules.length +
+        profile.testingRules.length
+
+      project.codingRules = profile
+      project.codingRulesValidated = true
+      project.scaffoldingEvidences = {
+        ...(project.scaffoldingEvidences || {}),
+        codingRulesAnalysis: {
+          status: profile.applicable ? 'verified' : 'not_needed',
+          via: 'inspection',
+          summary: profile.applicable
+            ? `${profile.summary} (${rulesCount} regla(s) documentadas en \`${rulesDocPath}\` para el bloque fijo \`[S5]\` de Fase 3).`
+            : `${profile.summary} (documentado en \`${rulesDocPath}\`).`,
+          hitlEntryReason:
+            'No aplica HITL (análisis automático del proyecto generado para ingeniería de contexto de Fase 3).',
+          output:
+            profile.sourceConfigFiles.length > 0
+              ? `Ficheros inspeccionados (${snapshot.source}): ${profile.sourceConfigFiles.join(', ')}`
+              : 'Sin ficheros de configuración estrictos detectados en el proyecto.',
+          completedAt: profile.analyzedAt,
+        },
+      }
+
+      await persistProjectScaffoldingEvidence(project)
+
+      // Avanzar al siguiente proyecto (1..N)
+      cursor = {
+        projectIndex: cursor.projectIndex + 1,
+        step: 'mkdir_root',
+        interpreter,
+      }
+      continue
     }
   }
 
@@ -1140,6 +1256,15 @@ export async function runPhase1_5Scaffolding(
       .join(' | '),
   }
 
+  const projectCodingRules: Record<string, ProjectCodingRulesProfile> = {
+    ...(state.projectCodingRules || {}),
+  }
+  for (const p of projects) {
+    if (p.codingRules) {
+      projectCodingRules[p.projectId] = p.codingRules
+    }
+  }
+
   if (state.sessionId) {
     try {
       await saveSdlcPhaseArtifact({
@@ -1149,20 +1274,33 @@ export async function runPhase1_5Scaffolding(
         artifactType: 'project_scaffolding',
         payload: {
           projects,
+          projectCodingRules,
           learnedLessonsCount: learnedLessonsThisRun.length,
         },
         tags: ['phase:1_5_PROJECT_SCAFFOLDING', 'scaffolding', 'multi_project'],
       })
+      if (Object.keys(projectCodingRules).length > 0) {
+        await upsertScopedEngramArtifact({
+          sessionId: state.sessionId,
+          scope: 'global',
+          artifactType: 'phase1_5_coding_rules_anchor',
+          title: `Reglas de Codificación y Pruebas Fase 1.5 (${Object.keys(projectCodingRules).length} proyecto(s))`,
+          payload: projectCodingRules,
+          tags: ['phase:1_5_PROJECT_SCAFFOLDING', 'coding_rules', 'phase3_s5'],
+        })
+      }
     } catch {
       // ignore
     }
   }
 
   const summaryLines = projects
-    .map(
-      (p) =>
-        `- **${p.name}** (\`${p.projectId}\`) → carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\` | Base ✅ | Carpetas ✅ | Build Inicial HITL ✅`,
-    )
+    .map((p) => {
+      const rulesBadge = p.codingRules?.applicable
+        ? 'Reglas Fase 3 [S5] ✅'
+        : 'Reglas Fase 3 [S5] ℹ️ No aplica'
+      return `- **${p.name}** (\`${p.projectId}\`) → carpeta \`${p.rootDir}/\` | Stack: \`${p.frameworkTitle}\` | Base ✅ | Carpetas ✅ | Build Inicial HITL ✅ | ${rulesBadge}`
+    })
     .join('\n')
 
   const doneMsg = {
@@ -1173,7 +1311,7 @@ export async function runPhase1_5Scaffolding(
       (learnedLessonsThisRun.length > 0
         ? `\n* **Lecciones aprendidas guardadas en Engram (\`scope: scaffolding\`):** ${learnedLessonsThisRun.length}\n`
         : '') +
-      `\n> 🚀 Todos los proyectos están inicializados y con su build básico confirmado. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)** con visibilidad acotada a cada directorio de proyecto.`,
+      `\n> 🚀 Todos los proyectos están inicializados, con su build básico confirmado y sus reglas de codificación/pruebas congeladas para el bloque \`[S5]\` de Fase 3. Iniciando **Fase 2 (Diseño Técnico y Diseño Externo)** con visibilidad acotada a cada directorio de proyecto.`,
     thought: 'Fase 1.5 completada para todos los proyectos. Avanzando a Fase 2.',
   }
 
@@ -1188,6 +1326,7 @@ export async function runPhase1_5Scaffolding(
 
   return {
     projects,
+    projectCodingRules,
     frameworkConfig: updatedFrameworkConfig,
     componentsGraph: updatedComponents,
     scaffoldingCursor: null,

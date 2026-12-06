@@ -110,11 +110,11 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
 
   const ctxBefore = assemblePhaseContext({
     state: baseState,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'ComponentTechnical_Designer',
-    rolePrologue: '[SKILL: ComponentTechnical_Designer]',
+    sdlcPhase: '3_COMPONENT_CONSTRUCTION',
+    roleId: 'Component_Implementer',
+    rolePrologue: '[SKILL: Component_Implementer]',
     componentId: 'c7',
-    ephemeralTaskPrompt: 'Diseñar c7.',
+    ephemeralTaskPrompt: 'Implementar c7.',
   })
 
   const ctxAfterWithRouting = assemblePhaseContext({
@@ -138,7 +138,7 @@ async function runPhase3VerificationRoutingAndAssistedHitlTests(): Promise<void>
   assert.strictEqual(
     ctxBefore.systemPrompt,
     ctxAfterWithRouting.systemPrompt,
-    'MESSAGE 0 (systemPrompt) debe mantenerse 100% invariante byte a byte al inyectar VerificationRouting y lección VERIFICATION_ROUTING',
+    'MESSAGE 0 (systemPrompt) de Fase 3 debe mantenerse 100% invariante byte a byte al inyectar VerificationRouting y lección VERIFICATION_ROUTING',
   )
   assert(
     ctxBefore.systemPrompt.includes('Verificación Adaptativa y Reconducción de Caminos'),
