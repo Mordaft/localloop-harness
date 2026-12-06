@@ -67,6 +67,16 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
   'delegate_subagent_scope',
 ])
 
+/**
+ * Herramientas terminales de dictamen (p. ej. Gatekeeper de Fase 2.2) cuya invocación
+ * ya entrega el veredicto estructurado completo y NO debe disparar una segunda llamada
+ * de síntesis extensa (`_final_synth`).
+ */
+export const TERMINAL_DECISION_TOOLS = new Set([
+  'approve_design',
+  'reject_with_redesign',
+])
+
 let globalRequireLiveLlm = false
 
 export function setRequireLiveLlm(enabled: boolean): void {
@@ -942,24 +952,38 @@ export async function streamLlmPhase(params: {
     // create_components_dag) sin emitir todavía su respuesta final sin tools (solo textos breves de transición
     // tipo "Iniciaré la Fase 1 verificando..."), forzamos una llamada final de síntesis con tools=[] para que
     // redacte el documento completo y exhaustivo.
+    // Excepción: herramientas terminales de dictamen (approve_design / reject_with_redesign) ya concluyen
+    // la validación breve de Fase 2.2 y NO deben disparar una segunda invocación al LLM.
     const rolePolicy = getRoleGuardrailPolicy(effectiveRoleId, sdlcPhase)
     const hasWrittenFile =
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
       subagentDeliverables.length > 0
-    const hasStructuredDocument =
-      /^#{1,4}\s+/m.test(accumulatedContent) && accumulatedContent.trim().length >= 500
+    const hasTerminalDecisionTool = allExecutedToolCalls.some((tc) =>
+      TERMINAL_DECISION_TOOLS.has(tc.name),
+    )
+    const isBriefValidatorRole = effectiveRoleId === 'EnterpriseArch_Gatekeeper'
+    const hasStructuredDocument = isBriefValidatorRole
+      ? accumulatedContent.trim().length >= 30
+      : /^#{1,4}\s+/m.test(accumulatedContent) && accumulatedContent.trim().length >= 500
     const exhaustedOnToolsWithoutReport =
       finishedWithToolCalls &&
       !rolePolicy.allowSourceCodeInLlmOutput &&
       !hasStructuredDocument
-    if ((accumulatedContent.trim().length === 0 || exhaustedOnToolsWithoutReport) && allExecutedToolCalls.length > 0 && !hasWrittenFile) {
+    if (
+      (accumulatedContent.trim().length === 0 || exhaustedOnToolsWithoutReport) &&
+      allExecutedToolCalls.length > 0 &&
+      !hasWrittenFile &&
+      !hasTerminalDecisionTool
+    ) {
       conversationMessages.push({
         role: 'user',
         content: rolePolicy.allowSourceCodeInLlmOutput
           ? 'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.'
-          : sdlcPhase === '1_STRATEGY_AND_PLAN'
-            ? 'Has completado las consultas y formalización con herramientas. Redacta AHORA el documento de planificación de Fase 1 en Markdown con el alcance estricto solicitado: (1) proyectos de la solución (añadiendo su tecnología específica si aplica, sin definir ni crear carpetas), (2) módulos y componentes justificando para qué se define cada elemento, (3) relaciones y orden lógico de implementación con diagrama Mermaid `graph TD`, y (4) solicitud exclusiva de aprobación formal de coherencia y completitud. SIN contratos, SIN estructuras de datos, SIN carpetas, SIN código fuente y SIN realizar más llamadas a herramientas.'
-            : 'Has completado las consultas y verificaciones con herramientas. Redacta AHORA el documento COMPLETO, EXHAUSTIVO Y DETALLADO en Markdown con todas las secciones solicitadas (especificación técnica, diagramas Mermaid e interfaces cuando correspondan; SIN código fuente y SIN realizar más llamadas a herramientas).',
+          : isBriefValidatorRole
+            ? 'Has completado las consultas con herramientas. Emite AHORA únicamente tu dictamen BREVE de validación de Fase 2.2 (Veredicto, Alineación Funcional y Arquitectura de Solución, Integración con Dependencias y Acción para Fase 2.1 si aplica; máximo ~12 líneas, SIN rediseñar, SIN código, SIN interfaces y SIN diagramas).'
+            : sdlcPhase === '1_STRATEGY_AND_PLAN'
+              ? 'Has completado las consultas y formalización con herramientas. Redacta AHORA el documento de planificación de Fase 1 en Markdown con el alcance estricto solicitado: (1) proyectos de la solución (añadiendo su tecnología específica si aplica, sin definir ni crear carpetas), (2) módulos y componentes justificando para qué se define cada elemento, (3) relaciones y orden lógico de implementación con diagrama Mermaid `graph TD`, y (4) solicitud exclusiva de aprobación formal de coherencia y completitud. SIN contratos, SIN estructuras de datos, SIN carpetas, SIN código fuente y SIN realizar más llamadas a herramientas.'
+              : 'Has completado las consultas y verificaciones con herramientas. Redacta AHORA el documento COMPLETO, EXHAUSTIVO Y DETALLADO en Markdown con todas las secciones solicitadas (especificación técnica, diagramas Mermaid e interfaces cuando correspondan; SIN código fuente y SIN realizar más llamadas a herramientas).',
       })
       const priorAccumulated = accumulatedContent
       const synthResponse = await streamChatCompletion({
@@ -998,6 +1022,8 @@ export async function streamLlmPhase(params: {
         signal: callbacks?.signal,
         requestTimeoutMs: phaseRequestTimeoutMs,
       })
+      totalPhasePromptTokens += synthResponse.promptTokens || 0
+      totalPhaseCompletionTokens += synthResponse.completionTokens || 0
       if (synthResponse.contentBuffer.trim().length > priorAccumulated.trim().length) {
         accumulatedContent = synthResponse.contentBuffer.trim()
       } else {

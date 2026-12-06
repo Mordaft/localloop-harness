@@ -564,7 +564,7 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
 
   const llmDesign = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `${designPhaseLabel} [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: designPhaseLabel,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'ComponentTechnical_Designer',
     images:
@@ -779,9 +779,14 @@ Emite un dictamen BREVE de validación:
 4. **Acción para Fase 2.1** (solo si RECHAZADO): lista concisa de cada punto a actualizar y su impacto previsto en el desarrollo.`,
   })
 
+  const gatekeeperPhaseLabel =
+    currentRetries > 0
+      ? `Fase 2.2: Validación Gatekeeper #${currentRetries + 1} (${compId})`
+      : `Fase 2.2: Validación Gatekeeper (${compId})`
+
   const llmGatekeeper = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 2.2: Validación Gatekeeper — ${compId} [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: gatekeeperPhaseLabel,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'EnterpriseArch_Gatekeeper',
     assembledContext: gatekeeperAssembled,
@@ -847,7 +852,7 @@ Emite un dictamen BREVE de validación:
         `Gatekeeper solicita ajuste en Fase 2.1 para ${compId} (${nextRetries}/${MAX_PHASE2_GATEKEEPER_AUTO_RETRIES})`,
         '2_TECHNICAL_DESIGN_GATE',
         llmGatekeeper.tokenUsage,
-        `Fase 2.2: Validación Gatekeeper (${compId}) — Ajuste Requerido`,
+        `${gatekeeperPhaseLabel} — Ajuste Requerido`,
       )
 
       const feedbackContext: Phase2GatekeeperFeedbackContext = {
@@ -906,7 +911,7 @@ Emite un dictamen BREVE de validación:
       `Esperando decisión HITL de Fase 2.2 para ${compId}`,
       '2_TECHNICAL_DESIGN_GATE',
       llmGatekeeper.tokenUsage,
-      `Fase 2.2: Decisión Gatekeeper HITL (${compId})`,
+      `${gatekeeperPhaseLabel} — HITL`,
     )
 
     return {
@@ -947,9 +952,25 @@ Emite un dictamen BREVE de validación:
     debtRecord: transitionalDebtRecord,
   })
 
+  const trimmedLlmGatekeeperContent = llmGatekeeper.content.trim()
+  const hasSubstantiveGatekeeperText =
+    !llmGatekeeper.usedFallback &&
+    trimmedLlmGatekeeperContent.length > 0 &&
+    !trimmedLlmGatekeeperContent.startsWith('Herramientas ejecutadas:')
+
+  const approvedGatekeeperContent = hasSubstantiveGatekeeperText
+    ? trimmedLlmGatekeeperContent
+    : `### 🛡️ Fase 2.2: Validación Gatekeeper — \`${compId}\`\n\n` +
+      `- **Veredicto:** ${isTransition ? '⚠️ **APROBADO CON DEUDA TÉCNICA**' : '✅ **APROBADO**'}\n` +
+      `- **Alineación Funcional y Arquitectura de Solución:** ${decision.feedback}\n` +
+      `- **Integración con Dependencias:** ${comp.dependsOn.length > 0 ? `Contratos coherentes con ${comp.dependsOn.map((d) => `\`${d}\``).join(', ')}.` : 'Componente raíz sin dependencias previas.'}\n` +
+      (transitionalDebtRecord
+        ? `- **Deuda Técnica Transicional:** \`${transitionalDebtRecord.id}\` (${transitionalDebtRecord.riskLevel}) — ${transitionalDebtRecord.mitigationPlan}\n`
+        : '- **Deuda Técnica:** Ninguna.\n')
+
   const gatekeeperMsg = {
     role: 'assistant' as const,
-    content: llmGatekeeper.content,
+    content: approvedGatekeeperContent,
     thought: llmGatekeeper.thought,
   }
 
@@ -959,7 +980,7 @@ Emite un dictamen BREVE de validación:
     `Diseño de ${compId} validado en Fase 2.2`,
     '2_TECHNICAL_DESIGN_GATE',
     llmGatekeeper.tokenUsage,
-    `Fase 2.2: Validación Gatekeeper (${compId})`,
+    gatekeeperPhaseLabel,
   )
 
   if (state.sessionId) {
@@ -997,7 +1018,7 @@ Emite un dictamen BREVE de validación:
   const gatekeeperGuardrails = await extractAndPersistGatekeeperGuardrails({
     sessionId: state.sessionId,
     componentId: compId,
-    gatekeeperMarkdown: llmGatekeeper.content,
+    gatekeeperMarkdown: approvedGatekeeperContent,
     feedback: decision.feedback,
     debtMitigationPlan: transitionalDebtRecord?.mitigationPlan,
   }).catch(() => [])

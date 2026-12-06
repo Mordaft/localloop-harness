@@ -3,6 +3,7 @@ import {
   computeSdlcPhasesState,
   filterVisibleSessionMessages,
   formatUserMessageForDisplay,
+  normalizeStreamingPhaseKey,
   renderLifecycleStepperHtml,
   renderMessageItem,
   StreamingQueueBatcher,
@@ -620,6 +621,62 @@ assert.strictEqual(
     assert.strictEqual(scroll2.children.length, 1, 'Con contenido real, stop() conserva la tarjeta sellada')
     assert.strictEqual(scroll2.querySelectorAll('[data-sealed-phase="true"]').length, 1)
     assert.strictEqual(scroll2.querySelector('#stream-status-badge')?.textContent, 'Completado')
+
+    // 6. Regresión Fase 2.2: StreamingQueueBatcher NO debe duplicar la tarjeta de Fase 2.2 cuando
+    //    `emitSDLCProgress` envía el cierre con etiqueta sin `[Skill: ...]` o con sufijo `— Ajuste Requerido`,
+    //    pero SÍ debe sellar al cambiar de fase (2.1 -> 2.2) o de componente (comp_a -> comp_b).
+    assert.strictEqual(
+      normalizeStreamingPhaseKey(
+        'Fase 2.2: Validación Gatekeeper — comp_orders [Skill: Gatekeeper de Arquitectura Empresarial]',
+      ),
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_orders)'),
+      'La clave normalizada debe coincidir entre streaming y cierre de Fase 2.2 para el mismo componente',
+    )
+    assert.strictEqual(
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_orders)'),
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_orders) — Ajuste Requerido'),
+      'El sufijo de veredicto no debe romper la identidad de la tarjeta de Fase 2.2',
+    )
+    assert.notStrictEqual(
+      normalizeStreamingPhaseKey('Fase 2.1: Diseño Técnico (comp_orders)'),
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_orders)'),
+      'Fase 2.1 y Fase 2.2 del mismo componente deben seguir siendo tarjetas distintas',
+    )
+    assert.notStrictEqual(
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_orders)'),
+      normalizeStreamingPhaseKey('Fase 2.2: Validación Gatekeeper (comp_payments)'),
+      'Fase 2.2 de componentes distintos debe generar tarjetas separadas',
+    )
+
+    const { root: root3, scroll: scroll3 } = createMockRoot()
+    batcher.start(78, root3 as unknown as HTMLElement)
+    batcher.enqueue({
+      sessionId: 78,
+      contentSoFar: '### 🛡️ Fase 2.2: Validación Gatekeeper — `comp_orders`\n- **Veredicto:** APROBADO',
+      delta: 'APROBADO',
+      phase: 'Fase 2.2: Validación Gatekeeper — comp_orders [Skill: Gatekeeper de Arquitectura Empresarial]',
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+    })
+    batcher.flush()
+    batcher.enqueue({
+      sessionId: 78,
+      contentSoFar: '### 🛡️ Fase 2.2: Validación Gatekeeper — `comp_orders`\n- **Veredicto:** APROBADO',
+      delta: '',
+      phase: 'Fase 2.2: Validación Gatekeeper (comp_orders)',
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+    })
+    batcher.flush()
+    assert.strictEqual(
+      scroll3.children.length,
+      1,
+      'Fase 2.2 NO debe duplicarse en pantalla al llegar el cierre de emitSDLCProgress',
+    )
+    assert.strictEqual(
+      scroll3.querySelectorAll('[data-sealed-phase="true"]').length,
+      0,
+      'La burbuja de Fase 2.2 debe actualizarse in-place sin sellarse y duplicarse',
+    )
+    batcher.stop()
   } finally {
     if (origDoc === undefined) delete (globalThis as any).document
     else (globalThis as any).document = origDoc

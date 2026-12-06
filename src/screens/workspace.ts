@@ -1527,6 +1527,24 @@ interface QueuedChunk {
 }
 
 /**
+ * Normaliza la clave lógica de una fase en streaming para evitar que variaciones cosméticas
+ * entre `streamLlmPhase` (p. ej. sufijo `[Skill: ...]`, guiones o paréntesis alrededor del componente)
+ * y `emitSDLCProgress` (p. ej. sufijo `— Ajuste Requerido` / `— HITL`) sellen y dupliquen
+ * la misma tarjeta en pantalla.
+ */
+export function normalizeStreamingPhaseKey(phase?: string, sdlcPhase?: string): string {
+  const raw = (phase || sdlcPhase || '').trim()
+  if (!raw) return ''
+  return raw
+    .replace(/(?:\s*[—–-]\s*)?\[Skill:[^\]]*\]/gi, '')
+    .replace(/\s*[—–-]\s*(?:ajuste requerido|hitl|completado|aprobado|rechazado)\s*$/gi, '')
+    .replace(/[()—–]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+/**
  * Cola de Streaming selectiva que acumula los deltas de SSE y actualiza
  * el DOM cada 1000 ms de forma quirúrgica sin alterar la responsividad general.
  */
@@ -1584,7 +1602,7 @@ export class StreamingQueueBatcher {
     if (!scrollContainer) return
 
     const config = getLlmConfig()
-    const newPhaseKey = (chunk.phase || chunk.sdlcPhase || '').trim()
+    const newPhaseKey = normalizeStreamingPhaseKey(chunk.phase, chunk.sdlcPhase)
 
     let bubble = scrollContainer.querySelector<HTMLElement>(`#live-streaming-bubble-${this.sessionId}`)
 

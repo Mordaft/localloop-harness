@@ -206,6 +206,11 @@ async function runTests() {
 
       // Rechazo #1 (< MAX_PHASE2_GATEKEEPER_AUTO_RETRIES): realimenta a Fase 2.1
       const r1 = await node_phase2_gatekeeper(state)
+      assert.strictEqual(
+        llmCallCount,
+        1,
+        'Fase 2.2 debe invocar al LLM exactamente UNA vez cuando emite reject_with_redesign (sin _final_synth redundante)',
+      )
       assert.strictEqual(r1.gatekeeperDecisions?.comp_orders?.status, 'REJECTED_NEEDS_REDESIGN')
       assert.strictEqual(r1.phase2RedesignCounts?.comp_orders, 1)
       assert.strictEqual(r1.pendingPhase2GatekeeperHitl, null)
@@ -217,12 +222,14 @@ async function runTests() {
       // Rechazo #2 (alcanza 2/2): sigue realimentando a Fase 2.1 antes del HITL
       state = { ...state, ...r1, messages: r1.messages || [] }
       const r2 = await node_phase2_gatekeeper(state)
+      assert.strictEqual(llmCallCount, 2, 'Cada ejecución de Fase 2.2 debe realizar exactamente 1 invocación LLM')
       assert.strictEqual(r2.phase2RedesignCounts?.comp_orders, MAX_PHASE2_GATEKEEPER_AUTO_RETRIES)
       assert.strictEqual(r2.pendingPhase2GatekeeperHitl, null)
 
       // Rechazo #3 (supera MAX_PHASE2_GATEKEEPER_AUTO_RETRIES): escala a HITL con lista de conflictos e impacto
       state = { ...state, ...r2, messages: r2.messages || [] }
       const r3 = await node_phase2_gatekeeper(state)
+      assert.strictEqual(llmCallCount, 3, 'El escalado HITL de Fase 2.2 también debe realizar exactamente 1 invocación LLM')
       assert.ok(r3.pendingPhase2GatekeeperHitl, 'Al superar el límite de reintentos debe pausar en HITL')
       assert.strictEqual(r3.pendingPhase2GatekeeperHitl?.componentId, 'comp_orders')
       assert.strictEqual(r3.pendingPhase2GatekeeperHitl?.conflicts.length, 2)
@@ -291,6 +298,73 @@ async function runTests() {
       assert.strictEqual(hitlFb?.fromHumanHitl, true)
       assert.strictEqual(hitlFb?.humanInstructions?.length, 2)
       console.log('✓ 3-5. Bucle 2.2 -> 2.1, escalado HITL y ambos caminos humanos (deuda técnica / instrucciones) verificados')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
+  // 6) Aprobación real del Gatekeeper (tool approve_design sin prosa libre): debe invocar al LLM UNA sola vez
+  //    (sin _final_synth) y publicar un dictamen breve legible en Markdown
+  {
+    const originalFetch = globalThis.fetch
+    let approveLlmCalls = 0
+
+    globalThis.fetch = (async () => {
+      approveLlmCalls++
+      const ssePayload = [
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_approve_1',
+                    type: 'function',
+                    function: {
+                      name: 'approve_design',
+                      arguments: JSON.stringify({
+                        componentId: 'comp_orders',
+                        rationale: 'Alineado con arquitectura Clean + DDD y contrato JWT de comp_auth.',
+                      }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('')
+
+      return new Response(ssePayload, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }) as typeof fetch
+
+    try {
+      const state = createPhase2BaseState()
+      const resApprove = await node_phase2_gatekeeper(state)
+      assert.strictEqual(
+        approveLlmCalls,
+        1,
+        'Fase 2.2 con approve_design debe realizar exactamente 1 invocación LLM (sin segunda llamada _final_synth)',
+      )
+      assert.strictEqual(resApprove.gatekeeperDecisions?.comp_orders?.status, 'APPROVED')
+      assert.strictEqual(resApprove.componentsGraph?.comp_orders?.status, 'DESIGN_APPROVED')
+      const msg = String(resApprove.messages?.[resApprove.messages.length - 1]?.content || '')
+      assert.ok(msg.includes('Fase 2.2: Validación Gatekeeper'), 'Debe emitir cabecera legible de Fase 2.2')
+      assert.ok(
+        msg.includes('Alineado con arquitectura Clean + DDD'),
+        'Debe incluir el rationale de approve_design en el dictamen publicado',
+      )
+      assert.ok(
+        !msg.startsWith('Herramientas ejecutadas:'),
+        'No debe publicar el placeholder genérico de herramientas ejecutadas',
+      )
+      console.log('✓ 6. Fase 2.2 con approve_design ejecuta 1 sola llamada LLM y emite dictamen legible')
     } finally {
       globalThis.fetch = originalFetch
     }
