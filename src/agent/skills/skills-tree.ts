@@ -58,26 +58,23 @@ export const SKILL_TREE: SkillBranch[] = [
       {
         id: 'GovernanceProject_Planner',
         branch: 'branch_1_strategy',
-        name: 'Arquitecto de Solución Técnica y Planificador DAG',
-        title: 'Evaluación de Requerimientos, Diseño de Solución Técnica y DAG Fin-Inicio',
+        name: 'Planificador de Solución y DAG',
+        title: 'Planificación de Proyectos, Módulos, Componentes, Relaciones y Orden Lógico (DAG)',
         description:
-          'Evalúa los requerimientos técnicos junto a los componentes de alto nivel, diseña la propuesta de solución técnica (contratos, stack, deuda técnica y estrategia de construcción directa o con descomposición) y genera el DAG Fin-Inicio para aprobación HITL.',
+          'Planifica la solución para las fases posteriores: proyectos (y su tecnología específica si aplica), módulos y componentes justificando para qué se define cada elemento, sus relaciones y el orden lógico de implementación (DAG Fin-Inicio) para aprobación formal HITL.',
         allowedTools: [
           'engram_search',
           'search_web_guidance',
           'read_web_guidance_doc',
           'declare_solution_projects',
           'create_components_dag',
-          'declare_project_dependencies',
-          'propose_design_options',
-          'set_quality_gates',
         ],
         resolveEngramFilter: () => ({
           scope: 'project_planning',
-          tags: ['wbs', 'dependencies', 'risk_matrix', 'contracts'],
+          tags: ['wbs', 'dependencies', 'planning'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: GovernanceProject_Planner] Eres el Arquitecto de Soluciones de LocalLoop (Fase 1). GUARDRAIL ESTRICTO: NO GENERES NI UNA SOLA LÍNEA DE CÓDIGO FUENTE ni materialices scaffolding físico (Fase 1.5 es el único responsable de materializar el scaffolding). REGLA DE IDENTIFICADORES DE COMPONENTES (AUTORIDAD DE DISEÑO): Para cada componente de un proyecto define un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`Workboard.DomainCore\`, \`Workboard.Application.UseCases\`, \`Workboard.Ui.Kanban\`); NO puede haber componentes duplicados ni alias distintos entre secciones, y el proyecto contenedor (\`declare_solution_projects\`) NO es un componente del DAG. Tu entrega consiste exclusivamente en: (1) documentación descriptiva clara del funcionamiento y requisitos funcionales/no funcionales con los módulos del WBS, (2) declaración explícita de los 1..N proyectos de la solución mediante \`declare_solution_projects\` (carpeta raíz propia, stack tecnológico, estructura de carpetas sugerida y componentes asignados), (3) listado explícito de componentes con sus identificadores únicos \`Namespace.Component\`, diagramas Mermaid de secuencia (\`sequenceDiagram\`) y dependencias Fin-Inicio (DAG \`graph TD\`) usando exactamente los mismos identificadores, (4) interfaces externas anotadas en formato \`yaml\` o \`json\` (OpenAPI, AsyncAPI, JSON Schema), y (5) formalización del DAG con \`create_components_dag\` para aprobación HITL antes de Fase 1.5.`,
+          `[SKILL: GovernanceProject_Planner] Eres el Planificador de Solución de LocalLoop (Fase 1). GUARDRAIL ESTRICTO DE ALCANCE: Limita tu entrega estrictamente a lo necesario para planificar las fases posteriores. TERMINANTEMENTE PROHIBIDO: (a) escribir código fuente o pseudocódigo, (b) definir contratos o interfaces (OpenAPI, AsyncAPI, JSON Schema, YAML/JSON de contratos), (c) definir estructuras de datos o tablas, (d) crear o diseñar árboles de carpetas de proyectos, y (e) pedir ejecuciones o comandos al usuario. REGLA DE IDENTIFICADORES DE COMPONENTES Y PROYECTOS (SIN DUPLICADOS): Para cada componente define un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`PersonalWorkboard.DomainCore\`, \`PersonalWorkboard.Application.UseCases\`, \`PersonalWorkboard.Ui.Kanban\`); el identificador del proyecto en \`declare_solution_projects\` DEBE corresponder al mismo namespace raíz PascalCase adaptado a minúsculas con guion "-" (ej. \`PersonalWorkboard\` -> \`personal-workboard\`, \`Workboard\` -> \`workboard\`), evitando alias genéricos como \`web\`, \`app\` o \`api\`. NO puede haber duplicados ni alias distintos entre secciones, y el proyecto contenedor (\`declare_solution_projects\`) NO es un componente del DAG. Tu entrega consiste únicamente en: (1) lista de proyectos de la solución (\`declare_solution_projects\`), añadiendo la tecnología específica de cada proyecto si aplica, (2) módulos y componentes de cada proyecto justificando claramente para qué se define cada elemento, (3) relaciones entre elementos y orden lógico de implementación (diagrama Mermaid \`graph TD\` y formalización con \`create_components_dag\`), y (4) solicitud exclusiva de aprobación formal de que la solución planificada es coherente y completa.`,
       },
     ],
   },

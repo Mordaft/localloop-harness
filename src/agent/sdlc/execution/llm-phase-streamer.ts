@@ -957,7 +957,9 @@ export async function streamLlmPhase(params: {
         role: 'user',
         content: rolePolicy.allowSourceCodeInLlmOutput
           ? 'Con la información recopilada de las herramientas anteriores, emite ahora la respuesta completa en Markdown (y los bloques de código completos con sus rutas path="...") sin realizar más búsquedas.'
-          : 'Has completado las consultas y verificaciones con herramientas. Redacta AHORA el documento COMPLETO, EXHAUSTIVO Y DETALLADO en Markdown con todas las secciones solicitadas (análisis de requerimientos y WBS, arquitectura de solución, componentes, diagramas Mermaid de secuencia y DAG, e interfaces estándar en YAML/JSON; SIN código fuente y SIN realizar más llamadas a herramientas).',
+          : sdlcPhase === '1_STRATEGY_AND_PLAN'
+            ? 'Has completado las consultas y formalización con herramientas. Redacta AHORA el documento de planificación de Fase 1 en Markdown con el alcance estricto solicitado: (1) proyectos de la solución (añadiendo su tecnología específica si aplica, sin definir ni crear carpetas), (2) módulos y componentes justificando para qué se define cada elemento, (3) relaciones y orden lógico de implementación con diagrama Mermaid `graph TD`, y (4) solicitud exclusiva de aprobación formal de coherencia y completitud. SIN contratos, SIN estructuras de datos, SIN carpetas, SIN código fuente y SIN realizar más llamadas a herramientas.'
+            : 'Has completado las consultas y verificaciones con herramientas. Redacta AHORA el documento COMPLETO, EXHAUSTIVO Y DETALLADO en Markdown con todas las secciones solicitadas (especificación técnica, diagramas Mermaid e interfaces cuando correspondan; SIN código fuente y SIN realizar más llamadas a herramientas).',
       })
       const priorAccumulated = accumulatedContent
       const synthResponse = await streamChatCompletion({

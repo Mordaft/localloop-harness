@@ -6,15 +6,18 @@ import {
   type Phase1_5Dependencies,
 } from '../src/agent/sdlc/nodes/phase1-5-scaffolding'
 import {
+  alignProjectsWithComponentNamespaces,
   analyzeCommandOutputWithLlm,
   buildCreateProjectDirCommand,
   normalizeProjectRootDir,
+  pascalCaseToKebabCase,
   planExtraDirsWithLlm,
   wrapCommandInProjectDir,
 } from '../src/agent/sdlc/scaffold/phase1-5-runner'
 import { resolveStalledSdlcRecovery } from '../src/worker/session-runner'
 import {
   node_phase1_confirm_framework,
+  node_phase1_strategy_and_plan,
   PHASE1_DIRECT_APPROVAL_MARKER,
 } from '../src/agent/sdlc/nodes/phase1-plan'
 import {
@@ -412,6 +415,122 @@ async function runTests() {
   assert.strictEqual(genAnalysis.ok, true, 'Salida exitosa del generador con 0 errors debe evaluarse como ok=true')
   assert.strictEqual(genAnalysis.scaffoldCompleted, true, 'Debe detectar que el generador ya completó el scaffolding base')
   console.log('✓ Test 4: Anti-regresión HITL Fase 1.5 (sin repetir Fase 1, sin recrear carpeta raíz y evaluación de salida de generador) verificada.')
+
+  // 8. Regresión: Alcance estricto de Fase 1 (solo planificación: proyectos+tecnología, módulos/componentes justificados, relaciones, orden lógico DAG y aprobación formal sin contratos/datos/carpetas/código/ejecuciones)
+  {
+    const phase1PlanRes = await node_phase1_strategy_and_plan({
+      ...directApproveState,
+      phase1FrameworkAgreed: false,
+      phase1_5ScaffoldingCompleted: false,
+      technicalDesigns: {},
+      gatekeeperDecisions: {},
+      messages: [],
+    } as unknown as SDLCStateType)
+
+    const proposal = phase1PlanRes.phase1ProposalDraft || ''
+    assert.ok(proposal.includes('Proyectos de la Solución') || proposal.includes('Resumen de Proyectos Planificados'), 'Fase 1 debe listar proyectos planificados')
+    assert.ok(proposal.includes('Para qué se define'), 'Fase 1 debe justificar para qué se define cada módulo/componente')
+    assert.ok(proposal.includes('```mermaid'), 'Fase 1 debe incluir el orden lógico de implementación en diagrama Mermaid DAG')
+    assert.ok(/coherente y completa/i.test(proposal), 'Fase 1 debe solicitar aprobación formal de coherencia y completitud')
+    assert.ok(!proposal.includes('Contratos Técnicos Base'), 'Fase 1 NO debe incluir sección de contratos técnicos')
+    assert.ok(!proposal.includes('```yaml'), 'Fase 1 NO debe incluir contratos YAML')
+    assert.ok(!proposal.includes('setup.cmd'), 'Fase 1 NO debe proponer scripts de ejecución/scaffolding')
+    assert.deepStrictEqual(
+      Object.keys(phase1PlanRes.technicalDesigns || {}),
+      [],
+      'Fase 1 NO debe pre-generar diseños técnicos ni contratos prematuros (corresponden a Fase 2)',
+    )
+
+    const confirmText = confirmRes.messages?.[confirmRes.messages.length - 1]?.content
+    assert.ok(
+      typeof confirmText === 'string' && /coherente y completa/i.test(confirmText),
+      'La salida de aprobación de Fase 1 debe confirmar formalmente que la solución es coherente y completa',
+    )
+    assert.ok(
+      typeof confirmText === 'string' && !confirmText.includes('→ carpeta'),
+      'La salida de aprobación de Fase 1 no debe anunciar creación de carpetas dentro de Fase 1',
+    )
+    console.log('✓ Test 5: Alcance estricto de Fase 1 (sin contratos/datos/carpetas/código y aprobación exclusivamente formal) verificado.')
+  }
+
+  // 9. Regresión: derivación de nombre/carpeta de proyecto desde el namespace raíz PascalCase de los componentes en kebab-case
+  {
+    assert.strictEqual(pascalCaseToKebabCase('PersonalWorkboard'), 'personal-workboard')
+    assert.strictEqual(pascalCaseToKebabCase('Workboard'), 'workboard')
+    assert.strictEqual(pascalCaseToKebabCase('BillingERP'), 'billing-erp')
+    assert.strictEqual(pascalCaseToKebabCase('HTTPServer'), 'http-server')
+    assert.strictEqual(normalizeProjectRootDir('PersonalWorkboard', 'web'), 'personal-workboard')
+
+    // Caso exacto de captura: proyecto declarado como "web" pero componentes bajo namespace "Workboard.*"
+    const workboardGraph: Record<string, any> = {
+      'Workboard.Domain.Core': { id: 'Workboard.Domain.Core', name: 'Core', description: '', dependsOn: [], status: 'READY', projectId: 'web' },
+      'Workboard.Domain.Policies': { id: 'Workboard.Domain.Policies', name: 'Policies', description: '', dependsOn: ['Workboard.Domain.Core'], status: 'BLOCKED', projectId: 'web' },
+      'Workboard.Application.UseCases': { id: 'Workboard.Application.UseCases', name: 'UseCases', description: '', dependsOn: ['Workboard.Domain.Core'], status: 'BLOCKED', projectId: 'web' },
+    }
+    const workboardConfirm = await node_phase1_confirm_framework({
+      ...directApproveState,
+      componentsGraph: workboardGraph,
+      projects: [
+        {
+          projectId: 'web',
+          name: 'Workboard — PWA/SPA Local-First',
+          rootDir: 'web',
+          runtime: 'node',
+          archetype: 'WEB_APP',
+          frameworkTitle: 'Vanilla TypeScript + Vite',
+          hasUI: true,
+          componentIds: Object.keys(workboardGraph),
+        },
+      ],
+      messages: [{ role: 'user', content: PHASE1_DIRECT_APPROVAL_MARKER }],
+    } as unknown as SDLCStateType)
+
+    assert.strictEqual(workboardConfirm.projects?.[0]?.projectId, 'workboard', 'Debe derivar projectId "workboard" desde Workboard.*')
+    assert.strictEqual(workboardConfirm.projects?.[0]?.rootDir, 'workboard', 'Debe derivar rootDir "workboard" desde Workboard.* en vez de "web"')
+    assert.strictEqual(workboardConfirm.componentsGraph?.['Workboard.Domain.Core']?.projectId, 'workboard')
+    assert.strictEqual(workboardConfirm.componentsGraph?.['Workboard.Domain.Core']?.projectRootDir, 'workboard')
+
+    // Caso PascalCase compuesto: PersonalWorkboard.* -> personal-workboard
+    const personalGraph: Record<string, any> = {
+      'PersonalWorkboard.Domain.Core': { id: 'PersonalWorkboard.Domain.Core', projectId: 'web' },
+      'PersonalWorkboard.Ui.Kanban': { id: 'PersonalWorkboard.Ui.Kanban', projectId: 'web' },
+    }
+    const alignedPersonal = alignProjectsWithComponentNamespaces(
+      [
+        {
+          projectId: 'web',
+          name: 'web',
+          rootDir: 'web',
+          runtime: 'node',
+          archetype: 'WEB_APP',
+          frameworkTitle: 'Vite + TS',
+          hasUI: true,
+          componentIds: Object.keys(personalGraph),
+        },
+      ],
+      personalGraph,
+    )
+    assert.strictEqual(alignedPersonal[0].projectId, 'personal-workboard')
+    assert.strictEqual(alignedPersonal[0].rootDir, 'personal-workboard')
+    assert.strictEqual(alignedPersonal[0].name, 'PersonalWorkboard')
+    assert.strictEqual(personalGraph['PersonalWorkboard.Domain.Core'].projectRootDir, 'personal-workboard')
+
+    // Caso multi-proyecto compartiendo raíz: Workboard.Web.* y Workboard.Api.* -> workboard-web y workboard-api
+    const multiSharedGraph: Record<string, any> = {
+      'Workboard.Web.Kanban': { id: 'Workboard.Web.Kanban', projectId: 'p1' },
+      'Workboard.Api.Sync': { id: 'Workboard.Api.Sync', projectId: 'p2' },
+    }
+    const alignedMulti = alignProjectsWithComponentNamespaces(
+      [
+        { projectId: 'p1', name: 'Web', rootDir: 'p1', runtime: 'node', archetype: 'WEB_APP', frameworkTitle: 'Vite', hasUI: true, componentIds: ['Workboard.Web.Kanban'] },
+        { projectId: 'p2', name: 'Api', rootDir: 'p2', runtime: 'go', archetype: 'API_SERVICE', frameworkTitle: 'Go', hasUI: false, componentIds: ['Workboard.Api.Sync'] },
+      ],
+      multiSharedGraph,
+    )
+    assert.strictEqual(alignedMulti[0].rootDir, 'workboard-web')
+    assert.strictEqual(alignedMulti[1].rootDir, 'workboard-api')
+    console.log('✓ Test 6: Derivación de projectId/rootDir desde namespace PascalCase de componentes (kebab-case) verificada.')
+  }
 
   console.log('--- Todas las pruebas de Fase 1.5 redefinida pasaron con éxito ---')
 }

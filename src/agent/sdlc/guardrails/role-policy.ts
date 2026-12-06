@@ -195,7 +195,7 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: false,
     allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
     description:
-      'Fase 1 Arquitectura de Solución: documentación descriptiva, diagramas de secuencia, relaciones de componentes, proyectos e interfaces estándar JSON/YAML. 0 líneas de código fuente.',
+      'Fase 1 Planificación de Solución: proyectos (con tecnología específica si aplica), módulos y componentes justificados, relaciones y orden lógico de implementación (DAG Mermaid). 0 contratos, 0 estructuras de datos, 0 carpetas de proyecto y 0 código fuente.',
   },
   ComponentTechnical_Designer: {
     roleId: 'ComponentTechnical_Designer',

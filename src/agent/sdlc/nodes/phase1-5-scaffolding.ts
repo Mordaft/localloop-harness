@@ -27,6 +27,7 @@ import {
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { resolveLocalloopDocPath } from '../guardrails'
 import {
+  alignProjectsWithComponentNamespaces,
   analyzeCommandOutputWithLlm,
   buildCheckProjectDirExistsCommand,
   buildCreateProjectDirCommand,
@@ -89,8 +90,9 @@ async function persistProjectScaffoldingEvidence(
 }
 
 function normalizeProjectsOrder(state: SDLCStateType): ProjectWorkspaceSpec[] {
+  const componentsGraph = state.componentsGraph || {}
   if (state.projects && state.projects.length > 0) {
-    return state.projects.map((p, idx) => {
+    const normalized = state.projects.map((p, idx) => {
       const projectId = (p.projectId || `project_${idx + 1}`).trim()
       return {
         ...p,
@@ -103,23 +105,27 @@ function normalizeProjectsOrder(state: SDLCStateType): ProjectWorkspaceSpec[] {
         hasUI: typeof p.hasUI === 'boolean' ? p.hasUI : Boolean(state.frameworkConfig?.hasUI),
       }
     })
+    return alignProjectsWithComponentNamespaces(normalized, componentsGraph)
   }
 
   // Fallback defensivo mínimo si Fase 1 no pobló `state.projects` (1 proyecto por defecto)
   const fallbackId = 'app'
-  const compIds = Object.keys(state.componentsGraph || {})
-  return [
-    {
-      projectId: fallbackId,
-      name: state.phase0Data?.step1?.featureTitle || state.frameworkConfig?.framework || 'Proyecto Principal',
-      rootDir: normalizeProjectRootDir(undefined, fallbackId),
-      runtime: state.frameworkConfig?.runtime || 'generic',
-      archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
-      frameworkTitle: state.frameworkConfig?.framework || state.marketArchStandard || 'Proyecto Principal',
-      hasUI: Boolean(state.frameworkConfig?.hasUI),
-      componentIds: compIds,
-    },
-  ]
+  const compIds = Object.keys(componentsGraph)
+  return alignProjectsWithComponentNamespaces(
+    [
+      {
+        projectId: fallbackId,
+        name: state.phase0Data?.step1?.featureTitle || state.frameworkConfig?.framework || 'Proyecto Principal',
+        rootDir: normalizeProjectRootDir(undefined, fallbackId),
+        runtime: state.frameworkConfig?.runtime || 'generic',
+        archetype: state.frameworkConfig?.archetype || 'MODULAR_SOLUTION',
+        frameworkTitle: state.frameworkConfig?.framework || state.marketArchStandard || 'Proyecto Principal',
+        hasUI: Boolean(state.frameworkConfig?.hasUI),
+        componentIds: compIds,
+      },
+    ],
+    componentsGraph,
+  )
 }
 
 async function defaultCheckTether(state: SDLCStateType): Promise<{

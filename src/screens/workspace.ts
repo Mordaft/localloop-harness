@@ -1041,7 +1041,7 @@ export function filterVisibleSessionMessages(messages: StoredChatMessage[]): Sto
 export function formatUserMessageForDisplay(content: string): string {
   const trimmed = content.trim()
   if (trimmed === PHASE1_DIRECT_APPROVAL_MARKER) {
-    return 'Aprobación de la propuesta técnica y DAG (Fase 1). Continuar con Fase 1.5 (Scaffolding) y construcción.'
+    return 'Aprobación formal de Fase 1: confirmo que la planificación de proyectos, módulos, componentes, relaciones y orden lógico es coherente y completa.'
   }
   const cleaned = trimmed
     .replace(PHASE1_DIRECT_APPROVAL_MARKER, '')
@@ -1205,6 +1205,9 @@ export function computeSdlcPhasesState(params: {
     msgHasP2 ||
     assistantText.includes('### 📋 Fase 1') ||
     assistantText.includes('### 🛠️ Fase 1') ||
+    assistantText.includes('### ✅ Fase 1') ||
+    assistantText.includes('Fase 1: Planificación') ||
+    assistantText.includes('Fase 1: Aprobación Formal') ||
     assistantText.includes('Fase 1: Evaluación de Requerimientos') ||
     assistantText.includes('Fase 1: Alineamiento') ||
     assistantText.includes('Fase 1: Marco de Referencia')
@@ -1862,14 +1865,8 @@ async function renderWorkspaceScreenImpl(
         effectiveStatus === SessionStatus.WAITING_APPROVAL &&
         (lastMessage.includes('Iteración con el Usuario (Fase 1') ||
           lastMessage.includes('Pausa de Fase 1') ||
-          lastMessage.includes('Marco de Referencia del Desarrollo') ||
-          lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario'))))
-
-  const isScaffoldAssistanceWaiting =
-    isPhase1Waiting &&
-    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
-    (lastMessage.includes('Validación de Scaffolding: Se Requiere Asistencia del Usuario') ||
-      lastMessage.includes('Solicitud de Asistencia al Usuario'))
+          lastMessage.includes('Fase 1: Planificación') ||
+          lastMessage.includes('Marco de Referencia del Desarrollo'))))
 
   const pendingPhase2Hitl = timelineModel?.pendingPhase2GatekeeperHitl ?? null
   const isPhase2GatekeeperWaiting =
@@ -2436,51 +2433,23 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
-            <!-- NOTIFICACIÓN HITL: FASE 1 (MARCO DE REFERENCIA O ASISTENCIA DE SCAFFOLDING) -->
+            <!-- NOTIFICACIÓN HITL: FASE 1 (APROBACIÓN FORMAL DE PLANIFICACIÓN) -->
             ${isPhase1Waiting
-      ? isScaffoldAssistanceWaiting
-        ? `
-                  <div class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-5 shadow-sm space-y-3">
-                    <div class="flex items-start gap-3">
-                      <div class="text-amber-400 mt-0.5">
-                        ${heroIcon('exclamation-triangle', 'h-5 w-5')}
-                      </div>
-                      <div class="space-y-1">
-                        <h3 class="font-display text-sm font-bold text-text-primary">Asistencia Requerida en Scaffolding (Fase 1 - HITL)</h3>
-                        <p class="text-xs text-text-muted">
-                          La propuesta arquitectónica y el scaffolding generados por el LLD <strong>se han conservado íntegros</strong> y sus archivos están en tu workspace. Resuelve el bloqueo manual en tu entorno (p. ej. <code>pnpm approve-builds</code>, permisos, dependencias del sistema o ajustes locales) y confirma aquí para revalidar y continuar <strong>sin reiniciar la Fase 1</strong>.
-                        </p>
-                      </div>
-                    </div>
-                    <div class="rounded-xl border border-amber-500/30 bg-bg-app p-3 text-xs text-text-secondary">
-                      <p>🛠️ <em>Al reanudar, LocalLoop absorberá automáticamente cualquier cambio que hayas hecho en los archivos del workspace (como <code>package.json</code> actualizado por <code>pnpm approve-builds</code>), revalidará el scaffolding y continuará hacia la construcción. También puedes escribir en el chat si prefieres cambiar de gestor, dependencias o stack.</em></p>
-                    </div>
-                    <div class="flex items-center justify-between pt-1">
-                      <button id="hitl-phase1-reset-btn" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
-                        ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
-                        <span>${i18n.common.restartFromScratch}</span>
-                      </button>
-                      <button id="hitl-phase1-approve-btn" type="button" class="inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
-                        <span>&gt; Revalidar Scaffolding y Continuar Construcción</span>
-                      </button>
-                    </div>
-                  </div>
-                `
-        : `
+      ? `
                   <div class="max-w-3xl w-full rounded-2xl border border-primary/40 bg-bg-card p-5 shadow-sm space-y-3">
                     <div class="flex items-start gap-3">
                       <div class="text-primary mt-0.5">
                         ${heroIcon('chat-bubble-left-right', 'h-5 w-5')}
                       </div>
                       <div class="space-y-1">
-                        <h3 class="font-display text-sm font-bold text-text-primary">Arquitectura de Solución y Proyectos (Fase 1 - HITL)</h3>
+                        <h3 class="font-display text-sm font-bold text-text-primary">Aprobación Formal de Planificación (Fase 1 - HITL)</h3>
                         <p class="text-xs text-text-muted">
-                          Revisa la propuesta de arquitectura y la lista de proyectos. Pulsa el botón de aprobación para iniciar directamente la <strong>Fase 1.5 (Scaffolding)</strong>, o escribe en el chat inferior únicamente si deseas solicitar ajustes antes de aprobar.
+                          Revisa los proyectos (y su tecnología específica si aplica), módulos, componentes, la justificación de cada elemento, sus relaciones y el orden lógico de implementación. Confirma formalmente que la solución es <strong>coherente y completa</strong>, o escribe en el chat inferior si deseas solicitar ajustes antes de aprobar.
                         </p>
                       </div>
                     </div>
                     <div class="rounded-xl border border-border-default bg-bg-app p-3 text-xs text-text-secondary">
-                      <p>💡 <em>Al aprobar, la <strong>Fase 1.5</strong> creará la carpeta de cada proyecto vía Tether CLI, ejecutará los generadores y validará el build inicial antes de comenzar el Diseño Técnico (Fase 2).</em></p>
+                      <p>✅ <em>Esta aprobación es únicamente formal sobre la coherencia y completitud de la planificación para las fases posteriores (no solicita ejecuciones ni crea carpetas, contratos o código en Fase 1).</em></p>
                     </div>
                     <div class="flex items-center justify-between pt-1">
                       <button id="hitl-phase1-reset-btn" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
@@ -2488,7 +2457,7 @@ async function renderWorkspaceScreenImpl(
                         <span>${i18n.common.restartFromScratch}</span>
                       </button>
                       <button id="hitl-phase1-approve-btn" type="button" class="inline-flex items-center justify-center gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/20 transition shadow-sm">
-                        <span>&gt; Aprobar Arquitectura e Iniciar Fase 1.5 (Scaffolding)</span>
+                        <span>&gt; Aprobar Formalmente (Solución Coherente y Completa)</span>
                       </button>
                     </div>
                   </div>
@@ -3670,17 +3639,13 @@ async function renderWorkspaceScreenImpl(
     await dispatchHumanTurnAndRun(formattedSubmission)
   })
 
-  // Submit interactivo HITL 1.5: FASE 1 (Marco de Referencia y Propuesta Técnica)
+  // Submit interactivo HITL: FASE 1 (Aprobación formal de planificación)
   root.querySelector<HTMLButtonElement>('#hitl-phase1-approve-btn')?.addEventListener('click', async () => {
     const input = root.querySelector<HTMLInputElement>('#chat-prompt-input')
     const customText = input?.value.trim()
     if (input) input.value = ''
     await dispatchHumanTurnAndRun(
-      customText && customText.length > 0
-        ? customText
-        : isScaffoldAssistanceWaiting
-          ? 'He resuelto el bloqueo manualmente en el entorno local. Revalida el scaffolding existente preservando la definición y continúa con la construcción.'
-          : PHASE1_DIRECT_APPROVAL_MARKER,
+      customText && customText.length > 0 ? customText : PHASE1_DIRECT_APPROVAL_MARKER,
     )
   })
 

@@ -64,15 +64,195 @@ export function detectHostInterpreter(): ShellInterpreter {
   return 'powershell'
 }
 
+/**
+ * Convierte un identificador PascalCase / camelCase o texto a kebab-case en minúsculas.
+ * Ejemplos:
+ *  - "PersonalWorkboard" -> "personal-workboard"
+ *  - "Workboard" -> "workboard"
+ *  - "BillingERP" -> "billing-erp"
+ *  - "workboard-ai-app" -> "workboard-ai-app"
+ */
+export function pascalCaseToKebabCase(raw: string): string {
+  return (raw || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+/**
+ * Extrae el namespace raíz en PascalCase (primer segmento antes de ".") de un identificador de componente.
+ * Ej.: "PersonalWorkboard.Domain.Core" -> "PersonalWorkboard".
+ */
+export function extractComponentRootNamespace(componentId: string): string | null {
+  const trimmed = (componentId || '').trim()
+  if (!trimmed || !trimmed.includes('.')) return null
+  const root = trimmed.split('.')[0]?.trim() || ''
+  if (!/^[A-Z][A-Za-z0-9]+$/.test(root)) return null
+  return root
+}
+
+/**
+ * Extrae los dos primeros segmentos PascalCase (`Namespace.SubNamespace`) cuando varios proyectos
+ * comparten el mismo namespace raíz (ej.: "Workboard.Web.Kanban" -> "Workboard-Web").
+ */
+export function extractComponentScopedNamespace(componentId: string): string | null {
+  const trimmed = (componentId || '').trim()
+  const parts = trimmed.split('.').map((p) => p.trim()).filter(Boolean)
+  if (parts.length < 2) return null
+  const [root, sub] = parts
+  if (!/^[A-Z][A-Za-z0-9]+$/.test(root) || !/^[A-Z][A-Za-z0-9]+$/.test(sub)) return null
+  return `${root}-${sub}`
+}
+
+/**
+ * Deriva el nombre canónico (namespace PascalCase + slug kebab-case) de un proyecto
+ * a partir de los identificadores de sus componentes.
+ */
+export function deriveProjectSlugFromComponents(
+  componentIds: string[],
+  options?: { includeSubNamespace?: boolean },
+): { namespace: string; slug: string } | null {
+  const counts = new Map<string, number>()
+  for (const id of componentIds) {
+    const ns = options?.includeSubNamespace
+      ? extractComponentScopedNamespace(id) || extractComponentRootNamespace(id)
+      : extractComponentRootNamespace(id)
+    if (!ns) continue
+    counts.set(ns, (counts.get(ns) || 0) + 1)
+  }
+  if (counts.size === 0) return null
+
+  let bestNs = ''
+  let bestCount = -1
+  for (const [ns, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestNs = ns
+      bestCount = count
+    }
+  }
+  const slug = pascalCaseToKebabCase(bestNs)
+  if (!slug) return null
+  return { namespace: bestNs, slug }
+}
+
+const GENERIC_PROJECT_ALIASES = new Set([
+  'web',
+  'app',
+  'api',
+  'frontend',
+  'backend',
+  'client',
+  'server',
+  'main',
+  'core',
+  'default',
+  'project',
+  'project_1',
+  'proyecto',
+  'spa',
+  'pwa',
+])
+
+/**
+ * Alinea `projectId` y `rootDir` de cada proyecto con el namespace raíz PascalCase de sus componentes
+ * convertido a kebab-case (ej. `PersonalWorkboard.*` -> `personal-workboard`, `Workboard.*` -> `workboard`).
+ * También actualiza `comp.projectId` y `comp.projectRootDir` en `componentsGraph` para mantener coherencia total.
+ */
+export function alignProjectsWithComponentNamespaces(
+  projects: ProjectWorkspaceSpec[],
+  componentsGraph: Record<string, { id: string; projectId?: string; projectRootDir?: string }>,
+): ProjectWorkspaceSpec[] {
+  if (!projects || projects.length === 0) return projects
+
+  const allCompIds = Object.keys(componentsGraph)
+
+  // Resolver los componentes pertenecientes a cada proyecto
+  const ownedIdsByIndex: string[][] = projects.map((p) => {
+    const explicit = (p.componentIds || []).filter((id) => Boolean(componentsGraph[id]))
+    if (explicit.length > 0) return explicit
+    const byProjectId = allCompIds.filter((id) => componentsGraph[id]?.projectId === p.projectId)
+    if (byProjectId.length > 0) return byProjectId
+    if (projects.length === 1) return allCompIds
+    return []
+  })
+
+  // Calcular slug candidato desde el namespace raíz de cada proyecto
+  const rootDerived = ownedIdsByIndex.map((ids) => deriveProjectSlugFromComponents(ids))
+
+  // Detectar si dos o más proyectos colisionarían en el mismo namespace raíz
+  const slugCounts = new Map<string, number>()
+  for (const d of rootDerived) {
+    if (!d) continue
+    slugCounts.set(d.slug, (slugCounts.get(d.slug) || 0) + 1)
+  }
+
+  const finalDerived = ownedIdsByIndex.map((ids, idx) => {
+    const base = rootDerived[idx]
+    if (!base) return null
+    if ((slugCounts.get(base.slug) || 0) <= 1) return base
+    // Si varios proyectos comparten namespace raíz (ej. Workboard.Web.* y Workboard.Api.*), usar Namespace.SubNamespace
+    const scoped = deriveProjectSlugFromComponents(ids, { includeSubNamespace: true })
+    return scoped && scoped.slug !== base.slug ? scoped : null
+  })
+
+  // Comprobar unicidad tras el desempate
+  const resolvedSlugCounts = new Map<string, number>()
+  for (const d of finalDerived) {
+    if (!d) continue
+    resolvedSlugCounts.set(d.slug, (resolvedSlugCounts.get(d.slug) || 0) + 1)
+  }
+
+  return projects.map((proj, idx) => {
+    // Nunca renombrar un proyecto cuyo scaffolding físico ya fue validado en disco
+    if (proj.baseScaffoldValidated) {
+      return proj
+    }
+    const derived = finalDerived[idx]
+    if (!derived || (resolvedSlugCounts.get(derived.slug) || 0) > 1) {
+      return proj
+    }
+
+    const oldProjectId = proj.projectId
+    const newSlug = derived.slug
+    const currentNameLower = (proj.name || '').trim().toLowerCase()
+    const nextName =
+      !proj.name?.trim() || GENERIC_PROJECT_ALIASES.has(currentNameLower)
+        ? derived.namespace
+        : proj.name.trim()
+
+    // Sincronizar componentes del DAG hacia el nuevo projectId / projectRootDir
+    for (const cid of ownedIdsByIndex[idx]) {
+      const comp = componentsGraph[cid]
+      if (comp) {
+        comp.projectId = newSlug
+        comp.projectRootDir = newSlug
+      }
+    }
+    for (const comp of Object.values(componentsGraph)) {
+      if (comp.projectId === oldProjectId) {
+        comp.projectId = newSlug
+        comp.projectRootDir = newSlug
+      }
+    }
+
+    return {
+      ...proj,
+      projectId: newSlug,
+      name: nextName,
+      rootDir: newSlug,
+      componentIds: ownedIdsByIndex[idx].length > 0 ? ownedIdsByIndex[idx] : proj.componentIds,
+    }
+  })
+}
+
 export function normalizeProjectRootDir(raw: string | undefined, fallbackId: string): string {
-  const sanitizeSegment = (seg: string): string =>
-    seg
-      .trim()
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
+  const sanitizeSegment = (seg: string): string => pascalCaseToKebabCase(seg)
 
   const cleaned = (raw || '')
     .trim()

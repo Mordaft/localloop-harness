@@ -147,6 +147,11 @@ export {
 
 export {
   detectHostInterpreter,
+  pascalCaseToKebabCase,
+  extractComponentRootNamespace,
+  extractComponentScopedNamespace,
+  deriveProjectSlugFromComponents,
+  alignProjectsWithComponentNamespaces,
   normalizeProjectRootDir,
   buildCreateProjectDirCommand,
   wrapCommandInProjectDir,
