@@ -22,6 +22,7 @@ import {
   analyzeAndAssignMcpCapabilities,
   authenticateMcpServer,
   clearMcpCapabilityCache,
+  closeAllTetherSessions,
   isContext7Server,
   isTetherServer,
   testContext7Connection,
@@ -882,6 +883,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
         url,
       })
     }
+    await closeAllTetherSessions({ includeRemoteList: false }).catch(() => {})
     clearMcpCapabilityCache()
     syncWorkerEnvironment()
     showMcpFeedback('✅ Configuración de Tether guardada.')
@@ -958,7 +960,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
         authStatus: token ? 'authorized' : 'none',
       })
     }
-    clearMcpCapabilityCache()
+    clearMcpCapabilityCache(false, true)
     syncWorkerEnvironment()
     showMcpFeedback('✅ Configuración de Context7 guardada.')
     setTimeout(() => rerender(), 800)
@@ -1007,6 +1009,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
     btn.addEventListener('click', async () => {
       const id = Number(btn.dataset.deleteMcp)
       if (!id) return
+      await closeAllTetherSessions({ includeRemoteList: false }).catch(() => {})
       await deleteMcpServer(id)
       clearMcpCapabilityCache(true)
       rerender()

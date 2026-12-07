@@ -19,6 +19,7 @@ import {
 } from '../fs/workspace-fs'
 import { SlmConcurrencyGate, type ChatMessage } from '../llm/llm-client'
 import { getLlmConfig } from '../llm/llm-config'
+import { closeAllTetherSessions } from '../mcp/mcp-client'
 import {
   appendSessionMessage,
   getSessionById,
@@ -74,6 +75,7 @@ export function abortRunningSession(sessionId: number): void {
     ctrl.abort()
     activeAbortControllers.delete(sessionId)
   }
+  void closeAllTetherSessions({ includeRemoteList: false }).catch(() => {})
 }
 
 export function isSessionCurrentlyRunning(sessionId: number): boolean {
@@ -844,6 +846,7 @@ export async function executeSessionTurn(
     if (!isAbort) throw err
     return errorStatus
   } finally {
+    await closeAllTetherSessions({ includeRemoteList: false }).catch(() => {})
     unregisterSessionCallbacks(sessionId)
     activeAbortControllers.delete(sessionId)
     if (activeRunningSessionId === sessionId) {

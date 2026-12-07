@@ -87,6 +87,24 @@ export interface TetherEnvironmentInfo {
   instructions?: string
 }
 
+export interface TetherSessionInfo {
+  sessionId: string
+  serverUrl: string
+  originKey: string
+  workspace?: string
+  shell?: string
+  state?: string
+  lastUsedAt: number
+}
+
+export interface TetherListedSession {
+  sessionId: string
+  shell?: string
+  state?: string
+  workspace?: string
+  relCwd?: string
+}
+
 interface ResolvedMcpEndpoint {
   mode: 'http-post' | 'classic-sse'
   postUrl: string
@@ -101,6 +119,54 @@ const tetherTokenWorkspaceCache = new Map<string, string>()
 const tetherEnvironmentCache = new Map<string, TetherEnvironmentInfo>()
 const tetherSessionsByOriginAndShell = new Map<string, string>()
 const tetherSessionShellById = new Map<string, string>()
+const trackedTetherSessions = new Map<string, TetherSessionInfo>()
+const inFlightTetherSessionOpens = new Map<string, Promise<string>>()
+const closingTetherSessionIds = new Set<string>()
+
+export const MAX_TRACKED_TETHER_SESSIONS_PER_ORIGIN = 2
+
+export function isTetherMaxSessionsError(text?: string): boolean {
+  if (!text) return false
+  return /\b(?:max(?:imum)?\s+(?:number\s+of\s+)?(?:open\s+|active\s+|concurrent\s+)?sessions?|too\s+many\s+(?:open\s+|active\s+)?sessions?|session\s+limit(?:\s+reached|\s+exceeded)?|max_sessions|limit\s+of\s+\d+\s+(?:open\s+)?sessions?)\b/i.test(
+    text,
+  )
+}
+
+export function isTetherSessionUnusableSignal(params: {
+  exitCode?: number
+  text?: string
+  waitingForInput?: boolean
+  state?: string
+  threwError?: boolean
+}): boolean {
+  if (params.threwError) return true
+  if (params.exitCode === -1) return true
+  if (params.waitingForInput) return true
+  const st = (params.state || '').trim()
+  if (
+    st &&
+    /^(?:BUSY|RUNNING|WAITING|WAITING_FOR_INPUT|BLOCKED|EXITED|CLOSED|DEAD|ERROR|TERMINATED|CORRUPTED)$/i.test(
+      st,
+    )
+  ) {
+    return true
+  }
+  const text = params.text || ''
+  if (!text) return false
+  if (/__tether_ec|__:\$\{__tethe/i.test(text)) return true
+  return /\b(?:session\s+is\s+(?:busy|closed|dead|exited|terminated|not\s+usable|unusable|locked)|already\s+running|pty\s+(?:closed|exited|eof|broken|timed?\s*out|hung)|command\s+timed?\s*out|execution\s+timed?\s*out|timed?\s*out\s+waiting|broken\s+pipe|eof\s+reading\s+pty|process\s+exited)\b/i.test(
+    text,
+  )
+}
+
+function isLikelyTetherPtySessionId(id?: string): boolean {
+  if (!id || typeof id !== 'string') return false
+  const trimmed = id.trim()
+  if (!trimmed) return false
+  // Evitar confundir IDs numéricos de sesión de LocalLoop (IndexedDB, ej. "42") con IDs PTY de Tether
+  if (/^\d+$/.test(trimmed)) return false
+  return true
+}
 
 let cachedCapabilityReport: McpCapabilityAssignmentReport | null = null
 let cachedCapabilityTimestamp = 0
@@ -885,6 +951,12 @@ export async function authenticateMcpServer(
       return inFlight
     }
   } else if (isTether) {
+    await closeAllTetherSessions({
+      serverUrl: server.url,
+      workspace: normalizedWs || undefined,
+      includeRemoteList: false,
+      authContext: { ...context, forceReconnect: false },
+    }).catch(() => {})
     clearTetherSessionsForOrigin(originKey, normalizedWs || undefined)
     serverAuthTokenCache.delete(getAuthTokenCacheKey(server.url, normalizedWs || undefined))
   }
@@ -1922,6 +1994,7 @@ export async function callMcpTool(
     const resolvedTetherWs = isTetherTool
       ? resolveEffectiveTetherWorkspace(matchedServer, authContext?.workspace)
       : authContext?.workspace
+    const tetherScopeWs = resolvedTetherWs || authContext?.workspace
     const effectiveAuthContext: McpAuthConnectContext | undefined =
       resolvedTetherWs && resolvedTetherWs !== authContext?.workspace
         ? { ...authContext, workspace: resolvedTetherWs }
@@ -1992,7 +2065,7 @@ export async function callMcpTool(
             : undefined
         const knownSessionShell = explicitSessionId
           ? getTetherSessionShell(tool.serverUrl, explicitSessionId)
-          : getTetherSessionShell(tool.serverUrl, getTetherActiveSessionId(tool.serverUrl, authContext?.workspace))
+          : getTetherSessionShell(tool.serverUrl, getTetherActiveSessionId(tool.serverUrl, tetherScopeWs))
 
         let resolvedExecShell: string | undefined
         if (toolAcceptsShell) {
@@ -2015,21 +2088,21 @@ export async function callMcpTool(
               const explicitShell = getTetherSessionShell(tool.serverUrl, explicitSessionId)
               if (explicitShell && explicitShell.toLowerCase() !== resolvedExecShell.toLowerCase()) {
                 sanitizedArgs.session_id =
-                  getTetherSessionForShell(tool.serverUrl, resolvedExecShell, false, authContext?.workspace) ?? ''
+                  getTetherSessionForShell(tool.serverUrl, resolvedExecShell, false, tetherScopeWs) ?? ''
               }
             } else {
               const matchingSid = getTetherSessionForShell(
                 tool.serverUrl,
                 resolvedExecShell,
                 false,
-                authContext?.workspace,
+                tetherScopeWs,
               )
               if (matchingSid !== undefined) {
                 sanitizedArgs.session_id = matchingSid
               }
             }
           } else if (!sanitizedArgs.session_id) {
-            const sid = getTetherActiveSessionId(tool.serverUrl, authContext?.workspace)
+            const sid = getTetherActiveSessionId(tool.serverUrl, tetherScopeWs)
             if (sid) sanitizedArgs.session_id = sid
           }
 
@@ -2123,7 +2196,7 @@ export async function callMcpTool(
 
       const mismatchMatch = /session\s+\\?"([^"\\]+)\\?"\s+runs\s+\\?"([^"\\]+)\\?"/i.exec(payloadStr)
       if (mismatchMatch?.[1] && mismatchMatch?.[2]) {
-        recordTetherSessionBinding(tool.serverUrl, mismatchMatch[1], mismatchMatch[2], authContext?.workspace)
+        recordTetherSessionBinding(tool.serverUrl, mismatchMatch[1], mismatchMatch[2], tetherScopeWs)
       }
 
       const cmdForRetry =
@@ -2149,7 +2222,7 @@ export async function callMcpTool(
 
       const retryArgs: Record<string, unknown> = { ...sanitizedArgs, shell: retryShell }
       if (payloadStr.includes('shell mismatch:') || isPs5ChainingErr) {
-        retryArgs.session_id = getTetherSessionForShell(tool.serverUrl, retryShell, true, authContext?.workspace) ?? ''
+        retryArgs.session_id = getTetherSessionForShell(tool.serverUrl, retryShell, true, tetherScopeWs) ?? ''
       }
 
       const retryPayload = await invokeMcpServerRpc(
@@ -2163,10 +2236,40 @@ export async function callMcpTool(
       )
       if (retryPayload && !retryPayload.error) {
         payload = retryPayload
+        payloadStr = JSON.stringify(payload ?? '')
         sanitizedArgs.shell = retryShell
         if (typeof retryArgs.session_id === 'string') {
           sanitizedArgs.session_id = retryArgs.session_id
         }
+      }
+    }
+
+    // Auto-remediación ante límite máximo de sesiones abiertas en Tether (`session_exec` con apertura implícita)
+    if (isTetherTool && !isSessionOpen && /\b(session_exec)\b/i.test(tool.name) && isTetherMaxSessionsError(payloadStr)) {
+      trace('tether.call.max_sessions_recovery', {
+        tool: tool.qualifiedName,
+        serverUrl: tool.serverUrl,
+      })
+      await reconcileAndPruneTetherSessions(
+        tool.serverUrl,
+        typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : undefined,
+        effectiveAuthContext,
+        null,
+        { forceEvictAll: true },
+      ).catch(() => undefined)
+      const retryArgs: Record<string, unknown> = { ...sanitizedArgs, session_id: '' }
+      const retryPayload = await invokeMcpServerRpc(
+        matchedServer,
+        'tools/call',
+        {
+          name: tool.name,
+          arguments: retryArgs,
+        },
+        effectiveAuthContext,
+      )
+      if (retryPayload && !retryPayload.error) {
+        payload = retryPayload
+        payloadStr = JSON.stringify(payload ?? '')
       }
     }
 
@@ -2189,13 +2292,13 @@ export async function callMcpTool(
           typeof sanitizedArgs.shell === 'string' ? sanitizedArgs.shell : undefined,
         )
         if (extracted.sessionId) {
-          recordTetherSessionBinding(tool.serverUrl, extracted.sessionId, extracted.shell, authContext?.workspace)
+          recordTetherSessionBinding(tool.serverUrl, extracted.sessionId, extracted.shell, tetherScopeWs)
         }
       } else if (/\b(session_close|close_session)\b/i.test(tool.name)) {
         removeTetherSessionBinding(
           tool.serverUrl,
           typeof sanitizedArgs.session_id === 'string' ? sanitizedArgs.session_id : undefined,
-          authContext?.workspace,
+          tetherScopeWs,
         )
       }
     }
@@ -2553,11 +2656,13 @@ export function getCachedMcpCapabilityReport(): McpCapabilityAssignmentReport | 
   return cachedCapabilityReport
 }
 
-export function clearMcpCapabilityCache(clearTokens = false): void {
+export function clearMcpCapabilityCache(clearTokens = false, preserveTetherSessions = false): void {
   cachedCapabilityReport = null
   cachedCapabilityTimestamp = 0
   resolvedEndpointCache.clear()
-  clearTetherActiveSessions()
+  if (!preserveTetherSessions) {
+    clearTetherActiveSessions()
+  }
   tetherEnvironmentCache.clear()
   if (clearTokens) {
     serverAuthTokenCache.clear()
@@ -2609,7 +2714,7 @@ export async function testContext7Connection(server: StoredMcpServer): Promise<{
         }
       }
       server.authStatus = 'authorized'
-      clearMcpCapabilityCache()
+      clearMcpCapabilityCache(false, true)
       return {
         ok: true,
         toolsCount: tools.length,
@@ -2661,11 +2766,29 @@ function clearTetherSessionsForOrigin(originKey: string, workspace?: string): vo
   for (const k of Array.from(tetherSessionsByOriginAndShell.keys())) {
     if (k.startsWith(prefix)) tetherSessionsByOriginAndShell.delete(k)
   }
+  for (const [k, info] of Array.from(trackedTetherSessions.entries())) {
+    if (info.originKey !== originKey) continue
+    if (!wsKey || normalizeTetherWorkspaceKey(info.workspace) === wsKey) {
+      trackedTetherSessions.delete(k)
+    }
+  }
   if (!wsKey) {
     for (const k of Array.from(tetherSessionShellById.keys())) {
       if (k.startsWith(`${originKey}::`)) tetherSessionShellById.delete(k)
     }
   }
+}
+
+export function getTrackedTetherSessions(serverUrl?: string, workspace?: string): TetherSessionInfo[] {
+  const originKey = serverUrl ? getServerOriginKey(serverUrl) : undefined
+  const wsKey = workspace ? normalizeTetherWorkspaceKey(workspace) : ''
+  const result: TetherSessionInfo[] = []
+  for (const info of trackedTetherSessions.values()) {
+    if (originKey && info.originKey !== originKey) continue
+    if (wsKey && info.workspace && normalizeTetherWorkspaceKey(info.workspace) !== wsKey) continue
+    result.push({ ...info })
+  }
+  return result.sort((a, b) => a.lastUsedAt - b.lastUsedAt)
 }
 
 export function recordTetherSessionBinding(
@@ -2683,6 +2806,17 @@ export function recordTetherSessionBinding(
     tetherSessionsByOriginAndShell.set(`${scopeKey}::${cleanShell.toLowerCase()}`, sessionId)
     tetherSessionShellById.set(`${originKey}::${sessionId}`, cleanShell)
   }
+  const trackKey = `${originKey}::${sessionId}`
+  const existing = trackedTetherSessions.get(trackKey)
+  trackedTetherSessions.set(trackKey, {
+    sessionId,
+    serverUrl,
+    originKey,
+    workspace: workspace || existing?.workspace,
+    shell: cleanShell || existing?.shell,
+    state: 'IDLE',
+    lastUsedAt: Date.now(),
+  })
 }
 
 function removeTetherSessionBinding(
@@ -2703,6 +2837,7 @@ function removeTetherSessionBinding(
     }
   }
   tetherSessionShellById.delete(`${originKey}::${sessionId}`)
+  trackedTetherSessions.delete(`${originKey}::${sessionId}`)
   for (const [k, v] of Array.from(tetherSessionsByOriginAndShell.entries())) {
     if ((k.startsWith(`${scopeKey}::`) || k.startsWith(`${originKey}::`)) && v === sessionId) {
       tetherSessionsByOriginAndShell.delete(k)
@@ -3123,41 +3258,341 @@ export function clearTetherActiveSessions(): void {
   tetherActiveSessionCache.clear()
   tetherSessionsByOriginAndShell.clear()
   tetherSessionShellById.clear()
+  trackedTetherSessions.clear()
+  inFlightTetherSessionOpens.clear()
+  closingTetherSessionIds.clear()
   tetherTokenWorkspaceCache.clear()
+}
+
+function findTetherControlTool(
+  nameRegex: RegExp,
+  report?: McpCapabilityAssignmentReport | null,
+): McpToolDefinition | undefined {
+  const rep = report ?? getCachedMcpCapabilityReport()
+  const tools = rep?.tools?.map((t) => t.tool) || []
+  return tools.find(
+    (t) =>
+      (t.serverName.toLowerCase().includes('tether') || t.qualifiedName.toLowerCase().includes('tether')) &&
+      nameRegex.test(t.name),
+  )
+}
+
+function resolveAnyCachedTetherSessionId(serverUrl?: string, workspace?: string): string | undefined {
+  const scoped = getTetherActiveSessionId(serverUrl, workspace)
+  if (scoped) return scoped
+  if (serverUrl) {
+    const originKey = getServerOriginKey(serverUrl)
+    const directOrigin = tetherActiveSessionCache.get(originKey)
+    if (directOrigin) return directOrigin
+    const tracked = getTrackedTetherSessions(serverUrl, workspace)
+    if (tracked.length > 0) return tracked[tracked.length - 1].sessionId
+    const anyForOrigin = getTrackedTetherSessions(serverUrl)
+    if (anyForOrigin.length > 0) return anyForOrigin[anyForOrigin.length - 1].sessionId
+  }
+  return tetherActiveSessionCache.values().next().value
 }
 
 /**
  * Cierra la sesión activa de Tether en el servidor indicado liberando los recursos y terminando los procesos hijos.
+ * Garantiza siempre la limpieza del registro local aunque la llamada remota falle o la sesión ya hubiera expirado.
  */
 export async function closeTetherSession(
   serverUrl?: string,
   sessionId?: string,
   authContext?: McpAuthConnectContext,
 ): Promise<boolean> {
-  const originKey = serverUrl ? getServerOriginKey(serverUrl) : ''
-  const sid = sessionId || (originKey ? tetherActiveSessionCache.get(originKey) : undefined)
+  const sid = sessionId || resolveAnyCachedTetherSessionId(serverUrl, authContext?.workspace)
   if (!sid) return true
 
-  const rep = getCachedMcpCapabilityReport()
-  const tools = rep?.tools?.map((t) => t.tool) || []
-  const closeTool = tools.find(
-    (t) =>
-      (t.serverName.toLowerCase().includes('tether') || t.qualifiedName.toLowerCase().includes('tether')) &&
-      /\b(session_close|close_session)\b/i.test(t.name),
-  )
+  const originKey = serverUrl ? getServerOriginKey(serverUrl) : ''
+  const closeGuardKey = `${originKey}::${sid}`
+  if (closingTetherSessionIds.has(closeGuardKey)) return true
+  closingTetherSessionIds.add(closeGuardKey)
 
-  if (closeTool) {
-    try {
-      await callMcpTool(closeTool, { session_id: sid }, authContext)
-    } catch {
-      // ignore
+  const trackedInfo = originKey ? trackedTetherSessions.get(`${originKey}::${sid}`) : undefined
+  const effectiveUrl = serverUrl || trackedInfo?.serverUrl
+  const effectiveWorkspace = authContext?.workspace || trackedInfo?.workspace
+  const effectiveAuth =
+    effectiveWorkspace && effectiveWorkspace !== authContext?.workspace
+      ? { ...authContext, workspace: effectiveWorkspace }
+      : authContext
+
+  let closedRemotely = false
+  try {
+    const closeTool = findTetherControlTool(/\b(session_close|close_session)\b/i)
+    if (closeTool) {
+      try {
+        await callMcpTool(closeTool, { session_id: sid }, effectiveAuth)
+        closedRemotely = true
+      } catch (err) {
+        trace('tether.session_close.warning', {
+          sessionId: sid,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+    trace('tether.session_close.complete', {
+      sessionId: sid,
+      serverUrl: effectiveUrl,
+      closedRemotely,
+    })
+  } finally {
+    closingTetherSessionIds.delete(closeGuardKey)
+    if (effectiveUrl) {
+      removeTetherSessionBinding(effectiveUrl, sid, effectiveWorkspace)
+    } else {
+      for (const [k, info] of Array.from(trackedTetherSessions.entries())) {
+        if (info.sessionId === sid) {
+          removeTetherSessionBinding(info.serverUrl, sid, info.workspace)
+          trackedTetherSessions.delete(k)
+        }
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Consulta las sesiones abiertas actualmente en el servidor Tether mediante `session_list`.
+ */
+export async function listTetherSessions(
+  serverUrl?: string,
+  authContext?: McpAuthConnectContext,
+  report?: McpCapabilityAssignmentReport | null,
+): Promise<TetherListedSession[]> {
+  const listTool = findTetherControlTool(/\b(session_list|list_sessions)\b/i, report)
+  if (!listTool) return []
+
+  const extractList = (obj: unknown): TetherListedSession[] => {
+    const rawArr = Array.isArray(obj)
+      ? obj
+      : obj && typeof obj === 'object' && Array.isArray((obj as any).sessions)
+        ? ((obj as any).sessions as unknown[])
+        : []
+    const parsed: TetherListedSession[] = []
+    for (const item of rawArr) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const sid = String(rec.session_id ?? rec.sessionId ?? rec.id ?? '').trim()
+      if (!sid) continue
+      parsed.push({
+        sessionId: sid,
+        shell: typeof rec.shell === 'string' && rec.shell.trim() ? rec.shell.trim() : undefined,
+        state: typeof rec.state === 'string'
+          ? rec.state.trim()
+          : typeof rec.status === 'string'
+            ? rec.status.trim()
+            : undefined,
+        workspace: typeof rec.workspace === 'string'
+          ? rec.workspace.trim()
+          : typeof rec.workspace_root === 'string'
+            ? rec.workspace_root.trim()
+            : undefined,
+        relCwd: typeof rec.rel_cwd === 'string' ? rec.rel_cwd.trim() : undefined,
+      })
+    }
+    return parsed
+  }
+
+  try {
+    const raw = await callMcpTool(listTool, {}, authContext)
+    const parsed = JSON.parse(raw)
+    const direct = extractList(parsed)
+    if (direct.length > 0) return direct
+
+    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.content)) {
+      for (const item of parsed.content) {
+        if (typeof item?.text !== 'string') continue
+        try {
+          const inner = JSON.parse(item.text)
+          const fromInner = extractList(inner)
+          if (fromInner.length > 0) return fromInner
+        } catch {
+          // ignore non-JSON text
+        }
+      }
+    }
+  } catch (err) {
+    trace('tether.session_list.warning', {
+      serverUrl: serverUrl || listTool.serverUrl,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+  return []
+}
+
+/**
+ * Cierra explícitamente todas las sesiones Tether conocidas (locales y, opcionalmente, las listadas en el daemon vía `session_list`).
+ * Garantiza que no queden PTYs huérfanos tras pausas HITL, abortos, fin de turno o errores de límite de sesiones.
+ */
+export async function closeAllTetherSessions(options?: {
+  serverUrl?: string
+  workspace?: string
+  includeRemoteList?: boolean
+  authContext?: McpAuthConnectContext
+  report?: McpCapabilityAssignmentReport | null
+}): Promise<{ closedIds: string[]; failedIds: string[] }> {
+  const targets = new Map<string, { serverUrl?: string; workspace?: string }>()
+
+  for (const info of getTrackedTetherSessions(options?.serverUrl, options?.workspace)) {
+    targets.set(info.sessionId, { serverUrl: info.serverUrl, workspace: info.workspace })
+  }
+
+  if (options?.includeRemoteList) {
+    const remoteSessions = await listTetherSessions(options.serverUrl, options.authContext, options.report)
+    const targetWsKey = options.workspace ? normalizeTetherWorkspaceKey(options.workspace) : ''
+    for (const rs of remoteSessions) {
+      if (targetWsKey && rs.workspace && normalizeTetherWorkspaceKey(rs.workspace) !== targetWsKey) {
+        continue
+      }
+      if (!targets.has(rs.sessionId)) {
+        targets.set(rs.sessionId, {
+          serverUrl: options.serverUrl || findTetherControlTool(/\b(session_close|close_session)\b/i, options.report)?.serverUrl,
+          workspace: rs.workspace || options.workspace,
+        })
+      }
     }
   }
 
-  if (serverUrl) {
-    removeTetherSessionBinding(serverUrl, sid)
+  const closedIds: string[] = []
+  const failedIds: string[] = []
+  for (const [sid, meta] of targets.entries()) {
+    try {
+      await closeTetherSession(meta.serverUrl, sid, {
+        ...options?.authContext,
+        workspace: options?.authContext?.workspace || meta.workspace,
+      })
+      closedIds.push(sid)
+    } catch {
+      failedIds.push(sid)
+    }
   }
-  return true
+
+  if (closedIds.length > 0) {
+    trace('tether.sessions.bulk_closed', {
+      count: closedIds.length,
+      closedIds,
+      includeRemoteList: Boolean(options?.includeRemoteList),
+    })
+  }
+  return { closedIds, failedIds }
+}
+
+/**
+ * Evicta (cierra en Tether) las sesiones locales menos usadas recientemente si superan el tope permitido por origen.
+ */
+async function evictExcessTetherSessions(
+  serverUrl: string,
+  keepMax: number,
+  authContext?: McpAuthConnectContext,
+  excludeSessionIds: Set<string> = new Set(),
+): Promise<void> {
+  const tracked = getTrackedTetherSessions(serverUrl).filter((s) => !excludeSessionIds.has(s.sessionId))
+  const excess = tracked.length - Math.max(0, keepMax)
+  if (excess <= 0) return
+
+  const toClose = tracked.slice(0, excess)
+  for (const s of toClose) {
+    await closeTetherSession(s.serverUrl, s.sessionId, {
+      ...authContext,
+      workspace: authContext?.workspace || s.workspace,
+    }).catch(() => {})
+  }
+}
+
+/**
+ * Reconcilia las sesiones abiertas en el daemon Tether vía `session_list`:
+ * - Cierra inmediatamente cualquier sesión en estado no usable (`BUSY`, `RUNNING`, `EXITED`, `ERROR`, etc.).
+ * - Si `forceEvictAll` es true (p. ej. recuperación ante límite máximo de sesiones), cierra todas las sesiones para liberar hueco.
+ * - Si existe una sesión remota `IDLE` compatible con `targetShell`, la registra en caché y devuelve su `sessionId` para reutilizarla.
+ * - Si el total de sesiones vivas supera el umbral local, cierra las más antiguas antes de abrir una nueva.
+ */
+export async function reconcileAndPruneTetherSessions(
+  serverUrl: string | undefined,
+  targetShell: string | undefined,
+  authContext?: McpAuthConnectContext,
+  report?: McpCapabilityAssignmentReport | null,
+  options?: { forceEvictAll?: boolean },
+): Promise<string | undefined> {
+  const remoteSessions = await listTetherSessions(serverUrl, authContext, report)
+
+  if (remoteSessions.length === 0) {
+    if (options?.forceEvictAll) {
+      await closeAllTetherSessions({
+        serverUrl,
+        includeRemoteList: false,
+        authContext,
+        report,
+      }).catch(() => {})
+    }
+    return undefined
+  }
+
+  const targetWsKey = normalizeTetherWorkspaceKey(authContext?.workspace)
+  const targetShellLower = (targetShell || '').trim().toLowerCase()
+  const reusableIdle: TetherListedSession[] = []
+  const otherIdle: TetherListedSession[] = []
+
+  for (const rs of remoteSessions) {
+    const unusable = isTetherSessionUnusableSignal({ state: rs.state })
+    if (unusable || options?.forceEvictAll) {
+      await closeTetherSession(serverUrl, rs.sessionId, {
+        ...authContext,
+        workspace: authContext?.workspace || rs.workspace,
+      }).catch(() => {})
+      continue
+    }
+
+    const wsMatches = !targetWsKey || !rs.workspace || normalizeTetherWorkspaceKey(rs.workspace) === targetWsKey
+    const shellMatches = !targetShellLower || !rs.shell || rs.shell.toLowerCase() === targetShellLower
+    if (wsMatches && shellMatches) {
+      reusableIdle.push(rs)
+    } else {
+      otherIdle.push(rs)
+    }
+  }
+
+  if (options?.forceEvictAll) {
+    await closeAllTetherSessions({
+      serverUrl,
+      includeRemoteList: false,
+      authContext,
+      report,
+    }).catch(() => {})
+    return undefined
+  }
+
+  // Reutilizar la primera sesión IDLE compatible y cerrar duplicadas sobrantes si exceden el límite
+  if (reusableIdle.length > 0) {
+    const chosen = reusableIdle[0]
+    for (let i = 1; i < reusableIdle.length; i++) {
+      await closeTetherSession(serverUrl, reusableIdle[i].sessionId, {
+        ...authContext,
+        workspace: authContext?.workspace || reusableIdle[i].workspace,
+      }).catch(() => {})
+    }
+    if (serverUrl) {
+      recordTetherSessionBinding(
+        serverUrl,
+        chosen.sessionId,
+        chosen.shell || targetShell,
+        authContext?.workspace || chosen.workspace,
+      )
+    }
+    return chosen.sessionId
+  }
+
+  // No hay sesión IDLE compatible: asegurar que queda hueco antes de `session_open`
+  const excessCount = otherIdle.length - (MAX_TRACKED_TETHER_SESSIONS_PER_ORIGIN - 1)
+  if (excessCount > 0) {
+    for (let i = 0; i < excessCount; i++) {
+      await closeTetherSession(serverUrl, otherIdle[i].sessionId, {
+        ...authContext,
+        workspace: authContext?.workspace || otherIdle[i].workspace,
+      }).catch(() => {})
+    }
+  }
+  return undefined
 }
 
 /**
@@ -3169,18 +3604,10 @@ export async function readTetherSessionScreen(
   lines = 50,
   authContext?: McpAuthConnectContext,
 ): Promise<string | null> {
-  const originKey = serverUrl ? getServerOriginKey(serverUrl) : ''
-  const sid = sessionId || (originKey ? tetherActiveSessionCache.get(originKey) : undefined)
+  const sid = sessionId || resolveAnyCachedTetherSessionId(serverUrl, authContext?.workspace)
   if (!sid) return null
 
-  const rep = getCachedMcpCapabilityReport()
-  const tools = rep?.tools?.map((t) => t.tool) || []
-  const screenTool = tools.find(
-    (t) =>
-      (t.serverName.toLowerCase().includes('tether') || t.qualifiedName.toLowerCase().includes('tether')) &&
-      /\b(session_screen)\b/i.test(t.name),
-  )
-
+  const screenTool = findTetherControlTool(/\b(session_screen)\b/i)
   if (!screenTool) return null
 
   try {
@@ -3215,18 +3642,10 @@ export async function sendTetherSessionInput(
   sessionId?: string,
   authContext?: McpAuthConnectContext,
 ): Promise<string | null> {
-  const originKey = serverUrl ? getServerOriginKey(serverUrl) : ''
-  const sid = sessionId || (originKey ? tetherActiveSessionCache.get(originKey) : undefined)
+  const sid = sessionId || resolveAnyCachedTetherSessionId(serverUrl, authContext?.workspace)
   if (!sid) return null
 
-  const rep = getCachedMcpCapabilityReport()
-  const tools = rep?.tools?.map((t) => t.tool) || []
-  const inputTool = tools.find(
-    (t) =>
-      (t.serverName.toLowerCase().includes('tether') || t.qualifiedName.toLowerCase().includes('tether')) &&
-      /\b(session_input)\b/i.test(t.name),
-  )
-
+  const inputTool = findTetherControlTool(/\b(session_input)\b/i)
   if (!inputTool) return null
 
   try {
@@ -3243,7 +3662,11 @@ export async function sendTetherSessionInput(
 
 /**
  * Asegura o inicializa una sesión válida de Tether para ejecución de comandos CLI.
- * Si el servidor expone herramientas como session_open o open_session, la invoca para obtener o refrescar session_id.
+ * Aplica control estricto de ciclo de vida:
+ * - Deduplicación de aperturas concurrentes por `(origin, workspace, shell)`.
+ * - Reconciliación con `session_list` y purga de sesiones zombis/excedentes.
+ * - Cierre explícito previo cuando se solicita `forceNew`.
+ * - Recuperación automática ante límite máximo de sesiones abiertas (`session_list` + `session_close` + reintento).
  */
 export async function ensureTetherSession(
   serverUrl?: string,
@@ -3252,122 +3675,188 @@ export async function ensureTetherSession(
   options?: { forceNew?: boolean; shell?: string; command?: string },
 ): Promise<string> {
   const rep = report ?? getCachedMcpCapabilityReport()
-  const tools = rep?.tools?.map((t) => t.tool) || []
-
-  // Buscar herramienta de apertura de sesión en Tether si existe
-  const sessionOpenTool = tools.find(
-    (t) =>
-      (t.serverName.toLowerCase().includes('tether') || t.qualifiedName.toLowerCase().includes('tether')) &&
-      /\b(session_open|open_session|create_session|start_session)\b/i.test(t.name),
+  const sessionOpenTool = findTetherControlTool(
+    /\b(session_open|open_session|create_session|start_session)\b/i,
+    rep,
   )
+  const effectiveUrl = serverUrl || sessionOpenTool?.serverUrl
 
   const targetShell = resolveTetherShell({
     requestedShell: options?.shell ?? authContext?.shell,
     command: options?.command,
     tool: sessionOpenTool,
-    serverUrl: serverUrl || sessionOpenTool?.serverUrl,
+    serverUrl: effectiveUrl,
   })
 
-  if (!options?.forceNew && serverUrl) {
-    const cachedSid = getTetherSessionForShell(serverUrl, targetShell, false, authContext?.workspace)
+  if (!options?.forceNew && effectiveUrl) {
+    const cachedSid = getTetherSessionForShell(effectiveUrl, targetShell, false, authContext?.workspace)
     if (cachedSid) {
       return cachedSid
     }
   }
 
-  if (sessionOpenTool) {
-    const ws = authContext?.workspace?.trim()
-    if (!ws || ws.includes('...')) {
-      throw new Error(
-        `[Tether Error Crítico] No se puede abrir sesión en Tether: la ruta física del workspace en el anfitrión es obligatoria y no puede contener puntos suspensivos ("..."). Ruta recibida: "${ws || 'undefined'}".`,
-      )
-    }
+  const lockKey = effectiveUrl
+    ? `${getTetherScopeKey(effectiveUrl, authContext?.workspace)}::${targetShell.toLowerCase()}`
+    : ''
+  if (!options?.forceNew && lockKey) {
+    const inFlight = inFlightTetherSessionOpens.get(lockKey)
+    if (inFlight) return inFlight
+  }
 
-    const openArgs: Record<string, unknown> = {
-      shell: targetShell,
-    }
-    const props = (sessionOpenTool.inputSchema?.properties as Record<string, unknown>) || {}
-    if ('name' in props || !('properties' in (sessionOpenTool.inputSchema || {}))) {
-      openArgs.name = authContext?.agentName || authContext?.agentId || 'LocalLoop Terminal'
-    }
+  const openPromise = (async (): Promise<string> => {
+    if (sessionOpenTool) {
+      const ws = authContext?.workspace?.trim()
+      if (!ws || ws.includes('...')) {
+        throw new Error(
+          `[Tether Error Crítico] No se puede abrir sesión en Tether: la ruta física del workspace en el anfitrión es obligatoria y no puede contener puntos suspensivos ("..."). Ruta recibida: "${ws || 'undefined'}".`,
+        )
+      }
 
-    try {
-      const rawRes = await callMcpTool(sessionOpenTool, openArgs, authContext)
-      let extractedSessionId: string | undefined
-      let extractedShell = targetShell
+      // Si se exige sesión nueva (`forceNew`), cerrar primero cualquier sesión previa cacheada para ese shell
+      if (options?.forceNew && effectiveUrl) {
+        const previousSid = getTetherSessionForShell(effectiveUrl, targetShell, true, authContext?.workspace)
+        if (previousSid) {
+          await closeTetherSession(effectiveUrl, previousSid, authContext).catch(() => {})
+        }
+      }
 
-      try {
-        const parsed = JSON.parse(rawRes)
-        if (typeof parsed === 'object' && parsed !== null) {
-          if (parsed.isError === true) {
-            const errDetail = Array.isArray(parsed.content)
-              ? parsed.content.map((c: any) => c.text || '').join(' ')
-              : parsed.error || JSON.stringify(parsed)
-            throw new Error(`Tether session_open falló en "${ws}": ${errDetail}`)
-          }
-          if (typeof parsed.session_id === 'string') extractedSessionId = parsed.session_id
-          if (typeof parsed.sessionId === 'string') extractedSessionId = parsed.sessionId
-          if (typeof parsed.id === 'string') extractedSessionId = parsed.id
-          if (typeof parsed.shell === 'string' && parsed.shell.trim()) extractedShell = parsed.shell.trim()
-          if (!extractedSessionId && Array.isArray(parsed.content)) {
-            for (const item of parsed.content) {
-              const txt = typeof item === 'object' && item !== null && typeof item.text === 'string' ? item.text : ''
-              try {
-                const inner = JSON.parse(txt)
-                if (inner && typeof inner.shell === 'string' && inner.shell.trim()) {
-                  extractedShell = inner.shell.trim()
+      // Si no hay sesión local cacheada y no es `forceNew`, reconciliar vía `session_list` (reutiliza IDLE y cierra zombis)
+      if (!options?.forceNew && effectiveUrl) {
+        const reconciledSid = await reconcileAndPruneTetherSessions(
+          effectiveUrl,
+          targetShell,
+          authContext,
+          rep,
+        ).catch(() => undefined)
+        if (reconciledSid) {
+          return reconciledSid
+        }
+      }
+
+      // Asegurar que no superamos el máximo local de sesiones abiertas cerrando LRU antes de abrir
+      if (effectiveUrl) {
+        await evictExcessTetherSessions(
+          effectiveUrl,
+          MAX_TRACKED_TETHER_SESSIONS_PER_ORIGIN - 1,
+          authContext,
+        ).catch(() => {})
+      }
+
+      const openArgs: Record<string, unknown> = {
+        shell: targetShell,
+      }
+      const props = (sessionOpenTool.inputSchema?.properties as Record<string, unknown>) || {}
+      if ('name' in props || !('properties' in (sessionOpenTool.inputSchema || {}))) {
+        openArgs.name = authContext?.agentName || authContext?.agentId || 'LocalLoop Terminal'
+      }
+
+      const attemptSessionOpen = async (): Promise<string> => {
+        const rawRes = await callMcpTool(sessionOpenTool, openArgs, authContext)
+        let extractedSessionId: string | undefined
+        let extractedShell = targetShell
+
+        try {
+          const parsed = JSON.parse(rawRes)
+          if (typeof parsed === 'object' && parsed !== null) {
+            if (parsed.isError === true) {
+              const errDetail = Array.isArray(parsed.content)
+                ? parsed.content.map((c: any) => c.text || '').join(' ')
+                : parsed.error || JSON.stringify(parsed)
+              throw new Error(`Tether session_open falló en "${ws}": ${errDetail}`)
+            }
+            if (typeof parsed.session_id === 'string') extractedSessionId = parsed.session_id
+            if (typeof parsed.sessionId === 'string') extractedSessionId = parsed.sessionId
+            if (typeof parsed.id === 'string') extractedSessionId = parsed.id
+            if (typeof parsed.shell === 'string' && parsed.shell.trim()) extractedShell = parsed.shell.trim()
+            if (!extractedSessionId && Array.isArray(parsed.content)) {
+              for (const item of parsed.content) {
+                const txt = typeof item === 'object' && item !== null && typeof item.text === 'string' ? item.text : ''
+                try {
+                  const inner = JSON.parse(txt)
+                  if (inner && typeof inner.shell === 'string' && inner.shell.trim()) {
+                    extractedShell = inner.shell.trim()
+                  }
+                  if (inner && typeof inner.session_id === 'string') {
+                    extractedSessionId = inner.session_id
+                    break
+                  }
+                  if (inner && typeof inner.sessionId === 'string') {
+                    extractedSessionId = inner.sessionId
+                    break
+                  }
+                } catch {}
+                if (
+                  /\b(?:failed to open|The directory name is invalid|error)\b/i.test(txt) ||
+                  isTetherMaxSessionsError(txt)
+                ) {
+                  throw new Error(`Tether session_open falló: ${txt}`)
                 }
-                if (inner && typeof inner.session_id === 'string') {
-                  extractedSessionId = inner.session_id
+                const match = /(?:session_id|sessionId|session)[:=]\s*["']?([a-zA-Z0-9_-]+)/i.exec(txt)
+                if (match) {
+                  extractedSessionId = match[1]
                   break
                 }
-                if (inner && typeof inner.sessionId === 'string') {
-                  extractedSessionId = inner.sessionId
-                  break
-                }
-              } catch {}
-              if (/\b(?:failed to open|The directory name is invalid|error)\b/i.test(txt)) {
-                throw new Error(`Tether session_open falló: ${txt}`)
-              }
-              const match = /(?:session_id|sessionId|session)[:=]\s*["']?([a-zA-Z0-9_-]+)/i.exec(txt)
-              if (match) {
-                extractedSessionId = match[1]
-                break
               }
             }
           }
+        } catch (e) {
+          if (e instanceof Error && e.message.includes('Tether session_open falló')) throw e
+          const match = /(?:session_id|sessionId|session)[:=]\s*["']?([a-zA-Z0-9_-]+)/i.exec(rawRes)
+          if (match) extractedSessionId = match[1]
         }
-      } catch (e) {
-        if (e instanceof Error && e.message.includes('Tether session_open falló')) throw e
-        const match = /(?:session_id|sessionId|session)[:=]\s*["']?([a-zA-Z0-9_-]+)/i.exec(rawRes)
-        if (match) extractedSessionId = match[1]
+
+        if (extractedSessionId) {
+          recordTetherSessionBinding(
+            effectiveUrl,
+            extractedSessionId,
+            extractedShell,
+            authContext?.workspace,
+          )
+          return extractedSessionId
+        }
+
+        throw new Error(`Tether session_open no devolvió un session_id válido. Respuesta recibida: ${rawRes}`)
       }
 
-      if (extractedSessionId) {
-        recordTetherSessionBinding(
-          serverUrl || sessionOpenTool.serverUrl,
-          extractedSessionId,
-          extractedShell,
-          authContext?.workspace,
-        )
-        return extractedSessionId
+      try {
+        return await attemptSessionOpen()
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        if (isTetherMaxSessionsError(errMsg) && effectiveUrl) {
+          trace('tether.session_open.max_sessions_recovery', {
+            serverUrl: effectiveUrl,
+            error: errMsg,
+          })
+          await reconcileAndPruneTetherSessions(effectiveUrl, targetShell, authContext, rep, {
+            forceEvictAll: true,
+          }).catch(() => undefined)
+          return await attemptSessionOpen()
+        }
+        trace('tether.session_open.failed', { error: errMsg })
+        throw err
       }
+    }
 
-      throw new Error(`Tether session_open no devolvió un session_id válido. Respuesta recibida: ${rawRes}`)
-    } catch (err) {
-      trace('tether.session_open.failed', { error: err instanceof Error ? err.message : String(err) })
-      throw err // Sin fallbacks sintéticos ficticios
+    if (isLikelyTetherPtySessionId(authContext?.sessionId)) {
+      if (effectiveUrl) {
+        recordTetherSessionBinding(effectiveUrl, authContext!.sessionId!, authContext?.shell, authContext?.workspace)
+      }
+      return authContext!.sessionId!
+    }
+
+    throw new Error('[Tether Error Crítico] No se encontró herramienta session_open y no hay sessionId activo.')
+  })()
+
+  if (!options?.forceNew && lockKey) {
+    inFlightTetherSessionOpens.set(lockKey, openPromise)
+  }
+  try {
+    return await openPromise
+  } finally {
+    if (!options?.forceNew && lockKey && inFlightTetherSessionOpens.get(lockKey) === openPromise) {
+      inFlightTetherSessionOpens.delete(lockKey)
     }
   }
-
-  if (authContext?.sessionId) {
-    if (serverUrl) {
-      recordTetherSessionBinding(serverUrl, authContext.sessionId, authContext.shell, authContext.workspace)
-    }
-    return authContext.sessionId
-  }
-
-  throw new Error('[Tether Error Crítico] No se encontró herramienta session_open y no hay sessionId activo.')
 }
 
 /**
@@ -3566,8 +4055,8 @@ export async function executeCliViaMcp(
         command: effectiveCommand,
       }).catch(() => '')
     }
-    if (!sid && authContext?.sessionId) {
-      sid = authContext.sessionId
+    if (!sid && isLikelyTetherPtySessionId(authContext?.sessionId)) {
+      sid = authContext!.sessionId!
     }
     if (sid) {
       if ('session_id' in props || isTether) {
@@ -3615,11 +4104,15 @@ export async function executeCliViaMcp(
     text: string
     isMcpError: boolean
     waitingForInput: boolean
+    state?: string
+    relCwd?: string
   } => {
     let exitCode = 0
     let text = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput)
     let isMcpError = false
     let waitingForInput = false
+    let state: string | undefined
+    let relCwd: string | undefined
 
     try {
       const parsed = JSON.parse(text)
@@ -3627,6 +4120,8 @@ export async function executeCliViaMcp(
         if (typeof parsed.exitCode === 'number') exitCode = parsed.exitCode
         if (typeof parsed.exit_code === 'number') exitCode = parsed.exit_code
         if (typeof parsed.code === 'number') exitCode = parsed.code
+        if (typeof parsed.state === 'string') state = parsed.state
+        if (typeof parsed.rel_cwd === 'string') relCwd = parsed.rel_cwd
 
         if (
           parsed.isError === true ||
@@ -3658,6 +4153,8 @@ export async function executeCliViaMcp(
                 if (typeof inner.exit_code === 'number') exitCode = inner.exit_code
                 if (typeof inner.exitCode === 'number') exitCode = inner.exitCode
                 if (typeof inner.code === 'number') exitCode = inner.code
+                if (typeof inner.state === 'string') state = inner.state
+                if (typeof inner.rel_cwd === 'string') relCwd = inner.rel_cwd
                 if (inner.waiting_for_input === true) waitingForInput = true
                 if (inner.error || inner.violation || inner.isError === true) {
                   isMcpError = true
@@ -3691,47 +4188,60 @@ export async function executeCliViaMcp(
       // texto plano
     }
 
-    return { exitCode, text, isMcpError, waitingForInput }
+    return { exitCode, text, isMcpError, waitingForInput, state, relCwd }
+  }
+
+  const getCurrentArgsSessionId = (): string | undefined => {
+    const candidate =
+      (typeof args.session_id === 'string' && args.session_id.trim()) ||
+      (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
+      (typeof args.session === 'string' && args.session.trim()) ||
+      ''
+    return candidate || undefined
   }
 
   try {
     let rawOutput = await callMcpTool(cliTool, args, authContext)
-    let { exitCode, text, isMcpError, waitingForInput } = parseExecutionResult(rawOutput)
+    let { exitCode, text, isMcpError, waitingForInput, state } = parseExecutionResult(rawOutput)
     let staticCheck = detectStaticErrorSignals(text, exitCode)
     let hasErrorSignals = exitCode !== 0 || isMcpError || staticCheck.hasErrors
 
-    // Auto-remediación inmediata si Tether devuelve error de sesión requerida/inexistente
-    // O si el PTY persistente quedó corrompido/desincronizado tras un comando interactivo previo
-    // (ej. exit_code === -1, waiting_for_input === true o fuga del marcador interno `__tether_ec` en prompt `>>`).
+    // Auto-remediación estricta de sesiones Tether:
+    // - Límite máximo de sesiones abiertas (`max sessions` / `session limit`): purgar todas vía `session_list` + `session_close` y reabrir.
+    // - Sesión ausente/inválida o degradada/no usable (`exitCode === -1`, `waitingForInput`, `BUSY`/`EXITED`, timeout, `__tether_ec`, `broken pipe`):
+    //   cerrar SIEMPRE explícitamente (`session_close`) antes de abrir una sesión limpia para evitar fugas de PTYs.
     const isSessionMissingError =
-      /\b(?:session_id|sessionId|session|terminal session)\s+(?:is\s+required|not\s+found|required)\b/i.test(text)
-    const isCorruptedTetherPty =
-      exitCode === -1 ||
-      waitingForInput ||
-      /__tether_ec|__:\$\{__tethe/i.test(text)
+      /\b(?:session_id|sessionId|session|terminal session)\s+(?:is\s+required|not\s+found|required|expired|invalid)\b/i.test(text)
+    const isMaxSessionsErr = isTetherMaxSessionsError(text)
+    const isUnusableTetherPty = isTetherSessionUnusableSignal({
+      exitCode,
+      text,
+      waitingForInput,
+      state,
+    })
 
     if (
       isTether &&
-      hasErrorSignals &&
-      (isSessionMissingError || isCorruptedTetherPty)
+      (isMaxSessionsErr || (hasErrorSignals && (isSessionMissingError || isUnusableTetherPty)))
     ) {
+      const degradedSid = getCurrentArgsSessionId()
       trace('tether.execute.retry_session', {
         tool: cliTool.qualifiedName,
-        reason: isCorruptedTetherPty
-          ? `PTY de Tether desincronizado/corrompido (exitCode=${exitCode}, waitingForInput=${waitingForInput}); abriendo sesión limpia.`
-          : text,
+        degradedSid,
+        reason: isMaxSessionsErr
+          ? `Límite máximo de sesiones alcanzado en Tether; purgando sesiones abiertas y reabriendo sesión limpia.`
+          : isUnusableTetherPty
+            ? `PTY de Tether no usable/desincronizado (exitCode=${exitCode}, state=${state || 'unknown'}, waitingForInput=${waitingForInput}); cerrando sesión y abriendo una limpia.`
+            : text,
       })
 
       try {
-        // Si el PTY quedó bloqueado/corrompido, cerrarlo explícitamente (`session_close`) para matar
-        // procesos hijos colgados (p. ej. generadores interactivos) antes de abrir una sesión nueva limpia.
-        if (isCorruptedTetherPty) {
-          const blockedSid =
-            (typeof args.session_id === 'string' && args.session_id) ||
-            (typeof args.sessionId === 'string' && args.sessionId) ||
-            (typeof args.session === 'string' && args.session) ||
-            undefined
-          await closeTetherSession(cliTool.serverUrl, blockedSid, authContext).catch(() => {})
+        if (isMaxSessionsErr) {
+          await reconcileAndPruneTetherSessions(cliTool.serverUrl, selectedShell, authContext, null, {
+            forceEvictAll: true,
+          }).catch(() => undefined)
+        } else if (degradedSid) {
+          await closeTetherSession(cliTool.serverUrl, degradedSid, authContext).catch(() => {})
         }
 
         const freshSid = await ensureTetherSession(cliTool.serverUrl, authContext, null, {
@@ -3750,15 +4260,20 @@ export async function executeCliViaMcp(
         text = retried.text
         isMcpError = retried.isMcpError
         waitingForInput = retried.waitingForInput
+        state = retried.state
         staticCheck = detectStaticErrorSignals(text, exitCode)
         hasErrorSignals = exitCode !== 0 || isMcpError || staticCheck.hasErrors
 
-        // Si el propio comando reintentado volvió a dejar la sesión nueva bloqueada (p. ej. prompt interactivo),
-        // cerrar esa sesión inmediatamente para que el siguiente paso no herede un PTY colgado.
-        if (exitCode === -1 || waitingForInput || /__tether_ec|__:\$\{__tethe/i.test(text)) {
+        // Si el propio comando reintentado volvió a dejar la sesión nueva degradada/bloqueada,
+        // cerrarla inmediatamente para que el siguiente paso no herede un PTY colgado.
+        if (isTetherSessionUnusableSignal({ exitCode, text, waitingForInput, state })) {
           await closeTetherSession(cliTool.serverUrl, freshSid, authContext).catch(() => {})
         }
       } catch (retryErr) {
+        const currentSidOnRetryErr = getCurrentArgsSessionId()
+        if (currentSidOnRetryErr) {
+          await closeTetherSession(cliTool.serverUrl, currentSidOnRetryErr, authContext).catch(() => {})
+        }
         trace('tether.execute.retry_session_failed', {
           error: retryErr instanceof Error ? retryErr.message : String(retryErr),
         })
@@ -3781,6 +4296,14 @@ export async function executeCliViaMcp(
       exitCode,
     }
   } catch (err) {
+    // Ante cualquier excepción en ejecución (timeout de red, AbortError, fallo de transporte),
+    // el PTY puede haber quedado ocupado/colgado en Tether: cerrarlo explícitamente para no abandonarlo.
+    if (isTether) {
+      const stuckSid = getCurrentArgsSessionId() || resolveAnyCachedTetherSessionId(cliTool.serverUrl, authContext?.workspace)
+      if (stuckSid) {
+        await closeTetherSession(cliTool.serverUrl, stuckSid, authContext).catch(() => {})
+      }
+    }
     const elapsedMs = Date.now() - startTime
     const errorMsg = err instanceof Error ? err.message : String(err)
     trace('tether.execute.error', {

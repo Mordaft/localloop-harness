@@ -341,7 +341,7 @@ export function wrapCommandInProjectDir(
     const winDir = safe.replace(/\//g, '\\')
     return `cd /d "${winDir}" && ${trimmedCmd}`
   }
-  return `cd "${safe}" && ${trimmedCmd}`
+  return `(cd "${safe}" && ${trimmedCmd})`
 }
 
 export function buildListProjectDirCommand(

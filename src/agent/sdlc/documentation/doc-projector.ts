@@ -5,6 +5,7 @@ import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { FsWriteMode } from '../../../enums'
 import { generateMermaidDag } from '../../../mermaid'
 import { saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import { closeAllTetherSessions } from '../../../mcp/mcp-client'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
@@ -446,6 +447,13 @@ Genera el mensaje de felicitación y resumen final de entrega en Markdown.`,
     'Finalizando ciclo y proyectando documentación...',
     '6_DOCUMENTATION_PROJECTION',
   )
+
+  // Liberar cualquier sesión Tether abierta al cierre definitivo del ciclo SDLC
+  await closeAllTetherSessions({
+    workspace: state.workspacePath || undefined,
+    includeRemoteList: true,
+    authContext: { workspace: state.workspacePath || undefined },
+  }).catch(() => {})
 
   return {
     messages: [...state.messages, completionMsg],
