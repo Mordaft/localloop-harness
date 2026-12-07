@@ -292,9 +292,9 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
     roleId: 'ProjectRigor_Interviewer',
     description: 'Fase 0.1 - Descubrimiento de Negocio y Entrevista Rigurosa',
     primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'PLANNING_AND_BACKLOG', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['FILESYSTEM_AND_WORKSPACE', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
-      'Utiliza las herramientas MCP asignadas para inspeccionar el contexto existente del repositorio o ecosistema antes de consolidar las necesidades de negocio y arquitectura.',
+      'Utiliza las herramientas MCP de arquitectura, planificación o conocimiento asignadas para inspeccionar el ecosistema antes de consolidar las necesidades de negocio y arquitectura.',
   },
   {
     roleId: 'EnterpriseArch_MCP_Connector',
@@ -318,39 +318,37 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
     roleId: 'BusinessEnterpriseArch_Alignment',
     description: 'Fase 1.1 - Alineación de Negocio y Arquitectura Empresarial',
     primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'PLANNING_AND_BACKLOG', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['FILESYSTEM_AND_WORKSPACE', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
       'Emplea las herramientas MCP de arquitectura y documentación para contrastar el modelo As-Is / To-Be con los activos reales del entorno.',
   },
   {
     roleId: 'GovernanceProject_Planner',
-    description: 'Fase 1.5 - Planificador de Gobierno y Setup de Proyecto',
+    description: 'Fase 1 - Planificador de Solución, Proyectos y DAG',
     primaryCategories: [
       'PLANNING_AND_BACKLOG',
       'ARCHITECTURE_AND_LANDSCAPE',
-      'CLI_EXECUTION_AND_BUILD',
-      'FILESYSTEM_AND_WORKSPACE',
       'DOCUMENTATION_AND_KNOWLEDGE',
     ],
-    secondaryCategories: ['TESTING_AND_VALIDATION', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
-      'Usa las herramientas MCP de CLI, construcción y sistema de archivos para verificar o inicializar la estructura del proyecto, dependencias y scripts base durante el setup. Si dispones de Context7, consúltalo obligatoriamente para validar versiones y dependencias vigentes.',
+      'Usa las herramientas MCP de arquitectura, planificación y documentación (p. ej. Context7 si está validado) para contrastar servicios existentes y tecnologías vigentes durante la planificación de Fase 1. NO ejecutes comandos CLI ni crees carpetas en esta fase.',
   },
   {
     roleId: 'ComponentTechnical_Designer',
     description: 'Fase 2.1 - Diseñador Técnico de Componentes y Contratos',
-    primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'FILESYSTEM_AND_WORKSPACE', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['TESTING_AND_VALIDATION', 'CLI_EXECUTION_AND_BUILD', 'GENERAL_PURPOSE'],
+    primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'DOCUMENTATION_AND_KNOWLEDGE'],
+    secondaryCategories: [],
     usageDirective:
-      'Apóyate en las herramientas MCP para inspeccionar contratos existentes, esquemas, tipos y estructura de módulos antes de fijar el diseño técnico del componente. Consulta Context7 para contratos de librerías oficiales.',
+      'Apóyate en las herramientas MCP de arquitectura y documentación (p. ej. Context7 si está validado) para contrastar contratos de librerías oficiales y esquemas antes de fijar el diseño técnico del componente.',
   },
   {
     roleId: 'EnterpriseArch_Gatekeeper',
-    description: 'Fase 2.2 - Gatekeeper de Arquitectura Empresarial y Calidad',
-    primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'TESTING_AND_VALIDATION', 'CLI_EXECUTION_AND_BUILD'],
-    secondaryCategories: ['PLANNING_AND_BACKLOG', 'FILESYSTEM_AND_WORKSPACE', 'OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
+    description: 'Fase 2.2 - Gatekeeper de Arquitectura Empresarial y Calidad (Dictamen Breve)',
+    primaryCategories: [],
+    secondaryCategories: [],
     usageDirective:
-      'Ejecuta validaciones de arquitectura, chequeos estáticos o comandos de verificación vía MCP para auditar el cumplimiento de gobernanza antes de aprobar el paso a construcción.',
+      'Emite tu dictamen breve exclusivamente con base en las especificaciones y contexto ya cargados en el turno, sin invocar herramientas MCP externas.',
   },
   {
     roleId: 'Project_Scaffolder',
@@ -359,24 +357,18 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
       'CLI_EXECUTION_AND_BUILD',
       'FILESYSTEM_AND_WORKSPACE',
       'DOCUMENTATION_AND_KNOWLEDGE',
-      'ARCHITECTURE_AND_LANDSCAPE',
     ],
-    secondaryCategories: ['TESTING_AND_VALIDATION', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
-      'Usa Tether CLI prioritariamente para inspeccionar los SDKs/herramientas instalados en el host, analizar y seleccionar el generador estándar oficial de cada tecnología (consultando Context7 si está disponible), ejecutar el generador en cada carpeta de proyecto para crear el artefacto vacío base y compilarlo en verde (exitCode=0) antes de habilitar la Fase 3.',
+      'Usa Tether CLI prioritariamente para inspeccionar los SDKs/herramientas instalados en el host, analizar y seleccionar el generador estándar oficial de cada tecnología (consultando Context7 si está disponible), ejecutar el generador en cada carpeta de proyecto para crear el artefacto vacío base y compilarlo en verde (exitCode=0) antes de habilitar la Fase 2.',
   },
   {
     roleId: 'Component_Implementer',
     description: 'Fase 3.1 - Codificación Integral de Componente (Código + Tests Unitarios en un Paso)',
-    primaryCategories: [
-      'CLI_EXECUTION_AND_BUILD',
-      'FILESYSTEM_AND_WORKSPACE',
-      'TESTING_AND_VALIDATION',
-      'DOCUMENTATION_AND_KNOWLEDGE',
-    ],
-    secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
+    primaryCategories: ['DOCUMENTATION_AND_KNOWLEDGE'],
+    secondaryCategories: [],
     usageDirective:
-      'Implementa en un solo paso todo el código fuente y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas CLI en este paso, ya que se validan en Fase 3.2), respetando el marco arquitectónico congelado en [S3]. Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
+      'Implementa en un solo paso todo el código fuente y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas ni comandos CLI en este paso, ya que se validan en Fase 3.2), respetando el marco arquitectónico congelado en [S3] y las reglas de [S5]. Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
   },
   {
     roleId: 'UnitTest_Engineer',
@@ -386,71 +378,65 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
       'CLI_EXECUTION_AND_BUILD',
       'DOCUMENTATION_AND_KNOWLEDGE',
     ],
-    secondaryCategories: ['OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
+    secondaryCategories: ['OBSERVABILITY_AND_RCA'],
     usageDirective:
-      'Valida el componente lanzando exclusivamente sus pruebas unitarias vía Tether CLI (o Sandbox/HITL) a partir del contexto acotado de Fase 1, sin lecturas individuales de ficheros ni edición de código.',
+      'Valida el componente lanzando exclusivamente instalación previa, build y pruebas unitarias vía Tether CLI (o Sandbox/HITL) a partir del contexto acotado de Fase 1, sin lecturas individuales de ficheros ni edición de código.',
   },
   {
     roleId: 'E2EAutomation_Runner',
     description: 'Fase 4.1 - Ejecutor de Pruebas E2E e Integración de Sistema',
     primaryCategories: ['TESTING_AND_VALIDATION', 'CLI_EXECUTION_AND_BUILD', 'OBSERVABILITY_AND_RCA'],
-    secondaryCategories: ['FILESYSTEM_AND_WORKSPACE', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
       'Utiliza las herramientas MCP para lanzar pruebas end-to-end, levantar o sondar servicios, ejecutar validaciones integrales por CLI y recolectar evidencias reales de ejecución.',
   },
   {
     roleId: 'BusinessOutcome_Auditor',
-    description: 'Fase 4.2 - Auditor de Resultados de Negocio y KPIs',
-    primaryCategories: ['PLANNING_AND_BACKLOG', 'TESTING_AND_VALIDATION', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
+    description: 'Fase 4.2 - Auditor de Resultados de Negocio y KPIs (Síntesis HITL)',
+    primaryCategories: [],
+    secondaryCategories: [],
     usageDirective:
-      'Usa las herramientas MCP de validación y consulta para contrastar las evidencias técnicas obtenidas frente a los objetivos de negocio (NEEDs) comprometidos.',
+      'Sintetiza el informe ejecutivo para la aprobación formal de negocio a partir de las evidencias consolidadas del turno, sin invocar herramientas externas.',
   },
   {
     roleId: 'RootCause_Analyzer',
-    description: 'Fase 5.1 - Analizador de Causa Raíz (RCA) y Diagnóstico',
-    primaryCategories: [
-      'OBSERVABILITY_AND_RCA',
-      'TESTING_AND_VALIDATION',
-      'CLI_EXECUTION_AND_BUILD',
-      'FILESYSTEM_AND_WORKSPACE',
-      'DOCUMENTATION_AND_KNOWLEDGE',
-    ],
-    secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'GENERAL_PURPOSE'],
+    description: 'Fase 5.1 - Analizador de Causa Raíz (RCA) y Diagnóstico (Solo Lectura)',
+    primaryCategories: ['OBSERVABILITY_AND_RCA', 'DOCUMENTATION_AND_KNOWLEDGE'],
+    secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE'],
     usageDirective:
-      'Emplea las herramientas MCP de diagnóstico, logs, CLI y pruebas para reproducir fallos, inspeccionar salidas de error y aislar la causa raíz exacta. Consulta Context7 para detectar incompatibilidades de librerías o APIs obsoletas.',
+      'Emplea las herramientas MCP de observabilidad, arquitectura y documentación (p. ej. Context7) en modo estrictamente solo lectura para contrastar logs, incompatibilidades de librerías y aislar la causa raíz exacta.',
   },
   {
     roleId: 'BusinessEnterpriseArch_ReSpec',
     description: 'Fase 5.2 - Re-Especificador de Arquitectura y Resiliencia',
     primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'PLANNING_AND_BACKLOG', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['FILESYSTEM_AND_WORKSPACE', 'GENERAL_PURPOSE'],
+    secondaryCategories: [],
     usageDirective:
       'Consulta el estado del proyecto y la arquitectura mediante MCP para formular una re-especificación viable tras un bloqueo o fallo.',
   },
   {
     roleId: 'Backlog_Manager',
     description: 'Fase 5.3 - Gestor de Backlog Evolutivo',
-    primaryCategories: ['PLANNING_AND_BACKLOG', 'DOCUMENTATION_AND_KNOWLEDGE'],
-    secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'GENERAL_PURPOSE'],
+    primaryCategories: ['PLANNING_AND_BACKLOG'],
+    secondaryCategories: [],
     usageDirective:
       'Sincroniza o consulta ítems del backlog y tareas correctivas utilizando las herramientas MCP asignadas.',
   },
   {
     roleId: 'ProjectProgress_Projector',
-    description: 'Fase 6.1 - Proyector de Progreso Ejecutivo del Proyecto',
-    primaryCategories: ['DOCUMENTATION_AND_KNOWLEDGE', 'PLANNING_AND_BACKLOG', 'FILESYSTEM_AND_WORKSPACE'],
-    secondaryCategories: ['CLI_EXECUTION_AND_BUILD', 'GENERAL_PURPOSE'],
+    description: 'Fase 6.1 - Proyector de Progreso Ejecutivo del Proyecto (Síntesis Documental)',
+    primaryCategories: [],
+    secondaryCategories: [],
     usageDirective:
-      'Recopila métricas de construcción, estado del repositorio y artefactos mediante MCP para consolidar el informe ejecutivo de progreso.',
+      'Consolida el informe ejecutivo de progreso a partir de las evidencias ya proyectadas.',
   },
   {
     roleId: 'SystemDocumentation_Synchronizer',
-    description: 'Fase 6.2 - Sincronizador de Documentación Viva del Sistema',
-    primaryCategories: ['DOCUMENTATION_AND_KNOWLEDGE', 'ARCHITECTURE_AND_LANDSCAPE', 'FILESYSTEM_AND_WORKSPACE'],
-    secondaryCategories: ['CLI_EXECUTION_AND_BUILD', 'GENERAL_PURPOSE'],
+    description: 'Fase 6.2 - Sincronizador de Documentación Viva del Sistema (Síntesis Final)',
+    primaryCategories: [],
+    secondaryCategories: [],
     usageDirective:
-      'Utiliza las herramientas MCP de archivos y documentación para inspeccionar el código final y sincronizar la documentación técnica viva del sistema.',
+      'Consolida el resumen final de cierre a partir de los documentos ya generados en doc/, LANDSCAPE.md y MANUAL_DE_PROCESOS.md.',
   },
   {
     roleId: 'skill_general',
@@ -2283,6 +2269,23 @@ export function analyzeMcpToolCapabilities(tool: McpToolDefinition): AnalyzedMcp
   if (matchedCategories.length === 0) {
     matchedCategories.push('GENERAL_PURPOSE')
     matchedSignals.push('GENERAL_PURPOSE:fallback')
+  }
+
+  // Blindaje de racionalización: las herramientas de un servidor Tether CLI no deben
+  // contaminarse con categorías de documentación/arquitectura/planificación por coincidencias
+  // genéricas en su descripción, evitando fugas hacia Fase 1, Fase 2.1, Fase 3.1 o RCA.
+  if (
+    isTetherServer({ name: tool.serverName, url: tool.serverUrl }) &&
+    matchedCategories.includes('CLI_EXECUTION_AND_BUILD')
+  ) {
+    const filtered = matchedCategories.filter(
+      (c) =>
+        c === 'CLI_EXECUTION_AND_BUILD' ||
+        c === 'FILESYSTEM_AND_WORKSPACE' ||
+        c === 'TESTING_AND_VALIDATION',
+    )
+    matchedCategories.length = 0
+    matchedCategories.push(...filtered)
   }
 
   // Las herramientas de ciclo de vida de sesión PTY (session_open, session_close, session_screen, session_input)

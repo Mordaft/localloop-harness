@@ -28,7 +28,6 @@ import { getSessionCallbacks } from '../../agent-graph'
 import { appendSessionMessage } from '../../../memory/app-db'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
-import { getSandboxToolSpec } from '../../../sandbox/code-runner'
 import { assemblePhaseContext } from '../../context/context-assembler'
 import {
   createRepairAttemptLedger,
@@ -833,17 +832,23 @@ async function runIterativeScaffoldValidation(
             agentName: 'LocalLoop (Scaffold_Repair_LLD)',
             workspace: params.workspacePath || (params as any)?.workspace || '',
           }
-          await RuntimeSkillLoader.syncMcpCapabilities({ authContext }).catch(() => null)
+          const mcpSyncReport = await RuntimeSkillLoader.syncMcpCapabilities({ authContext }).catch(() => null)
           const plannerSkillCtx = RuntimeSkillLoader.resolveContext({
             ...(params.sdlcState || {}),
             activeSkill: 'GovernanceProject_Planner',
           } as SDLCStateType)
 
           const proposeSpec = getAllMasterToolSpecs().get('propose_project_scaffold')
+          const scaffoldRepairCliTool = findCliExecutionTool(mcpSyncReport)
+          const scaffoldRepairCliSpec = scaffoldRepairCliTool
+            ? mcpSyncReport?.allSpecs.find((s) => s.function.name === scaffoldRepairCliTool.qualifiedName)
+            : undefined
           const repairTools = [
-            ...getFileSystemToolSpecs(),
-            getSandboxToolSpec(),
+            ...getFileSystemToolSpecs().filter(
+              (s) => s.function.name === 'fs_read_file' || s.function.name === 'fs_write_file',
+            ),
             ...(proposeSpec ? [proposeSpec] : []),
+            ...(scaffoldRepairCliSpec ? [scaffoldRepairCliSpec] : []),
           ]
 
           const currentFilesDump = [

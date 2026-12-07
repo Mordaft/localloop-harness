@@ -8,7 +8,6 @@ import {
 import { getFileSystemToolSpecs } from '../../../fs/fs-tools'
 import {
   extractCleanSourceCode,
-  getSandboxToolSpec,
   isValidSourceCodeForPath,
 } from '../../../sandbox/code-runner'
 import {
@@ -769,7 +768,13 @@ export async function verifyAndRepairApplicationCompilation(
         ...state,
         activeSkill: 'Component_Implementer',
       })
-      const repairTools = [...getFileSystemToolSpecs(), getSandboxToolSpec()]
+      const repairCliSpec = mcpReport?.allSpecs.find((s) => s.function.name === cliTool.qualifiedName)
+      const repairTools = [
+        ...getFileSystemToolSpecs().filter(
+          (s) => s.function.name === 'fs_read_file' || s.function.name === 'fs_write_file',
+        ),
+        ...(repairCliSpec ? [repairCliSpec] : []),
+      ]
 
       const repairAssembled = assemblePhaseContext({
         state,

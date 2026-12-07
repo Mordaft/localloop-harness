@@ -12,7 +12,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Entrevistador de Rigor de Proyecto',
         title: 'Calibración de Casos de Uso y Criterios de Aceptación',
         description: 'Detecta lagunas de definición y formula preguntas estructuradas antes de iniciar el diseño.',
-        allowedTools: ['ask_discovery_question', 'save_use_cases'],
+        allowedTools: [],
         resolveEngramFilter: () => ({
           scope: 'project_discovery',
           tags: ['initial_prompt', 'stakeholder_intent'],
@@ -26,7 +26,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Conector de Landscape MCP',
         title: 'Ingesta de Arquitectura Empresarial vía MCP',
         description: 'Conecta mediante SSE/WebSocket a servidores MCP de arquitectura empresarial y sincroniza el catálogo.',
-        allowedTools: ['mcp_connect_server', 'mcp_import_landscape'],
+        allowedTools: [],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['mcp_services', 'api_catalog', 'c4_model'],
@@ -47,7 +47,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Alineador de Negocio y Arquitectura',
         title: 'Modelado Conjunto Negocio-Arquitectura',
         description: 'Mapea la necesidad de negocio sobre las capacidades y sistemas de la arquitectura empresarial.',
-        allowedTools: ['engram_search', 'map_capabilities_to_components'],
+        allowedTools: ['engram_search'],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['capabilities', 'systems', 'business_goals'],
@@ -64,8 +64,6 @@ export const SKILL_TREE: SkillBranch[] = [
           'Planifica la solución para las fases posteriores: proyectos (y su tecnología específica si aplica), módulos y componentes justificando para qué se define cada elemento, sus relaciones y el orden lógico de implementación (DAG Fin-Inicio) para aprobación formal HITL.',
         allowedTools: [
           'engram_search',
-          'search_web_guidance',
-          'read_web_guidance_doc',
           'declare_solution_projects',
           'create_components_dag',
         ],
@@ -90,7 +88,14 @@ export const SKILL_TREE: SkillBranch[] = [
         title: 'Especificación Técnica Revisable (Nivel de Dato, Clases, Ficheros e Interfaces)',
         description:
           'Define la especificación técnica detallada a nivel de dato (tablas, carpetas/packages/módulos, ficheros, clases, diagramas de secuencia y relaciones) y Diseño Externo UI sin escribir código funcional.',
-        allowedTools: ['engram_search', 'search_web_guidance', 'read_web_guidance_doc', 'propose_design_options'],
+        allowedTools: [
+          'engram_search',
+          'fs_read_file',
+          'fs_list_dir',
+          'search_web_guidance',
+          'read_web_guidance_doc',
+          'propose_design_options',
+        ],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
           tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
@@ -104,7 +109,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Gatekeeper de Arquitectura Empresarial',
         title: 'Validación Breve de Alineación y Completitud del Diseño (Fase 2.2)',
         description: 'Valida de forma concisa si el diseño técnico de Fase 2.1 cumple con la arquitectura de solución, funcionalidad solicitada e integraciones con dependencias, emitiendo realimentación hacia Fase 2.1 si hay incumplimientos.',
-        allowedTools: ['search_web_guidance', 'read_web_guidance_doc', 'approve_design', 'reject_with_redesign', 'register_technical_debt_mcp'],
+        allowedTools: ['approve_design', 'reject_with_redesign'],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['enterprise_standards', 'trade_off_policies'],
@@ -119,7 +124,7 @@ export const SKILL_TREE: SkillBranch[] = [
         title: 'Materialización de 1..N Proyectos vía Tether, Carpetas Adicionales y Build Inicial HITL',
         description:
           'Único responsable de materializar el scaffolding de los 1..N proyectos encargados por Fase 1: depende 100% de Tether, crea la carpeta raíz de cada proyecto, ejecuta generadores no interactivos (o HITL con aprendizaje en Engram scope scaffolding), crea carpetas adicionales sugeridas y confirma el build básico inicial mediante HITL.',
-        allowedTools: ['fs_read_file', 'fs_list_files', 'request_assisted_execution'],
+        allowedTools: ['fs_read_file', 'fs_list_dir', 'request_assisted_execution'],
         resolveEngramFilter: () => ({
           scope: 'scaffolding',
           tags: ['scaffolding', 'lesson'],
@@ -142,9 +147,8 @@ export const SKILL_TREE: SkillBranch[] = [
         description:
           'Construye en un único paso todo el código fuente del componente y su suite completa de pruebas unitarias, sin delegación por fichero ni lecturas redundantes.',
         allowedTools: [
-          'fs_read_file',
           'fs_write_file',
-          'fs_list_files',
+          'fs_read_file',
           'search_web_guidance',
           'read_web_guidance_doc',
         ],
@@ -168,7 +172,6 @@ export const SKILL_TREE: SkillBranch[] = [
           'run_sandboxed_js',
           'run_browser_sandbox',
           'request_assisted_execution',
-          'emit_unit_evidence',
         ],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
@@ -204,7 +207,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Auditor de Consecución de Negocio',
         title: 'Compilador de Evidencias para Aprobación Humana',
         description: 'Compila el informe ejecutivo de resultados frente a KPIs de negocio para el Human-in-the-Loop.',
-        allowedTools: ['compile_business_report', 'prepare_hitl_approval'],
+        allowedTools: [],
         resolveEngramFilter: () => ({
           scope: 'project_discovery',
           tags: ['expected_business_outcome', 'use_cases'],
@@ -225,7 +228,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Analista de Causa Raíz (RCA)',
         title: 'Diagnóstico Estructural de Fallos de Negocio',
         description: 'Identifica si el fallo proviene de asunciones de negocio, limitaciones arquitectónicas o defectos.',
-        allowedTools: ['engram_search', 'search_web_guidance', 'read_web_guidance_doc', 'diagnose_root_cause'],
+        allowedTools: ['engram_search', 'fs_read_file'],
         resolveEngramFilter: () => ({
           scope: 'e2e_audit_failure',
           tags: ['evidence', 'system_traces', 'stakeholder_feedback'],
@@ -239,7 +242,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Re-Especificador Conjunto Negocio-Arquitectura',
         title: 'Nueva Especificación Funcional Post-RCA',
         description: 'Elabora la nueva especificación funcional mitigando la causa raíz identificada.',
-        allowedTools: ['create_respec_contract'],
+        allowedTools: ['engram_search'],
         resolveEngramFilter: () => ({
           scope: 'enterprise_landscape',
           tags: ['rca_findings', 'business_goals'],
@@ -253,7 +256,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Gestor de Backlog y Repriorización',
         title: 'Inyección Formal de Ítem en el Backlog de Proyecto',
         description: 'Registra la nueva especificación en el backlog del proyecto con estimación y riesgos.',
-        allowedTools: ['insert_backlog_item', 'update_project_plan'],
+        allowedTools: ['engram_search'],
         resolveEngramFilter: () => ({
           scope: 'project_planning',
           tags: ['backlog', 'risk_matrix'],
@@ -274,7 +277,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Proyector de Progreso de Proyecto',
         title: 'Actualizador Desacoplado del Plan de Proyecto',
         description: 'Traduce los eventos de evidencias unitarias y E2E en actualizaciones del fichero de seguimiento.',
-        allowedTools: ['fs_write_file', 'fs_read_file'],
+        allowedTools: [],
         resolveEngramFilter: () => ({
           scope: 'project_planning',
           tags: ['progress_events'],
@@ -288,7 +291,7 @@ export const SKILL_TREE: SkillBranch[] = [
         name: 'Sincronizador de Documentación del Sistema',
         title: 'Actualizador de Landscape y Manual de Procesos',
         description: 'Escribe en el workspace el landscape arquitectónico final y el manual de procesos con evidencias reales.',
-        allowedTools: ['fs_write_file', 'fs_read_file'],
+        allowedTools: [],
         resolveEngramFilter: () => ({
           scope: 'system_documentation',
           tags: ['verified_landscape', 'process_manual'],

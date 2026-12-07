@@ -820,6 +820,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
       systemPrompt: confirmAssembled.systemPrompt,
       userPrompt: confirmAssembled.userPrompt,
       tools: confirmTools,
+      includeRoleMcp: false,
       defaultFallback: () => ({
         content: '',
         thought: 'Aplicando ajustes solicitados y delegando el encargo de proyectos a Fase 1.5...',

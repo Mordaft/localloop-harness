@@ -12,8 +12,6 @@ import {
   executeBrowserSandbox,
   executeSandboxedJs,
   extractCleanSourceCode,
-  getBrowserSandboxToolSpec,
-  getSandboxToolSpec,
   isValidSourceCodeForPath,
   sanitizeTsForBrowser,
   type BrowserSandboxOptions,
@@ -435,6 +433,7 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
   // Eliminamos delegación a sub-agentes individuales (`plan_and_delegate_tasks`/`delegate_subagent_scope`)
   // para evitar múltiples prefills por fichero en un componente acotado.
   const fsWriteOnlyTool = getFileSystemToolSpecs().find((t) => t.function.name === 'fs_write_file')
+  const fsReadOnlyTool = getFileSystemToolSpecs().find((t) => t.function.name === 'fs_read_file')
   const implTools =
     resolvedSkill.tools.length > 0
       ? resolvedSkill.tools.filter(
@@ -442,7 +441,7 @@ export async function node_phase3_implement_component(state: SDLCStateType): Pro
             t.function.name !== 'plan_and_delegate_tasks' &&
             t.function.name !== 'delegate_subagent_scope',
         )
-      : [...getFileSystemToolSpecs(), getBrowserSandboxToolSpec(), getSandboxToolSpec()]
+      : [fsWriteOnlyTool, fsReadOnlyTool].filter((t): t is NonNullable<typeof t> => Boolean(t))
 
   // Pre-cargar en memoria la Especificación Técnica de Fase 2 y el inventario cerrado de ficheros
   // para que el modelo de programación NO necesite rondas previas de fs_list_dir / fs_read_file.
@@ -769,6 +768,7 @@ IMPORTANTE: Guarda los archivos completos sin placeholders ni código omitido EX
         systemPrompt: fallbackAssembled.systemPrompt,
         userPrompt: fallbackAssembled.userPrompt,
         tools: fallbackTools,
+        includeRoleMcp: false,
         defaultFallback: () => ({ content: '', thought: 'Fallback de autocorrección no disponible.' }),
       })
 
@@ -881,6 +881,7 @@ Asegura aserciones claras que validen el contrato y cubran >85% de líneas usand
         systemPrompt: testGenAssembled.systemPrompt,
         userPrompt: testGenAssembled.userPrompt,
         tools: testGenTools,
+        includeRoleMcp: false,
         defaultFallback: () => ({ content: '', thought: 'No test fallback' }),
       })
 

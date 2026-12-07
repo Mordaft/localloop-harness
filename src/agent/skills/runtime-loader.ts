@@ -10,11 +10,108 @@ import {
 import type { StoredMcpServer } from '../../memory/app-db'
 import { getWebGuidanceToolSpecs } from '../../memory/web-guidance-manager'
 import { getBrowserSandboxToolSpec, getSandboxToolSpec } from '../../sandbox/code-runner'
-import { getEngramToolSpecs } from '../agent-graph'
 import { getAssistedExecutionToolSpec } from '../sdlc/verification/assisted-execution'
 import type { SDLCStateType } from '../sdlc-state'
 import { getSkillDefinition } from './skills-tree'
 import type { EngramContextFilter, SkillDefinition } from './types'
+
+export type ToolCategory = 'COMMON' | 'PLANNING' | 'DESIGN' | 'DEVELOPMENT' | 'VERIFICATION'
+
+/**
+ * Clasificación canónica de las herramientas nativas activas del flujo SDLC.
+ * Permite auditar y racionalizar el contexto por fase bajo el principio de mínimo privilegio.
+ */
+export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
+  // Comunes (consulta / lectura / conocimiento transversal)
+  fs_read_file: 'COMMON',
+  fs_list_dir: 'COMMON',
+  engram_search: 'COMMON',
+  search_web_guidance: 'COMMON',
+  read_web_guidance_doc: 'COMMON',
+
+  // Planificación (Fase 1)
+  declare_solution_projects: 'PLANNING',
+  create_components_dag: 'PLANNING',
+
+  // Diseño (Fase 1.5 auto-reparación y Fase 2 Diseño Técnico + Gatekeeper)
+  propose_design_options: 'DESIGN',
+  approve_design: 'DESIGN',
+  reject_with_redesign: 'DESIGN',
+  propose_project_scaffold: 'DESIGN',
+
+  // Desarrollo (Fase 3.1 Construcción)
+  fs_write_file: 'DEVELOPMENT',
+
+  // Verificación (Fase 3.2 / Fase 4 / Escalado HITL)
+  run_sandboxed_js: 'VERIFICATION',
+  run_browser_sandbox: 'VERIFICATION',
+  request_assisted_execution: 'VERIFICATION',
+}
+
+const WEB_UI_ONLY_TOOLS = new Set([
+  'search_web_guidance',
+  'read_web_guidance_doc',
+  'run_browser_sandbox',
+])
+
+const WEB_STACK_HINT_RE =
+  /\b(web|html|css|browser|pwa|spa|react|vue|svelte|astro|angular|next|nuxt|vite|tailwind|dom|frontend|ui)\b/i
+
+const NON_WEB_ARCHETYPE_RE =
+  /\b(API_SERVICE|CLI_TOOL|WORKER_SERVICE|BACKEND|GAME_DESKTOP|DESKTOP|LIBRARY|DAEMON|CRON|MICROSERVICE)\b/i
+
+/**
+ * Determina si el contexto activo del proyecto/componente corresponde a una interfaz Web/UI.
+ * Cuando existe evidencia explícita de que el stack objetivo NO es Web/UI (`hasUI === false` o arquetipo backend/nativo),
+ * devuelve `false` para omitir herramientas exclusivamente web (`search_web_guidance`, `read_web_guidance_doc`, `run_browser_sandbox`).
+ * Si aún no hay metadatos de stack/proyecto definidos, devuelve `true` por compatibilidad conservadora.
+ */
+export function isWebUiProjectContext(state?: Partial<SDLCStateType>): boolean {
+  if (!state) return true
+
+  const activeComp =
+    state.activeComponentId && state.componentsGraph
+      ? state.componentsGraph[state.activeComponentId]
+      : undefined
+  const projects = state.projects || []
+  const ownerProject =
+    (activeComp?.projectId
+      ? projects.find((p) => p.projectId === activeComp.projectId)
+      : undefined) ||
+    (state.activeComponentId
+      ? projects.find((p) => p.componentIds?.includes(state.activeComponentId!))
+      : undefined) ||
+    (projects.length === 1 ? projects[0] : undefined)
+
+  if (ownerProject) {
+    if (ownerProject.hasUI === true) return true
+    if (ownerProject.hasUI === false) return false
+    const descriptor = `${ownerProject.frameworkTitle || ''} ${ownerProject.runtime || ''} ${ownerProject.archetype || ''}`
+    if (NON_WEB_ARCHETYPE_RE.test(ownerProject.archetype || '') && !WEB_STACK_HINT_RE.test(descriptor)) {
+      return false
+    }
+    if (WEB_STACK_HINT_RE.test(descriptor)) return true
+  }
+
+  const scaffold = state.projectScaffold
+  if (scaffold) {
+    if (scaffold.hasUI === true) return true
+    if (scaffold.hasUI === false) return false
+  }
+
+  const fw = state.frameworkConfig
+  if (fw) {
+    if (fw.hasUI === true) return true
+    if (fw.hasUI === false) return false
+  }
+
+  if (projects.length > 1) {
+    const anyWebProject = projects.some((p) => p.hasUI !== false)
+    if (!anyWebProject) return false
+  }
+
+  return true
+}
 
 export interface ResolvedAgentContext {
   skill: SkillDefinition
@@ -29,22 +126,20 @@ export interface ResolvedAgentContext {
 }
 
 /**
- * Catálogo maestro de especificaciones de herramientas de localloop.
+ * Catálogo maestro racionalizado de especificaciones de herramientas nativas activas del flujo SDLC.
+ * Excluye duplicados (`fs_list_files`, `memory_search`), herramientas exclusivas del modo chat (`agent-graph.ts`)
+ * y definiciones sin consumidor real para maximizar el ahorro de contexto y la estabilidad del catálogo.
  */
 export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
   const map = new Map<string, OpenAiToolSpec>()
 
-  // Herramientas de sistema de archivos
+  // Herramientas de sistema de archivos activas en SDLC (sin fs_search ni alias duplicados)
   for (const spec of getFileSystemToolSpecs()) {
+    if (spec.function.name === 'fs_search') continue
     map.set(spec.function.name, spec)
   }
-  // Alias de fs_list_dir para compatibilidad con árbol de skills
-  const listDirSpec = map.get('fs_list_dir')
-  if (listDirSpec) {
-    map.set('fs_list_files', listDirSpec)
-  }
 
-  // Herramientas de Sandbox
+  // Herramientas de Verificación (Sandbox y Ejecución Asistida HITL)
   const jsSandbox = getSandboxToolSpec()
   map.set(jsSandbox.function.name, jsSandbox)
 
@@ -54,17 +149,12 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
   const assistedExec = getAssistedExecutionToolSpec()
   map.set(assistedExec.function.name, assistedExec)
 
-  // Herramientas de Modern Web Guidance (engram-ts + Lunr)
+  // Herramientas de Modern Web Guidance (engram-ts + Lunr) — condicionadas a stack Web/UI en resolveContext
   for (const spec of getWebGuidanceToolSpecs()) {
     map.set(spec.function.name, spec)
   }
 
-  // Herramientas de descomposición y delegación a sub-agentes fractales (engram-ts)
-  for (const spec of getEngramToolSpecs()) {
-    map.set(spec.function.name, spec)
-  }
-
-  // Herramientas nativas de Engram
+  // Memoria episódica unificada (Engram)
   map.set('engram_search', {
     type: 'function',
     function: {
@@ -81,106 +171,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     },
   })
 
-  // Herramientas de Descubrimiento & Calibración
-  map.set('ask_discovery_question', {
-    type: 'function',
-    function: {
-      name: 'ask_discovery_question',
-      description: 'Formula preguntas de rigor al usuario de negocio para calibrar los casos de uso.',
-      parameters: {
-        type: 'object',
-        properties: {
-          question: { type: 'string' },
-          category: { type: 'string', enum: ['USE_CASE', 'ACCEPTANCE_CRITERIA', 'ARCHITECTURE_LIMIT'] },
-        },
-        required: ['question'],
-      },
-    },
-  })
-
-  map.set('save_use_cases', {
-    type: 'function',
-    function: {
-      name: 'save_use_cases',
-      description: 'Persiste la lista formal de casos de uso de negocio en la memoria del proyecto.',
-      parameters: {
-        type: 'object',
-        properties: {
-          useCases: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string' },
-                title: { type: 'string' },
-                acceptanceCriteriaGherkin: { type: 'string' },
-              },
-              required: ['id', 'title'],
-            },
-          },
-        },
-        required: ['useCases'],
-      },
-    },
-  })
-
-  // Herramientas de Conexión MCP
-  map.set('mcp_connect_server', {
-    type: 'function',
-    function: {
-      name: 'mcp_connect_server',
-      description: 'Conecta con un servidor MCP de arquitectura empresarial vía SSE/WebSocket.',
-      parameters: {
-        type: 'object',
-        properties: {
-          url: { type: 'string', description: 'URL del servidor MCP' },
-        },
-        required: ['url'],
-      },
-    },
-  })
-
-  map.set('mcp_import_landscape', {
-    type: 'function',
-    function: {
-      name: 'mcp_import_landscape',
-      description: 'Importa el catálogo de servicios y componentes desde el servidor MCP.',
-      parameters: {
-        type: 'object',
-        properties: {
-          scope: { type: 'string' },
-        },
-      },
-    },
-  })
-
-  // Herramientas de Estrategia & Planificación
-  map.set('map_capabilities_to_components', {
-    type: 'function',
-    function: {
-      name: 'map_capabilities_to_components',
-      description: 'Mapea las capacidades de negocio con los componentes de software (As-Is / To-Be).',
-      parameters: {
-        type: 'object',
-        properties: {
-          mappings: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                capability: { type: 'string' },
-                componentId: { type: 'string' },
-                status: { type: 'string', enum: ['AS_IS', 'TO_BE', 'TRANSITION'] },
-              },
-              required: ['capability', 'componentId'],
-            },
-          },
-        },
-        required: ['mappings'],
-      },
-    },
-  })
-
+  // Herramientas de Planificación (Fase 1)
   map.set('create_components_dag', {
     type: 'function',
     function: {
@@ -266,35 +257,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     },
   })
 
-  map.set('declare_project_dependencies', {
-    type: 'function',
-    function: {
-      name: 'declare_project_dependencies',
-      description:
-        'Declara formalmente dependencias y librerías adicionales (producción y desarrollo) requeridas según las necesidades de negocio (ej. dexie para IndexedDB, go-redis para GoLang, etc.).',
-      parameters: {
-        type: 'object',
-        properties: {
-          dependencies: {
-            type: 'object',
-            description: 'Pares clave-valor de paquetes y sus versiones (ej: {"dexie": "^4.0.11"} o {"github.com/redis/go-redis/v9": "v9.5.1"}).',
-            additionalProperties: { type: 'string' },
-          },
-          devDependencies: {
-            type: 'object',
-            description: 'Pares clave-valor de paquetes de desarrollo y sus versiones.',
-            additionalProperties: { type: 'string' },
-          },
-          reason: {
-            type: 'string',
-            description: 'Justificación técnica de por qué se requieren estas dependencias.',
-          },
-        },
-        required: ['dependencies'],
-      },
-    },
-  })
-
+  // Herramientas de Diseño (Auto-reparación de Scaffolding + Fase 2.1 Diseño Técnico + Fase 2.2 Gatekeeper)
   map.set('propose_project_scaffold', {
     type: 'function',
     function: {
@@ -441,24 +404,6 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     },
   })
 
-  map.set('set_quality_gates', {
-    type: 'function',
-    function: {
-      name: 'set_quality_gates',
-      description: 'Establece los umbrales de calidad y compuertas de paso por componente.',
-      parameters: {
-        type: 'object',
-        properties: {
-          componentId: { type: 'string' },
-          minCoverage: { type: 'number' },
-          requireUnitPass: { type: 'boolean' },
-        },
-        required: ['componentId'],
-      },
-    },
-  })
-
-  // Herramientas de Diseño Técnico & Gatekeeper
   map.set('propose_design_options', {
     type: 'function',
     function: {
@@ -531,143 +476,6 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     },
   })
 
-  // Herramienta de sincronización de Deuda Técnica con MCP
-  map.set('register_technical_debt_mcp', {
-    type: 'function',
-    function: {
-      name: 'register_technical_debt_mcp',
-      description: 'Registra un ítem de deuda técnica formal y lo sincroniza con el MCP de arquitectura empresarial.',
-      parameters: {
-        type: 'object',
-        properties: {
-          componentId: { type: 'string' },
-          title: { type: 'string' },
-          description: { type: 'string' },
-          riskLevel: { type: 'string', enum: ['BAJO', 'MEDIO', 'ALTO'] },
-          mitigationPlan: { type: 'string' },
-        },
-        required: ['componentId', 'title', 'description', 'riskLevel', 'mitigationPlan'],
-      },
-    },
-  })
-
-  // Herramientas de Verificación Unitaria & E2E
-  map.set('emit_unit_evidence', {
-    type: 'function',
-    function: {
-      name: 'emit_unit_evidence',
-      description: 'Emite y registra formalmente las evidencias de pruebas unitarias ejecutadas en Sandbox JS.',
-      parameters: {
-        type: 'object',
-        properties: {
-          componentId: { type: 'string' },
-          assertionsCount: { type: 'integer' },
-          passed: { type: 'boolean' },
-          summary: { type: 'string' },
-        },
-        required: ['componentId', 'assertionsCount', 'passed'],
-      },
-    },
-  })
-
-  map.set('compile_business_report', {
-    type: 'function',
-    function: {
-      name: 'compile_business_report',
-      description: 'Compila el informe ejecutivo de resultados frente a KPIs de negocio para la aprobación humana.',
-      parameters: {
-        type: 'object',
-        properties: {
-          useCasesCompleted: { type: 'array', items: { type: 'string' } },
-          executiveSummary: { type: 'string' },
-        },
-        required: ['useCasesCompleted', 'executiveSummary'],
-      },
-    },
-  })
-
-  map.set('prepare_hitl_approval', {
-    type: 'function',
-    function: {
-      name: 'prepare_hitl_approval',
-      description: 'Prepara la solicitud interactiva de Aprobación Formal de Negocio (HITL).',
-      parameters: {
-        type: 'object',
-        properties: {
-          summary: { type: 'string' },
-          pendingDebts: { type: 'array', items: { type: 'string' } },
-        },
-        required: ['summary'],
-      },
-    },
-  })
-
-  // Herramientas de Resiliencia
-  map.set('diagnose_root_cause', {
-    type: 'function',
-    function: {
-      name: 'diagnose_root_cause',
-      description: 'Diagnostica la causa raíz estructural (RCA) tras un rechazo de negocio o fallo E2E.',
-      parameters: {
-        type: 'object',
-        properties: {
-          category: { type: 'string', enum: ['BUSINESS_ASSUMPTION', 'ARCHITECTURE_LIMIT', 'CODE_DEFECT'] },
-          detail: { type: 'string' },
-          remedy: { type: 'string' },
-        },
-        required: ['category', 'detail', 'remedy'],
-      },
-    },
-  })
-
-  map.set('create_respec_contract', {
-    type: 'function',
-    function: {
-      name: 'create_respec_contract',
-      description: 'Crea el nuevo contrato de re-especificación funcional conjunta post-RCA.',
-      parameters: {
-        type: 'object',
-        properties: {
-          specTitle: { type: 'string' },
-          changes: { type: 'array', items: { type: 'string' } },
-        },
-        required: ['specTitle', 'changes'],
-      },
-    },
-  })
-
-  map.set('insert_backlog_item', {
-    type: 'function',
-    function: {
-      name: 'insert_backlog_item',
-      description: 'Inserta un nuevo ítem en el backlog del proyecto tras un ciclo de resiliencia.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string' },
-          spec: { type: 'string' },
-          priority: { type: 'integer' },
-        },
-        required: ['title', 'spec'],
-      },
-    },
-  })
-
-  map.set('update_project_plan', {
-    type: 'function',
-    function: {
-      name: 'update_project_plan',
-      description: 'Actualiza los hitos y estimaciones del plan de proyecto.',
-      parameters: {
-        type: 'object',
-        properties: {
-          statusSummary: { type: 'string' },
-        },
-        required: ['statusSummary'],
-      },
-    },
-  })
-
   return map
 }
 
@@ -693,17 +501,23 @@ export class RuntimeSkillLoader {
 
   /**
    * Resuelve quirúrgicamente el contexto mínimo necesario para el agente en el paso actual del grafo,
-   * inyectando además las herramientas MCP asignadas dinámicamente según las capacidades requeridas por el rol.
+   * inyectando únicamente las herramientas nativas aplicables al stack (filtrando herramientas Web/UI
+   * en proyectos no-web) y las capacidades MCP estrictamente asignadas al rol.
    */
   public static resolveContext(state: SDLCStateType): ResolvedAgentContext {
     const skill = getSkillDefinition(state.activeSkill)
     const engramFilter = skill.resolveEngramFilter(state)
     const rolePrologue = skill.buildSystemPrompt(state)
+    const webUiApplicable = isWebUiProjectContext(state)
 
-    // Filtrar las herramientas nativas permitidas para esta skill
+    // Filtrar las herramientas nativas permitidas para esta skill y aplicables al stack
     const tools: OpenAiToolSpec[] = []
     const seenNames = new Set<string>()
-    for (const toolName of skill.allowedTools) {
+    for (const rawToolName of skill.allowedTools) {
+      const toolName = rawToolName === 'fs_list_files' ? 'fs_list_dir' : rawToolName
+      if (!webUiApplicable && WEB_UI_ONLY_TOOLS.has(toolName)) {
+        continue
+      }
       const spec = this.masterTools.get(toolName)
       if (spec && !seenNames.has(spec.function.name)) {
         tools.push(spec)
@@ -753,4 +567,3 @@ export class RuntimeSkillLoader {
     return this.resolveContext(state)
   }
 }
-

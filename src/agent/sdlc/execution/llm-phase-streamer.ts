@@ -37,7 +37,7 @@ import {
   resolveEffectiveLlmConfig,
   type LlmModelProfile,
 } from '../../../llm/llm-config'
-import { getEngramToolSpecs, getSessionCallbacks } from '../../agent-graph'
+import { getSessionCallbacks } from '../../agent-graph'
 import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById } from '../../../memory/app-db'
 import {
   callMcpTool,
@@ -253,6 +253,11 @@ export async function streamLlmPhase(params: {
   modelProfile?: LlmModelProfile
   images?: Array<{ dataUrl: string; mimeType?: string; detail?: string }>
   tools?: OpenAiToolSpec[]
+  /**
+   * Controla si deben inyectarse las herramientas y suplemento MCP del rol activo.
+   * Por defecto es `false` cuando el llamante pasa explícitamente `tools: []`, y `true` en caso contrario.
+   */
+  includeRoleMcp?: boolean
   toolChoice?: 'auto' | 'required' | 'none'
   maxToolIterations?: number
   requireLiveLlm?: boolean
@@ -324,15 +329,19 @@ export async function streamLlmPhase(params: {
   const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({
     authContext: mcpAuthContext,
   })
-  const roleMcp = getMcpToolsForRole(effectiveRoleId)
+  const includeRoleMcp =
+    params.includeRoleMcp ?? !(params.tools !== undefined && params.tools.length === 0)
+  const roleMcp = includeRoleMcp
+    ? getMcpToolsForRole(effectiveRoleId)
+    : { specs: [], tools: [], promptSupplement: '' }
   const tetherValidated = isTetherAvailable(mcpReport)
   const context7Validated = isContext7Available(mcpReport)
 
   const defaultTools: OpenAiToolSpec[] = [
-    ...getFileSystemToolSpecs(),
+    ...getFileSystemToolSpecs().filter((s) => s.function.name !== 'fs_search'),
     getSandboxToolSpec(),
-    ...getEngramToolSpecs(),
     ...getWebGuidanceToolSpecs(),
+    ...(getAllMasterToolSpecs().has('engram_search') ? [getAllMasterToolSpecs().get('engram_search')!] : []),
   ]
   const baseTools = params.tools ? [...params.tools] : [...defaultTools]
 

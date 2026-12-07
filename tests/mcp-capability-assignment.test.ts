@@ -89,11 +89,18 @@ async function runMcpCapabilityAssignmentTests(): Promise<void> {
     'mcp_tether_execute_command debe clasificarse en CLI_EXECUTION_AND_BUILD',
   )
   assert(
-    cliAnalysis.assignedRoles.includes('Component_Implementer') &&
-      cliAnalysis.assignedRoles.includes('GovernanceProject_Planner') &&
+    cliAnalysis.assignedRoles.includes('Project_Scaffolder') &&
       cliAnalysis.assignedRoles.includes('UnitTest_Engineer') &&
       cliAnalysis.assignedRoles.includes('E2EAutomation_Runner'),
-    'mcp_tether_execute_command debe asignarse a roles de construcción, planificación y pruebas',
+    'mcp_tether_execute_command debe asignarse a roles de scaffolding y verificación CLI (Fase 1.5, 3.2 y 4.1)',
+  )
+  assert(
+    !cliAnalysis.assignedRoles.includes('GovernanceProject_Planner') &&
+      !cliAnalysis.assignedRoles.includes('ComponentTechnical_Designer') &&
+      !cliAnalysis.assignedRoles.includes('EnterpriseArch_Gatekeeper') &&
+      !cliAnalysis.assignedRoles.includes('Component_Implementer') &&
+      !cliAnalysis.assignedRoles.includes('RootCause_Analyzer'),
+    'mcp_tether_execute_command NO debe filtrarse a roles de planificación, diseño, codificación 3.1 o RCA read-only',
   )
 
   const qaAnalysis = analyzeMcpToolCapabilities(sampleTools[1])
@@ -103,9 +110,14 @@ async function runMcpCapabilityAssignmentTests(): Promise<void> {
   )
   assert(
     qaAnalysis.assignedRoles.includes('UnitTest_Engineer') &&
-      qaAnalysis.assignedRoles.includes('E2EAutomation_Runner') &&
-      qaAnalysis.assignedRoles.includes('EnterpriseArch_Gatekeeper'),
-    'mcp_qa_runner_run_playwright_suite debe asignarse a UnitTest_Engineer, E2EAutomation_Runner y Gatekeeper',
+      qaAnalysis.assignedRoles.includes('E2EAutomation_Runner'),
+    'mcp_qa_runner_run_playwright_suite debe asignarse a UnitTest_Engineer y E2EAutomation_Runner',
+  )
+  assert(
+    !qaAnalysis.assignedRoles.includes('EnterpriseArch_Gatekeeper') &&
+      !qaAnalysis.assignedRoles.includes('GovernanceProject_Planner') &&
+      !qaAnalysis.assignedRoles.includes('Component_Implementer'),
+    'mcp_qa_runner_run_playwright_suite NO debe asignarse a Gatekeeper, Planificador ni Paso 3.1',
   )
 
   const archAnalysis = analyzeMcpToolCapabilities(sampleTools[2])
@@ -158,18 +170,28 @@ async function runMcpCapabilityAssignmentTests(): Promise<void> {
     maxTurns: 20,
   }
 
+  const unitTestCtx = RuntimeSkillLoader.resolveContext({
+    ...baseState,
+    activeSkill: 'UnitTest_Engineer',
+  })
+  const unitTestToolNames = unitTestCtx.tools.map((t) => t.function.name)
+  assert(
+    unitTestToolNames.includes('mcp_tether_execute_command'),
+    `UnitTest_Engineer debe recibir mcp_tether_execute_command. Recibido: ${unitTestToolNames.join(', ')}`,
+  )
+  assert(
+    unitTestCtx.systemPrompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]'),
+    'El systemPrompt de UnitTest_Engineer debe incluir el suplemento dinámico de capacidades MCP',
+  )
+
   const implementerCtx = RuntimeSkillLoader.resolveContext({
     ...baseState,
     activeSkill: 'Component_Implementer',
   })
   const implementerToolNames = implementerCtx.tools.map((t) => t.function.name)
   assert(
-    implementerToolNames.includes('mcp_tether_execute_command'),
-    `Component_Implementer debe recibir mcp_tether_execute_command. Recibido: ${implementerToolNames.join(', ')}`,
-  )
-  assert(
-    implementerCtx.systemPrompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]'),
-    'El systemPrompt de Component_Implementer debe incluir el suplemento dinámico de capacidades MCP',
+    !implementerToolNames.includes('mcp_tether_execute_command'),
+    `Component_Implementer (Paso 3.1) NO debe recibir Tether CLI. Recibido: ${implementerToolNames.join(', ')}`,
   )
 
   const interviewerCtx = RuntimeSkillLoader.resolveContext({
@@ -367,19 +389,25 @@ async function runMcpCapabilityAssignmentTests(): Promise<void> {
     )
     assert(report.tools.length === 1, 'Debe descubrir la herramienta mcp_tether_run_cli tras la autorización')
     assert(
-      report.roleAssignments['Component_Implementer'].specs.some(
+      report.roleAssignments['UnitTest_Engineer'].specs.some(
         (s) => s.function.name === 'mcp_tether_run_cli',
       ),
-      'Component_Implementer debe tener asignada mcp_tether_run_cli',
+      'UnitTest_Engineer debe tener asignada mcp_tether_run_cli',
+    )
+    assert(
+      !report.roleAssignments['Component_Implementer'].specs.some(
+        (s) => s.function.name === 'mcp_tether_run_cli',
+      ),
+      'Component_Implementer (Paso 3.1) no debe recibir mcp_tether_run_cli',
     )
 
     const phaseResult = await streamLlmPhase({
       sessionId: undefined,
-      phaseName: 'Fase 3.1: Construcción de comp_booking_engine — [Skill: Component_Implementer]',
+      phaseName: 'Fase 3.2: Validación Unitaria de comp_booking_engine — [Skill: UnitTest_Engineer]',
       sdlcPhase: '3_COMPONENT_CONSTRUCTION',
-      roleId: 'Component_Implementer',
-      systemPrompt: 'Implementa y valida el componente.',
-      userPrompt: 'Construye comp_booking_engine y valida con CLI.',
+      roleId: 'UnitTest_Engineer',
+      systemPrompt: 'Valida el componente mediante pruebas unitarias por CLI.',
+      userPrompt: 'Ejecuta build y pruebas de comp_booking_engine vía CLI.',
       defaultFallback: () => ({ content: 'fallback' }),
     })
 

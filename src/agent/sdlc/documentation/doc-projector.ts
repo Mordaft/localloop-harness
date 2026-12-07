@@ -1,6 +1,6 @@
 import { trace } from '../../../diagnostics'
 import { getSessionCallbacks } from '../../agent-graph'
-import { executeFileSystemTool, getFileSystemToolSpecs } from '../../../fs/fs-tools'
+import { executeFileSystemTool } from '../../../fs/fs-tools'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { FsWriteMode } from '../../../enums'
 import { generateMermaidDag } from '../../../mermaid'
@@ -406,7 +406,6 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
     ...state,
     activeSkill: 'SystemDocumentation_Synchronizer',
   })
-  const docTools = resolvedSkill.tools.length > 0 ? resolvedSkill.tools : getFileSystemToolSpecs()
 
   const docAssembled = assemblePhaseContext({
     state,
@@ -414,8 +413,8 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
     roleId: 'SystemDocumentation_Synchronizer',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: `Redacta el resumen final del ciclo de desarrollo completado. Todos los documentos han sido generados en "doc/" (con subcarpetas por fase) y en la raíz.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: docTools.map((t) => t.function.name),
+    validatedMcpSupplement: '',
+    allowedToolNames: [],
     engramSliceMarkdown: verifiedAtlasMd,
     ephemeralTaskPrompt: `Componentes verificados: ${Object.keys(state.componentsGraph).join(', ')}
 Documentación generada en doc/ y LANDSCAPE.md / MANUAL_DE_PROCESOS.md.
@@ -430,7 +429,8 @@ Genera el mensaje de felicitación y resumen final de entrega en Markdown.`,
     assembledContext: docAssembled,
     systemPrompt: docAssembled.systemPrompt,
     userPrompt: docAssembled.userPrompt,
-    tools: docTools,
+    tools: [],
+    includeRoleMcp: false,
     defaultFallback: fallbackCompletion,
   })
 

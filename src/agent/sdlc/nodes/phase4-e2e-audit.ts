@@ -324,8 +324,8 @@ export async function node_phase4_e2e_runner(state: SDLCStateType): Promise<Part
     roleAddendum: isSimulation
       ? 'IMPORTANTE: Dado que solo se pudo ejecutar una simulación sin comprobación observable directa en vivo, debes registrarla explícitamente como SIMULACIÓN y NO como integración superada.'
       : 'Confirma las comprobaciones observables obtenidas en el sandbox contra los criterios de aceptación de negocio (BDD) y las interfaces reales del Atlas.',
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    validatedMcpSupplement: '',
+    allowedToolNames: [],
     engramSliceMarkdown: e2eAtlasMarkdown,
     ephemeralTaskPrompt: `Flujo E2E: ${state.useCases.map((u) => u.title).join(' ➔ ')}
 Estado de Ejecución: ${isSimulation ? 'SIMULACIÓN REGISTRADA (No computada como integración superada)' : '100% Aserciones E2E Superadas con comprobaciones observables'}
@@ -344,7 +344,8 @@ Genera el informe formal de integración E2E en Markdown validando la cobertura 
     assembledContext: e2eAssembled,
     systemPrompt: e2eAssembled.systemPrompt,
     userPrompt: e2eAssembled.userPrompt,
-    tools: resolvedSkill.tools,
+    tools: [],
+    includeRoleMcp: false,
     defaultFallback: fallbackE2e,
   })
 
@@ -749,8 +750,8 @@ ${compListItems}
     roleId: 'BusinessOutcome_Auditor',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: `Redacta el informe ejecutivo para el stakeholder de negocio solicitando su aprobación formal (HITL).\nImportante: Incluye obligatoriamente el encabezado "### ⚖️ Fase 4: Solicitud de Aprobación Formal de Negocio (HITL)" al inicio.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    validatedMcpSupplement: '',
+    allowedToolNames: [],
     engramSliceMarkdown: auditAtlasMarkdown,
     ephemeralTaskPrompt: `Suites unitarias: ${Object.keys(state.unitEvidences).length} (${Object.values(state.unitEvidences).filter((u) => u.exito).length} aprobadas)
 Verificación de compilación (Tether CLI): ${compilationCheck.usedTether
@@ -771,7 +772,8 @@ Genera la solicitud formal de Aprobación de Negocio en Markdown detallando cóm
     assembledContext: auditAssembled,
     systemPrompt: auditAssembled.systemPrompt,
     userPrompt: auditAssembled.userPrompt,
-    tools: resolvedSkill.tools,
+    tools: [],
+    includeRoleMcp: false,
     defaultFallback: fallbackAudit,
   })
 
