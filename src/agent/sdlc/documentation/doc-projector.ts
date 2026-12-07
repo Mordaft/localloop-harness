@@ -88,7 +88,7 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
     ((state.phase0Data?.step2?.currentSituation?.limitationsOrCapabilities || []).map((l) => `- [Limitación]: ${l}`).join('\n') ||
       '- Acoplamiento y falta de observabilidad.') +
     `\n\n## Situación Deseada (To-Be)\n` +
-    `**${state.phase0Data?.step2?.desiredSituation?.title || 'Arquitectura Limpia & Modular'}**\n` +
+    `**${state.phase0Data?.step2?.desiredSituation?.title || 'Arquitectura Objetivo'}**\n` +
     ((state.phase0Data?.step2?.desiredSituation?.limitationsOrCapabilities || []).map((c) => `- [Capacidad Objetivo]: ${c}`).join('\n') ||
       '- Microservicios desacoplados y testing automatizado.') +
     `\n\n## Situación de Transición (Estadio Intermedio)\n` +
@@ -292,7 +292,7 @@ export async function node_phase6_doc_projection(state: SDLCStateType): Promise<
       `# Especificación de Diseño Técnico: ${comp.name} (\`${comp.id}\`)\n\n` +
       `Generado el ${nowIso}\n\n` +
       `- **Estándar:** \`${state.marketArchStandard}\`\n` +
-      `- **Enfoque Arquitectónico:** ${compDesign?.approachName || 'Clean Architecture'}\n` +
+      `- **Enfoque Arquitectónico:** ${compDesign?.approachName || state.marketArchStandard || 'Estándar de Fase 0'}\n` +
       `- **Estado Objetivo:** \`${comp.targetState}\`\n` +
       `- **Dependencias:** ${comp.dependsOn.join(', ') || 'Ninguna'}\n\n` +
       `## Descripción y Responsabilidad\n${comp.description}\n\n` +

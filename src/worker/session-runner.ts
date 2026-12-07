@@ -578,7 +578,12 @@ export async function executeSessionTurn(
           if (phase0Data.step2?.marketStandard) {
             updatePayload.marketArchStandard = phase0Data.step2.marketStandard
           }
-          if (phase0Data.step2?.mcpUrl) {
+          if (phase0Data.step2?.architectureSource === 'STANDARD') {
+            updatePayload.mcpServerConfig = {
+              connected: false,
+              url: undefined,
+            }
+          } else if (phase0Data.step2?.mcpUrl) {
             updatePayload.mcpServerConfig = {
               connected: true,
               url: phase0Data.step2.mcpUrl,
@@ -676,7 +681,9 @@ export async function executeSessionTurn(
                 ? { designDocument: session.phase0Data.step1.designDocument }
                 : {}),
             ...(phase0Data?.step2?.marketStandard ? { marketArchStandard: phase0Data.step2.marketStandard } : {}),
-            ...(phase0Data?.step2?.mcpUrl ? { mcpServerConfig: { connected: true, url: phase0Data.step2.mcpUrl } } : {}),
+            ...(phase0Data?.step2?.architectureSource !== 'STANDARD' && phase0Data?.step2?.mcpUrl
+              ? { mcpServerConfig: { connected: true, url: phase0Data.step2.mcpUrl } }
+              : {}),
           },
           threadConfig,
         )

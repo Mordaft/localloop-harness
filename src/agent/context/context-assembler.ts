@@ -17,6 +17,13 @@ import {
   resolveComponentProjectContext,
   scopePathToProjectRoot,
 } from '../sdlc/project-paths'
+import {
+  DEFAULT_ARCHITECTURE_STANDARD,
+  TOGAF_MCP_BASE_DIRECTIVES,
+  TOGAF_MCP_STANDARD_ID,
+  getArchitectureStandardShortLabel,
+  resolveArchitectureStandard,
+} from '../sdlc/architecture-standards'
 import type {
   AssembledPhaseContext,
   ComponentInterfaceDigest,
@@ -35,7 +42,7 @@ export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOO
    - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), (C) build básico inicial mediante HITL obligatorio analizando la salida completa, y (D) análisis automático de los ficheros de configuración generados para congelar las reglas de codificación y pruebas del proyecto en \`[S5]\` (exclusivo para Fase 3). Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
    - Fase 2.1 (Diseño Técnico y Diseño Externo): TERMINANTEMENTE PROHIBIDO emitir código funcional. Entrega especificaciones revisables (persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` y Engram) acotadas a la carpeta de cada proyecto, detallando tablas de datos, nombres exactos de carpetas/packages/módulos, ficheros, clases, diagramas de secuencia/relaciones e inventario de componentes visuales (Diseño Externo si hay UI).
    - Fase 2.2 (Validación Gatekeeper): Validador estricto y breve del diseño generado en Fase 2.1. TERMINANTEMENTE PROHIBIDO rediseñar, redactar interfaces, diagramas de secuencia/flujo, tablas de datos o inventarios de ficheros. Su única responsabilidad es dictaminar si el diseño de Fase 2.1 cumple o no con la funcionalidad solicitada, la arquitectura de solución de Fase 1 y las integraciones con sus dependencias, generando realimentación accionable hacia Fase 2.1 ante incumplimientos.
-   - Fase 3 (Desarrollo DDD y Validación Unitaria en 2 Pasos): Paso 3.1 (Codificación Integral): ÚNICO perfil autorizado a escribir o modificar código funcional y pruebas automatizadas del componente completo en un solo paso, cumpliendo estrictamente las reglas de compilador, lenguaje, linting y pruebas congeladas en \`[S5]\` (cuando apliquen), con visibilidad acotada a la carpeta de cada proyecto, enfoque DDD obligatorio y cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%). Paso 3.2 (Validación Unitaria): valida exclusivamente con el modelo principal y el contexto acotado de Fase 1 del componente ejecutando en orden estricto: (1) instalación previa de librerías públicas si el componente las requiere, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias, sin lecturas individuales de ficheros ni edición de código.
+   - Fase 3 (Desarrollo y Validación Unitaria en 2 Pasos): Paso 3.1 (Codificación Integral): ÚNICO perfil autorizado a escribir o modificar código funcional y pruebas automatizadas del componente completo en un solo paso, respetando estrictamente el estándar y las directrices arquitectónicas congeladas en \`[S3]\` y las reglas de compilador, lenguaje, linting y pruebas congeladas en \`[S5]\` (cuando apliquen), con visibilidad acotada a la carpeta de cada proyecto y cobertura >85% de líneas por fichero (dispensa HITL justificada solo entre 75% y 85%; nunca <75%). Paso 3.2 (Validación Unitaria): valida exclusivamente con el modelo principal y el contexto acotado de Fase 1 del componente ejecutando en orden estricto: (1) instalación previa de librerías públicas si el componente las requiere, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias, sin lecturas individuales de ficheros ni edición de código.
    - Fases 4 (Auditoría E2E) y 5 (RCA): estrictamente solo lectura sobre el código fuente.
 2. Fidelidad Arquitectónica y Multi-Proyecto: Respeta estrictamente el marco tecnológico, estándares y contratos aprobados. Entre proyectos distintos de un entorno multi-proyecto el acoplamiento se limita a interfaces externas (APIs); dentro de un mismo proyecto se respetan las decisiones estructurales e interfaces internas cerradas en Fase 2.
 3. Persistencia Controlada en Workspace: Toda escritura con \`fs_write_file\` está sujeta a la política de rutas de tu rol/fase. La documentación de LocalLoop se almacena bajo \`.localloop/[proyecto(opcional)]/doc/...\`.
@@ -79,10 +86,35 @@ export function buildGlobalPhase0Anchor(state: Partial<SDLCStateType>): GlobalPh
     expectedImpact: n.expectedImpact || '',
   }))
 
-  const marketArchStandard =
+  const rawStandard =
     step2?.marketStandard?.trim() ||
     state.marketArchStandard?.trim() ||
-    'C4_AND_CLEAN_ARCHITECTURE'
+    DEFAULT_ARCHITECTURE_STANDARD
+
+  const architectureSource: 'STANDARD' | 'TOGAF_MCP' =
+    step2?.architectureSource === 'TOGAF_MCP' ||
+    rawStandard === TOGAF_MCP_STANDARD_ID ||
+    Boolean(step2?.togafMcpArtifacts)
+      ? 'TOGAF_MCP'
+      : 'STANDARD'
+
+  const marketArchStandard =
+    architectureSource === 'TOGAF_MCP' ? TOGAF_MCP_STANDARD_ID : rawStandard
+
+  const resolvedStandardDef =
+    architectureSource === 'STANDARD' ? resolveArchitectureStandard(marketArchStandard) : undefined
+
+  const architectureDirectives =
+    architectureSource === 'TOGAF_MCP'
+      ? [...TOGAF_MCP_BASE_DIRECTIVES]
+      : resolvedStandardDef
+        ? [...resolvedStandardDef.contextDirectives]
+        : [
+            `Aplica de forma coherente y proporcionada el estándar de arquitectura "${marketArchStandard}" definido en Fase 0, evitando sobreingeniería innecesaria.`,
+          ]
+
+  const togafMcpArtifacts =
+    architectureSource === 'TOGAF_MCP' ? step2?.togafMcpArtifacts : undefined
 
   const useCases = (state.useCases || []).map((u) => ({
     id: u.id,
@@ -97,7 +129,10 @@ export function buildGlobalPhase0Anchor(state: Partial<SDLCStateType>): GlobalPh
     featureTitle,
     businessNarrative,
     needs,
+    architectureSource,
     marketArchStandard,
+    architectureDirectives,
+    ...(togafMcpArtifacts ? { togafMcpArtifacts } : {}),
     enterpriseArch: {
       asIs: {
         title: step2?.currentSituation?.title || 'Situación actual base',
@@ -320,14 +355,62 @@ function renderGlobalLessonsSection(lessons: LearnedGuardrail[]): string {
 }
 
 function renderPhase0AnchorSection(anchor: GlobalPhase0Anchor): string {
+  const isTogafMcp =
+    anchor.architectureSource === 'TOGAF_MCP' || anchor.marketArchStandard === TOGAF_MCP_STANDARD_ID
+  const standardDef = !isTogafMcp ? resolveArchitectureStandard(anchor.marketArchStandard) : undefined
+  const standardLabel = getArchitectureStandardShortLabel(anchor.marketArchStandard)
+  const directives =
+    anchor.architectureDirectives && anchor.architectureDirectives.length > 0
+      ? anchor.architectureDirectives
+      : isTogafMcp
+        ? [...TOGAF_MCP_BASE_DIRECTIVES]
+        : standardDef
+          ? [...standardDef.contextDirectives]
+          : []
+
   const parts: string[] = [
     `[S3: BASE GLOBAL FASE 0 — NEGOCIO Y ALINEACIÓN DE ARQUITECTURA EMPRESARIAL]`,
     `- Iniciativa: ${anchor.featureTitle}`,
     `- Narrativa de Negocio: ${anchor.businessNarrative}`,
-    `- Estándar de Arquitectura: ${anchor.marketArchStandard}`,
+    `- Origen de Arquitectura: ${isTogafMcp ? 'MCP de Arquitectura Empresarial (TOGAF)' : 'Estándar de Arquitectura Seleccionado'}`,
+    `- Estándar de Arquitectura: ${standardLabel} (${anchor.marketArchStandard})`,
+  ]
+
+  if (standardDef?.structureHint) {
+    parts.push(`- Estructura de Proyecto Orientativa: ${standardDef.structureHint}`)
+  }
+
+  if (directives.length > 0) {
+    parts.push(
+      `- Directrices Arquitectónicas Obligatorias (fuente única de verdad para todas las fases):\n${directives
+        .map((d) => `  * ${d}`)
+        .join('\n')}`,
+    )
+  }
+
+  if (anchor.togafMcpArtifacts) {
+    const togaf = anchor.togafMcpArtifacts
+    parts.push(`- Servidor MCP TOGAF: ${togaf.serverUrl} (sincronizado ${togaf.fetchedAt})`)
+    if (togaf.principles.length > 0) {
+      parts.push(
+        `- Principios de Arquitectura Descargados (MCP TOGAF):\n${togaf.principles
+          .map((p) => `  * ${p}`)
+          .join('\n')}`,
+      )
+    }
+    if (togaf.artifacts.length > 0) {
+      parts.push(
+        `- Artefactos de Arquitectura Descargados (MCP TOGAF):\n${togaf.artifacts
+          .map((a) => `  * ${a.title}${a.uri ? ` (${a.uri})` : ''}: ${a.summary}`)
+          .join('\n')}`,
+      )
+    }
+  }
+
+  parts.push(
     `- Situación Actual (As-Is): ${anchor.enterpriseArch.asIs.title}${anchor.enterpriseArch.asIs.points.length > 0 ? ` (${anchor.enterpriseArch.asIs.points.join('; ')})` : ''}`,
     `- Situación Deseada (To-Be): ${anchor.enterpriseArch.toBe.title}${anchor.enterpriseArch.toBe.points.length > 0 ? ` (${anchor.enterpriseArch.toBe.points.join('; ')})` : ''}`,
-  ]
+  )
 
   if (anchor.enterpriseArch.transition) {
     parts.push(

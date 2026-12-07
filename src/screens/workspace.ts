@@ -35,6 +35,16 @@ import {
 import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleTheme } from './shared'
 import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
 import {
+  ARCHITECTURE_STANDARDS,
+  DEFAULT_ARCHITECTURE_STANDARD,
+  TOGAF_MCP_HELP_DESCRIPTION,
+  TOGAF_MCP_STANDARD_ID,
+  getArchitectureStandardById,
+  getArchitectureStandardShortLabel,
+  resolveArchitectureStandard,
+  type ArchitectureSourceMode,
+} from '../agent/sdlc/architecture-standards'
+import {
   formatManualExecutionSubmissionPrompt,
   formatPhase2GatekeeperHitlSubmission,
   PHASE1_DIRECT_APPROVAL_MARKER,
@@ -82,7 +92,8 @@ export const p0State = {
     },
   ],
   // Paso 2: Arquitectura Empresarial (As-Is / To-Be / Transición)
-  marketStandard: 'C4_AND_CLEAN_ARCHITECTURE',
+  architectureSource: 'STANDARD' as ArchitectureSourceMode,
+  marketStandard: DEFAULT_ARCHITECTURE_STANDARD as string,
   mcpUrl: '',
   currentSituationTitle: 'Arquitectura legada monolítica sin tipado estricto ni pruebas automatizadas.',
   currentSituationLimitations: [
@@ -145,7 +156,19 @@ export function restoreP0StateFromData(data: Phase0ThreeStepData): void {
       expectedImpact: n.expectedImpact || '',
     }))
   }
-  if (data.step2?.marketStandard) p0State.marketStandard = data.step2.marketStandard
+  if (data.step2?.architectureSource === 'TOGAF_MCP' || data.step2?.architectureSource === 'STANDARD') {
+    p0State.architectureSource = data.step2.architectureSource
+  } else if (
+    data.step2?.marketStandard === TOGAF_MCP_STANDARD_ID ||
+    (!data.step2?.marketStandard && Boolean(data.step2?.mcpUrl?.trim()))
+  ) {
+    p0State.architectureSource = 'TOGAF_MCP'
+  } else {
+    p0State.architectureSource = 'STANDARD'
+  }
+  if (data.step2?.marketStandard && data.step2.marketStandard !== TOGAF_MCP_STANDARD_ID) {
+    p0State.marketStandard = data.step2.marketStandard
+  }
   if (data.step2?.mcpUrl !== undefined) p0State.mcpUrl = data.step2.mcpUrl
   if (data.step2?.currentSituation?.title) p0State.currentSituationTitle = data.step2.currentSituation.title
   if (Array.isArray(data.step2?.currentSituation?.limitationsOrCapabilities)) {
@@ -196,7 +219,8 @@ export function resetP0State(options?: {
       expectedImpact: '',
     },
   ]
-  p0State.marketStandard = 'C4_AND_CLEAN_ARCHITECTURE'
+  p0State.architectureSource = 'STANDARD'
+  p0State.marketStandard = DEFAULT_ARCHITECTURE_STANDARD
   p0State.mcpUrl = ''
   p0State.currentSituationTitle = ''
   p0State.currentSituationLimitations = ['']
@@ -260,8 +284,14 @@ export function generateP0Markdown(state: typeof p0State): string {
   })
 
   md += `\n## 2. Arquitectura Empresarial (Caso de Negocio)\n`
-  md += `* **Marco Estándar:** ${state.marketStandard}\n`
-  if (state.mcpUrl) md += `* **Conexión MCP:** ${state.mcpUrl}\n`
+  if (state.architectureSource === 'TOGAF_MCP') {
+    md += `* **Origen de Arquitectura:** MCP Arquitectura Empresarial (TOGAF)\n`
+    md += `* **Marco Estándar:** ${TOGAF_MCP_STANDARD_ID}\n`
+    if (state.mcpUrl) md += `* **Conexión MCP:** ${state.mcpUrl}\n`
+  } else {
+    md += `* **Origen de Arquitectura:** Estándar de Arquitectura\n`
+    md += `* **Marco Estándar:** ${state.marketStandard}\n`
+  }
   md += `\n### Situación Actual (As-Is)\n`
   md += `${state.currentSituationTitle}\n`
   state.currentSituationLimitations.forEach((l) => {
@@ -335,17 +365,38 @@ export function parseP0Markdown(raw: string): void {
     }
   }
 
+  const origenMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Origen de Arquitectura:\*\*\s*([^\r\n]+)/i)
+  let explicitSource: ArchitectureSourceMode | null = null
+  if (origenMatch && origenMatch[1]?.trim()) {
+    explicitSource = /mcp|togaf_mcp/i.test(origenMatch[1]) ? 'TOGAF_MCP' : 'STANDARD'
+    p0State.architectureSource = explicitSource
+  }
+
   const marcoMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Marco Estándar:\*\*\s*([^\r\n|]+)/i)
+  let parsedStandardId: string | null = null
   if (marcoMatch && marcoMatch[1]?.trim()) {
     const m = marcoMatch[1].trim()
-    if (['C4_AND_CLEAN_ARCHITECTURE', 'HEXAGONAL_ARCHITECTURE', 'DOMAIN_DRIVEN_DESIGN', 'TOGAF_ENTERPRISE_ARCH'].includes(m)) {
-      p0State.marketStandard = m
+    if (m === TOGAF_MCP_STANDARD_ID) {
+      parsedStandardId = TOGAF_MCP_STANDARD_ID
+      if (!explicitSource) p0State.architectureSource = 'TOGAF_MCP'
+    } else {
+      const resolved = resolveArchitectureStandard(m)
+      if (resolved) {
+        parsedStandardId = resolved.id
+        p0State.marketStandard = resolved.id
+        if (!explicitSource) p0State.architectureSource = 'STANDARD'
+      }
     }
   }
 
   const mcpMatch = raw.match(/(?:^|\n)\s*(?:\*|-)?\s*\*\*Conexión MCP:\*\*\s*(https?:\/\/[^\s\r\n]+)/i)
   if (mcpMatch && mcpMatch[1]?.trim()) {
     p0State.mcpUrl = mcpMatch[1].trim()
+    if (!explicitSource && (!parsedStandardId || parsedStandardId === TOGAF_MCP_STANDARD_ID)) {
+      p0State.architectureSource = 'TOGAF_MCP'
+    }
+  } else if (explicitSource === 'STANDARD') {
+    p0State.mcpUrl = ''
   }
 
   const needsBlockMatch = raw.match(/### Lista de Necesidades de Negocio\s*\r?\n([\s\S]*?)(?=\r?\n##|$)/i)
@@ -483,6 +534,10 @@ function syncP0StateFromDom(root: HTMLElement): void {
   })
 
   // 2. Arquitectura Empresarial
+  const checkedSource = root.querySelector<HTMLInputElement>('input[name="step2-arch-source"]:checked')
+  if (checkedSource && (checkedSource.value === 'STANDARD' || checkedSource.value === 'TOGAF_MCP')) {
+    p0State.architectureSource = checkedSource.value
+  }
   const stdIn = root.querySelector<HTMLSelectElement>('#step2-standard-select')
   if (stdIn) p0State.marketStandard = stdIn.value
   const mcpIn = root.querySelector<HTMLInputElement>('#step2-mcp-input')
@@ -549,6 +604,29 @@ function syncP0StateFromDom(root: HTMLElement): void {
   })
 }
 
+function renderArchitectureStandardHelpHtml(standardId: string): string {
+  const std =
+    getArchitectureStandardById(standardId) ||
+    resolveArchitectureStandard(standardId) ||
+    getArchitectureStandardById(DEFAULT_ARCHITECTURE_STANDARD)!
+  const badgeClasses =
+    std.complexityBadge === 'Sencilla'
+      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+      : std.complexityBadge === 'Intermedia'
+        ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
+        : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+  return `
+    <div class="flex flex-wrap items-center gap-2 mb-1">
+      <span class="inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${badgeClasses}">
+        Complejidad: ${escapeHtml(std.complexityBadge)}
+      </span>
+      <span class="text-[11px] font-semibold text-text-primary">${escapeHtml(std.shortLabel)}</span>
+    </div>
+    <p class="text-[11px] leading-relaxed text-text-secondary">${escapeHtml(std.whenToUse)}</p>
+    <p class="mt-1 text-[11px] text-text-muted"><strong class="text-text-secondary">Estructura típica:</strong> ${escapeHtml(std.structureHint)}</p>
+  `
+}
+
 function loadExampleTemplate(): void {
   p0State.featureTitle = 'Plataforma Web Modular'
   p0State.rawBusinessLanguageText =
@@ -565,8 +643,9 @@ function loadExampleTemplate(): void {
       expectedImpact: 'Experiencia interactiva fluida y sin regresiones.',
     },
   ]
-  p0State.marketStandard = 'C4_AND_CLEAN_ARCHITECTURE'
-  p0State.mcpUrl = 'http://localhost:3000/sse'
+  p0State.architectureSource = 'STANDARD'
+  p0State.marketStandard = DEFAULT_ARCHITECTURE_STANDARD
+  p0State.mcpUrl = ''
   p0State.currentSituationTitle = 'Arquitectura legada monolítica sin tipado estricto ni pruebas automatizadas.'
   p0State.currentSituationLimitations = [
     'Dificultad para escalar módulos de forma independiente.',
@@ -2291,21 +2370,106 @@ async function renderWorkspaceScreenImpl(
                           ${phase0SubStep === 2
           ? `
                                 <div class="space-y-4 pt-1 animate-in fade-in duration-200">
-                                  <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                                    <div>
-                                      <label class="block text-xs font-semibold text-text-primary mb-1.5">Marco de Arquitectura Estándar</label>
-                                      <select id="step2-standard-select" class="w-full rounded-xl border border-border-default bg-bg-app px-3.5 py-2 text-xs text-text-primary outline-none focus:border-primary">
-                                        <option value="C4_AND_CLEAN_ARCHITECTURE" ${p0State.marketStandard === 'C4_AND_CLEAN_ARCHITECTURE' ? 'selected' : ''}>C4 Model & Clean Architecture</option>
-                                        <option value="HEXAGONAL_ARCHITECTURE" ${p0State.marketStandard === 'HEXAGONAL_ARCHITECTURE' ? 'selected' : ''}>Arquitectura Hexagonal (Ports & Adapters)</option>
-                                        <option value="DOMAIN_DRIVEN_DESIGN" ${p0State.marketStandard === 'DOMAIN_DRIVEN_DESIGN' ? 'selected' : ''}>Domain-Driven Design (DDD)</option>
-                                        <option value="TOGAF_ENTERPRISE_ARCH" ${p0State.marketStandard === 'TOGAF_ENTERPRISE_ARCH' ? 'selected' : ''}>TOGAF Architecture Framework</option>
-                                      </select>
+                                  <fieldset class="rounded-xl border border-border-default bg-bg-app/50 p-3.5 space-y-3">
+                                    <legend class="px-1.5 text-xs font-semibold text-text-primary">Origen de la Arquitectura</legend>
+                                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                      <label for="step2-source-standard" class="flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer transition ${
+                                        p0State.architectureSource !== 'TOGAF_MCP'
+                                          ? 'border-primary bg-primary/10 text-text-primary'
+                                          : 'border-border-default bg-bg-card/70 text-text-secondary hover:border-primary/50'
+                                      }">
+                                        <input
+                                          id="step2-source-standard"
+                                          type="radio"
+                                          name="step2-arch-source"
+                                          value="STANDARD"
+                                          ${p0State.architectureSource !== 'TOGAF_MCP' ? 'checked' : ''}
+                                          class="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                                        />
+                                        <span class="block">
+                                          <span class="block text-xs font-semibold text-text-primary">Estándar de Arquitectura</span>
+                                          <span class="block text-[11px] text-text-muted mt-0.5">Elige un marco predefinido (de sencillo a complejo).</span>
+                                        </span>
+                                      </label>
+                                      <label for="step2-source-mcp" class="flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer transition ${
+                                        p0State.architectureSource === 'TOGAF_MCP'
+                                          ? 'border-primary bg-primary/10 text-text-primary'
+                                          : 'border-border-default bg-bg-card/70 text-text-secondary hover:border-primary/50'
+                                      }">
+                                        <input
+                                          id="step2-source-mcp"
+                                          type="radio"
+                                          name="step2-arch-source"
+                                          value="TOGAF_MCP"
+                                          ${p0State.architectureSource === 'TOGAF_MCP' ? 'checked' : ''}
+                                          class="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                                        />
+                                        <span class="block">
+                                          <span class="block text-xs font-semibold text-text-primary">MCP Arquitectura TOGAF</span>
+                                          <span class="block text-[11px] text-text-muted mt-0.5">Descarga principios y artefactos desde tu servidor MCP.</span>
+                                        </span>
+                                      </label>
                                     </div>
-                                    <div>
-                                      <label class="block text-xs font-semibold text-text-primary mb-1.5">Servidor MCP de Arquitectura (Opcional)</label>
-                                      <input id="step2-mcp-input" value="${escapeHtml(p0State.mcpUrl)}" placeholder="http://localhost:3000/sse" class="w-full rounded-xl border border-border-default bg-bg-app px-3.5 py-2 text-xs text-text-primary outline-none focus:border-primary" />
-                                    </div>
-                                  </div>
+
+                                    ${
+                                      p0State.architectureSource === 'TOGAF_MCP'
+                                        ? `
+                                      <div class="pt-1 space-y-2">
+                                        <label for="step2-mcp-input" class="block text-xs font-semibold text-text-primary">
+                                          Servidor MCP de Arquitectura Empresarial TOGAF <span aria-hidden="true" class="text-red-400">*</span>
+                                        </label>
+                                        <input
+                                          id="step2-mcp-input"
+                                          name="mcpUrl"
+                                          type="url"
+                                          autocomplete="url"
+                                          autocorrect="off"
+                                          autocapitalize="none"
+                                          spellcheck="false"
+                                          required
+                                          aria-describedby="step2-mcp-help"
+                                          value="${escapeHtml(p0State.mcpUrl)}"
+                                          placeholder="http://localhost:3000/sse"
+                                          class="w-full rounded-xl border border-border-default bg-bg-app px-3.5 py-2 text-xs text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary focus:border-primary"
+                                        />
+                                        <div id="step2-mcp-help" class="rounded-lg border border-border-default/80 bg-bg-card/70 px-3 py-2.5 text-[11px] leading-relaxed text-text-secondary">
+                                          ${escapeHtml(TOGAF_MCP_HELP_DESCRIPTION)}
+                                        </div>
+                                      </div>
+                                    `
+                                        : `
+                                      <div class="pt-1 space-y-2">
+                                        <label for="step2-standard-select" class="block text-xs font-semibold text-text-primary">Marco de Arquitectura Estándar</label>
+                                        <select
+                                          id="step2-standard-select"
+                                          name="marketStandard"
+                                          aria-describedby="step2-standard-help"
+                                          class="w-full rounded-xl border border-border-default bg-bg-app px-3.5 py-2 text-xs text-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary focus:border-primary"
+                                        >
+                                          <optgroup label="Sencillas y Pragmáticas">
+                                            ${ARCHITECTURE_STANDARDS.filter((s) => s.group === 'simple')
+                                              .map(
+                                                (s) =>
+                                                  `<option value="${s.id}" ${p0State.marketStandard === s.id ? 'selected' : ''}>${escapeHtml(s.shortLabel)}</option>`,
+                                              )
+                                              .join('')}
+                                          </optgroup>
+                                          <optgroup label="Empresariales y Avanzadas">
+                                            ${ARCHITECTURE_STANDARDS.filter((s) => s.group === 'enterprise')
+                                              .map(
+                                                (s) =>
+                                                  `<option value="${s.id}" ${p0State.marketStandard === s.id ? 'selected' : ''}>${escapeHtml(s.shortLabel)}</option>`,
+                                              )
+                                              .join('')}
+                                          </optgroup>
+                                        </select>
+                                        <div id="step2-standard-help" role="status" aria-live="polite" class="rounded-lg border border-border-default/80 bg-bg-card/70 px-3 py-2.5">
+                                          ${renderArchitectureStandardHelpHtml(p0State.marketStandard)}
+                                        </div>
+                                      </div>
+                                    `
+                                    }
+                                  </fieldset>
 
                                   <!-- Caso de Negocio: Situación Actual (As-Is) -->
                                   <div class="rounded-xl border border-border-default bg-bg-app/50 p-3.5 space-y-2">
@@ -3197,6 +3361,25 @@ async function renderWorkspaceScreenImpl(
     })
   })
 
+  // Conmutar entre Estándar de Arquitectura y MCP TOGAF (Paso 2)
+  root.querySelectorAll<HTMLInputElement>('input[name="step2-arch-source"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      syncP0StateFromDom(root)
+      p0State.architectureSource = radio.value === 'TOGAF_MCP' ? 'TOGAF_MCP' : 'STANDARD'
+      void renderWorkspaceScreen(root, sessionId, rerender)
+    })
+  })
+
+  // Actualizar en vivo la ayuda extendida al cambiar el estándar seleccionado (Paso 2)
+  const step2StandardSelect = root.querySelector<HTMLSelectElement>('#step2-standard-select')
+  step2StandardSelect?.addEventListener('change', () => {
+    p0State.marketStandard = step2StandardSelect.value
+    const helpEl = root.querySelector<HTMLElement>('#step2-standard-help')
+    if (helpEl) {
+      helpEl.innerHTML = renderArchitectureStandardHelpHtml(p0State.marketStandard)
+    }
+  })
+
   // Añadir / eliminar limitaciones As-Is (Paso 2)
   root.querySelector<HTMLButtonElement>('#add-cur-limit-btn')?.addEventListener('click', () => {
     syncP0StateFromDom(root)
@@ -3308,6 +3491,18 @@ async function renderWorkspaceScreenImpl(
 
     syncP0StateFromDom(root)
 
+    if (p0State.architectureSource === 'TOGAF_MCP' && !p0State.mcpUrl.trim()) {
+      phase0SubStep = 2
+      await renderWorkspaceScreen(root, sessionId, rerender)
+      const mcpInput = root.querySelector<HTMLInputElement>('#step2-mcp-input')
+      if (mcpInput) {
+        mcpInput.setAttribute('aria-invalid', 'true')
+        mcpInput.focus()
+      }
+      alert('Debes indicar la URL del servidor MCP de Arquitectura Empresarial TOGAF o seleccionar un estándar de la lista.')
+      return
+    }
+
     // Si el usuario modificó la iniciativa (Paso 1) pero dejó los componentes de plantilla inicial en el Paso 3,
     // sincronizar automáticamente los componentes con la iniciativa del usuario
     const isDefaultComps =
@@ -3363,8 +3558,10 @@ async function renderWorkspaceScreenImpl(
         needsList: p0State.needsList.filter((n) => n.description.trim().length > 0),
       },
       step2: {
-        marketStandard: p0State.marketStandard,
-        mcpUrl: p0State.mcpUrl,
+        architectureSource: p0State.architectureSource,
+        marketStandard:
+          p0State.architectureSource === 'TOGAF_MCP' ? TOGAF_MCP_STANDARD_ID : p0State.marketStandard,
+        mcpUrl: p0State.architectureSource === 'TOGAF_MCP' ? p0State.mcpUrl.trim() : undefined,
         currentSituation: {
           title: p0State.currentSituationTitle,
           description: p0State.currentSituationTitle,
@@ -3405,7 +3602,9 @@ async function renderWorkspaceScreenImpl(
         : '') +
       p0State.needsList.map((n) => `  - **${n.id}:** ${n.description} (Impacto: ${n.expectedImpact})`).join('\n') +
       `\n\n### 2. Arquitectura Empresarial (As-Is / To-Be / Transición)\n` +
-      `* **Marco:** ${p0State.marketStandard} ${p0State.mcpUrl ? `| MCP: ${p0State.mcpUrl}` : ''}\n` +
+      (p0State.architectureSource === 'TOGAF_MCP'
+        ? `* **Origen de Arquitectura:** MCP Arquitectura Empresarial (TOGAF) | URL: ${p0State.mcpUrl.trim()}\n`
+        : `* **Marco:** ${getArchitectureStandardShortLabel(p0State.marketStandard)} (\`${p0State.marketStandard}\`)\n`) +
       `* **Situación Actual (As-Is):** ${p0State.currentSituationTitle}\n` +
       p0State.currentSituationLimitations.map((l) => `  - [Limitación]: ${l}`).join('\n') +
       `\n* **Situación Deseada (To-Be):** ${p0State.desiredSituationTitle}\n` +
@@ -3791,8 +3990,10 @@ async function renderWorkspaceScreenImpl(
           needsList: p0State.needsList.filter((n) => n.description.trim().length > 0),
         },
         step2: {
-          marketStandard: p0State.marketStandard,
-          mcpUrl: p0State.mcpUrl,
+          architectureSource: p0State.architectureSource,
+          marketStandard:
+            p0State.architectureSource === 'TOGAF_MCP' ? TOGAF_MCP_STANDARD_ID : p0State.marketStandard,
+          mcpUrl: p0State.architectureSource === 'TOGAF_MCP' ? p0State.mcpUrl.trim() : undefined,
           currentSituation: {
             title: p0State.currentSituationTitle,
             description: p0State.currentSituationTitle,

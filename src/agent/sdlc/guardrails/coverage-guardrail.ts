@@ -215,7 +215,7 @@ export function parseCoverageOutput(rawOutput: string): FileCoverageEntry[] {
 }
 
 /**
- * Evalúa el Guardrail DDD de cobertura de líneas por fichero:
+ * Evalúa el Guardrail de calidad de cobertura de líneas por fichero:
  * - Objetivo estándar: > 85% por cada fichero.
  * - Zona de dispensa HITL (casos complejos justificados): >= 75% y <= 85%.
  * - Suelo duro infranqueable: < 75% => HARD_FAIL sin posibilidad de dispensa.
@@ -243,7 +243,7 @@ export function evaluatePerFileCoverage(
       belowFloorFiles: [],
       waiverEligible: false,
       summary:
-        'No se detectaron métricas de cobertura por fichero. El guardrail DDD exige ejecutar pruebas con cobertura (>85% por fichero).',
+        'No se detectaron métricas de cobertura por fichero. El guardrail de calidad exige ejecutar pruebas con cobertura (>85% por fichero).',
     }
   }
 

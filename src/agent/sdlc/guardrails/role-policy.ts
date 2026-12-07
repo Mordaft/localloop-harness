@@ -230,7 +230,7 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: true,
     allowedFenceLanguages: ALL_CODE_FENCE_LANGUAGES,
     description:
-      'Fase 3 Desarrollador DDD: único perfil autorizado para escribir código funcional y pruebas automatizadas con cobertura >85% por fichero.',
+      'Fase 3 Desarrollador de Componente: único perfil autorizado para escribir código funcional y pruebas automatizadas con cobertura >85% por fichero.',
   },
   UnitTest_Engineer: {
     roleId: 'UnitTest_Engineer',
@@ -239,7 +239,7 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: true,
     allowedFenceLanguages: ALL_CODE_FENCE_LANGUAGES,
     description:
-      'Fase 3 Verificación Unitaria y Cobertura DDD: ejecuta y completa pruebas automatizadas con objetivo >85% por fichero.',
+      'Fase 3 Verificación Unitaria y Cobertura: ejecuta y completa pruebas automatizadas con objetivo >85% por fichero.',
   },
   E2EAutomation_Runner: {
     roleId: 'E2EAutomation_Runner',

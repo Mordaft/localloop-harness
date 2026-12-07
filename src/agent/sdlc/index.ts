@@ -37,7 +37,25 @@ export {
   type MultiProjectScaffoldResult,
 } from './scaffold/scaffold-engine'
 
-// Guardrails estrictos SDLC (ACL por rol/ruta, validador de salida 0-código y cobertura DDD por fichero)
+// Catálogo único de estándares de arquitectura y modo MCP TOGAF (Fase 0 -> [S3])
+export {
+  ARCHITECTURE_STANDARDS,
+  DEFAULT_ARCHITECTURE_STANDARD,
+  TOGAF_MCP_STANDARD_ID,
+  TOGAF_MCP_HELP_DESCRIPTION,
+  TOGAF_MCP_BASE_DIRECTIVES,
+  VALID_ARCHITECTURE_STANDARD_IDS,
+  isKnownArchitectureStandardId,
+  getArchitectureStandardById,
+  resolveArchitectureStandard,
+  getArchitectureStandardShortLabel,
+  type ArchitectureSourceMode,
+  type ArchitectureStandardId,
+  type ArchitectureComplexityGroup,
+  type ArchitectureStandardDefinition,
+} from './architecture-standards'
+
+// Guardrails estrictos SDLC (ACL por rol/ruta, validador de salida 0-código y cobertura por fichero)
 export {
   ROLE_GUARDRAIL_POLICIES,
   SPEC_ALLOWED_FENCE_LANGUAGES,

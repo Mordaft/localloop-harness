@@ -7,7 +7,12 @@ import type {
   GlobalPhase1DesignAnchor,
   LearnedGuardrail,
   ProjectCodingRulesProfile,
+  TogafMcpArchitectureSnapshot,
 } from './context/types'
+import {
+  DEFAULT_ARCHITECTURE_STANDARD,
+  type ArchitectureSourceMode,
+} from './sdlc/architecture-standards'
 
 export type {
   AssembledPhaseContext,
@@ -22,8 +27,10 @@ export type {
   RepairAttemptEntry,
   RepairAttemptLedger,
   ScopedArtifactType,
+  TogafMcpArchitectureSnapshot,
   VerificationRoutingContext,
 } from './context/types'
+export type { ArchitectureSourceMode } from './sdlc/architecture-standards'
 
 export type SdlcPhase =
   | '0_DISCOVERY_RIGOR'
@@ -217,8 +224,12 @@ export interface ArchitectureSituation {
 }
 
 export interface Phase0Step2EnterpriseArch {
+  /** Origen exclusivo de arquitectura: estándar de la lista o MCP corporativo TOGAF */
+  architectureSource?: ArchitectureSourceMode
   marketStandard: string
   mcpUrl?: string
+  /** Principios y artefactos descargados del servidor MCP TOGAF en Fase 0 */
+  togafMcpArtifacts?: TogafMcpArchitectureSnapshot
   currentSituation: ArchitectureSituation // As-Is (Soluciones actuales y limitaciones que imponen al negocio)
   desiredSituation: ArchitectureSituation // To-Be (Soluciones futuras y capacidades objetivo)
   transitionSituation?: ArchitectureSituation // Transición (Estadio intermedio de transición si aplica)
@@ -541,7 +552,7 @@ export const SDLCState = Annotation.Root({
   }),
   marketArchStandard: Annotation<string>({
     reducer: (_, next) => next,
-    default: () => 'C4_AND_CLEAN_ARCHITECTURE',
+    default: () => DEFAULT_ARCHITECTURE_STANDARD,
   }),
   mcpServerConfig: Annotation<{ url?: string; connected: boolean }>({
     reducer: (curr, next) => ({ ...curr, ...next }),

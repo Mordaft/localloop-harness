@@ -10,10 +10,19 @@ import { appendSessionMessage, getSavedWorkspaceHandle, getSessionById, updateSe
 import { SessionStatus } from '../../../enums'
 import { getSessionCallbacks } from '../../agent-graph'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
-import { isAbsoluteOsPath } from '../../../mcp/mcp-client'
+import { fetchTogafArchitectureFromMcp, isAbsoluteOsPath } from '../../../mcp/mcp-client'
 import { messageContentToString } from '../../../llm/llm-client'
 import { buildGlobalPhase0Anchor } from '../../context/context-assembler'
-import type { BusinessUseCase, Phase0ThreeStepData, SDLCStateType } from '../../sdlc-state'
+import {
+  DEFAULT_ARCHITECTURE_STANDARD,
+  TOGAF_MCP_STANDARD_ID,
+} from '../architecture-standards'
+import type {
+  BusinessUseCase,
+  Phase0ThreeStepData,
+  SDLCStateType,
+  TogafMcpArchitectureSnapshot,
+} from '../../sdlc-state'
 
 function deriveUseCasesFromPhase0Data(phase0Data: Phase0ThreeStepData): BusinessUseCase[] {
   const needs = phase0Data.step1.needsList || []
@@ -134,10 +143,18 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   // 1. Verificación obligatoria de la ruta física del workspace en el anfitrión
   const resolvedWsPath = await resolveRequiredSessionWorkspacePath(state.sessionId, state.workspacePath)
 
-  const extraUrls =
-    state.mcpServerConfig?.url && state.mcpServerConfig.url.trim().length > 0
-      ? [state.mcpServerConfig.url.trim()]
-      : undefined
+  const step2 = state.phase0Data?.step2
+  const isTogafMcpMode =
+    step2?.architectureSource === 'TOGAF_MCP' ||
+    state.marketArchStandard === TOGAF_MCP_STANDARD_ID ||
+    step2?.marketStandard === TOGAF_MCP_STANDARD_ID
+  const effectiveMcpUrl =
+    isTogafMcpMode
+      ? (step2?.mcpUrl || state.mcpServerConfig?.url || '').trim()
+      : step2?.architectureSource === 'STANDARD'
+        ? ''
+        : (state.mcpServerConfig?.url || '').trim()
+  const extraUrls = effectiveMcpUrl.length > 0 ? [effectiveMcpUrl] : undefined
   if (callbacks && state.sessionId) {
     callbacks.onThinking?.({
       sessionId: state.sessionId,
@@ -191,10 +208,62 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
       : hasStructuredPhase0Data && state.phase0Data
         ? deriveUseCasesFromPhase0Data(state.phase0Data)
         : []
-  const resolvedStandard =
-    state.marketArchStandard?.trim() ||
-    state.phase0Data?.step2?.marketStandard?.trim() ||
-    (hasStructuredPhase0Data ? 'C4_AND_CLEAN_ARCHITECTURE' : '')
+  const resolvedStandard = isTogafMcpMode
+    ? TOGAF_MCP_STANDARD_ID
+    : state.marketArchStandard?.trim() ||
+      state.phase0Data?.step2?.marketStandard?.trim() ||
+      (hasStructuredPhase0Data ? DEFAULT_ARCHITECTURE_STANDARD : '')
+
+  // Si el usuario eligió MCP de Arquitectura Empresarial TOGAF, descargar principios y artefactos en Fase 0
+  let togafSnapshot: TogafMcpArchitectureSnapshot | undefined = step2?.togafMcpArtifacts
+  if (isTogafMcpMode && effectiveMcpUrl && !togafSnapshot) {
+    if (callbacks && state.sessionId) {
+      callbacks.onThinking?.({
+        sessionId: state.sessionId,
+        thought: `Descargando principios y artefactos de arquitectura TOGAF desde ${effectiveMcpUrl}...`,
+        phase: 'thinking',
+        sdlcPhase: '0_DISCOVERY_RIGOR',
+      })
+    }
+    let togafTimeoutId: ReturnType<typeof setTimeout> | undefined
+    const fetched = await Promise.race([
+      fetchTogafArchitectureFromMcp(effectiveMcpUrl, {
+        agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-sdlc-agent',
+        agentName: 'LocalLoop (EnterpriseArch_MCP_Connector)',
+        workspace: resolvedWsPath,
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        approvalTimeoutMs: 6_000,
+      }).catch(() => null),
+      new Promise<null>((resolve) => {
+        togafTimeoutId = setTimeout(() => resolve(null), 8_000)
+      }),
+    ]).finally(() => {
+      if (togafTimeoutId) clearTimeout(togafTimeoutId)
+    })
+    if (fetched) {
+      togafSnapshot = {
+        serverUrl: fetched.serverUrl,
+        fetchedAt: fetched.fetchedAt,
+        principles: fetched.principles,
+        artifacts: fetched.artifacts,
+        discoveredTools: fetched.discoveredTools,
+      }
+    }
+  }
+
+  const enrichedPhase0Data =
+    state.phase0Data && togafSnapshot
+      ? {
+          ...state.phase0Data,
+          step2: {
+            ...state.phase0Data.step2,
+            architectureSource: 'TOGAF_MCP' as const,
+            marketStandard: TOGAF_MCP_STANDARD_ID,
+            mcpUrl: effectiveMcpUrl || state.phase0Data.step2.mcpUrl,
+            togafMcpArtifacts: togafSnapshot,
+          },
+        }
+      : state.phase0Data
 
   const hasUseCases = resolvedUseCases.length > 0
   const hasStandard = Boolean(resolvedStandard)
@@ -208,6 +277,7 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
   if (hasUseCases && hasStandard) {
     const globalPhase0Anchor = buildGlobalPhase0Anchor({
       ...state,
+      ...(enrichedPhase0Data ? { phase0Data: enrichedPhase0Data } : {}),
       useCases: resolvedUseCases,
       marketArchStandard: resolvedStandard,
       ...(designDoc ? { designDocument: designDoc } : {}),
@@ -249,6 +319,7 @@ export async function node_phase0_assess(state: SDLCStateType): Promise<Partial<
       discoveryCompleted: true,
       useCases: resolvedUseCases,
       marketArchStandard: resolvedStandard,
+      ...(enrichedPhase0Data ? { phase0Data: enrichedPhase0Data } : {}),
       currentPhase: '1_STRATEGY_AND_PLAN',
       activeSkill: 'GovernanceProject_Planner',
       workspacePath: resolvedWsPath,
@@ -284,8 +355,9 @@ export async function node_phase0_ask_discovery(state: SDLCStateType): Promise<P
       `Para garantizar que el desarrollo cumpla con los estándares de negocio y arquitectura empresarial, requerimos definir:\n\n` +
       `1. **Casos de Uso de Negocio:** Actores, flujo principal (happy path) y flujos alternativos.\n` +
       `2. **Criterios de Aceptación Medibles:** Formato Given-When-Then (BDD) y objetivo de mejora de negocio cuantificable.\n` +
-      `3. **Marco de Arquitectura Estándar:** (ej. C4 Model, Clean/Hexagonal Architecture, DDD).\n` +
-      `4. **Conexión con MCP de Arquitectura:** ¿Dispones de un servidor MCP con el catálogo o landscape de arquitectura empresarial para acelerar la Fase 1? Indica la URL de conexión (SSE/WebSocket) o confirma si definimos el landscape manualmente.`,
+      `3. **Origen de Arquitectura (elige una opción):**\n` +
+      `   - **Estándar de la lista** (de sencillo a complejo: MVP Pragmático, Componentes UI y Estado, Capas Clásica MVC, Modular por Funcionalidades, C4 & Clean, Hexagonal, DDD o TOGAF), o bien\n` +
+      `   - **Servidor MCP de Arquitectura Empresarial TOGAF** (indica su URL SSE/HTTP) del cual se descargarán automáticamente todos los principios y artefactos de arquitectura.`,
   }
 
   if (state.sessionId) {
@@ -362,7 +434,8 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
         needsList,
       },
       step2: {
-        marketStandard: state.marketArchStandard || 'C4_AND_CLEAN_ARCHITECTURE',
+        architectureSource: 'STANDARD',
+        marketStandard: state.marketArchStandard || DEFAULT_ARCHITECTURE_STANDARD,
         currentSituation: {
           title: 'Necesidad funcional definida por el usuario en Fase 0',
           description: latestUserText,
@@ -444,10 +517,16 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
 
   // Ingesta de Arquitectura y Análisis Dinámico de Capacidades MCP
   const callbacks = state.sessionId ? getSessionCallbacks(state.sessionId) : undefined
-  const extraMcpUrls =
-    state.mcpServerConfig?.url && state.mcpServerConfig.url.trim().length > 0
-      ? [state.mcpServerConfig.url.trim()]
-      : undefined
+  const isTogafMcpMode =
+    phase0Data?.step2?.architectureSource === 'TOGAF_MCP' ||
+    state.marketArchStandard === TOGAF_MCP_STANDARD_ID ||
+    phase0Data?.step2?.marketStandard === TOGAF_MCP_STANDARD_ID
+  const effectiveMcpUrl = isTogafMcpMode
+    ? (phase0Data?.step2?.mcpUrl || state.mcpServerConfig?.url || '').trim()
+    : phase0Data?.step2?.architectureSource === 'STANDARD'
+      ? ''
+      : (state.mcpServerConfig?.url || '').trim()
+  const extraMcpUrls = effectiveMcpUrl.length > 0 ? [effectiveMcpUrl] : undefined
   const mcpCapabilityReport = await RuntimeSkillLoader.syncMcpCapabilities({
     extraServerUrls: extraMcpUrls,
     forceRefresh: Boolean(extraMcpUrls?.length),
@@ -467,6 +546,42 @@ export async function node_phase0_process_discovery(state: SDLCStateType): Promi
       },
     },
   })
+
+  if (isTogafMcpMode && effectiveMcpUrl && phase0Data && !phase0Data.step2.togafMcpArtifacts) {
+    let togafTimeoutId: ReturnType<typeof setTimeout> | undefined
+    const fetched = await Promise.race([
+      fetchTogafArchitectureFromMcp(effectiveMcpUrl, {
+        agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-sdlc-agent',
+        agentName: 'LocalLoop (EnterpriseArch_MCP_Connector)',
+        workspace: state.workspacePath || getActiveWorkspacePath() || '',
+        sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        approvalTimeoutMs: 6_000,
+      }).catch(() => null),
+      new Promise<null>((resolve) => {
+        togafTimeoutId = setTimeout(() => resolve(null), 8_000)
+      }),
+    ]).finally(() => {
+      if (togafTimeoutId) clearTimeout(togafTimeoutId)
+    })
+    if (fetched) {
+      phase0Data = {
+        ...phase0Data,
+        step2: {
+          ...phase0Data.step2,
+          architectureSource: 'TOGAF_MCP',
+          marketStandard: TOGAF_MCP_STANDARD_ID,
+          mcpUrl: effectiveMcpUrl,
+          togafMcpArtifacts: {
+            serverUrl: fetched.serverUrl,
+            fetchedAt: fetched.fetchedAt,
+            principles: fetched.principles,
+            artifacts: fetched.artifacts,
+            discoveredTools: fetched.discoveredTools,
+          },
+        },
+      }
+    }
+  }
 
   if (
     (state.mcpServerConfig && state.mcpServerConfig.connected && state.mcpServerConfig.url) ||

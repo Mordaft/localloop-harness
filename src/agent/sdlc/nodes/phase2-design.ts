@@ -385,7 +385,7 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
       projectId: comp.projectId,
       moduleOrPackage: testDir,
       classesOrSymbols: [`${pascalClass}UnitTests`],
-      responsibility: `Suite de pruebas unitarias DDD obligatorias para ${comp.name} (objetivo cobertura >85% por fichero, suelo duro 75%).`,
+      responsibility: `Suite de pruebas unitarias obligatorias para ${comp.name} (objetivo cobertura >85% por fichero, suelo duro 75%).`,
       dddLayer: 'test',
       internalDependencies: [primaryPath],
     },
@@ -420,17 +420,17 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
     `- **Componente:** ${comp.name} (\`${compId}\`)\n` +
     `- **Proyecto:** \`${comp.projectId || 'default'}\`\n` +
     `- **Estándar Arquitectónico:** \`${state.marketArchStandard}\`\n` +
-    `- **Enfoque DDD:** ${proposal.approachName || 'Modular DDD'}\n` +
+    `- **Enfoque de Diseño:** ${proposal.approachName || 'Diseño Modular'}\n` +
     `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguna (Raíz)'}\n` +
     `- **Especificación Revisable en Disco:** \`${specFilePath}\`\n\n` +
     `#### 1. Descripción y Alcance Funcional\n${proposal.description || comp.description}\n\n` +
-    `#### 2. Inventario Cerrado de Carpetas, Ficheros y Clases a Implementar\n` +
-    `| Fichero | Carpeta / Módulo | Capa DDD | Clases / Símbolos | Funcionalidad a Codificar |\n` +
+    `#### 2. Inventario Cerrado de Carpetas, Ficheros y Símbolos a Implementar\n` +
+    `| Fichero | Carpeta / Módulo | Rol / Capa | Símbolos / Clases | Funcionalidad a Codificar |\n` +
     `| :--- | :--- | :--- | :--- | :--- |\n` +
     fileInventory
       .map(
         (fi) =>
-          `| \`${fi.path}\` | \`${fi.moduleOrPackage || '-'}\` | \`${fi.dddLayer || 'domain'}\` | ${fi.classesOrSymbols.map((s) => `\`${s}\``).join(', ')} | ${fi.responsibility} |`,
+          `| \`${fi.path}\` | \`${fi.moduleOrPackage || '-'}\` | \`${fi.dddLayer || 'core'}\` | ${fi.classesOrSymbols.map((s) => `\`${s}\``).join(', ')} | ${fi.responsibility} |`,
       )
       .join('\n') +
     `\n\n#### 3. Contratos e Interfaces Estándar (YAML / JSON — 0 Código Fuente)\n` +

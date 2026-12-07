@@ -11,12 +11,29 @@ export type ScopedArtifactType =
   | 'component_interface_digest'
   | 'learned_guardrail'
 
+export interface TogafMcpArtifactItem {
+  title: string
+  uri?: string
+  summary: string
+}
+
+export interface TogafMcpArchitectureSnapshot {
+  serverUrl: string
+  fetchedAt: string
+  principles: string[]
+  artifacts: TogafMcpArtifactItem[]
+  discoveredTools: string[]
+}
+
 export interface GlobalPhase0Anchor {
   frozenAt: string
   featureTitle: string
   businessNarrative: string
   needs: Array<{ id: string; description: string; expectedImpact: string }>
+  architectureSource?: 'STANDARD' | 'TOGAF_MCP'
   marketArchStandard: string
+  architectureDirectives?: string[]
+  togafMcpArtifacts?: TogafMcpArchitectureSnapshot
   enterpriseArch: {
     asIs: { title: string; points: string[] }
     toBe: { title: string; points: string[] }

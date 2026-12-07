@@ -19,7 +19,7 @@ export function registerComponentDesignPresetProvider(provider: ComponentDesignP
 }
 
 /**
- * Genera la propuesta de diseño técnico de Clean Architecture según el rol y tipo de componente
+ * Genera la propuesta de diseño técnico base según el rol, tipo de componente y estándar de Fase 0
  */
 export function generateComponentDesign(
   comp: ComponentNode,
@@ -45,11 +45,11 @@ export function generateComponentDesign(
 
   return {
     approachName: isTransition
-      ? `Strangler Fig / Transition Adapter (${standard})`
-      : `Modular Component Service (${standard})`,
+      ? `Adaptador de Transición (${standard})`
+      : `Diseño de Componente (${standard})`,
     description: isTransition
-      ? `Adaptador de transición y fachada de integración para ${comp.name} (${comp.description}) conforme a ${standard}.`
-      : `Servicio y módulo tipado para ${comp.name} (${comp.description}) conforme a ${standard}.`,
+      ? `Adaptador de transición e integración para ${comp.name} (${comp.description}) conforme a ${standard}.`
+      : `Módulo y servicio para ${comp.name} (${comp.description}) conforme a ${standard}.`,
     contracts: [
       {
         name: `I${pascalId}Service`,
@@ -103,7 +103,7 @@ x-operations:
       },
     ],
     tradeOffAnalysis: isTransition
-      ? 'Desacopla la integración con sistemas o pasarelas externas mediante un puerto tipado para evolución progresiva sin despliegue Big-Bang.'
-      : 'Alta cohesión interna con contratos TypeScript explícitos y dependencias Fin-Inicio verificadas.',
+      ? 'Desacopla la integración con sistemas externos para permitir evolución progresiva sin despliegue Big-Bang.'
+      : `Cohesión interna y contratos alineados con el estándar ${standard} definido en Fase 0.`,
   }
 }

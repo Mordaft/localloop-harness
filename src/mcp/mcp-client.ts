@@ -376,7 +376,7 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
     ],
     secondaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'OBSERVABILITY_AND_RCA', 'GENERAL_PURPOSE'],
     usageDirective:
-      'Implementa en un solo paso todo el código DDD y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas CLI en este paso, ya que se validan en Fase 3.2). Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
+      'Implementa en un solo paso todo el código fuente y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas CLI en este paso, ya que se validan en Fase 3.2), respetando el marco arquitectónico congelado en [S3]. Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
   },
   {
     roleId: 'UnitTest_Engineer',
@@ -1694,6 +1694,181 @@ export async function discoverMcpServerTools(
       error: err instanceof Error ? err.message : String(err),
     })
     return []
+  }
+}
+
+export interface TogafMcpDownloadResult {
+  connected: boolean
+  serverUrl: string
+  fetchedAt: string
+  principles: string[]
+  artifacts: Array<{ title: string; uri?: string; summary: string }>
+  discoveredTools: string[]
+}
+
+/**
+ * Conecta con un servidor MCP de Arquitectura Empresarial TOGAF configurado en Fase 0
+ * y descarga de forma acotada sus principios y artefactos de arquitectura (vía `resources/list` +
+ * `resources/read` y herramientas read-only de consulta sin parámetros obligatorios)
+ * para congelarlos en el ancla inmutable `[S3]` de Fase 0.
+ */
+export async function fetchTogafArchitectureFromMcp(
+  serverUrl: string,
+  authContext?: McpAuthConnectContext,
+): Promise<TogafMcpDownloadResult> {
+  const cleanUrl = serverUrl.trim()
+  const fetchedAt = new Date().toISOString()
+  if (!cleanUrl) {
+    return {
+      connected: false,
+      serverUrl: cleanUrl,
+      fetchedAt,
+      principles: [],
+      artifacts: [],
+      discoveredTools: [],
+    }
+  }
+
+  const server: StoredMcpServer = {
+    name: 'togaf-enterprise-arch',
+    url: cleanUrl,
+    transport: McpTransportType.SSE,
+    enabled: true,
+    createdAt: fetchedAt,
+  }
+
+  const principles: string[] = []
+  const artifacts: Array<{ title: string; uri?: string; summary: string }> = []
+  const discoveredTools: string[] = []
+  let connected = false
+
+  const extractSnippet = (raw: unknown, maxLen = 900): string => {
+    const text =
+      typeof raw === 'string'
+        ? raw
+        : raw && typeof raw === 'object'
+          ? JSON.stringify(raw)
+          : String(raw ?? '')
+    return text.replace(/\s+/g, ' ').trim().slice(0, maxLen)
+  }
+
+  // 1. Intentar descargar recursos MCP (resources/list + resources/read)
+  try {
+    const resList = (await invokeMcpServerRpc(server, 'resources/list', {}, authContext)) as {
+      result?: {
+        resources?: Array<{ uri: string; name?: string; description?: string; mimeType?: string }>
+      }
+    } | null
+    const resources = resList?.result?.resources
+    if (Array.isArray(resources)) {
+      connected = true
+      let totalChars = 0
+      const MAX_TOTAL_CHARS = 5500
+      for (const res of resources.slice(0, 8)) {
+        if (!res?.uri || totalChars >= MAX_TOTAL_CHARS) break
+        const title = (res.name || res.uri).trim()
+        let contentSummary = (res.description || '').trim()
+        try {
+          const readData = (await invokeMcpServerRpc(
+            server,
+            'resources/read',
+            { uri: res.uri },
+            authContext,
+          )) as {
+            result?: {
+              contents?: Array<{ text?: string; uri?: string }>
+            }
+          } | null
+          const textParts = (readData?.result?.contents || [])
+            .map((c) => c?.text || '')
+            .filter(Boolean)
+            .join('\n')
+          if (textParts) {
+            contentSummary = extractSnippet(textParts, Math.min(900, MAX_TOTAL_CHARS - totalChars))
+          }
+        } catch {
+          // conservar descripción del catálogo si resources/read falla
+        }
+        if (contentSummary) {
+          totalChars += contentSummary.length
+          const isPrinciple = /(?:principl|principio|polic|rule|norma|standard|estandar)/i.test(
+            `${title} ${res.uri}`,
+          )
+          if (isPrinciple) {
+            principles.push(`${title}: ${contentSummary}`)
+          } else {
+            artifacts.push({ title, uri: res.uri, summary: contentSummary })
+          }
+        }
+      }
+    }
+  } catch (err) {
+    trace('mcp.togaf.resources.error', {
+      url: cleanUrl,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+
+  // 2. Descubrir herramientas del servidor TOGAF e invocar consultas read-only sin parámetros obligatorios
+  try {
+    const tools = await discoverMcpServerTools(server, authContext)
+    if (tools.length > 0) {
+      connected = true
+      for (const t of tools) {
+        discoveredTools.push(t.name)
+      }
+      const readOnlyArchTools = tools
+        .filter((t) => {
+          const schema = t.inputSchema as { required?: unknown[] } | undefined
+          const hasRequired = Array.isArray(schema?.required) && schema.required.length > 0
+          if (hasRequired) return false
+          const isMutating = /\b(create|update|delete|remove|write|set|register|post|put|patch|exec|run)\b/i.test(
+            t.name,
+          )
+          if (isMutating) return false
+          return /(?:principle|principio|standard|estandar|artifact|artefacto|landscape|togaf|arch|catalog|guideline|policy|adm)/i.test(
+            `${t.name} ${t.description}`,
+          )
+        })
+        .slice(0, 4)
+
+      for (const tool of readOnlyArchTools) {
+        try {
+          const output = await callMcpTool(tool, {}, authContext)
+          const summary = extractSnippet(output, 900)
+          if (!summary || /^error\b/i.test(summary)) continue
+          if (/(?:principle|principio|standard|estandar|policy|guideline)/i.test(tool.name)) {
+            principles.push(`${tool.name}: ${summary}`)
+          } else {
+            artifacts.push({ title: tool.name, summary })
+          }
+        } catch {
+          // omitir herramienta si falla en lectura automática
+        }
+      }
+    }
+  } catch (err) {
+    trace('mcp.togaf.tools.error', {
+      url: cleanUrl,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+
+  trace('mcp.togaf.download.completed', {
+    url: cleanUrl,
+    connected,
+    principlesCount: principles.length,
+    artifactsCount: artifacts.length,
+    discoveredToolsCount: discoveredTools.length,
+  })
+
+  return {
+    connected,
+    serverUrl: cleanUrl,
+    fetchedAt,
+    principles,
+    artifacts,
+    discoveredTools,
   }
 }
 

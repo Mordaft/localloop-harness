@@ -198,7 +198,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
                 id: {
                   type: 'string',
                   description:
-                    'Identificador único del componente en PascalCase con separador "." para espacios de nombres (ej. "Workboard.DomainCore", "Workboard.Ui.Kanban"). No se admiten duplicados.',
+                    'Identificador único del componente en PascalCase con separador "." para espacios de nombres (ej. "Workboard.Core", "Workboard.Ui"). No se admiten duplicados.',
                 },
                 name: { type: 'string', description: 'Nombre descriptivo del componente.' },
                 description: { type: 'string', description: 'Responsabilidad arquitectónica del componente.' },
