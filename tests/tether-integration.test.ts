@@ -289,7 +289,7 @@ async function runTetherIntegrationTests(): Promise<void> {
       // 3) Normalización de alias del LLM ("powershell" -> "powershell.exe", "bash" -> "git-bash")
       assert(
         resolveTetherShell({ requestedShell: 'powershell', command: 'Get-Location', tool: winSessionExecTool }) ===
-          'powershell.exe',
+        'powershell.exe',
         'Debe normalizar alias "powershell" al valor exacto del enum "powershell.exe"',
       )
       assert(
@@ -321,13 +321,21 @@ async function runTetherIntegrationTests(): Promise<void> {
       )
 
       // 5) Verificar que el suplemento de prompt para el LLM incluye el mandato explícito de `shell` y el enum detectado
+      //    en los roles autorizados a ejecutar CLI (UnitTest_Engineer / Project_Scaffolder) y NO se filtra a Component_Implementer (Paso 3.1)
+      const unitTestSupplement = buildRoleMcpPromptSupplementFromAssignment(
+        report.roleAssignments['UnitTest_Engineer'],
+      )
+      assert(
+        unitTestSupplement.includes('PARÁMETRO OBLIGATORIO `shell` EN CADA EJECUCIÓN') &&
+        unitTestSupplement.includes('`powershell.exe`, `cmd.exe`, `git-bash`'),
+        'El suplemento MCP de UnitTest_Engineer debe instruir sobre el parámetro obligatorio `shell` y listar el enum del host',
+      )
       const implSupplement = buildRoleMcpPromptSupplementFromAssignment(
         report.roleAssignments['Component_Implementer'],
       )
       assert(
-        implSupplement.includes('PARÁMETRO OBLIGATORIO `shell` EN CADA EJECUCIÓN') &&
-          implSupplement.includes('`powershell.exe`, `cmd.exe`, `git-bash`'),
-        'El suplemento MCP del rol debe instruir sobre el parámetro obligatorio `shell` y listar el enum del host',
+        implSupplement === '',
+        'Component_Implementer (Paso 3.1) no debe recibir el suplemento MCP de Tether CLI',
       )
 
       // 6) Simular servidor real Mordaft/tether que RECHAZA llamadas sin `shell` o con `shell mismatch`
