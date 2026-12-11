@@ -170,14 +170,14 @@ async function runTests() {
 
     // 3. Sin FileSystemDirectoryHandle (simulando reanudación tras recargar navegador),
     //    writeWorkspaceFileDirect debe persistir en disco usando el fallback de Tether MCP
-    assert.strictEqual(
-      tetherWrites.length,
-      1,
+    assert.ok(
+      tetherWrites.length >= 1,
       'Sin activeDirectoryHandle, writeWorkspaceFileDirect debe invocar el fallback de escritura vía Tether',
     )
-    assert.strictEqual(tetherWrites[0].path, expectedSpecPath)
-    assert.strictEqual(tetherWrites[0].workspacePath, 'C:/Users/alvar/Documents/Prueba 26')
-    assert.ok(tetherWrites[0].content.includes('C18'))
+    const specWrite = tetherWrites.find((w) => w.path === expectedSpecPath)
+    assert.ok(specWrite, 'La especificación técnica debe persistirse vía fallback Tether en expectedSpecPath')
+    assert.strictEqual(specWrite.workspacePath, 'C:/Users/alvar/Documents/Prueba 26')
+    assert.ok(specWrite.content.includes('C18'))
 
     // 4. Fase 1.5 debe persistir EVIDENCIA_SCAFFOLDING.md bajo `project.rootDir` ("workboard-ai-app"), no `projectId` ("web")
     tetherWrites.length = 0

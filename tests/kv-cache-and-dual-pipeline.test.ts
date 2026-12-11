@@ -330,27 +330,61 @@ async function runTests() {
           comp_a: {
             id: 'comp_a',
             name: 'Componente A',
-            description: 'Base ya diseñada',
+            description: 'Base pendiente de implementar',
             dependsOn: [],
-            status: 'DESIGN_APPROVED' as const,
+            status: 'READY' as const,
           },
           comp_b: {
             id: 'comp_b',
             name: 'Componente B',
-            description: 'Pendiente de diseño',
+            description: 'Depende de comp_a',
             dependsOn: ['comp_a'],
-            status: 'READY' as const,
+            status: 'BLOCKED' as const,
           },
         },
       } as unknown as SDLCStateType
 
-      const seqRes = await node_component_scheduler(baseSchedulerState)
-      assert.strictEqual(seqRes.parallelDesignComponentId, null)
-      assert.strictEqual(seqRes.parallelBuildComponentId, null)
-      assert.strictEqual(seqRes.activeComponentId, 'comp_b', 'En modo secuencial prioriza cerrar oleada de diseño Fase 2')
-      assert.strictEqual(seqRes.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+      const step1Res = await node_component_scheduler(baseSchedulerState)
+      assert.strictEqual(step1Res.parallelDesignComponentId, null)
+      assert.strictEqual(step1Res.parallelBuildComponentId, null)
+      assert.strictEqual(step1Res.activeComponentId, 'comp_a', 'Fase 2 unificada despacha comp_a (raíz) primero')
+      assert.strictEqual(step1Res.currentPhase, '2_TECHNICAL_DESIGN_GATE')
 
-      // Caso 4B: Endpoint coding independiente -> SÍ activa Pipeline Dual (`primary` comp_b + `coding` comp_a)
+      // Una vez comp_a está VERIFIED, despacha comp_b a Fase 2 Implementación
+      const step2Res = await node_component_scheduler({
+        phase1_5ScaffoldingCompleted: true,
+        componentsGraph: {
+          comp_a: {
+            id: 'comp_a',
+            name: 'Componente A',
+            description: 'Implementado en Fase 2',
+            dependsOn: [],
+            status: 'VERIFIED' as const,
+          },
+          comp_b: {
+            id: 'comp_b',
+            name: 'Componente B',
+            description: 'Desbloqueado por comp_a',
+            dependsOn: ['comp_a'],
+            status: 'BLOCKED' as const,
+          },
+        },
+      } as unknown as SDLCStateType)
+      assert.strictEqual(step2Res.activeComponentId, 'comp_b', 'Despacha comp_b a Fase 2 cuando comp_a ya está VERIFIED')
+      assert.strictEqual(step2Res.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+
+      // Cuando ambos están VERIFIED -> pasa a Fase 3 global QA Tester & Builder
+      const step3Res = await node_component_scheduler({
+        phase1_5ScaffoldingCompleted: true,
+        componentsGraph: {
+          comp_a: { id: 'comp_a', name: 'Componente A', description: 'OK', dependsOn: [], status: 'VERIFIED' as const },
+          comp_b: { id: 'comp_b', name: 'Componente B', description: 'OK', dependsOn: ['comp_a'], status: 'VERIFIED' as const },
+        },
+      } as unknown as SDLCStateType)
+      assert.strictEqual(step3Res.currentPhase, '3_COMPONENT_CONSTRUCTION')
+      assert.strictEqual(step3Res.activeSkill, 'QA_Tester_Builder')
+      assert.strictEqual(step3Res.activeComponentId, null)
+
       const dualCfg = saveLlmConfig({
         ...defaultLlmConfig,
         baseUrl: 'http://primary.local:11434/v1',
@@ -363,12 +397,7 @@ async function runTests() {
         },
       })
       assert.strictEqual(isIndependentCodingRuntimeConfigured(dualCfg), true)
-
-      const dualRes = await node_component_scheduler(baseSchedulerState)
-      assert.strictEqual(dualRes.parallelDesignComponentId, 'comp_b', 'Rama primary debe diseñar comp_b')
-      assert.strictEqual(dualRes.parallelBuildComponentId, 'comp_a', 'Rama coding debe construir comp_a')
-      assert.strictEqual(dualRes.componentsGraph?.comp_b.status, 'IN_DESIGN')
-      console.log('✓ Test 4: component_scheduler activa Pipeline Dual únicamente cuando codingModel corre en endpoint independiente.')
+      console.log('✓ Test 4: component_scheduler unificado (Fase 2 por componente -> Fase 3 QA global) verificado.')
     }
 
     console.log('✓ Todas las pruebas de KV Cache y Pipeline Dual pasaron exitosamente.')

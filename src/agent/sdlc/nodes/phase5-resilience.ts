@@ -1,13 +1,21 @@
 import { trace } from '../../../diagnostics'
 import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
-import type { ProjectProgressEvent, RcaDiagnosis, SDLCStateType } from '../../sdlc-state'
+import type {
+  ComponentInterfaceDigest,
+  GeneratedComponentFile,
+  ProjectProgressEvent,
+  RcaDiagnosis,
+  SDLCStateType,
+} from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
   formatE2eInterfaceAtlasMarkdown,
 } from '../../context/context-assembler'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import { recordAndPersistLearnedGuardrail } from '../../context/error-learning'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
+import { getSubAgentToolSpecs } from '../execution/subagent-file-worker'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 
@@ -46,8 +54,10 @@ export function formatProductionGateEvidenceForContext(e2eEvidences: any): strin
  * (comentarios del stakeholder, errores de pruebas unitarias, fallos del Gate de Fase 4, E2E, simulaciones y deuda técnica).
  */
 export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
+  const qaReport = state.qaBuildReport
+  const isQaReportFailure = qaReport?.passed === false
   const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
-  const isAutomatedPhase4GateFailure = productionGate?.passed === false
+  const isAutomatedPhase4GateFailure = isQaReportFailure || productionGate?.passed === false
 
   const stakeholderFeedback = isAutomatedPhase4GateFailure
     ? state.businessApproval?.stakeholderComments?.trim() || ''
@@ -249,107 +259,59 @@ export function identifyTargetComponentForRemediation(
 }
 
 /**
- * NODO 5: Bucle de Resiliencia Estratégica (RCA -> Re-especificación -> Backlog)
- * Deriva el resultado de evidencias existentes (no de textos o diagnósticos prefijados).
+ * NODO 5: Resiliencia Estratégica — RCA & Resolución de Errores (Equivalente a Fase 2 en modo `fix`)
+ * - Cuando proviene de fallos técnicos del Informe QA & Build de Fase 3 / Gate de Fase 4:
+ *   analiza la causa raíz, diseña la resolución indicando qué arreglar en cada fichero con error
+ *   e invoca obligatoriamente `sub_agent` (`mode: "fix"`) + `sub_agent_working` (timeout 30s),
+ *   actualizando el grafo/digests y retornando directamente a Fase 3 (QA Tester & Builder).
+ * - Cuando proviene de un rechazo puro de requisitos de negocio (sin defecto técnico):
+ *   genera el RCA e ítem de backlog y retorna a Fase 1 para re-planificar.
  */
 export async function node_phase5_resilience(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
-  trace('[SDLCGraph] Activando bucle de resiliencia: derivando RCA de evidencias existentes...')
+  trace('[SDLCGraph] Activando Fase 5 (RCA & Resolución de Errores)...')
   const engram = await getPersistentEngram()
 
-  // Derivar diagnóstico RCA real a partir de las evidencias acumuladas
   const derivedRca = deriveRcaFromEvidence(state)
-
+  const qaReport = state.qaBuildReport
   const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
   const productionGateEvidenceMd = formatProductionGateEvidenceForContext(state.e2eEvidences)
+  const qaReportEvidenceMd = qaReport?.summaryMarkdown || ''
+
   const stakeholderFeedback =
-    productionGate?.passed === false
+    qaReport?.passed === false || productionGate?.passed === false
       ? state.businessApproval?.stakeholderComments?.trim() || ''
       : state.businessApproval?.stakeholderComments?.trim() ||
         messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim() ||
         ''
 
-  // Determinar estrategia de remediación:
-  // - Modo 2 (Iteración transversal Fase 2 + Fase 3): cuando el bloqueo proviene del Gate de Calidad de Fase 4,
-  //   los errores suelen cruzar múltiples componentes ya VERIFIED. En lugar de resetear el DAG en cascada,
-  //   creamos una tarea transversal dedicada (remediationScope: 'cross_component_integration') que recorre
-  //   Fase 2 (diseño quirúrgico multi-archivo) -> Fase 3 (corrección coordinada + validación global) -> Fase 4.
-  // - Modo 1 (Remediación localizada): para fallos de un único componente / rechazo manual acotado.
-  const isCrossComponentPhase4Remediation = productionGate?.passed === false
-  const updatedGraph = { ...state.componentsGraph }
-  const updatedUnitEvidences = { ...state.unitEvidences }
-  let targetCompId: string | null = null
+  const isTechnicalFixMode =
+    qaReport?.passed === false ||
+    productionGate?.passed === false ||
+    derivedRca.rootCauseCategory === 'TECH_DEFECT'
 
-  if (isCrossComponentPhase4Remediation) {
-    const existingCrossRemedyCount = Object.values(updatedGraph).filter(
-      (c) => c.remediationScope === 'cross_component_integration',
-    ).length
-    const iterNum = Math.max((state.iterationNumber || 1) + 1, existingCrossRemedyCount + 2)
-    const remedyId = `integration_remedy_iter_${iterNum}`
-    const implicatedPaths: string[] = Array.isArray(productionGate?.implicatedPaths)
-      ? productionGate.implicatedPaths.filter((p: unknown): p is string => typeof p === 'string' && p.trim().length > 0)
-      : []
+  const implicatedPaths = Array.from(
+    new Set<string>([
+      ...(qaReport?.allImplicatedPaths || []),
+      ...(Array.isArray(productionGate?.implicatedPaths) ? productionGate.implicatedPaths : []),
+    ]),
+  ).filter(Boolean)
 
-    updatedGraph[remedyId] = {
-      id: remedyId,
-      name: `Remediación Transversal de Integración (Iter. ${iterNum})`,
-      description:
-        derivedRca.remedyRecommendation ||
-        'Resolver de forma coordinada los errores de integración, contratos y regresión detectados en el Gate de Producción de Fase 4 sin alterar el alcance de los componentes ya verificados.',
-      dependsOn: [],
-      status: 'READY',
-      remediationScope: 'cross_component_integration',
-      targetPath: implicatedPaths[0],
-      targetPaths: implicatedPaths,
-    }
-    targetCompId = remedyId
-  } else {
-    targetCompId = identifyTargetComponentForRemediation(state, stakeholderFeedback)
-    if (targetCompId && updatedGraph[targetCompId]) {
-      updatedGraph[targetCompId] = {
-        ...updatedGraph[targetCompId],
-        status: 'READY',
-      }
-      delete updatedUnitEvidences[targetCompId]
-
-      // Bloquear componentes dependientes para que se re-evalúen en el DAG
-      for (const other of Object.values(updatedGraph)) {
-        if (other.dependsOn?.includes(targetCompId) && other.status === 'VERIFIED') {
-          other.status = 'BLOCKED'
-          delete updatedUnitEvidences[other.id]
-        }
-      }
-    } else if (!targetCompId && Object.keys(updatedGraph).length > 0) {
-      const remedyId = `comp_remedy_${Date.now().toString(36)}`
-      updatedGraph[remedyId] = {
-        id: remedyId,
-        name: derivedRca.newBacklogItem?.title || 'Remediación de Defectos',
-        description: derivedRca.remedyRecommendation || 'Corregir defectos de compilación y validar en pruebas.',
-        dependsOn: [],
-        status: 'READY',
-        targetPath: 'src/components/remedy.ts',
-      }
-      targetCompId = remedyId
-    }
-  }
-
+  const targetCompId = identifyTargetComponentForRemediation(state, stakeholderFeedback)
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'RootCause_Analyzer',
   })
 
-  const fallbackResilience = () => ({
-    content:
-      `### 🔄 Fase 5: Bucle de Resiliencia Estratégica (RCA)\n\n` +
-      `Se ha analizado la evidencia acumulada tras el dictamen de negocio y las pruebas:\n\n` +
-      `* **Diagnóstico RCA Derivado:** ${derivedRca.failureSummary}\n` +
-      `* **Causa Raíz:** \`${derivedRca.rootCauseCategory}\` — ${derivedRca.detail}\n` +
-      `* **Acción Correctiva:** ${derivedRca.remedyRecommendation}\n` +
-      `* **Nuevo Ítem de Backlog:** \`${derivedRca.newBacklogItem?.title}\`\n\n` +
-      `> 🔁 **Realimentación:** El ciclo retorna a la Fase 1 para re-planificar el sprint con las nuevas especificaciones derivadas de la evidencia.`,
-    thought: `Analizando causa raíz a partir de evidencias reales... Categoría: ${derivedRca.rootCauseCategory}`,
-  })
+  const subagentToolSpecs = getSubAgentToolSpecs()
+  const phase5Tools = [...resolvedSkill.tools]
+  if (isTechnicalFixMode) {
+    for (const spec of subagentToolSpecs) {
+      if (!phase5Tools.some((t) => t.function.name === spec.function.name)) {
+        phase5Tools.push(spec)
+      }
+    }
+  }
 
-  // Destilar y persistir lección aprendida (alcance global o componente) antes de re-entrar a Fase 3/Fase 1
   const learnedFromRca = await recordAndPersistLearnedGuardrail({
     sessionId: state.sessionId,
     scopeHint: 'rca',
@@ -370,14 +332,45 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
           .join('\n')}`
       : ''
 
+  const nextCycleCount = isTechnicalFixMode ? (state.phase5RcaCycles ?? 0) + 1 : state.phase5RcaCycles ?? 0
+  const codingRulesMap = state.projectCodingRules || {}
+  const defaultCodingRules =
+    (state.projects?.[0]?.projectId ? codingRulesMap[state.projects[0].projectId] : undefined) ||
+    Object.values(codingRulesMap)[0]
+  const defaultProjectRoot =
+    state.projects?.length === 1 && state.projects[0].rootDir !== '.' ? state.projects[0].rootDir : undefined
+
+  const fallbackResilience = () => ({
+    content:
+      `### 🔄 Fase 5: RCA & Resolución de Errores${isTechnicalFixMode ? ` (Ciclo #${nextCycleCount})` : ''}\n\n` +
+      `* **Diagnóstico RCA Derivado:** ${derivedRca.failureSummary}\n` +
+      `* **Causa Raíz:** \`${derivedRca.rootCauseCategory}\` — ${derivedRca.detail}\n` +
+      `* **Plan de Resolución:** ${derivedRca.remedyRecommendation}\n` +
+      (implicatedPaths.length > 0
+        ? `* **Ficheros con error identificados:** ${implicatedPaths.map((p) => `\`${p}\``).join(', ')}\n`
+        : '') +
+      `\n> 🔁 **Siguiente paso:** ${
+        isTechnicalFixMode
+          ? 'Tras aplicar las correcciones mediante `sub_agent` (modo `fix`), se retorna a **Fase 3 (QA Tester & Builder)** para revalidar el build y todas las pruebas unitarias.'
+          : 'El ciclo retorna a Fase 1 para re-planificar el alcance de negocio.'
+      }`,
+    thought: `Analizando causa raíz y diseñando resolución de errores (ciclo #${nextCycleCount})...`,
+  })
+
   const phase5Assembled = assemblePhaseContext({
     state,
     sdlcPhase: '5_STRATEGIC_RESILIENCE',
     roleId: 'RootCause_Analyzer',
     rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: `Tu función es diagnosticar las razones exactas del rechazo o fallo analizando estrictamente las evidencias existentes del proyecto, sin inventar causas ni usar textos prefijados.`,
+    roleAddendum: isTechnicalFixMode
+      ? `MODO FASE 5 RCA & RESOLUCIÓN (EQUIVALENTE A FASE 2 PARA CORRECCIÓN DE ERRORES):
+1. Analiza estrictamente los errores del Informe QA & Build de Fase 3 y diseña la resolución concreta indicando qué arreglar en CADA fichero con error.
+2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\` (\`mode: "fix"\`): por CADA fichero (código y/o test) que requiera corrección, invoca la herramienta asíncrona \`sub_agent\` con \`mode: "fix"\`, indicando \`id_componente\`, \`ruta_codigo\` / \`ruta_test\`, \`errores_a_corregir\` e \`instrucciones_reparacion\` exactas (el harness inyecta automáticamente el contenido actual del fichero desde disco, las reglas [S5] y las lecciones aprendidas). Puedes invocarla tantas veces como necesites sin límite.
+3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "__all__" })\` hasta que \`pending === 0\` y verifica que todos los ficheros implicados han sido corregidos.
+4. NO pegues bloques de código fuente en la conversación.`
+      : `Tu función es diagnosticar las razones exactas del rechazo de negocio analizando estrictamente las evidencias existentes y proponer la re-especificación para Fase 1.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    allowedToolNames: phase5Tools.map((t) => t.function.name),
     componentId: targetCompId || undefined,
     engramSliceMarkdown: `${rcaAtlasMarkdown}${priorRcaSummary}`.trim(),
     ephemeralTaskPrompt: `Evidencias existentes:
@@ -385,51 +378,137 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 - Categoría causa raíz: ${derivedRca.rootCauseCategory}
 - Detalle de evidencia: ${derivedRca.detail}
 - Acción correctiva propuesta: ${derivedRca.remedyRecommendation}
-- Componente objetivo de remediación: ${targetCompId || 'Re-planificación global'}
-- Nuevo ítem backlog: ${derivedRca.newBacklogItem?.title}
-${productionGateEvidenceMd ? `\n${productionGateEvidenceMd}\n` : ''}
-Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada de las evidencias y la acción correctiva.`,
+- Ficheros implicados detectados: ${implicatedPaths.length > 0 ? implicatedPaths.join(', ') : '(analizar salida completa abajo)'}
+${qaReportEvidenceMd ? `\n[INFORME QA TESTER & BUILD — FASE 3]\n${qaReportEvidenceMd}\n` : ''}${productionGateEvidenceMd ? `\n${productionGateEvidenceMd}\n` : ''}
+${
+  isTechnicalFixMode
+    ? `Diseña la resolución de los errores, invoca \`sub_agent\` (\`mode: "fix"\`) por cada fichero que deba corregirse y sincroniza con \`sub_agent_working\` hasta \`pending === 0\`.`
+    : `Redacta el informe formal de RCA en Markdown explicando la causa raíz de negocio y la acción correctiva para Fase 1.`
+}`,
   })
 
   const llmResilience = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: isTechnicalFixMode
+      ? `Fase 5: RCA & Resolución de Errores (Ciclo #${nextCycleCount})`
+      : `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '5_STRATEGIC_RESILIENCE',
     roleId: 'RootCause_Analyzer',
+    modelProfile: 'primary',
+    projectRootDir: defaultProjectRoot,
     assembledContext: phase5Assembled,
     systemPrompt: phase5Assembled.systemPrompt,
     userPrompt: phase5Assembled.userPrompt,
-    tools: resolvedSkill.tools,
+    tools: phase5Tools,
+    maxToolIterations: 6,
+    unlimitedSubagentIterations: isTechnicalFixMode,
+    subagentEnrichment: isTechnicalFixMode
+      ? {
+          sessionId: state.sessionId,
+          projectRootDir: defaultProjectRoot,
+          codingRules: defaultCodingRules,
+          learnedGuardrails: [
+            ...(state.learnedGuardrails || []),
+            ...(learnedFromRca ? [learnedFromRca] : []),
+          ],
+          defaultMode: 'fix',
+        }
+      : undefined,
     defaultFallback: fallbackResilience,
   })
 
+  // Sincronizar los ficheros corregidos por `sub_agent` en `componentsGraph` y refrescar sus digests de interfaz
+  const fixedFiles: GeneratedComponentFile[] = llmResilience.subagentFiles || []
+  const updatedGraph = { ...state.componentsGraph }
+  const updatedDigests: Record<string, ComponentInterfaceDigest> = {
+    ...(state.componentInterfaceDigests || {}),
+  }
+
+  if (fixedFiles.length > 0) {
+    const touchedCompIds = new Set<string>()
+    for (const fixedFile of fixedFiles) {
+      let matchedOwner = false
+      for (const [cid, cNode] of Object.entries(updatedGraph)) {
+        const existingFiles = cNode.files || []
+        const idx = existingFiles.findIndex((f) => f.path === fixedFile.path)
+        if (idx >= 0) {
+          const nextFiles = [...existingFiles]
+          nextFiles[idx] = fixedFile
+          updatedGraph[cid] = { ...cNode, files: nextFiles, status: 'VERIFIED' }
+          touchedCompIds.add(cid)
+          matchedOwner = true
+          break
+        }
+        if (cNode.targetPath === fixedFile.path || cNode.targetPaths?.includes(fixedFile.path)) {
+          updatedGraph[cid] = {
+            ...cNode,
+            files: [...existingFiles, fixedFile],
+            status: 'VERIFIED',
+          }
+          touchedCompIds.add(cid)
+          matchedOwner = true
+          break
+        }
+      }
+      if (!matchedOwner && targetCompId && updatedGraph[targetCompId]) {
+        const owner = updatedGraph[targetCompId]
+        updatedGraph[targetCompId] = {
+          ...owner,
+          files: [...(owner.files || []), fixedFile],
+          targetPaths: Array.from(new Set([...(owner.targetPaths || []), fixedFile.path])),
+          status: 'VERIFIED',
+        }
+        touchedCompIds.add(targetCompId)
+      }
+    }
+
+    for (const cid of touchedCompIds) {
+      const cNode = updatedGraph[cid]
+      if (cNode) {
+        updatedDigests[cid] = extractComponentInterfaceDigest({
+          component: cNode,
+          approvedDesign: state.technicalDesigns?.[cid]?.[0],
+        })
+      }
+    }
+  }
+
+  const fixSummaryLines = llmResilience.subagentSummaryLines || []
+  const fixSummaryBlock =
+    fixSummaryLines.length > 0
+      ? `\n\n---\n### 🛠️ Correcciones Aplicadas (Sub-Agentes)\n${fixSummaryLines.map((l) => `- ${l}`).join('\n')}`
+      : ''
+
   const resilienceMsg = {
     role: 'assistant' as const,
-    content: llmResilience.content,
+    content: `${llmResilience.content}${fixSummaryBlock}`,
     thought: llmResilience.thought,
   }
 
   await engram.save({
-    title: 'Informe de Análisis de Causa Raíz (RCA)',
+    title: 'Informe de Análisis de Causa Raíz y Resolución (RCA)',
     type: 'strategic_resilience',
     project: 'localloop',
     tags: ['strategic_resilience', 'rca_findings', 'backlog'],
     records: [
       {
         title: 'rca_diagnosis',
-        content: JSON.stringify(derivedRca, null, 2),
+        content: JSON.stringify(
+          { ...derivedRca, cycle: nextCycleCount, fixedFiles: fixedFiles.map((f) => f.path) },
+          null,
+          2,
+        ),
       },
     ],
   })
 
-  // Inyectar el nuevo ítem al plan de proyecto
   const updatedBacklog = [
     ...(state.projectPlan?.backlog || []),
     {
       id: derivedRca.newBacklogItem!.id,
       title: derivedRca.newBacklogItem!.title,
       priority: derivedRca.newBacklogItem!.priority,
-      status: 'PLANNED_REMEDY',
+      status: isTechnicalFixMode ? 'FIXED_PENDING_QA' : 'PLANNED_REMEDY',
     },
   ]
 
@@ -437,13 +516,17 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
     id: `EV-RESILIENCE-${Date.now()}`,
     timestamp: new Date().toISOString(),
     type: 'BACKLOG_UPDATED',
-    evidenceSummary: `Nueva historia de remediación agregada al backlog tras RCA: ${derivedRca.newBacklogItem!.title}`,
+    evidenceSummary: isTechnicalFixMode
+      ? `Fase 5 RCA (ciclo #${nextCycleCount}): corregidos ${fixedFiles.length} fichero(s); retornando a Fase 3 QA & Builder.`
+      : `Nueva historia de remediación agregada al backlog tras RCA: ${derivedRca.newBacklogItem!.title}`,
   }
 
   await emitSDLCProgress(
     state.sessionId,
     resilienceMsg,
-    'Ejecutando bucle de resiliencia RCA con evidencias reales...',
+    isTechnicalFixMode
+      ? `Fase 5 RCA (ciclo #${nextCycleCount}): ${fixedFiles.length} fichero(s) corregido(s), revalidando en Fase 3...`
+      : 'Ejecutando bucle de resiliencia RCA hacia Fase 1...',
     '5_STRATEGIC_RESILIENCE',
   )
 
@@ -452,10 +535,12 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
         phaseName: '5_STRATEGIC_RESILIENCE',
-        artifactTitle: 'Diagnóstico RCA y Realimentación de Resiliencia',
+        artifactTitle: `RCA & Resolución de Errores — Ciclo #${nextCycleCount}`,
         artifactType: 'strategic_resilience',
         payload: {
           rcaDiagnosis: derivedRca,
+          cycleNumber: nextCycleCount,
+          fixedFiles: fixedFiles.map((f) => f.path),
           newBacklogItem: derivedRca.newBacklogItem,
         },
         tags: ['resilience', 'rca', derivedRca.rootCauseCategory.toLowerCase()],
@@ -468,46 +553,23 @@ Redacta el informe formal de RCA en Markdown explicando la causa raíz derivada 
   return {
     rcaDiagnosis: derivedRca,
     rcaHistory: [derivedRca],
+    phase5RcaCycles: nextCycleCount,
     ...(learnedFromRca ? { learnedGuardrails: [learnedFromRca] } : {}),
     projectPlan: {
       milestones: state.projectPlan?.milestones || [],
       backlog: updatedBacklog,
     },
     componentsGraph: updatedGraph,
-    unitEvidences: updatedUnitEvidences,
-    businessApproval: null, // Resetear la aprobación pendiente para que no se auto-rechace en la siguiente iteración
+    componentInterfaceDigests: updatedDigests,
+    qaBuildReport: null,
+    businessApproval: null,
     e2eEvidences: null,
+    pendingManualResolutionHitl: null,
     progressEvents: [...(state.progressEvents || []), progressEvent],
-    phaseEphemeralContext:
-      productionGate?.passed === false
-        ? {
-            phase4GateRemediation: {
-              crossComponentMode: true,
-              targetComponentId: targetCompId || undefined,
-              usedTether: Boolean(productionGate.usedTether),
-              command: productionGate.command || '',
-              implicatedPaths: Array.isArray(productionGate.implicatedPaths)
-                ? productionGate.implicatedPaths
-                : [],
-              stages: Array.isArray(productionGate.stages) ? productionGate.stages : [],
-              diagnosticOutput: String(
-                productionGate.diagnosticOutput || state.e2eEvidences?.error || '',
-              ).slice(0, 2600),
-              formattedEvidenceMarkdown: productionGateEvidenceMd,
-            },
-          }
-        : {},
+    phaseEphemeralContext: {},
     messages: [...state.messages, resilienceMsg],
-    currentPhase: isCrossComponentPhase4Remediation
-      ? '2_TECHNICAL_DESIGN_GATE'
-      : targetCompId
-        ? '3_COMPONENT_CONSTRUCTION'
-        : '1_STRATEGY_AND_PLAN',
-    activeComponentId: targetCompId,
-    activeSkill: isCrossComponentPhase4Remediation
-      ? 'ComponentTechnical_Designer'
-      : targetCompId
-        ? 'Component_Implementer'
-        : 'GovernanceProject_Planner',
+    currentPhase: isTechnicalFixMode ? '3_COMPONENT_CONSTRUCTION' : '1_STRATEGY_AND_PLAN',
+    activeComponentId: null,
+    activeSkill: isTechnicalFixMode ? 'QA_Tester_Builder' : 'GovernanceProject_Planner',
   }
 }

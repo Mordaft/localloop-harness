@@ -352,17 +352,17 @@ async function runSDLCImprovementsTests() {
   assert.strictEqual(
     rcaNodeRes.currentPhase,
     '3_COMPONENT_CONSTRUCTION',
-    'La resiliencia ante un defecto técnico debe saltar a Fase 3 (Construcción & Tests)',
+    'La resiliencia ante un defecto técnico debe retornar a Fase 3 (QA Tester & Builder)',
   )
   assert.strictEqual(
     rcaNodeRes.activeComponentId,
-    'comp_billing',
-    'El componente afectado debe programarse como activeComponentId para desarrollo y pruebas',
+    null,
+    'Al retornar a Fase 3 global QA Tester & Builder, activeComponentId debe ser null',
   )
   assert.strictEqual(
-    rcaNodeRes.componentsGraph?.['comp_billing']?.status,
-    'READY',
-    'El componente afectado debe cambiar a estado READY para su reconstrucción',
+    rcaNodeRes.activeSkill,
+    'QA_Tester_Builder',
+    'Debe activar QA_Tester_Builder para revalidar build y tests tras el fix de Fase 5',
   )
   assert.strictEqual(
     rcaNodeRes.businessApproval,

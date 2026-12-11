@@ -244,14 +244,26 @@ function renderSubPillRow(pill: TimelinePill, isSelected: boolean): string {
 
 function renderComponentMiniPipeline(lane: TimelineLane): string {
   if (lane.laneType !== 'component') return ''
-  const stages: Array<{ nodeName: string; short: string }> = [
-    { nodeName: 'phase2_technical_design', short: 'F2 Diseño' },
-    { nodeName: 'phase2_gatekeeper', short: 'F2 Gate' },
-    { nodeName: 'phase3_implement_component', short: 'F3 Código' },
-    { nodeName: 'phase3_unit_tests', short: 'F3 Test' },
-  ]
+  const hasLegacyStages = lane.children.some(
+    (c) =>
+      c.nodeName === 'phase2_gatekeeper' ||
+      c.nodeName === 'phase3_implement_component' ||
+      c.nodeName === 'phase3_unit_tests',
+  )
+  const stages: Array<{ nodeName: string; short: string }> = hasLegacyStages
+    ? [
+        { nodeName: 'phase2_technical_design', short: 'F2 Diseño' },
+        { nodeName: 'phase2_gatekeeper', short: 'F2 Gate' },
+        { nodeName: 'phase3_implement_component', short: 'F3 Código' },
+        { nodeName: 'phase3_unit_tests', short: 'F3 Test' },
+      ]
+    : [{ nodeName: 'phase2_implement_component', short: 'F2 Impl (Sub-Agentes)' }]
   const chips = stages.map((stage) => {
-    const matches = lane.children.filter((c) => c.nodeName === stage.nodeName)
+    const matches = lane.children.filter(
+      (c) =>
+        c.nodeName === stage.nodeName ||
+        (stage.nodeName === 'phase2_implement_component' && c.nodeName === 'phase2_technical_design'),
+    )
     const latest = matches[matches.length - 1]
     const st = latest?.status ?? 'planned'
     const cls =
@@ -535,14 +547,31 @@ export function renderSdlcTimelineView(
                             let prefix = ''
                             if (lane.laneType === 'component' && !renderedComponentGroupHeader) {
                               renderedComponentGroupHeader = true
-                              const compLanesCount = visibleLanes.filter((l) => l.laneType === 'component').length
+                              const compLanes = visibleLanes.filter((l) => l.laneType === 'component')
+                              const compLanesCount = compLanes.length
+                              const isLegacyCompPipeline = compLanes.some((cl) =>
+                                cl.children.some(
+                                  (c) =>
+                                    c.nodeName === 'phase2_gatekeeper' ||
+                                    c.nodeName === 'phase3_implement_component' ||
+                                    c.nodeName === 'phase3_unit_tests',
+                                ),
+                              )
                               prefix = `
                                 <div class="flex flex-wrap items-center justify-between gap-2 bg-bg-elevated/30 px-4 py-1.5 border-y border-border-default/60 text-[10px]">
                                   <span class="font-bold uppercase tracking-wider text-primary">
-                                    Fases 2 y 3 · Diseño Técnico, Gatekeeper, Construcción y Pruebas Unitarias (${compLanesCount} componente${compLanesCount === 1 ? '' : 's'})
+                                    ${
+                                      isLegacyCompPipeline
+                                        ? `Fases 2 y 3 · Diseño Técnico, Gatekeeper, Construcción y Pruebas Unitarias (${compLanesCount} componente${compLanesCount === 1 ? '' : 's'})`
+                                        : `Fase 2 · Implementación de Componentes (Diseño + Sub-Agentes) (${compLanesCount} componente${compLanesCount === 1 ? '' : 's'})`
+                                    }
                                   </span>
                                   <span class="text-text-muted">
-                                    Haz clic en ▸ en cualquier componente para desplegar sus tiempos por sub-fase
+                                    ${
+                                      isLegacyCompPipeline
+                                        ? 'Haz clic en ▸ en cualquier componente para desplegar sus tiempos por sub-fase'
+                                        : 'Cada componente diseña y despacha sub-agentes por fichero; al terminar todos se ejecuta Fase 3 (QA Tester & Builder)'
+                                    }
                                   </span>
                                 </div>
                               `

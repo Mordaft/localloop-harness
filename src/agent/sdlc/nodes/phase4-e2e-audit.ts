@@ -20,12 +20,15 @@ import {
   formatE2eInterfaceAtlasMarkdown,
 } from '../../context/context-assembler'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
-import type {
-  ComponentInterfaceDigest,
-  ProjectFrameworkConfig,
-  ProjectProgressEvent,
-  SDLCStateType,
-  TechnicalDebtRecord,
+import {
+  MAX_PHASE5_RCA_CYCLES,
+  type ComponentInterfaceDigest,
+  type ManualResolutionHitlResponse,
+  type PendingManualResolutionHitl,
+  type ProjectFrameworkConfig,
+  type ProjectProgressEvent,
+  type SDLCStateType,
+  type TechnicalDebtRecord,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { messageContentToString } from '../../../llm/llm-client'
@@ -551,13 +554,48 @@ ${compListItems}
     await writeWorkspaceFileDirect(sf.path, sf.content)
   }
 
-  // 2.5 Gate Formal de Calidad para Producción (100% Read-Only: maxRepairIterations: 1 ejecuta
-  // exactamente 1 pasada de verificación sin auto-reparación; si falla, enruta a Fase 5 RCA -> Fase 2 -> Fase 3)
-  const compilationCheck = await verifyAndRepairApplicationCompilation(state, { maxRepairIterations: 1 })
+  // 2.5 Evaluación del Informe QA & Build de Fase 3 + Gate de Calidad para Producción (100% Read-Only)
+  const qaReport = state.qaBuildReport
+  const currentRcaCycles = state.phase5RcaCycles ?? 0
+  const compilationCheck =
+    qaReport && qaReport.passed === false
+      ? {
+          ok: false,
+          usedTether: qaReport.usedTether,
+          command: qaReport.projects.map((p) => p.buildCommand || p.testCommand).filter(Boolean).join(' ; '),
+          output: qaReport.summaryMarkdown,
+          error: qaReport.allErrors.join(' | ') || 'Errores reportados por Fase 3 (QA Tester & Builder).',
+          attempts: qaReport.cycleNumber,
+          repairedFiles: [] as string[],
+          qualityStages: qaReport.projects.flatMap((p) => [
+            {
+              stage: `Build (${p.projectName})`,
+              command: p.buildCommand,
+              ok: p.buildOk,
+              skipped: false,
+              outputSummary: p.buildOutputSummary,
+            },
+            {
+              stage: `Unit Tests (${p.projectName})`,
+              command: p.testCommand,
+              ok: p.testsOk,
+              skipped: false,
+              outputSummary: p.testOutputSummary,
+            },
+          ]),
+          staticAudit: undefined,
+          learnedGuardrails: undefined,
+          updatedDigests: undefined,
+          toolName: qaReport.usedTether ? 'tether_cli' : undefined,
+        }
+      : await verifyAndRepairApplicationCompilation(state, { maxRepairIterations: 1 })
+
   if (!compilationCheck.ok) {
-    const failureSource = compilationCheck.usedTether
-      ? `Gate de Producción Tether CLI (\`${compilationCheck.command}\`)`
-      : 'Auditoría Estática de Integración entre Componentes'
+    const failureSource = qaReport && !qaReport.passed
+      ? `Informe Fase 3 QA Tester & Builder (Ciclo #${qaReport.cycleNumber})`
+      : compilationCheck.usedTether
+        ? `Gate de Producción Tether CLI (\`${compilationCheck.command}\`)`
+        : 'Auditoría Estática de Integración entre Componentes'
     const fullDiagnosticOutput = (
       compilationCheck.output ||
       compilationCheck.error ||
@@ -569,8 +607,8 @@ ${compListItems}
       fullDiagnosticOutput.slice(0, 1800)
     ).slice(0, 1800)
 
-    // Extraer rutas de archivos implicados (de auditoría estática y de la salida del compilador/test runner)
-    const implicatedPathsSet = new Set<string>()
+    // Extraer rutas de archivos implicados (del QaBuildReport, auditoría estática y salida del compilador/test runner)
+    const implicatedPathsSet = new Set<string>(qaReport?.allImplicatedPaths || [])
     for (const issue of compilationCheck.staticAudit?.issues || []) {
       if (issue.sourceFile) implicatedPathsSet.add(issue.sourceFile.replace(/\\/g, '/'))
       if (issue.targetRef && issue.targetRef.includes('/')) {
@@ -591,9 +629,9 @@ ${compListItems}
       id: 'td-compilation-failure',
       componentId: state.activeComponentId || 'system',
       title: `Fallo en ${failureSource}`,
-      description: `Fallo en validación de calidad para producción (${failureSource}): ${boundedError}`,
+      description: `Fallo en validación QA & Build (${failureSource}): ${boundedError}`,
       riskLevel: 'ALTO',
-      mitigationPlan: 'Corregir los errores de integración entre fases (imports, exports, tipos, compilación o regresión de tests) antes de solicitar aprobación de negocio.',
+      mitigationPlan: 'Corregir los errores de compilación o pruebas unitarias detectados en Fase 3 antes de solicitar aprobación formal de negocio.',
       syncedToMcp: false,
       createdAt: new Date().toISOString(),
     }
@@ -611,15 +649,84 @@ ${compListItems}
       )
       .join('\n')
 
+    const sharedGateEvidence = {
+      ...(state.e2eEvidences || {}),
+      allAssertionsPassed: false,
+      error: boundedError,
+      productionReadinessGate: {
+        passed: false,
+        usedTether: compilationCheck.usedTether,
+        command: compilationCheck.command,
+        stages: (compilationCheck.qualityStages || []).map((st) => ({
+          ...st,
+          outputSummary: st.outputSummary.slice(0, 1500),
+        })),
+        diagnosticOutput: boundedDiagnosticOutput,
+        implicatedPaths,
+      },
+    }
+
+    // CAMINO 3: Si ya se agotaron los 2 ciclos automáticos de Fase 5 (RCA -> Fase 3), escalar a HITL de resolución manual
+    if (currentRcaCycles >= MAX_PHASE5_RCA_CYCLES) {
+      const pendingManual: PendingManualResolutionHitl = {
+        reason: `Persisten errores tras agotar ${currentRcaCycles}/${MAX_PHASE5_RCA_CYCLES} ciclos automáticos de resolución RCA (Fase 5 -> Fase 3).`,
+        cyclesExhausted: currentRcaCycles,
+        maxCycles: MAX_PHASE5_RCA_CYCLES,
+        reportSummary: boundedDiagnosticOutput,
+        implicatedPaths,
+        errors: qaReport?.allErrors?.length ? qaReport.allErrors : [boundedError],
+        createdAt: new Date().toISOString(),
+      }
+
+      const manualHitlMsg = {
+        role: 'assistant' as const,
+        content:
+          `### 🛠️ Fase 4: Intervención Manual Requerida (HITL — Resolución de Errores)\n\n` +
+          `Tras completar **${currentRcaCycles}/${MAX_PHASE5_RCA_CYCLES} ciclos automáticos de resiliencia (Fase 5 → Fase 3)**, persisten errores en el informe de **${failureSource}**:\n\n` +
+          (stagesSummaryMd ? `${stagesSummaryMd}\n\n` : '') +
+          (implicatedPaths.length > 0
+            ? `**Ficheros implicados:** ${implicatedPaths.map((p) => `\`${p}\``).join(', ')}\n\n`
+            : '') +
+          `> 🛑 **Detalle:** \`${(compilationCheck.error || compilationCheck.output).slice(0, 800)}\`\n\n` +
+          `Por favor, **resuelve manualmente los errores en el workspace** (o indica instrucciones concretas) y confirma para volver a ejecutar la **Fase 3 (QA Tester & Builder)** y verificar que el build y las pruebas pasan.`,
+        thought: `Agotados los ${MAX_PHASE5_RCA_CYCLES} ciclos de RCA en Fase 5. Escalando a HITL de resolución manual.`,
+      }
+
+      if (state.sessionId) {
+        await updateSessionMetrics(state.sessionId, {
+          currentPhase: '4_E2E_BUSINESS_AUDIT',
+          status: SessionStatus.WAITING_APPROVAL,
+        }).catch(() => { })
+      }
+
+      await emitSDLCProgress(
+        state.sessionId,
+        manualHitlMsg,
+        `Resolución manual requerida (HITL) tras ${currentRcaCycles} ciclos de RCA`,
+        '4_E2E_BUSINESS_AUDIT',
+      )
+
+      return {
+        currentPhase: '4_E2E_BUSINESS_AUDIT',
+        technicalDebtList: state.technicalDebtList,
+        e2eEvidences: sharedGateEvidence,
+        pendingManualResolutionHitl: pendingManual,
+        manualResolutionHitlResponse: null,
+        phaseEphemeralContext: {},
+        messages: [...state.messages, manualHitlMsg],
+      }
+    }
+
+    // CAMINO 2: Errores recuperables dentro del límite de 2 ciclos -> reconducir a Fase 5 (RCA & Resolución)
     const failureMsg = {
       role: 'assistant' as const,
       content:
-        `### ❌ Fase 4: Bloqueo en Gate de Calidad para Producción\n\n` +
-        `La solución **no cumple todavía los criterios mínimos para traspaso a producción** (${failureSource}):\n\n` +
+        `### ❌ Fase 4: Errores Detectados en Informe QA & Build (Ciclo RCA ${currentRcaCycles + 1}/${MAX_PHASE5_RCA_CYCLES})\n\n` +
+        `La solución presenta errores detectados en **${failureSource}**:\n\n` +
         (stagesSummaryMd ? `${stagesSummaryMd}\n\n` : '') +
         `> 🛑 **Detalle:** \`${(compilationCheck.error || compilationCheck.output).slice(0, 600)}\`\n\n` +
-        `> 🔄 **Acción Automática:** Se bloquea la pantalla de Aprobación Formal de Negocio y se activa automáticamente la **Fase 5 (Resiliencia Estratégica / RCA)** para diagnosticar la causa raíz y corregir los componentes afectados.`,
-      thought: 'Gate de Calidad para Producción fallido en Fase 4. Activando Fase 5 (Resiliencia & RCA)...',
+        `> 🔄 **Acción Automática (Camino 2):** Se activa **Fase 5 (RCA & Resolución de Errores)** para diseñar la corrección fichero a fichero e invocar \`sub_agent\` en modo \`fix\` antes de revalidar en Fase 3.`,
+      thought: `Informe QA con errores (ciclo ${currentRcaCycles + 1}/${MAX_PHASE5_RCA_CYCLES}). Reconduciendo a Fase 5 RCA...`,
     }
 
     if (state.sessionId) {
@@ -632,29 +739,16 @@ ${compListItems}
     await emitSDLCProgress(
       state.sessionId,
       failureMsg,
-      'Gate de producción fallido. Activando Resiliencia (Fase 5)...',
+      `Errores en QA & Build. Reconduciendo a Fase 5 RCA (ciclo ${currentRcaCycles + 1}/${MAX_PHASE5_RCA_CYCLES})...`,
       '4_E2E_BUSINESS_AUDIT',
     )
 
     return {
       currentPhase: '5_STRATEGIC_RESILIENCE',
+      activeSkill: 'RootCause_Analyzer',
       technicalDebtList: state.technicalDebtList,
-      e2eEvidences: {
-        ...(state.e2eEvidences || {}),
-        allAssertionsPassed: false,
-        error: boundedError,
-        productionReadinessGate: {
-          passed: false,
-          usedTether: compilationCheck.usedTether,
-          command: compilationCheck.command,
-          stages: (compilationCheck.qualityStages || []).map((st) => ({
-            ...st,
-            outputSummary: st.outputSummary.slice(0, 1500),
-          })),
-          diagnosticOutput: boundedDiagnosticOutput,
-          implicatedPaths,
-        },
-      },
+      e2eEvidences: sharedGateEvidence,
+      pendingManualResolutionHitl: null,
       ...(compilationCheck.learnedGuardrails?.length
         ? { learnedGuardrails: compilationCheck.learnedGuardrails }
         : {}),
@@ -916,5 +1010,68 @@ export async function node_phase4_business_decision(state: SDLCStateType): Promi
     currentPhase: '4_E2E_BUSINESS_AUDIT',
     businessApproval: null,
     messages: [...state.messages, pendingMsg],
+  }
+}
+
+/**
+ * NODO 4.4 (HITL): Resolución Manual de Errores (Camino 3 tras agotar los 2 ciclos de Fase 5 RCA)
+ * Espera confirmación o intervención manual del usuario y relanza Fase 3 (QA Tester & Builder)
+ * para verificar que el build y todas las pruebas unitarias pasan.
+ */
+export async function node_phase4_manual_resolution_hitl(
+  state: SDLCStateType,
+): Promise<Partial<SDLCStateType>> {
+  const pending = state.pendingManualResolutionHitl
+  const lastUserMsg =
+    messageContentToString([...state.messages].reverse().find((m) => m.role === 'user')?.content).trim()
+  let response: ManualResolutionHitlResponse | null = state.manualResolutionHitlResponse
+
+  if (!response && lastUserMsg.length > 0) {
+    response = {
+      resolvedByUser: true,
+      userNotes: lastUserMsg,
+      submittedAt: new Date().toISOString(),
+    }
+  }
+
+  if (!response || !response.resolvedByUser) {
+    if (state.sessionId) {
+      await updateSessionMetrics(state.sessionId, {
+        currentPhase: '4_E2E_BUSINESS_AUDIT',
+        status: SessionStatus.WAITING_APPROVAL,
+      }).catch(() => {})
+    }
+    return {
+      pendingManualResolutionHitl: pending,
+      manualResolutionHitlResponse: null,
+      currentPhase: '4_E2E_BUSINESS_AUDIT',
+    }
+  }
+
+  const resumeMsg = {
+    role: 'assistant' as const,
+    content:
+      `### 🔄 Resolución Manual Confirmada — Revalidando en Fase 3 (QA Tester & Builder)\n\n` +
+      (response.userNotes ? `Notas registradas: *${response.userNotes}*\n\n` : '') +
+      `Se reinicia el contador de ciclos de resiliencia y se relanza **Fase 3 (QA Tester & Builder)** para comprobar el build limpio y todas las pruebas unitarias.`,
+    thought: 'Usuario confirmó resolución manual; relanzando Fase 3 QA Tester & Builder.',
+  }
+
+  await emitSDLCProgress(
+    state.sessionId,
+    resumeMsg,
+    'Resolución manual confirmada; relanzando Fase 3 QA Tester & Builder...',
+    '3_COMPONENT_CONSTRUCTION',
+  )
+
+  return {
+    pendingManualResolutionHitl: null,
+    manualResolutionHitlResponse: null,
+    qaBuildReport: null,
+    phase5RcaCycles: 0,
+    currentPhase: '3_COMPONENT_CONSTRUCTION',
+    activeSkill: 'QA_Tester_Builder',
+    activeComponentId: null,
+    messages: [...state.messages, resumeMsg],
   }
 }

@@ -136,8 +136,14 @@ const NODE_METADATA: Record<
     phase: '3_COMPONENT_CONSTRUCTION',
     defaultKind: 'planned',
   },
+  phase2_implement_component: {
+    label: 'Fase 2: Implementación (Sub-Agentes)',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'planned',
+    isComponentScoped: true,
+  },
   phase2_technical_design: {
-    label: 'Fase 2.1: Diseño Técnico',
+    label: 'Fase 2: Implementación',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
     isComponentScoped: true,
@@ -153,6 +159,11 @@ const NODE_METADATA: Record<
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'hitl',
     isComponentScoped: true,
+  },
+  phase3_qa_builder: {
+    label: 'Fase 3: QA Tester & Builder',
+    phase: '3_COMPONENT_CONSTRUCTION',
+    defaultKind: 'planned',
   },
   phase3_implement_component: {
     label: 'Construcción de Código',
@@ -178,7 +189,7 @@ const NODE_METADATA: Record<
     defaultKind: 'planned',
   },
   phase4_business_compile: {
-    label: 'Informe de Auditoría E2E',
+    label: 'Evaluación QA & Auditoría E2E',
     phase: '4_E2E_BUSINESS_AUDIT',
     defaultKind: 'planned',
   },
@@ -187,8 +198,13 @@ const NODE_METADATA: Record<
     phase: '4_E2E_BUSINESS_AUDIT',
     defaultKind: 'hitl',
   },
+  phase4_manual_resolution_hitl: {
+    label: 'Resolución Manual de Errores (HITL)',
+    phase: '4_E2E_BUSINESS_AUDIT',
+    defaultKind: 'hitl',
+  },
   phase5_resilience: {
-    label: 'Resiliencia y Análisis RCA',
+    label: 'Fase 5: RCA & Resolución de Errores',
     phase: '5_STRATEGIC_RESILIENCE',
     defaultKind: 'rca',
   },
@@ -989,17 +1005,17 @@ export function buildLiveSdlcTimeline(
       })
     }
 
-    // Fases 2 y 3: Expansión progresiva de componentes
+    // Fase 2: Expansión progresiva de componentes (Implementación vía Diseño + Sub-Agentes)
     if (isGenericSkeleton && iter === 1) {
       addPhaseLane(
         `iter${iter}:components-placeholder`,
-        'Fases 2 y 3 · Construcción de Componentes (por planificar)',
+        'Fase 2 · Implementación de Componentes (por planificar)',
         'Se expandirá automáticamente con cada componente del DAG al completar Fase 1',
-        '3_COMPONENT_CONSTRUCTION',
+        '2_TECHNICAL_DESIGN_GATE',
         [],
         'planned',
         2,
-        6,
+        7,
       )
     } else {
       const compsForIteration =
@@ -1013,34 +1029,63 @@ export function buildLiveSdlcTimeline(
       compsForIteration.forEach((comp, compIdx) => {
         const compEntries = iterEntries.filter((e) => e.componentId === comp.id)
         const children: TimelinePill[] = compEntries.map((e, i) =>
-          buildPillFromEntry(e, i, Math.max(4, compEntries.length)),
+          buildPillFromEntry(e, i, Math.max(1, compEntries.length)),
         )
 
-        // Proyectar las 4 micro-actividades estándar (Fase 2 + Fase 3) para cada componente
-        // incluso si el componente ya está VERIFIED sin timestamps granulares previos.
-        const standardSteps: Array<{ nodeName: string; label: string; phase: SdlcPhase }> = [
-          { nodeName: 'phase2_technical_design', label: 'F2 · Diseño Técnico', phase: '2_TECHNICAL_DESIGN_GATE' },
-          { nodeName: 'phase2_gatekeeper', label: 'F2 · Gatekeeper Arquitectura', phase: '2_TECHNICAL_DESIGN_GATE' },
-          { nodeName: 'phase3_implement_component', label: 'F3 · Construcción de Código', phase: '3_COMPONENT_CONSTRUCTION' },
-          { nodeName: 'phase3_unit_tests', label: 'F3 · Pruebas Unitarias', phase: '3_COMPONENT_CONSTRUCTION' },
-        ]
+        const hasLegacyCompTraces = compEntries.some(
+          (e) =>
+            e.nodeName === 'phase2_gatekeeper' ||
+            e.nodeName === 'phase3_implement_component' ||
+            e.nodeName === 'phase3_unit_tests',
+        )
+
+        // Proyectar la actividad estándar unificada de Fase 2 (Diseño + Sub-Agentes) por componente
+        // (preservando las 4 sub-etapas únicamente para sesiones históricas con trazas legacy).
+        const standardSteps: Array<{ nodeName: string; label: string; phase: SdlcPhase }> = hasLegacyCompTraces
+          ? [
+              { nodeName: 'phase2_technical_design', label: 'F2 · Diseño Técnico', phase: '2_TECHNICAL_DESIGN_GATE' },
+              { nodeName: 'phase2_gatekeeper', label: 'F2 · Gatekeeper Arquitectura', phase: '2_TECHNICAL_DESIGN_GATE' },
+              { nodeName: 'phase3_implement_component', label: 'F3 · Construcción de Código', phase: '3_COMPONENT_CONSTRUCTION' },
+              { nodeName: 'phase3_unit_tests', label: 'F3 · Pruebas Unitarias', phase: '3_COMPONENT_CONSTRUCTION' },
+            ]
+          : [
+              {
+                nodeName: 'phase2_implement_component',
+                label: 'F2 · Implementación (Diseño + Sub-Agentes)',
+                phase: '2_TECHNICAL_DESIGN_GATE',
+              },
+            ]
+
         standardSteps.forEach((step, sIdx) => {
-          const alreadyRecorded = compEntries.some((e) => e.nodeName === step.nodeName)
+          const alreadyRecorded = compEntries.some(
+            (e) =>
+              e.nodeName === step.nodeName ||
+              (step.nodeName === 'phase2_implement_component' && e.nodeName === 'phase2_technical_design'),
+          )
           if (!alreadyRecorded) {
             const isVerifiedFallback = comp.status === 'VERIFIED'
             const isNextActive =
               !isVerifiedFallback &&
               activeComponentId === comp.id &&
-              ((step.nodeName === 'phase2_technical_design' && comp.status === 'IN_DESIGN') ||
-                (step.nodeName === 'phase2_gatekeeper' && comp.status === 'DESIGN_APPROVED') ||
-                (step.nodeName === 'phase3_implement_component' && comp.status === 'IN_BUILD') ||
-                (step.nodeName === 'phase3_unit_tests' && comp.status === 'UNIT_TESTING'))
+              (step.nodeName === 'phase2_implement_component'
+                ? comp.status === 'IN_BUILD' || comp.status === 'IN_DESIGN' || comp.status === 'READY'
+                : (step.nodeName === 'phase2_technical_design' && comp.status === 'IN_DESIGN') ||
+                  (step.nodeName === 'phase2_gatekeeper' && comp.status === 'DESIGN_APPROVED') ||
+                  (step.nodeName === 'phase3_implement_component' && comp.status === 'IN_BUILD') ||
+                  (step.nodeName === 'phase3_unit_tests' && comp.status === 'UNIT_TESTING'))
             const stepStatus: SdlcActivityStatus = isVerifiedFallback
               ? 'completed'
               : isNextActive
                 ? 'running'
                 : 'planned'
-            const geom = computeBarGeometry(undefined, undefined, timelineStartMs, totalDurationMs, sIdx, 4)
+            const geom = computeBarGeometry(
+              undefined,
+              undefined,
+              timelineStartMs,
+              totalDurationMs,
+              sIdx,
+              standardSteps.length,
+            )
             children.push(
               registerPill({
                 id: `planned::iter${iter}::${comp.id}::${step.nodeName}`,
@@ -1055,10 +1100,10 @@ export function buildLiveSdlcTimeline(
                 leftPct: geom.leftPct,
                 widthPct: geom.widthPct,
                 summary: isVerifiedFallback
-                  ? 'Actividad completada (componente verificado).'
+                  ? 'Implementación completada vía sub-agentes (componente listo para Fase 3 QA).'
                   : isNextActive
-                    ? 'Actividad actualmente en ejecución.'
-                    : 'Actividad planificada en el DAG (Fase 2/3).',
+                    ? 'Diseño e implementación vía sub-agentes en ejecución.'
+                    : 'Actividad planificada en el DAG (Fase 2 · Implementación).',
               }),
             )
           }
@@ -1076,7 +1121,7 @@ export function buildLiveSdlcTimeline(
           timelineStartMs,
           totalDurationMs,
           compIdx + 2,
-          compsForIteration.length + 4,
+          compsForIteration.length + 5,
         )
 
         const lastCompEntry = compEntries[compEntries.length - 1]
@@ -1100,10 +1145,11 @@ export function buildLiveSdlcTimeline(
           id: `iter${iter}:comp:${comp.id}`,
           title: `${comp.id} · ${comp.name}`,
           subtitle: comp.targetPath || comp.description,
-          phase:
-            comp.status === 'IN_DESIGN' || comp.status === 'DESIGN_APPROVED'
+          phase: hasLegacyCompTraces
+            ? comp.status === 'IN_DESIGN' || comp.status === 'DESIGN_APPROVED'
               ? '2_TECHNICAL_DESIGN_GATE'
-              : '3_COMPONENT_CONSTRUCTION',
+              : '3_COMPONENT_CONSTRUCTION'
+            : '2_TECHNICAL_DESIGN_GATE',
           iteration: iter,
           laneType: 'component',
           componentId: comp.id,
@@ -1125,30 +1171,75 @@ export function buildLiveSdlcTimeline(
       })
     }
 
-    // Fase 4: E2E y Aprobación de Negocio
+    // Fase 3: QA Tester & Builder (global, posterior a todas las implementaciones de Fase 2)
+    const p3QaEntries = iterEntries.filter(
+      (e) =>
+        e.nodeName === 'phase3_qa_builder' ||
+        (e.phase === '3_COMPONENT_CONSTRUCTION' && !e.componentId),
+    )
+    if (iter === maxIter || p3QaEntries.length > 0) {
+      const qaReport = safeState.qaBuildReport
+      const p3Status: SdlcActivityStatus =
+        safeState.pendingAssistedExecution && currentPhase === '3_COMPONENT_CONSTRUCTION'
+          ? 'waiting'
+          : currentPhase === '3_COMPONENT_CONSTRUCTION' && !activeComponentId
+            ? 'running'
+            : qaReport
+              ? qaReport.passed
+                ? 'completed'
+                : 'failed'
+              : currentPhase === '4_E2E_BUSINESS_AUDIT' ||
+                  currentPhase === '5_STRATEGIC_RESILIENCE' ||
+                  currentPhase === '6_DOCUMENTATION_PROJECTION' ||
+                  currentPhase === 'COMPLETED'
+                ? 'completed'
+                : 'planned'
+      const p3Subtitle = qaReport
+        ? qaReport.passed
+          ? `Ciclo #${qaReport.cycleNumber}: build limpio y todas las pruebas unitarias superadas`
+          : `Ciclo #${qaReport.cycleNumber}: ${qaReport.allErrors.length} error(es) reportados a Fase 4`
+        : 'Resolución de dependencias en manifiestos vía Tether, build limpio global y suite completa de pruebas unitarias'
+      addPhaseLane(
+        `iter${iter}:phase3-qa`,
+        'Fase 3 · QA Tester & Builder',
+        p3Subtitle,
+        '3_COMPONENT_CONSTRUCTION',
+        p3QaEntries,
+        p3Status,
+        3,
+        7,
+      )
+    }
+
+    // Fase 4: Evaluación QA, E2E y Decisión HITL (cierre formal / reconducción Fase 5 / HITL resolución manual)
     const p4Entries = iterEntries.filter((e) => e.phase === '4_E2E_BUSINESS_AUDIT')
     if (iter === maxIter || p4Entries.length > 0) {
       const p4Status: SdlcActivityStatus =
         currentPhase === 'COMPLETED' || currentPhase === '6_DOCUMENTATION_PROJECTION'
           ? 'completed'
           : currentPhase === '4_E2E_BUSINESS_AUDIT'
-            ? nextNodes.includes('phase4_business_decision') || !safeState.businessApproval
+            ? nextNodes.includes('phase4_business_decision') ||
+              nextNodes.includes('phase4_manual_resolution_hitl') ||
+              Boolean(safeState.pendingManualResolutionHitl) ||
+              !safeState.businessApproval
               ? 'waiting'
               : 'running'
             : 'planned'
       addPhaseLane(
         `iter${iter}:phase4`,
-        'Fase 4 · Integración E2E, Build & HITL Negocio',
-        `${(safeState.useCases || []).length} caso(s) de uso E2E + verificación de compilación`,
+        'Fase 4 · Evaluación QA, E2E & Decisión HITL',
+        safeState.pendingManualResolutionHitl
+          ? `Resolución manual requerida (HITL) tras ${safeState.pendingManualResolutionHitl.cyclesExhausted}/${safeState.pendingManualResolutionHitl.maxCycles} ciclos RCA`
+          : `Evaluación del informe de Fase 3 + ${(safeState.useCases || []).length} caso(s) de uso E2E y aprobación HITL`,
         '4_E2E_BUSINESS_AUDIT',
         p4Entries,
         p4Status,
         4,
-        6,
+        7,
       )
     }
 
-    // Fase 5: Resiliencia Estratégica (siempre visible en la iteración activa como ruta condicional o activa)
+    // Fase 5: RCA & Resolución de Errores (simétrica a Fase 2, hasta 2 ciclos -> Fase 3)
     const p5Entries = iterEntries.filter((e) => e.phase === '5_STRATEGIC_RESILIENCE')
     if (p5Entries.length > 0 || iter === maxIter) {
       const p5Status: SdlcActivityStatus =
@@ -1159,10 +1250,10 @@ export function buildLiveSdlcTimeline(
             : 'skipped'
       addPhaseLane(
         `iter${iter}:phase5`,
-        'Fase 5 · Resiliencia Estratégica (RCA)',
+        'Fase 5 · RCA & Resolución de Errores',
         p5Entries.length > 0 || currentPhase === '5_STRATEGIC_RESILIENCE'
-          ? safeState.rcaDiagnosis?.failureSummary || 'Análisis de causa raíz y re-planificación'
-          : 'Condicional (en reserva): se activa automáticamente ante fallo bloqueante o rechazo en Fase 4',
+          ? safeState.rcaDiagnosis?.failureSummary || 'Diseño de resolución de errores vía sub-agentes (modo fix)'
+          : 'Condicional (hasta 2 ciclos): diseña correcciones fichero a fichero vía sub_agent ante fallos de Fase 3/4',
         '5_STRATEGIC_RESILIENCE',
         p5Entries,
         p5Status,
@@ -1189,8 +1280,8 @@ export function buildLiveSdlcTimeline(
         '6_DOCUMENTATION_PROJECTION',
         p6Entries,
         p6Status,
-        5,
         6,
+        7,
       )
     }
 

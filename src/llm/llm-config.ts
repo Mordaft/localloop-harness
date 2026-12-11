@@ -125,7 +125,6 @@ export const defaultLlmConfig: LlmConfig = {
 
 const CODING_ROLE_IDS = new Set([
   'Component_Implementer',
-  'UnitTest_Engineer',
   'skill_coder',
 ])
 
@@ -134,9 +133,10 @@ export function isCodingOperation(params: {
   sdlcPhase?: string
   skill?: string
 }): boolean {
+  if (params.roleId === 'QA_Tester_Builder' || params.roleId === 'UnitTest_Engineer') return false
+  if (params.skill === 'QA_Tester_Builder' || params.skill === 'UnitTest_Engineer') return false
   if (params.roleId && CODING_ROLE_IDS.has(params.roleId)) return true
   if (params.skill && CODING_ROLE_IDS.has(params.skill)) return true
-  if (params.sdlcPhase === '3_COMPONENT_CONSTRUCTION') return true
   return false
 }
 

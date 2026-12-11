@@ -437,8 +437,8 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
       'Implementa en un solo paso todo el código fuente y las pruebas unitarias del componente guardándolos con fs_write_file (sin ejecutar pruebas ni comandos CLI en este paso, ya que se validan en Fase 3.2), respetando el marco arquitectónico congelado en [S3] y las reglas de [S5]. Utiliza Context7 solo si necesitas verificar APIs vigentes de librerías.',
   },
   {
-    roleId: 'UnitTest_Engineer',
-    description: 'Fase 3.2 - Validación mediante Ejecución de Pruebas Unitarias (Modelo Principal)',
+    roleId: 'QA_Tester_Builder',
+    description: 'Fase 3 - QA Tester & Builder (Dependencias en manifiestos vía Tether, Build y Pruebas Unitarias)',
     primaryCategories: [
       'TESTING_AND_VALIDATION',
       'CLI_EXECUTION_AND_BUILD',
@@ -446,7 +446,19 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
     ],
     secondaryCategories: ['OBSERVABILITY_AND_RCA'],
     usageDirective:
-      'Valida el componente lanzando exclusivamente instalación previa, build y pruebas unitarias vía Tether CLI (o Sandbox/HITL) a partir del contexto acotado de Fase 1, sin lecturas individuales de ficheros ni edición de código.',
+      'Utiliza Tether CLI para resolver/instalar dependencias estándar en archivos de compilación/manifiestos (ej. package.json, requirements.txt, pyproject.toml, go.mod), ejecutar un build limpio global y lanzar todas las pruebas unitarias. PROHIBIDO modificar ficheros fuente de la aplicación o pruebas unitarias.',
+  },
+  {
+    roleId: 'UnitTest_Engineer',
+    description: 'Fase 3 - QA Tester & Builder (Alias UnitTest_Engineer)',
+    primaryCategories: [
+      'TESTING_AND_VALIDATION',
+      'CLI_EXECUTION_AND_BUILD',
+      'DOCUMENTATION_AND_KNOWLEDGE',
+    ],
+    secondaryCategories: ['OBSERVABILITY_AND_RCA'],
+    usageDirective:
+      'Utiliza Tether CLI para resolver dependencias en archivos de compilación/manifiestos, ejecutar el build global y lanzar todas las pruebas unitarias sin modificar código fuente ni tests.',
   },
   {
     roleId: 'E2EAutomation_Runner',

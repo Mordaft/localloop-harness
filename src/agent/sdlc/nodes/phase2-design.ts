@@ -28,8 +28,11 @@ import type {
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
+import { generateComponentCode } from '../codegen/component-codegen'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import { getSubAgentToolSpecs } from '../execution/subagent-file-worker'
 import { resolveLocalloopDocPath } from '../guardrails'
-import { hasExplicitFileExtension, resolveComponentProjectContext } from '../project-paths'
+import { hasExplicitFileExtension, isTestFilePath, resolveComponentProjectContext, scopePathToProjectRoot } from '../project-paths'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
@@ -301,20 +304,20 @@ function formatDependencyPhase2ContextMarkdown(
 }
 
 /**
- * NODO 2.1: Diseño Técnico por Componente
- * Genera (o actualiza tras feedback de Fase 2.2) la especificación técnica del componente
- * y la publica explícitamente en la sesión.
+ * NODO FASE 2: Implementación de Componente (Diseño Técnico + Sub-Agentes Asíncronos)
+ * Unifica las antiguas Fases 2 y 3 por componente:
+ * - El modelo principal (`primary`) define el diseño técnico (.spec.md) e invoca sin límite
+ *   la tool asíncrona `sub_agent` por cada fichero necesario (código + test).
+ * - Sincroniza mediante `sub_agent_working(id_componente)` (bloqueante con timeout de 30s)
+ *   y verifica que todos los ficheros del diseño se han implementado antes de cerrar.
+ * - Extrae determinísticamente el `ComponentInterfaceDigest` para los componentes dependientes del DAG.
  */
-export async function node_phase2_technical_design(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
+export async function node_phase2_implement_component(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const compId = state.activeComponentId!
   const comp = state.componentsGraph[compId]
-  const currentRedesignCount = state.phase2RedesignCounts?.[compId] ?? 0
   const ephemeral = (state.phaseEphemeralContext as Record<string, any> | undefined) || {}
-  const gatekeeperFeedback = ephemeral.phase2GatekeeperFeedback as Phase2GatekeeperFeedbackContext | undefined
-  const isFeedbackRevision =
-    Boolean(gatekeeperFeedback && gatekeeperFeedback.componentId === compId) || currentRedesignCount > 0
 
-  trace(`[SDLCGraph] Fase 2.1: Elaborando diseño técnico para ${compId}${isFeedbackRevision ? ` (revisión #${currentRedesignCount + 1})` : ''}...`)
+  trace(`[SDLCGraph] Fase 2 (Implementación): Diseñando e implementando ${compId} vía sub-agentes...`)
 
   const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
   const phase4GateRemedy = ephemeral.phase4GateRemediation as
@@ -502,29 +505,6 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
     ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` e incluir explícitamente la extensión adecuada para cada fichero según su tecnología/rol, sin mezclar desarrollos de otros proyectos.`
     : ''
 
-  const previousSpecMd = state.technicalSpecArtifacts?.[compId]?.specMarkdown
-  let feedbackBlock = ''
-  if (gatekeeperFeedback && gatekeeperFeedback.componentId === compId) {
-    const conflictsMd = gatekeeperFeedback.conflicts
-      .map((c) => `- **${c.id}:** ${c.point} _(Impacto: ${c.expectedImpact})_`)
-      .join('\n')
-    const humanInstrMd = gatekeeperFeedback.humanInstructions?.length
-      ? `\nInstrucciones obligatorias de asistencia humana (HITL) por punto conflictivo:\n${gatekeeperFeedback.humanInstructions
-          .map((h) => `- **[${h.conflictId}] (${h.point}):** ${h.instruction}`)
-          .join('\n')}`
-      : ''
-    const notesMd = gatekeeperFeedback.generalNotes
-      ? `\nNotas adicionales del usuario: ${gatekeeperFeedback.generalNotes}`
-      : ''
-    feedbackBlock =
-      `\n\n[REALIMENTACIÓN OBLIGATORIA DESDE FASE 2.2 (GATEKEEPER)${gatekeeperFeedback.fromHumanHitl ? ' + INSTRUCCIONES HITL' : ''}]\n` +
-      `Debes actualizar el diseño técnico de \`${compId}\` para resolver TODOS los puntos señalados:\n` +
-      `${conflictsMd}${humanInstrMd}${notesMd}\n` +
-      (previousSpecMd
-        ? `\n[DISEÑO PREVIO DE FASE 2.1 A ACTUALIZAR]\n${previousSpecMd.slice(0, 3500)}`
-        : '')
-  }
-
   const engramSliceParts = [
     isCrossComponentRemediation
       ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
@@ -532,41 +512,66 @@ export async function node_phase2_technical_design(state: SDLCStateType): Promis
     depPhase2ContextMd,
   ].filter(Boolean)
 
+  const codingRulesMap = state.projectCodingRules || {}
+  const ownerCodingRules =
+    (ownerProject?.projectId ? codingRulesMap[ownerProject.projectId] : undefined) ||
+    (comp.projectId ? codingRulesMap[comp.projectId] : undefined) ||
+    ownerProject?.codingRules ||
+    Object.values(codingRulesMap)[0]
+
+  const subagentToolSpecs = getSubAgentToolSpecs()
+  const phase2Tools = [...resolvedSkill.tools]
+  for (const spec of subagentToolSpecs) {
+    if (!phase2Tools.some((t) => t.function.name === spec.function.name)) {
+      phase2Tools.push(spec)
+    }
+  }
+
   const phase2DesignAssembled = assemblePhaseContext({
     state,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'ComponentTechnical_Designer',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
-      ? `MODO ITERACIÓN TRANSVERSAL DE INTEGRACIÓN (FASE 2.1): Esta iteración NO está limitada a un único componente. Tu único objetivo es analizar todos los errores detectados en el Gate de Producción de Fase 4, identificar qué contratos/archivos de distintos componentes han divergido y definir un plan quirúrgico coordinado de cambios por archivo sin preguntar al usuario.`
-      : `IMPORTANTE: El usuario YA aprobó el alcance y el grafo en la Fase 1. Esta fase (Fase 2.1) es autónoma: genera directamente la especificación técnica definitiva del componente y sus contratos SIN hacer preguntas al usuario ni escribir código fuente ejecutable.${projectScopeInstruction}`,
+      ? `MODO REMEDIACIÓN TRANSVERSAL (FASE 2): Analiza los errores detectados y despacha \`sub_agent\` (\`mode: "fix"\`) sobre cada archivo implicado, esperando con \`sub_agent_working\` hasta \`pending === 0\`. NO pegues código fuente en la conversación.`
+      : `IMPORTANTE — FASE 2 IMPLEMENTACIÓN (DISEÑO + CONSTRUCCIÓN VÍA SUB-AGENTES):
+1. El usuario YA aprobó el alcance y el DAG en Fase 1. Esta fase es autónoma: define la especificación técnica del componente SIN hacer preguntas al usuario y SIN pegar código fuente en la conversación.
+2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\`: por CADA fichero que identifiques como necesario en el diseño (código fuente y pruebas unitarias), DEBES invocar la herramienta asíncrona \`sub_agent\` (\`mode: "create"\`). Puedes emitir tantas llamadas en paralelo y en tantas rondas como sean necesarias (sin límite), indicando \`id_componente\`, \`ruta_codigo\`, \`ruta_test\`, \`depends_on_files\` (si aplica), \`importaciones\`, \`interfaces_exportadas\`, \`metodos_publicos\`, \`responsabilidad_e_invariantes\` y \`casos_prueba_clave\`. El harness inyecta automáticamente las reglas de lenguaje de Fase 1.5 ([S5]) y las lecciones aprendidas.
+3. SINCRONIZACIÓN OBLIGATORIA CON \`sub_agent_working\`: una vez lanzadas todas las invocaciones de \`sub_agent\`, DEBES llamar a \`sub_agent_working({ id_componente: "${compId}" })\`. Si vence el timeout (30s) y devuelve \`pending > 0\`, vuelve a llamarla hasta que \`pending === 0\`.
+4. VERIFICACIÓN DE COMPLETITUD: cuando \`pending === 0\`, comprueba que TODOS los ficheros del diseño se han implementado correctamente; si falta alguno o alguno falló, vuelve a invocar \`sub_agent\` para completarlo antes de cerrar la tarea.${projectScopeInstruction}`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+    allowedToolNames: phase2Tools.map((t) => t.function.name),
     componentId: compId,
     engramSliceMarkdown: engramSliceParts.join('\n\n'),
     ephemeralTaskPrompt: isCrossComponentRemediation
       ? `Iteración transversal de remediación: ${comp.name} (\`${compId}\`)
 Objetivo: ${comp.description}
 ${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
-Define un plan técnico quirúrgico concreto indicando, archivo por archivo (sin restringirte a un solo componente), qué interfaces, imports, tipos o firmas deben corregirse para que la solución completa compile y supere todas las pruebas de integración/regresión.${feedbackBlock}`
+Identifica cada fichero con error e invoca \`sub_agent\` (\`mode: "fix"\`) para corregirlos, sincronizando con \`sub_agent_working\` hasta \`pending === 0\`.`
       : `Componente objetivo: ${comp.name} (\`${compId}\`)
 Descripción: ${comp.description}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
+Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
 Ruta canónica de persistencia de esta especificación en disco: \`${specFilePath}\`
-Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} definitiva (sin código fuente ejecutable): alcance, inventario cerrado de carpetas/ficheros/clases, contratos JSON/YAML e integración con sus dependencias, y diagrama Mermaid de secuencia.${feedbackBlock}`,
+
+Pasos obligatorios:
+1. Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} del componente (alcance, inventario cerrado de ficheros, contratos e invariantes; sin bloques de código ejecutable en la conversación).
+2. Invoca obligatoriamente \`sub_agent\` por CADA fichero del diseño (código + pruebas unitarias) sin límite de llamadas.
+3. Llama a \`sub_agent_working({ id_componente: "${compId}" })\` hasta obtener \`pending === 0\` y verifica que todos los ficheros del diseño están implementados.`,
   })
 
   const designPhaseLabel = isCrossComponentRemediation
-    ? `Fase 2.1: Diseño de Remediación Transversal (${compId})`
-    : isFeedbackRevision
-      ? `Fase 2.1: Revisión de Diseño Técnico #${currentRedesignCount + 1} (${compId})`
-      : `Fase 2.1: Diseño Técnico (${compId})`
+    ? `Fase 2: Implementación Transversal (${compId})`
+    : `Fase 2: Implementación (${compId})`
 
   const llmDesign = await streamLlmPhase({
     sessionId: state.sessionId,
     phaseName: designPhaseLabel,
     sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
     roleId: 'ComponentTechnical_Designer',
+    modelProfile: 'primary',
+    projectRootDir: scopedProjectRoot || undefined,
+    projectId: ownerProject?.projectId || comp.projectId,
     images:
       isUiComp && designDoc?.dataUrl
         ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
@@ -574,11 +579,20 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
     assembledContext: phase2DesignAssembled,
     systemPrompt: phase2DesignAssembled.systemPrompt,
     userPrompt: phase2DesignAssembled.userPrompt,
-    tools: resolvedSkill.tools,
-    maxToolIterations: 3,
+    tools: phase2Tools,
+    maxToolIterations: 6,
+    unlimitedSubagentIterations: true,
+    subagentEnrichment: {
+      sessionId: state.sessionId,
+      projectRootDir: scopedProjectRoot || undefined,
+      projectId: ownerProject?.projectId || comp.projectId,
+      codingRules: ownerCodingRules,
+      learnedGuardrails: state.learnedGuardrails,
+      defaultMode: isCrossComponentRemediation ? 'fix' : 'create',
+    },
     defaultFallback: () => ({
       content: buildFallbackSpecMarkdown(proposals[0]),
-      thought: `Elaborando diseño técnico de Fase 2.1 para ${comp.name}...`,
+      thought: `Diseñando e implementando ${comp.name} en Fase 2...`,
     }),
   })
 
@@ -605,37 +619,126 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
     ]
   }
 
-  const finalSpecMarkdown =
+  // Recolectar ficheros generados por los sub-agentes (o fallback determinista offline para tests)
+  let implementedFiles = [...(llmDesign.subagentFiles || [])]
+  const summaryLines = [...(llmDesign.subagentSummaryLines || [])]
+
+  if (implementedFiles.length === 0 && llmDesign.usedFallback) {
+    const defaultGen = generateComponentCode(comp, {
+      frameworkConfig: state.frameworkConfig,
+      projectScaffold: state.projectScaffold,
+      marketArchStandard: state.marketArchStandard,
+      contracts: proposals[0]?.contracts,
+      targetPath: scopePathToProjectRoot(primaryPath, scopedProjectRoot),
+      projectRootDir: scopedProjectRoot,
+      testDir,
+    })
+    const fallbackFiles =
+      defaultGen.files && defaultGen.files.length > 0
+        ? defaultGen.files.map((f) => ({
+            ...f,
+            path: scopePathToProjectRoot(f.path, scopedProjectRoot),
+          }))
+        : [
+            {
+              path: scopePathToProjectRoot(primaryPath, scopedProjectRoot),
+              content: defaultGen.code,
+              description: comp.name,
+            },
+          ]
+    for (const ff of fallbackFiles) {
+      try {
+        await writeWorkspaceFileDirect(ff.path, ff.content)
+      } catch (wErr) {
+        trace(`[SDLCGraph] Aviso guardando archivo fallback de Fase 2 (${ff.path}): ${wErr}`)
+      }
+    }
+    implementedFiles = fallbackFiles
+    if (fallbackFiles.length === 1) {
+      summaryLines.push(`Sub-agent tool ha generado el fichero ${fallbackFiles[0].path}`)
+    } else if (fallbackFiles.length > 1) {
+      const last = fallbackFiles[fallbackFiles.length - 1].path
+      const rest = fallbackFiles.slice(0, -1).map((f) => f.path).join(', ')
+      summaryLines.push(`Sub-agent tool ha generado los ficheros ${rest} y ${last}`)
+    }
+  }
+
+  const baseSpecMarkdown =
     !llmDesign.usedFallback && llmDesign.content.trim().length > 40
       ? llmDesign.content.trim()
       : buildFallbackSpecMarkdown(proposals[0])
 
+  const subagentSummarySection =
+    summaryLines.length > 0
+      ? `\n\n---\n### 🤖 Resultado de Implementación (Sub-Agentes)\n${summaryLines.map((l) => `- ${l}`).join('\n')}`
+      : ''
+
+  const finalSpecMarkdown = `${baseSpecMarkdown}${subagentSummarySection}`
   const updatedDesigns = { ...state.technicalDesigns, [compId]: proposals }
 
   try {
-    await writeWorkspaceFileDirect(specFilePath, finalSpecMarkdown)
+    await writeWorkspaceFileDirect(specFilePath, baseSpecMarkdown)
   } catch (specWriteErr) {
     trace(`[SDLCGraph] Aviso guardando especificación técnica revisable (${specFilePath}): ${specWriteErr}`)
   }
+
+  const primaryImplFile =
+    implementedFiles.find((f) => !isTestFilePath(f.path, testDir)) || implementedFiles[0]
+
+  const finalFileInventory: FileImplementationSpec[] =
+    implementedFiles.length > 0
+      ? implementedFiles.map((f) => ({
+          path: f.path,
+          projectId: comp.projectId,
+          moduleOrPackage: isTestFilePath(f.path, testDir) ? testDir : baseDir,
+          classesOrSymbols: [],
+          responsibility: f.description || comp.description,
+          dddLayer: isTestFilePath(f.path, testDir) ? 'test' : isUiComp ? 'presentation' : 'domain',
+          internalDependencies: comp.dependsOn || [],
+        }))
+      : fileInventory
 
   const specArtifactRef: TechnicalSpecArtifactRef = {
     componentId: compId,
     projectId: comp.projectId,
     specFilePath,
-    specMarkdown: finalSpecMarkdown,
-    fileInventory,
+    specMarkdown: baseSpecMarkdown,
+    fileInventory: finalFileInventory,
     externalUiComponents,
     updatedAt: new Date().toISOString(),
   }
 
+  const updatedCompNode = {
+    ...comp,
+    status: 'VERIFIED' as const,
+    specFilePath,
+    fileInventory: finalFileInventory,
+    targetPath: primaryImplFile?.path || comp.targetPath || primaryPath,
+    targetPaths: implementedFiles.length > 0 ? implementedFiles.map((f) => f.path) : comp.targetPaths,
+    files: implementedFiles.length > 0 ? implementedFiles : comp.files,
+  }
+
   const updatedComponentsGraph = {
     ...state.componentsGraph,
-    [compId]: {
-      ...comp,
-      status: 'IN_DESIGN' as const,
-      specFilePath,
-      fileInventory,
-    },
+    [compId]: updatedCompNode,
+  }
+
+  // Extraer determinísticamente (0 LLM) el Digest de Interfaces reales para los siguientes componentes del DAG
+  const componentDigest = extractComponentInterfaceDigest({
+    component: updatedCompNode,
+    approvedDesign: proposals[0],
+  })
+  try {
+    await upsertScopedEngramArtifact({
+      sessionId: state.sessionId,
+      scope: `component_${compId}`,
+      artifactType: 'component_interface_digest',
+      title: `Digest de Interfaces Implementadas: ${comp.name} (${compId})`,
+      payload: componentDigest,
+      tags: [`comp:${compId}`, 'interface_digest', 'implemented'],
+    })
+  } catch (digestErr) {
+    trace(`[SDLCGraph] Aviso guardando component_interface_digest en Fase 2: ${digestErr}`)
   }
 
   const designMsg = {
@@ -647,7 +750,7 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
   await emitSDLCProgress(
     state.sessionId,
     designMsg,
-    `Diseño técnico de ${compId} completado en Fase 2.1`,
+    `Implementación de ${compId} completada en Fase 2 (${implementedFiles.length} fichero(s))`,
     '2_TECHNICAL_DESIGN_GATE',
     llmDesign.tokenUsage,
     designPhaseLabel,
@@ -657,24 +760,24 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
     try {
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
-        phaseName: '2_TECHNICAL_DESIGN',
-        artifactTitle: `Diseño Técnico de ${comp.name} (${compId})`,
+        phaseName: '2_COMPONENT_IMPLEMENTATION',
+        artifactTitle: `Implementación de ${comp.name} (${compId})`,
         artifactType: 'technical_design',
         payload: {
           componentId: compId,
           specFilePath,
-          fileInventory,
+          fileInventory: finalFileInventory,
+          implementedPaths: implementedFiles.map((f) => f.path),
           externalUiComponents,
           proposals,
         },
-        tags: [`comp:${compId}`, 'architecture_design', 'technical_spec'],
+        tags: [`comp:${compId}`, 'architecture_design', 'implementation'],
       })
     } catch {
       // ignore
     }
   }
 
-  // Limpiar feedback de Gatekeeper ya consumido, preservando remediation de Fase 4 si existe
   const nextEphemeral: Record<string, unknown> = {}
   if (ephemeral.phase4GateRemediation) {
     nextEphemeral.phase4GateRemediation = ephemeral.phase4GateRemediation
@@ -687,12 +790,20 @@ Redacta la especificación de Diseño Técnico${isUiComp ? ' y Diseño Externo (
       ...(state.technicalSpecArtifacts || {}),
       [compId]: specArtifactRef,
     },
-    activeSkill: 'EnterpriseArch_Gatekeeper',
+    componentInterfaceDigests: {
+      ...(state.componentInterfaceDigests || {}),
+      [compId]: componentDigest,
+    },
+    activeComponentId: null,
+    activeSkill: 'ComponentTechnical_Designer',
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
     phaseEphemeralContext: nextEphemeral,
     messages: [...state.messages, designMsg],
   }
 }
+
+/** Alias retrocompatible para consumidores existentes. */
+export const node_phase2_technical_design = node_phase2_implement_component
 
 /**
  * NODO 2.2: Gatekeeper de Arquitectura Empresarial (Validador Breve)

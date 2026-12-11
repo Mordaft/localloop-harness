@@ -69,13 +69,13 @@ async function runTests() {
     assert.strictEqual(gatePrimary, gateCoding, 'Sin modelo dedicado, ambos perfiles deben usar el gate principal')
   }
 
-  // 2. Clasificación de operaciones de programación y pruebas unitarias vs resto de fases
+  // 2. Clasificación de operaciones de programación (sub-agentes) vs roles del modelo principal (Fase 2, Fase 3 QA, Fase 4, Fase 5)
   {
     assert.strictEqual(isCodingOperation({ roleId: 'Component_Implementer' }), true)
-    assert.strictEqual(isCodingOperation({ roleId: 'UnitTest_Engineer' }), true)
     assert.strictEqual(isCodingOperation({ skill: 'skill_coder' }), true)
-    assert.strictEqual(isCodingOperation({ sdlcPhase: '3_COMPONENT_CONSTRUCTION' }), true)
 
+    assert.strictEqual(isCodingOperation({ roleId: 'QA_Tester_Builder', sdlcPhase: '3_COMPONENT_CONSTRUCTION' }), false)
+    assert.strictEqual(isCodingOperation({ roleId: 'UnitTest_Engineer', sdlcPhase: '3_COMPONENT_CONSTRUCTION' }), false)
     assert.strictEqual(isCodingOperation({ roleId: 'GovernanceProject_Planner', sdlcPhase: '1_STRATEGY_AND_PLAN' }), false)
     assert.strictEqual(isCodingOperation({ roleId: 'ComponentTechnical_Designer', sdlcPhase: '2_TECHNICAL_DESIGN_GATE' }), false)
     assert.strictEqual(isCodingOperation({ roleId: 'E2EAutomation_Runner', sdlcPhase: '4_E2E_BUSINESS_AUDIT' }), false)

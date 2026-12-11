@@ -383,27 +383,28 @@ end_of_record
   assert.strictEqual(withoutTether.currentPhase, '1_5_PROJECT_SCAFFOLDING', 'Sin Tether, Fase 1.5 debe permanecer en 1_5_PROJECT_SCAFFOLDING')
   assert.ok(withoutTether.pendingAssistedExecution, 'Sin Tether, Fase 1.5 debe abrir pausa HITL solicitando conectar Tether')
 
-  // Oleada Diseño Fase 2: despacha comp_a, luego comp_b antes de iniciar Fase 3
-  const stepDesignB = await node_component_scheduler({
+  // Fase 2 unificada (Implementación): despacha comp_b cuando comp_a ya está VERIFIED
+  const stepImplB = await node_component_scheduler({
     componentsGraph: {
-      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
+      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'VERIFIED' },
       comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'BLOCKED' },
     },
     phase1_5ScaffoldingCompleted: true,
   } as unknown as SDLCStateType)
-  assert.strictEqual(stepDesignB.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe completar Fase 2 de comp_b antes de Fase 3')
-  assert.strictEqual(stepDesignB.activeComponentId, 'comp_b')
+  assert.strictEqual(stepImplB.currentPhase, '2_TECHNICAL_DESIGN_GATE', 'Debe completar Fase 2 de comp_b antes de Fase 3')
+  assert.strictEqual(stepImplB.activeComponentId, 'comp_b')
 
-  // Una vez todos los Diseños Técnicos están en DESIGN_APPROVED -> pasa directo a Oleada Construcción Fase 3 (sin Fase 2.5 intermedia)
-  const stepBuildA = await node_component_scheduler({
+  // Una vez todos los componentes completaron Fase 2 (VERIFIED) -> pasa a Fase 3 global (QA Tester & Builder)
+  const stepQaBuilder = await node_component_scheduler({
     componentsGraph: {
-      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'DESIGN_APPROVED' },
-      comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'DESIGN_APPROVED' },
+      comp_a: { id: 'comp_a', name: 'Core', description: 'Core', dependsOn: [], status: 'VERIFIED' },
+      comp_b: { id: 'comp_b', name: 'Service', description: 'Service', dependsOn: ['comp_a'], status: 'VERIFIED' },
     },
     phase1_5ScaffoldingCompleted: true,
   } as unknown as SDLCStateType)
-  assert.strictEqual(stepBuildA.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras cerrar todos los Diseños Técnicos debe iniciar Fase 3 directamente')
-  assert.strictEqual(stepBuildA.activeComponentId, 'comp_a', 'Debe despachar comp_a primero (Fin-Inicio)')
+  assert.strictEqual(stepQaBuilder.currentPhase, '3_COMPONENT_CONSTRUCTION', 'Tras implementar todos los componentes debe iniciar Fase 3 QA Tester & Builder')
+  assert.strictEqual(stepQaBuilder.activeSkill, 'QA_Tester_Builder')
+  assert.strictEqual(stepQaBuilder.activeComponentId, null)
 
   // 10. Regresión: Project_Scaffolder registrado en ROLE_CAPABILITY_MATRIX (recibe Tether CLI y Context7),
   //     comandos CLI de carpetas WBS + verificación de estructura + build básico por proyecto,

@@ -78,16 +78,16 @@ export const SKILL_TREE: SkillBranch[] = [
   },
   {
     id: 'branch_2_design',
-    name: '2. Diseño Técnico y Gatekeeper Arquitectónico',
-    description: 'Genera opciones de diseño técnico y audita trade-offs y deuda técnica.',
+    name: '2. Implementación de Componentes (Diseño + Sub-Agentes)',
+    description: 'Diseña cada componente a nivel técnico e invoca sub-agentes asíncronos por fichero para construir código y pruebas unitarias.',
     skills: [
       {
         id: 'ComponentTechnical_Designer',
         branch: 'branch_2_design',
-        name: 'Diseñador Técnico y de Diseño Externo',
-        title: 'Especificación Técnica Revisable (Nivel de Dato, Clases, Ficheros e Interfaces)',
+        name: 'Arquitecto e Implementador de Componente',
+        title: 'Fase 2 — Diseño Técnico e Implementación vía Sub-Agentes por Fichero',
         description:
-          'Define la especificación técnica detallada a nivel de dato (tablas, carpetas/packages/módulos, ficheros, clases, diagramas de secuencia y relaciones) y Diseño Externo UI sin escribir código funcional.',
+          'Define la especificación técnica detallada del componente (tablas de datos, inventario cerrado de ficheros, contratos y diagramas) e invoca obligatoriamente la tool asíncrona sub_agent por cada fichero necesario (código + test), sincronizando con sub_agent_working antes de cerrar.',
         allowedTools: [
           'engram_search',
           'fs_read_file',
@@ -95,13 +95,15 @@ export const SKILL_TREE: SkillBranch[] = [
           'search_web_guidance',
           'read_web_guidance_doc',
           'propose_design_options',
+          'sub_agent',
+          'sub_agent_working',
         ],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
           tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: ComponentTechnical_Designer] Estás redactando la especificación de Diseño Técnico (y Diseño Externo si el componente tiene UI) de ${state.activeComponentId} sobre la estructura base ya creada y verificada en Fase 1.5, previa al Desarrollo (Fase 3), respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO escribas código fuente ejecutable. Llega a nivel de dato incluyendo obligatoriamente: (1) tablas de detalle de datos y contratos JSON/YAML proporcionados al estándar de Fase 0, (2) estructura exacta de carpetas/packages/módulos y nombres exactos de ficheros y símbolos/clases a implementar con la lista detallada de funcionalidad por fichero, (3) diagramas Mermaid de secuencia y relaciones de componentes diferenciando interfaces internas (dentro del mismo proyecto) y externas/APIs (entre proyectos), y (4) si hay interfaz de usuario, Diseño Externo con el catálogo completo de componentes visuales, estados y eventos.`,
+          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 (Implementación) del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO pegues bloques de código fuente ejecutable en la conversación. Tu flujo obligatorio en esta fase es: (1) definir el diseño técnico detallado del componente (inventario cerrado de ficheros de código y pruebas, contratos, firmas e invariantes), (2) invocar obligatoriamente la herramienta asíncrona \`sub_agent\` por CADA fichero identificado como necesario (puedes lanzar múltiples llamadas en paralelo sin límite), proporcionando rutas relativas de código/test, importaciones, interfaces a exportar, métodos públicos, invariantes y casos de prueba clave, (3) al terminar todas las invocaciones, llamar a \`sub_agent_working\` con \`id_componente\` (si devuelve pending > 0 por timeout de 30s, volver a invocarla hasta que pending === 0), y (4) cuando pending === 0, verificar que TODOS los ficheros del diseño se han implementado correctamente o volver a invocar \`sub_agent\` para completar lo que falte antes de dar por finalizada la tarea.`,
       },
       {
         id: 'EnterpriseArch_Gatekeeper',
@@ -136,39 +138,55 @@ export const SKILL_TREE: SkillBranch[] = [
   },
   {
     id: 'branch_3_engineering',
-    name: '3. Ingeniería y Verificación Unitaria',
-    description: 'Implementación del código del componente y verificación unitaria aislada.',
+    name: '3. QA Tester & Builder (Dependencias, Build y Pruebas Unitarias)',
+    description: 'Resuelve dependencias en manifiestos vía Tether, consigue un build limpio y ejecuta todas las pruebas unitarias tras completar la Fase 2.',
     skills: [
+      {
+        id: 'QA_Tester_Builder',
+        branch: 'branch_3_engineering',
+        name: 'QA Tester & Builder',
+        title: 'Fase 3 — Resolución de Dependencias, Build Limpio y Suite Completa de Pruebas Unitarias',
+        description:
+          'Resuelve e instala dependencias estándar modificando únicamente archivos de compilación/manifiestos vía Tether, consigue un build limpio global y ejecuta todas las pruebas unitarias generando un informe estructurado para Fase 4.',
+        allowedTools: [
+          'fs_read_file',
+          'fs_list_dir',
+          'run_sandboxed_js',
+          'run_browser_sandbox',
+          'request_assisted_execution',
+        ],
+        resolveEngramFilter: () => ({
+          scope: 'qa_build_verification',
+          tags: ['build', 'unit_tests', 'dependencies'],
+        }),
+        buildSystemPrompt: () =>
+          `[SKILL: QA_Tester_Builder] Eres el QA Tester & Builder de LocalLoop (Fase 3, posterior a TODAS las implementaciones de Fase 2). Tu objetivo es: (1) resolver todas las dependencias estándar requeridas modificando únicamente archivos de compilación/manifiestos vía Tether (ej. package.json, requirements.txt, pyproject.toml, go.mod), (2) conseguir un build limpio de la solución completa, (3) lanzar todas las pruebas unitarias y recopilar cobertura, y (4) emitir un informe claro y estructurado para que Fase 4 evalúe el cierre HITL o la reconducción a Fase 5. GUARDRAIL ESTRICTO: NUNCA modifiques ficheros fuente de la aplicación ni ficheros de pruebas unitarias para solucionar errores.`,
+      },
       {
         id: 'Component_Implementer',
         branch: 'branch_3_engineering',
-        name: 'Implementador de Componente',
-        title: 'Paso 3.1 — Codificación Integral del Componente (Código + Pruebas Unitarias en un Paso)',
+        name: 'Sub-Agente Implementador de Fichero',
+        title: 'Worker ligero de codificación por fichero (invocado por sub_agent)',
         description:
-          'Construye en un único paso todo el código fuente del componente y su suite completa de pruebas unitarias, sin delegación por fichero ni lecturas redundantes.',
-        allowedTools: [
-          'fs_write_file',
-          'fs_read_file',
-          'search_web_guidance',
-          'read_web_guidance_doc',
-        ],
+          'Perfil ligero utilizado internamente por la herramienta sub_agent para construir o corregir ficheros de código y pruebas unitarias.',
+        allowedTools: ['fs_write_file', 'fs_read_file', 'search_web_guidance', 'read_web_guidance_doc'],
         resolveEngramFilter: (state) => ({
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
           tags: ['approved_design', 'local_contracts'],
         }),
-        buildSystemPrompt: (state) => {
-          const fw = state.frameworkConfig?.framework || state.projectScaffold?.frameworkTitle
-          return `[SKILL: Component_Implementer] Eres el Desarrollador de LocalLoop (Paso 3.1 — ÚNICO perfil autorizado a escribir código funcional y pruebas automatizadas) construyendo el componente ${state.activeComponentId}. Sigue estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`), la especificación técnica y el inventario de ficheros/símbolos cerrados en Fase 2 (pre-cargados en tu contexto). Implementa en UN SOLO PASO todo el código fuente ${fw ? `conforme al stack acordado (${fw})` : 'conforme al marco acordado'} completo y sin placeholders JUNTO CON su suite de pruebas unitarias (cobertura >85% por fichero; nunca <75%) guardando todos los ficheros mediante llamadas "fs_write_file" en el mismo turno. NO ejecutes pruebas ni comandos CLI en este paso (se lanzan en el Paso 3.2).`
-        },
+        buildSystemPrompt: (state) =>
+          `[SKILL: Component_Implementer] Eres el worker de codificación atómica por fichero de LocalLoop para el componente ${state.activeComponentId}.`,
       },
       {
         id: 'UnitTest_Engineer',
         branch: 'branch_3_engineering',
-        name: 'Validador de Pruebas Unitarias',
-        title: 'Paso 3.2 — Validación mediante Ejecución de Tests (Modelo Principal)',
+        name: 'QA Tester & Builder (Alias UnitTest)',
+        title: 'Fase 3 — Validación de Build y Pruebas Unitarias',
         description:
-          'Valida el componente exclusivamente mediante la ejecución de sus pruebas unitarias (Tether CLI, Sandbox o HITL) usando el modelo principal y el contexto acotado de Fase 1, sin lecturas individuales de ficheros.',
+          'Ejecuta resolución de dependencias en manifiestos vía Tether, build limpio y pruebas unitarias globales generando un informe para Fase 4, sin modificar código fuente.',
         allowedTools: [
+          'fs_read_file',
+          'fs_list_dir',
           'run_sandboxed_js',
           'run_browser_sandbox',
           'request_assisted_execution',
@@ -177,8 +195,8 @@ export const SKILL_TREE: SkillBranch[] = [
           scope: `component_${state.activeComponentId ?? 'unknown'}`,
           tags: ['unit_tests', 'spec_contracts'],
         }),
-        buildSystemPrompt: (state) =>
-          `[SKILL: UnitTest_Engineer] Eres el validador de entregable y pruebas unitarias (Paso 3.2) de ${state.activeComponentId}. Tu única responsabilidad es planificar y validar la ejecución real en orden estricto usando el contexto acotado de Fase 1 de este componente (sin leer ficheros individuales ni modificar código): (1) instalación previa de librerías públicas si el componente importa paquetes que requieren instalarse, (2) build/compilación obligatoria del entregable, y (3) pruebas unitarias con cobertura >85% por fichero (suelo mínimo 75%). Prioriza Tether CLI y ante defectos de build o tests devuelve el error al Paso 3.1.`,
+        buildSystemPrompt: () =>
+          `[SKILL: UnitTest_Engineer] Eres el QA Tester & Builder de Fase 3. Resuelve dependencias en archivos de compilación/manifiestos vía Tether, logra un build limpio, ejecuta todas las pruebas unitarias y emite el informe estructurado para Fase 4. NUNCA modifiques ficheros fuente ni tests de la aplicación.`,
       },
     ],
   },
@@ -225,16 +243,16 @@ export const SKILL_TREE: SkillBranch[] = [
       {
         id: 'RootCause_Analyzer',
         branch: 'branch_5_resilience',
-        name: 'Analista de Causa Raíz (RCA)',
-        title: 'Diagnóstico Estructural de Fallos de Negocio',
-        description: 'Identifica si el fallo proviene de asunciones de negocio, limitaciones arquitectónicas o defectos.',
-        allowedTools: ['engram_search', 'fs_read_file'],
+        name: 'Analista de Causa Raíz y Resolución (RCA)',
+        title: 'Fase 5 — Diagnóstico y Diseño de Resolución de Errores vía Sub-Agentes',
+        description: 'Analiza el informe de errores de Fase 3/4, diseña la resolución fichero a fichero e invoca sub_agent (modo fix) y sub_agent_working para corregir todos los archivos con errores.',
+        allowedTools: ['engram_search', 'fs_read_file', 'fs_list_dir', 'sub_agent', 'sub_agent_working'],
         resolveEngramFilter: () => ({
           scope: 'e2e_audit_failure',
           tags: ['evidence', 'system_traces', 'stakeholder_feedback'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: RootCause_Analyzer] Analiza la causa raíz del rechazo de negocio o fallo E2E. Determina si el problema es de asunción de negocio, arquitectura o implementación.`,
+          `[SKILL: RootCause_Analyzer] Eres el responsable de Fase 5 (RCA y Resolución de Errores), equivalente a Fase 2 pero orientado a diseñar la solución a los errores reportados en el informe de Fase 3/4. Analiza la causa raíz, identifica cada fichero con error y despacha obligatoriamente la herramienta asíncrona \`sub_agent\` con \`mode: "fix"\` indicando exactamente qué arreglar en cada fichero (sin volcar código en la conversación). Al terminar las invocaciones, llama a \`sub_agent_working\` hasta que pending === 0 y verifica que todos los ficheros con error han sido corregidos.`,
       },
       {
         id: 'BusinessEnterpriseArch_ReSpec',

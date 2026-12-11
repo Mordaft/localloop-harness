@@ -200,6 +200,18 @@ export function resolveStalledSdlcRecovery(
     }
   }
 
+  const pendingManualResolutionHitl = storedValues.pendingManualResolutionHitl
+  if (phase === '4_E2E_BUSINESS_AUDIT' && pendingManualResolutionHitl && updatePayload.manualResolutionHitlResponse) {
+    return {
+      asNode: 'phase4_business_compile',
+      patch: {
+        ...updatePayload,
+        pendingManualResolutionHitl,
+      },
+      description: 'Reanudando validación en Fase 3 (QA Tester & Builder) tras resolución manual HITL.',
+    }
+  }
+
   if (phase === '2_TECHNICAL_DESIGN_GATE' || phase === '3_COMPONENT_CONSTRUCTION') {
     if (storedValues.pendingPhase2GatekeeperHitl && updatePayload.phase2GatekeeperHitlResponse) {
       return {
@@ -506,6 +518,7 @@ export async function executeSessionTurn(
       const currentPhase: string | undefined = storedValues.currentPhase || session.currentPhase
       const pendingAssistedExec = storedValues.pendingAssistedExecution
       const pendingPhase2GatekeeperHitl = storedValues.pendingPhase2GatekeeperHitl
+      const pendingManualResolutionHitl = storedValues.pendingManualResolutionHitl
       const trimmedPrompt = (userPrompt || '').trim()
       const isExplicitResumeCmd =
         /^\s*(\/resume|\/continuar|contin[uú]a|contrin[uú]a|continuar|reanuda|reanudar|seguir|sigue|resume|continue)\s*$/i.test(
@@ -540,6 +553,17 @@ export async function executeSessionTurn(
             trimmedPrompt,
             pendingAssistedExec,
           )
+          updatePayload.businessApproval = null
+        } else if (
+          pendingManualResolutionHitl &&
+          currentPhase === '4_E2E_BUSINESS_AUDIT' &&
+          trimmedPrompt
+        ) {
+          updatePayload.manualResolutionHitlResponse = {
+            resolvedByUser: true,
+            userNotes: trimmedPrompt,
+            submittedAt: new Date().toISOString(),
+          }
           updatePayload.businessApproval = null
         } else if (currentPhase === '4_E2E_BUSINESS_AUDIT' && trimmedPrompt && !isExplicitResumeCmd) {
           const isExplicitReject =
@@ -732,7 +756,10 @@ export async function executeSessionTurn(
         Boolean(finalState.pendingAssistedExecution)
       ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
-      } else if (finalState.currentPhase === '4_E2E_BUSINESS_AUDIT' && !finalState.businessApproval) {
+      } else if (
+        finalState.currentPhase === '4_E2E_BUSINESS_AUDIT' &&
+        (Boolean(finalState.pendingManualResolutionHitl) || !finalState.businessApproval)
+      ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (finalState.currentPhase !== 'COMPLETED') {
         resolvedStatus = SessionStatus.IDLE

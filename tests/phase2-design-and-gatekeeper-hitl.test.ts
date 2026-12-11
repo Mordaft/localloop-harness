@@ -116,16 +116,18 @@ function createPhase2BaseState(overrides?: Partial<SDLCStateType>): SDLCStateTyp
 async function runTests() {
   console.log('=== Tests Fase 2: Diseño Técnico (2.1), Gatekeeper Breve (2.2) y HITL de Conflictos ===')
 
-  // 1) Fase 2.1 siempre emite su diseño en state.messages y guarda specMarkdown
+  // 1) Fase 2 unificada (Implementación) emite su diseño + resumen de sub-agentes, guarda specMarkdown y extrae Digest
   {
     const baseState = createPhase2BaseState()
     const res21 = await node_phase2_technical_design(baseState)
-    assert.ok(res21.messages && res21.messages.length === 1, 'Fase 2.1 debe emitir el diseño técnico en state.messages')
+    assert.ok(res21.messages && res21.messages.length === 1, 'Fase 2 debe emitir el diseño técnico y resumen de implementación en state.messages')
     const msg21 = String(res21.messages[0].content || '')
-    assert.ok(msg21.includes('Fase 2.1: Diseño Técnico'), 'El mensaje de Fase 2.1 debe identificarse claramente')
-    assert.ok(res21.technicalSpecArtifacts?.comp_orders?.specMarkdown, 'Fase 2.1 debe guardar specMarkdown para que 2.2 lo valide')
-    assert.strictEqual(res21.activeSkill, 'EnterpriseArch_Gatekeeper', 'Tras Fase 2.1 debe activar EnterpriseArch_Gatekeeper')
-    console.log('✓ 1. Fase 2.1 publica su Diseño Técnico en sesión y persiste specMarkdown')
+    assert.ok(msg21.includes('Fase 2.1: Diseño Técnico'), 'El mensaje de Fase 2 debe incluir la especificación técnica')
+    assert.ok(res21.technicalSpecArtifacts?.comp_orders?.specMarkdown, 'Fase 2 debe guardar specMarkdown')
+    assert.strictEqual(res21.componentsGraph?.comp_orders?.status, 'VERIFIED', 'Fase 2 unificada completa la implementación del componente')
+    assert.ok(res21.componentInterfaceDigests?.comp_orders, 'Fase 2 debe extraer ComponentInterfaceDigest al cierre')
+    assert.strictEqual(res21.activeSkill, 'ComponentTechnical_Designer', 'Fase 2 unificada no activa Gatekeeper')
+    console.log('✓ 1. Fase 2 unificada publica especificación, genera ficheros y extrae ComponentInterfaceDigest')
   }
 
   // 2) Fase 2.2 (fallback) emite un dictamen BREVE de validación sin volcar especificación/YAML/diagramas
@@ -135,6 +137,7 @@ async function runTests() {
     const stateAfter21: SDLCStateType = {
       ...baseState,
       ...res21,
+      activeComponentId: 'comp_orders',
       messages: res21.messages || [],
     }
     const res22 = await node_phase2_gatekeeper(stateAfter21)

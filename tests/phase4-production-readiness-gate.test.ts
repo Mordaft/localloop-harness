@@ -351,56 +351,17 @@ async function runPhase4ProductionReadinessGateTests(): Promise<void> {
     const phase5Out = await node_phase5_resilience(phase4GateFailedState)
     assert.strictEqual(
       phase5Out.currentPhase,
-      '2_TECHNICAL_DESIGN_GATE',
-      'Ante fallo del Gate de Fase 4, Fase 5 debe activar Modo 2 (Iteración transversal Fase 2 + Fase 3)',
+      '3_COMPONENT_CONSTRUCTION',
+      'Ante fallo técnico del Gate de Fase 4, Fase 5 RCA aplica correcciones vía sub_agent (modo fix) y retorna a Fase 3 QA Tester & Builder',
     )
-    const remedyId = phase5Out.activeComponentId!
-    assert(remedyId && remedyId.startsWith('integration_remedy_iter_'), `Debe crear nodo transversal (obtenido: ${remedyId})`)
-    assert.strictEqual(
-      phase5Out.componentsGraph?.[remedyId]?.remediationScope,
-      'cross_component_integration',
-      'El nodo creado debe tener remediationScope=cross_component_integration',
-    )
+    assert.strictEqual(phase5Out.activeSkill, 'QA_Tester_Builder')
+    assert.strictEqual(phase5Out.phase5RcaCycles, 1, 'Debe incrementar phase5RcaCycles en 1')
     assert.strictEqual(phase5Out.componentsGraph?.c1?.status, 'VERIFIED', 'c1 debe permanecer VERIFIED sin reset en cascada')
     assert.strictEqual(phase5Out.componentsGraph?.c2?.status, 'VERIFIED', 'c2 debe permanecer VERIFIED sin reset en cascada')
-
-    const p4Remedy = (phase5Out.phaseEphemeralContext as any)?.phase4GateRemediation
-    assert(p4Remedy && p4Remedy.crossComponentMode === true, 'Fase 5 debe propagar phase4GateRemediation con crossComponentMode=true')
-    assert(
-      String(p4Remedy.formattedEvidenceMarkdown || '').includes('createLegacyItem'),
-      'phase4GateRemediation debe contener la evidencia formateada del Gate',
-    )
-    assert(
-      Array.isArray(p4Remedy.implicatedPaths) && p4Remedy.implicatedPaths.includes('src/components/c2.ts'),
-      'phase4GateRemediation debe preservar implicatedPaths',
-    )
-
-    // Verificar que Fase 2 (Diseño + Gatekeeper) mantiene la evidencia del Gate hacia Fase 3
-    const stateInPhase2: SDLCStateType = {
-      ...phase4GateFailedState,
-      ...phase5Out,
-      componentsGraph: phase5Out.componentsGraph!,
-      technicalDesigns: phase4GateFailedState.technicalDesigns || {},
-      gatekeeperDecisions: phase4GateFailedState.gatekeeperDecisions || {},
-      technicalDebtList: phase4GateFailedState.technicalDebtList || [],
-    }
-    const phase2DesignOut = await node_phase2_technical_design(stateInPhase2)
-    const phase2GateOut = await node_phase2_gatekeeper({
-      ...stateInPhase2,
-      ...phase2DesignOut,
-    })
-    assert.strictEqual(phase2GateOut.currentPhase, '3_COMPONENT_CONSTRUCTION')
-    const p4RemedyAfterPhase2 = (phase2GateOut.phaseEphemeralContext as any)?.phase4GateRemediation
-    assert(
-      p4RemedyAfterPhase2 &&
-        String(p4RemedyAfterPhase2.formattedEvidenceMarkdown || '').includes('createLegacyItem') &&
-        Boolean(p4RemedyAfterPhase2.approvedRemediationPlan),
-      'Fase 2 debe preservar phase4GateRemediation y añadir approvedRemediationPlan hacia Fase 3',
-    )
   } finally {
     globalThis.fetch = origFetchCtx
   }
-  console.log('✓ Modo 2 (Iteración transversal Fase 5 -> Fase 2 -> Fase 3) y propagación de contexto verificados.')
+  console.log('✓ Flujo Fase 4 -> Fase 5 RCA (modo fix) -> Fase 3 QA Builder verificado.')
 
   console.log('\n=== ¡Todas las pruebas del Gate de Calidad para Producción (Fase 4) pasaron con éxito! ===')
 }

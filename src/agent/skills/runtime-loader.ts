@@ -11,6 +11,11 @@ import type { StoredMcpServer } from '../../memory/app-db'
 import { getWebGuidanceToolSpecs } from '../../memory/web-guidance-manager'
 import { getBrowserSandboxToolSpec, getSandboxToolSpec } from '../../sandbox/code-runner'
 import { getAssistedExecutionToolSpec } from '../sdlc/verification/assisted-execution'
+import {
+  getSubAgentToolSpecs,
+  SUB_AGENT_TOOL_NAME,
+  SUB_AGENT_WORKING_TOOL_NAME,
+} from '../sdlc/execution/subagent-file-worker'
 import type { SDLCStateType } from '../sdlc-state'
 import { getSkillDefinition } from './skills-tree'
 import type { EngramContextFilter, SkillDefinition } from './types'
@@ -33,14 +38,14 @@ export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
   declare_solution_projects: 'PLANNING',
   create_components_dag: 'PLANNING',
 
-  // Diseño (Fase 1.5 auto-reparación y Fase 2 Diseño Técnico + Gatekeeper)
+  // Diseño (Fase 1.5 auto-reparación y Fase 2 Implementación)
   propose_design_options: 'DESIGN',
-  approve_design: 'DESIGN',
-  reject_with_redesign: 'DESIGN',
   propose_project_scaffold: 'DESIGN',
 
-  // Desarrollo (Fase 3.1 Construcción)
+  // Desarrollo (Fase 2 Implementación y Fase 5 RCA mediante Sub-Agentes Asíncronos)
   fs_write_file: 'DEVELOPMENT',
+  [SUB_AGENT_TOOL_NAME]: 'DEVELOPMENT',
+  [SUB_AGENT_WORKING_TOOL_NAME]: 'DEVELOPMENT',
 
   // Verificación (Fase 3.2 / Fase 4 / Escalado HITL)
   run_sandboxed_js: 'VERIFICATION',
@@ -148,6 +153,11 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
 
   const assistedExec = getAssistedExecutionToolSpec()
   map.set(assistedExec.function.name, assistedExec)
+
+  // Herramientas de Sub-Agentes Asíncronos por fichero (Fase 2 Implementación y Fase 5 RCA)
+  for (const subSpec of getSubAgentToolSpecs()) {
+    map.set(subSpec.function.name, subSpec)
+  }
 
   // Herramientas de Modern Web Guidance (engram-ts + Lunr) — condicionadas a stack Web/UI en resolveContext
   for (const spec of getWebGuidanceToolSpecs()) {
@@ -427,51 +437,6 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
           },
         },
         required: ['componentId', 'approaches'],
-      },
-    },
-  })
-
-  map.set('approve_design', {
-    type: 'function',
-    function: {
-      name: 'approve_design',
-      description: 'Aprueba formalmente el diseño técnico seleccionado para autorizar su construcción.',
-      parameters: {
-        type: 'object',
-        properties: {
-          componentId: { type: 'string' },
-          approachName: { type: 'string' },
-          rationale: { type: 'string' },
-        },
-        required: ['componentId', 'approachName'],
-      },
-    },
-  })
-
-  map.set('reject_with_redesign', {
-    type: 'function',
-    function: {
-      name: 'reject_with_redesign',
-      description: 'Rechaza el diseño técnico exigiendo a Fase 2.1 una actualización concreta por cada punto incumplido.',
-      parameters: {
-        type: 'object',
-        properties: {
-          componentId: { type: 'string' },
-          rejectionReasons: { type: 'array', items: { type: 'string' } },
-          conflicts: {
-            type: 'array',
-            description: 'Lista estructurada de puntos incumplidos y su impacto previsto en el desarrollo.',
-            items: {
-              type: 'object',
-              properties: {
-                point: { type: 'string', description: 'Punto específico que no cumple el diseño de Fase 2.1.' },
-                expectedImpact: { type: 'string', description: 'Impacto previsto en el desarrollo o integración si no se corrige.' },
-              },
-              required: ['point', 'expectedImpact'],
-            },
-          },
-        },
-        required: ['componentId', 'rejectionReasons'],
       },
     },
   })

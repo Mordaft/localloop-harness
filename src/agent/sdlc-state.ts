@@ -350,6 +350,58 @@ export interface GatekeeperDecision {
   debtRecord?: TechnicalDebtRecord
 }
 
+export const MAX_PHASE5_RCA_CYCLES = 2
+
+export interface QaProjectBuildReport {
+  projectId: string
+  projectName: string
+  projectRootDir: string
+  installedDependencies: string[]
+  modifiedManifests: string[]
+  buildCommand?: string
+  buildOk: boolean
+  buildOutputSummary: string
+  testCommand?: string
+  testsOk: boolean
+  testsTotal?: number
+  testsPassed?: number
+  testsFailed?: number
+  testOutputSummary: string
+  coveragePercent?: number
+  coverageOk?: boolean
+  implicatedPaths: string[]
+  errors: string[]
+}
+
+export interface QaBuildReport {
+  passed: boolean
+  cycleNumber: number
+  executedAt: string
+  usedTether: boolean
+  reportFilePath?: string
+  summaryMarkdown: string
+  projects: QaProjectBuildReport[]
+  allImplicatedPaths: string[]
+  allErrors: string[]
+  requiresAssistedExecution?: boolean
+}
+
+export interface PendingManualResolutionHitl {
+  reason: string
+  cyclesExhausted: number
+  maxCycles: number
+  reportSummary: string
+  implicatedPaths: string[]
+  errors: string[]
+  createdAt: string
+}
+
+export interface ManualResolutionHitlResponse {
+  resolvedByUser: boolean
+  userNotes?: string
+  submittedAt: string
+}
+
 export interface FormalBusinessApproval {
   approved: boolean
   stakeholderComments?: string
@@ -691,6 +743,24 @@ export const SDLCState = Annotation.Root({
     default: () => null,
   }),
   assistedExecutionResponse: Annotation<AssistedExecutionResponse | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+
+  // FASE 3 (QA Tester & Builder global) y control de ciclos de remediación (Fase 4 <-> Fase 5 <-> Fase 3)
+  qaBuildReport: Annotation<QaBuildReport | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  phase5RcaCycles: Annotation<number>({
+    reducer: (curr, next) => (typeof next === 'number' && next >= 0 ? next : curr),
+    default: () => 0,
+  }),
+  pendingManualResolutionHitl: Annotation<PendingManualResolutionHitl | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  manualResolutionHitlResponse: Annotation<ManualResolutionHitlResponse | null>({
     reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
   }),

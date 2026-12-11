@@ -6,6 +6,7 @@ export type WriteScopeKind =
   | 'LOCALLOOP_ARCH_DOCS'
   | 'LOCALLOOP_TECH_SPECS'
   | 'SCAFFOLD_PROJECT_BASE'
+  | 'QA_BUILD_MANIFESTS_ONLY'
   | 'DEVELOPER_CODE_AND_TESTS'
   | 'LOCALLOOP_AUDIT_ONLY'
   | 'LOCALLOOP_AND_DOCS_ONLY'
@@ -204,7 +205,7 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: false,
     allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
     description:
-      'Fase 2 Diseño Técnico y Externo: detalle a nivel de dato, nombres de carpetas/módulos/ficheros/clases, diagramas de secuencia/relaciones e inventario UI en especificaciones revisables bajo .localloop/. 0 código funcional.',
+      'Fase 2 Implementación: diseña la especificación técnica del componente bajo .localloop/ y despacha obligatoriamente la tool asíncrona sub_agent por cada fichero necesario (código + test) sin volcar código en la conversación.',
   },
   EnterpriseArch_Gatekeeper: {
     roleId: 'EnterpriseArch_Gatekeeper',
@@ -234,12 +235,21 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
   },
   UnitTest_Engineer: {
     roleId: 'UnitTest_Engineer',
-    writeScope: 'DEVELOPER_CODE_AND_TESTS',
-    allowSourceCodeInLlmOutput: true,
-    allowAutomatedTestCodeInLlmOutput: true,
-    allowedFenceLanguages: ALL_CODE_FENCE_LANGUAGES,
+    writeScope: 'QA_BUILD_MANIFESTS_ONLY',
+    allowSourceCodeInLlmOutput: false,
+    allowAutomatedTestCodeInLlmOutput: false,
+    allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
     description:
-      'Fase 3 Verificación Unitaria y Cobertura: ejecuta y completa pruebas automatizadas con objetivo >85% por fichero.',
+      'Fase 3 QA Tester & Builder: puede modificar únicamente manifiestos/archivos de compilación y dependencias vía Tether (ej. package.json, requirements.txt) para resolver dependencias estándar y lograr build limpio + ejecutar todas las pruebas unitarias. Prohibido modificar ficheros fuente o tests.',
+  },
+  QA_Tester_Builder: {
+    roleId: 'QA_Tester_Builder',
+    writeScope: 'QA_BUILD_MANIFESTS_ONLY',
+    allowSourceCodeInLlmOutput: false,
+    allowAutomatedTestCodeInLlmOutput: false,
+    allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
+    description:
+      'Fase 3 QA Tester & Builder: resuelve dependencias estándar en archivos de compilación/manifiestos vía Tether, consigue un build limpio y ejecuta todas las pruebas unitarias generando un informe para Fase 4. Prohibido modificar ficheros fuente o pruebas unitarias.',
   },
   E2EAutomation_Runner: {
     roleId: 'E2EAutomation_Runner',
@@ -259,11 +269,12 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
   },
   RootCause_Analyzer: {
     roleId: 'RootCause_Analyzer',
-    writeScope: 'NONE',
+    writeScope: 'LOCALLOOP_TECH_SPECS',
     allowSourceCodeInLlmOutput: false,
     allowAutomatedTestCodeInLlmOutput: false,
     allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
-    description: 'Fase 5 RCA: diagnóstico estructural read-only. 0 código.',
+    description:
+      'Fase 5 RCA & Resolución de Errores: diagnostica la causa raíz del informe de Fase 3, diseña el plan de corrección fichero a fichero y despacha la tool sub_agent (modo fix) sobre los ficheros implicados sin volcar código en la conversación.',
   },
   BusinessEnterpriseArch_ReSpec: {
     roleId: 'BusinessEnterpriseArch_ReSpec',
@@ -304,9 +315,9 @@ const PHASE_FALLBACK_SCOPE: Partial<Record<SdlcPhase, WriteScopeKind>> = {
   '1_STRATEGY_AND_PLAN': 'LOCALLOOP_ARCH_DOCS',
   '1_5_PROJECT_SCAFFOLDING': 'SCAFFOLD_PROJECT_BASE',
   '2_TECHNICAL_DESIGN_GATE': 'LOCALLOOP_TECH_SPECS',
-  '3_COMPONENT_CONSTRUCTION': 'DEVELOPER_CODE_AND_TESTS',
+  '3_COMPONENT_CONSTRUCTION': 'QA_BUILD_MANIFESTS_ONLY',
   '4_E2E_BUSINESS_AUDIT': 'LOCALLOOP_AUDIT_ONLY',
-  '5_STRATEGIC_RESILIENCE': 'NONE',
+  '5_STRATEGIC_RESILIENCE': 'LOCALLOOP_TECH_SPECS',
   '6_DOCUMENTATION_PROJECTION': 'LOCALLOOP_AND_DOCS_ONLY',
 }
 
@@ -450,6 +461,32 @@ export function evaluateFileWritePolicy(params: FileWritePolicyCheckParams): Fil
         normalizedPath,
         policyApplied: scope,
         reason: `Guardrail Fase 1.5 (Scaffolding): solo se permiten manifiestos, configuraciones, scripts de ciclo de vida y puntos de entrada mínimos compilables (ruta rechazada: "${normalizedPath}").`,
+      }
+    }
+    return { allowed: true, normalizedPath, policyApplied: scope }
+  }
+
+  if (scope === 'QA_BUILD_MANIFESTS_ONLY') {
+    if (lower.startsWith('.localloop/')) {
+      return { allowed: true, normalizedPath, policyApplied: scope }
+    }
+    if (isAutomatedTestFilePath(lower)) {
+      return {
+        allowed: false,
+        normalizedPath,
+        policyApplied: scope,
+        reason: `Guardrail Fase 3 (QA Tester & Builder): prohibido modificar ficheros de pruebas unitarias para corregir fallos (ruta rechazada: "${normalizedPath}").`,
+      }
+    }
+    const isManifestOrBuildConfig =
+      SCAFFOLD_ALLOWED_BASENAMES.has(base) ||
+      (SCAFFOLD_CONFIG_EXT_RE.test(lower) && !isSourceCodeFilePath(lower))
+    if (!isManifestOrBuildConfig) {
+      return {
+        allowed: false,
+        normalizedPath,
+        policyApplied: scope,
+        reason: `Guardrail Fase 3 (QA Tester & Builder): solo se permite modificar manifiestos/archivos de compilación y dependencias (ej. package.json, requirements.txt, pyproject.toml, go.mod); prohibido modificar código fuente de la aplicación (ruta rechazada: "${normalizedPath}").`,
       }
     }
     return { allowed: true, normalizedPath, policyApplied: scope }

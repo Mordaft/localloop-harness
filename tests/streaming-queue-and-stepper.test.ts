@@ -95,7 +95,7 @@ const phases4 = computeSdlcPhasesState({
 
 assert.strictEqual(phases4[4].status, 'waiting', 'Fase 4 debe estar waiting (HITL 2)')
 const html4 = renderLifecycleStepperHtml(phases4)
-assert(html4.includes('4. E2E & Negocio'), 'Debe renderizar Fase 4')
+assert(html4.includes('4. Evaluación & E2E'), 'Debe renderizar Fase 4')
 assert(html4.includes('border-amber-500'), 'Fase 4 waiting debe tener estilo amber-500')
 
 // 4. Prueba de Stepper en Sesión Completada (Todas completas)

@@ -151,13 +151,26 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      // Todo lo que empiece por /api se redirige a tu servidor Halogen
-      '/api': {
-        target: 'http://192.168.1.33:8731', // Ejemplo: 'http://192.168.1.50:8731' o 'http://localhost:8731'
+      // Todo lo que empiece por /api se redirige a tu servidor del modelo de codificación
+      '/api-code': {
+        target: 'http://127.0.0.1:8880',
         changeOrigin: true,
         selfHandleResponse: true,
-        // Elimina "/api" de la ruta antes de enviarla a Halogen
-        rewrite: (path) => path.replace(/^\/api/, ''),
+        // Elimina "/api-code" de la ruta antes de enviarla a Halogen
+        rewrite: (path) => path.replace(/^\/api-code/, ''),
+        configure: (proxy) => {
+          proxy.on('proxyRes', (proxyRes, _req, res) => {
+            pipeProxyResponseWithCoalescing(proxyRes, res, STREAM_PROXY_FLUSH_INTERVAL_MS)
+          })
+        },
+      },
+      // Todo lo que empiece por /api se redirige a tu servidor del modelo de pensamiento
+      '/api-main': {
+        target: 'http://192.168.1.33:8731',
+        changeOrigin: true,
+        selfHandleResponse: true,
+        // Elimina "/api-main" de la ruta antes de enviarla a Halogen
+        rewrite: (path) => path.replace(/^\/api-main/, ''),
         configure: (proxy) => {
           proxy.on('proxyRes', (proxyRes, _req, res) => {
             pipeProxyResponseWithCoalescing(proxyRes, res, STREAM_PROXY_FLUSH_INTERVAL_MS)

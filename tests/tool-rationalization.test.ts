@@ -231,17 +231,27 @@ async function runToolRationalizationTests(): Promise<void> {
   const f15 = toolsFor('Project_Scaffolder', backendGoState)
   assert.ok(f15.includes('mcp_tether_session_exec') && f15.includes('mcp_context7_query_docs') && f15.includes('request_assisted_execution'))
 
-  // Fase 2.1: Diseño recibe Context7 + EA, CERO Tether CLI
+  // Fase 2 (Implementación): recibe sub_agent, sub_agent_working, Context7 + EA, CERO Tether CLI
   const f21 = toolsFor('ComponentTechnical_Designer', backendGoState)
-  assert.ok(f21.includes('propose_design_options') && f21.includes('mcp_context7_query_docs') && f21.includes('mcp_ea_catalog_get_landscape_services'))
-  assert.ok(!f21.includes('mcp_tether_session_exec'), 'Fase 2.1 NO debe recibir Tether CLI')
+  assert.ok(
+    f21.includes('sub_agent') &&
+      f21.includes('sub_agent_working') &&
+      f21.includes('propose_design_options') &&
+      f21.includes('mcp_context7_query_docs') &&
+      f21.includes('mcp_ea_catalog_get_landscape_services'),
+  )
+  assert.ok(!f21.includes('mcp_tether_session_exec'), 'Fase 2 NO debe recibir Tether CLI')
 
-  // Fase 2.2: Gatekeeper breve — ÚNICAMENTE approve_design y reject_with_redesign (0 MCP, 0 web_guidance)
-  const f22 = toolsFor('EnterpriseArch_Gatekeeper', webReactState)
-  assert.deepEqual(
-    f22,
-    ['approve_design', 'reject_with_redesign'],
-    `Fase 2.2 Gatekeeper debe recibir únicamente approve_design y reject_with_redesign (obtenido: ${f22.join(', ')})`,
+  // Fase 3 (QA Tester & Builder): recibe Tether CLI + Context7, sin run_browser_sandbox en backend no-web
+  const f3Qa = toolsFor('QA_Tester_Builder', backendGoState)
+  assert.ok(f3Qa.includes('mcp_tether_session_exec') && f3Qa.includes('request_assisted_execution'))
+  assert.ok(!f3Qa.includes('run_browser_sandbox'), 'Fase 3 QA en backend no-web no debe recibir run_browser_sandbox')
+
+  // Fase 5 (RCA & Resolución): recibe sub_agent + sub_agent_working para corregir ficheros con error
+  const f5Rca = toolsFor('RootCause_Analyzer', backendGoState)
+  assert.ok(
+    f5Rca.includes('sub_agent') && f5Rca.includes('sub_agent_working'),
+    `Fase 5 RCA debe disponer de sub_agent y sub_agent_working (obtenido: ${f5Rca.join(', ')})`,
   )
 
   // Fase 3.1: Construcción recibe fs_write_file + fs_read_file + Context7, CERO Tether CLI

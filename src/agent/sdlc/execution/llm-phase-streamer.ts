@@ -50,8 +50,15 @@ import {
 } from '../../../mcp/mcp-client'
 import { FsWriteMode } from '../../../enums'
 import { getAllMasterToolSpecs, RuntimeSkillLoader } from '../../skills/runtime-loader'
-import type { AssembledPhaseContext, SdlcPhase } from '../../sdlc-state'
+import type { AssembledPhaseContext, GeneratedComponentFile, SdlcPhase } from '../../sdlc-state'
 import { getRoleGuardrailPolicy, validateLlmOutputForRole } from '../guardrails'
+import {
+  ComponentSubagentPool,
+  SUB_AGENT_TOOL_NAME,
+  SUB_AGENT_WORKING_TOOL_NAME,
+  type SubagentEnrichmentContext,
+  type SubagentFileTaskInput,
+} from './subagent-file-worker'
 
 export const ITERATIVE_QUERY_TOOLS = new Set([
   'search_web_guidance',
@@ -65,6 +72,8 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
   'fs_search',
   'plan_and_delegate_tasks',
   'delegate_subagent_scope',
+  SUB_AGENT_TOOL_NAME,
+  SUB_AGENT_WORKING_TOOL_NAME,
 ])
 
 /**
@@ -100,7 +109,7 @@ export const PHASE_DEFAULT_ROLE_MAP: Partial<Record<SdlcPhase, string>> = {
   '1_STRATEGY_AND_PLAN': 'GovernanceProject_Planner',
   '2_TECHNICAL_DESIGN_GATE': 'ComponentTechnical_Designer',
   '1_5_PROJECT_SCAFFOLDING': 'Project_Scaffolder',
-  '3_COMPONENT_CONSTRUCTION': 'Component_Implementer',
+  '3_COMPONENT_CONSTRUCTION': 'QA_Tester_Builder',
   '4_E2E_BUSINESS_AUDIT': 'E2EAutomation_Runner',
   '5_STRATEGIC_RESILIENCE': 'RootCause_Analyzer',
   '6_DOCUMENTATION_PROJECTION': 'ProjectProgress_Projector',
@@ -260,6 +269,10 @@ export async function streamLlmPhase(params: {
   includeRoleMcp?: boolean
   toolChoice?: 'auto' | 'required' | 'none'
   maxToolIterations?: number
+  /** Permite iteraciones sin límite artificial para rondas con progreso de `sub_agent` / `sub_agent_working` (Fase 2 y Fase 5). */
+  unlimitedSubagentIterations?: boolean
+  /** Contexto de enriquecimiento automático que la tool `sub_agent` inyecta (reglas [S5], lecciones aprendidas, projectRootDir, timeout). */
+  subagentEnrichment?: SubagentEnrichmentContext
   requireLiveLlm?: boolean
   defaultFallback: () => { content: string; thought?: string }
 }): Promise<{
@@ -267,6 +280,8 @@ export async function streamLlmPhase(params: {
   thought?: string
   toolCalls: ParsedToolCall[]
   subagentDeliverables: SubagentComponentDeliverable[]
+  subagentFiles?: GeneratedComponentFile[]
+  subagentSummaryLines?: string[]
   usedFallback?: boolean
   tokenUsage: {
     promptTokens: number
@@ -442,6 +457,34 @@ export async function streamLlmPhase(params: {
   let totalPhaseCompletionTokens = 0
   const allExecutedToolCalls: ParsedToolCall[] = []
   const subagentDeliverables: SubagentComponentDeliverable[] = []
+  const collectedSubagentSummaryLines: string[] = []
+  let subagentPool: ComponentSubagentPool | null = null
+
+  const ensureSubagentPool = (): ComponentSubagentPool => {
+    if (!subagentPool) {
+      subagentPool = new ComponentSubagentPool({
+        ...(params.subagentEnrichment || {}),
+        sessionId: params.subagentEnrichment?.sessionId ?? sessionId,
+        projectRootDir: params.subagentEnrichment?.projectRootDir ?? params.projectRootDir,
+        projectId: params.subagentEnrichment?.projectId ?? params.projectId,
+        signal: params.subagentEnrichment?.signal ?? callbacks?.signal,
+        onStatusLine: (line, job) => {
+          collectedSubagentSummaryLines.push(line)
+          params.subagentEnrichment?.onStatusLine?.(line, job)
+          if (callbacks && sessionId) {
+            callbacks.onThinking?.({
+              sessionId,
+              thought: line,
+              phase: 'executing_tools',
+              activeTool: SUB_AGENT_TOOL_NAME,
+              sdlcPhase,
+            })
+          }
+        },
+      })
+    }
+    return subagentPool
+  }
 
   const composeStreamContent = (currentIterContent: string): string => {
     const trimmedCurrent = currentIterContent.trim()
@@ -482,8 +525,19 @@ export async function streamLlmPhase(params: {
     const toolMsgIterations = new Map<number, number>()
     const writtenFileSignatures = new Set<string>()
     let finishedWithToolCalls = false
+    const allowUnlimitedSubagents = Boolean(params.unlimitedSubagentIterations)
+    const ABSOLUTE_SUBAGENT_LOOP_CAP = 120
+    let nonSubagentIterations = 0
+    let stallSubagentRounds = 0
+    let lastSubagentProgressSig = ''
 
-    for (let iteration = 0; iteration < maxToolIterations; iteration++) {
+    for (
+      let iteration = 0;
+      allowUnlimitedSubagents
+        ? iteration < ABSOLUTE_SUBAGENT_LOOP_CAP && nonSubagentIterations < maxToolIterations && stallSubagentRounds < 6
+        : iteration < maxToolIterations;
+      iteration++
+    ) {
       // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
       compactStaleToolOutputsInConversation(conversationMessages, toolMsgIterations, iteration)
 
@@ -587,6 +641,9 @@ export async function streamLlmPhase(params: {
 
       let hasIterativeQueryTool = false
       let hasNewConstructionWrite = false
+      let roundUsedSubagentTools = false
+      let roundEnqueuedSubagent = false
+      let roundWaitingTimedOut = false
 
       for (const tc of response.toolCalls) {
         if (
@@ -681,6 +738,33 @@ export async function streamLlmPhase(params: {
               domSelector: typeof tc.args.domSelector === 'string' ? tc.args.domSelector : undefined,
             })
             toolResultOutput = JSON.stringify(browserRes)
+          } else if (tc.name === SUB_AGENT_TOOL_NAME) {
+            roundUsedSubagentTools = true
+            const pool = ensureSubagentPool()
+            const enqueueRes = pool.enqueue(tc.args as unknown as SubagentFileTaskInput)
+            if (enqueueRes.status === 'queued') {
+              roundEnqueuedSubagent = true
+            }
+            toolResultOutput = JSON.stringify(enqueueRes)
+          } else if (tc.name === SUB_AGENT_WORKING_TOOL_NAME) {
+            roundUsedSubagentTools = true
+            const pool = ensureSubagentPool()
+            const targetCompId = String(tc.args.id_componente ?? tc.args.componentId ?? '__all__')
+            const snapshot = await pool.waitForWorking(targetCompId)
+            if (snapshot.timedOut && snapshot.pending > 0) {
+              roundWaitingTimedOut = true
+            }
+            toolResultOutput = JSON.stringify({
+              id_componente: snapshot.componentId,
+              pending: snapshot.pending,
+              timedOut: snapshot.timedOut,
+              completedCount: snapshot.completedCount,
+              failedCount: snapshot.failedCount,
+              completedFiles: snapshot.completedFiles,
+              failedJobs: snapshot.failedJobs,
+              results: snapshot.summaryLines,
+              message: snapshot.message,
+            })
           } else if (tc.name === 'request_assisted_execution') {
             toolResultOutput = JSON.stringify({
               status: 'assisted_execution_queued',
@@ -914,14 +998,51 @@ export async function streamLlmPhase(params: {
         toolMsgIterations.set(pushedIndex, iteration)
 
         if (sessionId) {
+          let persistedToolContent = sanitizedOutput.slice(0, 2000)
+          if (tc.name === SUB_AGENT_TOOL_NAME) {
+            try {
+              const parsed = JSON.parse(sanitizedOutput) as { message?: string }
+              persistedToolContent = parsed.message || 'Sub-agent tool encolado.'
+            } catch {
+              persistedToolContent = 'Sub-agent tool encolado.'
+            }
+          } else if (tc.name === SUB_AGENT_WORKING_TOOL_NAME) {
+            try {
+              const parsed = JSON.parse(sanitizedOutput) as {
+                results?: string[]
+                message?: string
+              }
+              const lines = Array.isArray(parsed.results) && parsed.results.length > 0
+                ? parsed.results
+                : [parsed.message || 'Sub-agent tool completado.']
+              persistedToolContent = lines.join('\n')
+            } catch {
+              persistedToolContent = sanitizedOutput.slice(0, 400)
+            }
+          }
           await appendSessionMessage({
             sessionId,
             role: 'tool',
             toolName: tc.name,
             toolCallId: tc.id,
-            content: sanitizedOutput.slice(0, 2000),
+            content: persistedToolContent,
           }).catch(() => { })
           callbacks?.onStepUpdate?.(sessionId)
+        }
+      }
+
+      if (allowUnlimitedSubagents) {
+        if (roundUsedSubagentTools) {
+          const pool = ensureSubagentPool()
+          const currentSig = `${pool.getTotalJobCount()}::${pool.getPendingCount()}::${collectedSubagentSummaryLines.length}`
+          if (roundEnqueuedSubagent || roundWaitingTimedOut || currentSig !== lastSubagentProgressSig) {
+            stallSubagentRounds = 0
+          } else {
+            stallSubagentRounds++
+          }
+          lastSubagentProgressSig = currentSig
+        } else {
+          nonSubagentIterations++
         }
       }
 
@@ -962,6 +1083,28 @@ export async function streamLlmPhase(params: {
       }
     }
 
+    // Si hubo sub-agentes lanzados en este turno, asegurar drenaje completo y recolectar ficheros escritos
+    let subagentFiles: GeneratedComponentFile[] = []
+    const activePool = subagentPool as ComponentSubagentPool | null
+    if (activePool) {
+      const drained = await activePool.drainAndCollectFiles()
+      subagentFiles = drained.files
+      for (const sf of drained.files) {
+        subagentDeliverables.push({
+          taskId: `subagent_${sf.path}`,
+          targetPath: sf.path,
+          code: sf.content,
+          testCode: '',
+          summary: sf.description || sf.path,
+        })
+      }
+      for (const line of drained.summaryLines) {
+        if (!collectedSubagentSummaryLines.includes(line)) {
+          collectedSubagentSummaryLines.push(line)
+        }
+      }
+    }
+
     // Si el LLM agotó las iteraciones llamando a herramientas (ej. Tether, Context7, search_web_guidance,
     // create_components_dag) sin emitir todavía su respuesta final sin tools (solo textos breves de transición
     // tipo "Iniciaré la Fase 1 verificando..."), forzamos una llamada final de síntesis con tools=[] para que
@@ -971,7 +1114,8 @@ export async function streamLlmPhase(params: {
     const rolePolicy = getRoleGuardrailPolicy(effectiveRoleId, sdlcPhase)
     const hasWrittenFile =
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
-      subagentDeliverables.length > 0
+      subagentDeliverables.length > 0 ||
+      subagentFiles.length > 0
     const hasTerminalDecisionTool = allExecutedToolCalls.some((tc) =>
       TERMINAL_DECISION_TOOLS.has(tc.name),
     )
@@ -1123,10 +1267,16 @@ export async function streamLlmPhase(params: {
         `[SDLCGraph] Respuesta viva recibida del LLM (${content.length} caracteres, ${allExecutedToolCalls.length} tool calls).`,
       )
       const finalMsg = {
-        content: content || `Herramientas ejecutadas: ${allExecutedToolCalls.map((t) => t.name).join(', ')}.`,
+        content: content || (
+          collectedSubagentSummaryLines.length > 0
+            ? collectedSubagentSummaryLines.join('\n')
+            : `Herramientas ejecutadas: ${allExecutedToolCalls.map((t) => t.name).join(', ')}.`
+        ),
         thought: thought || undefined,
         toolCalls: allExecutedToolCalls,
         subagentDeliverables,
+        subagentFiles,
+        subagentSummaryLines: collectedSubagentSummaryLines,
         usedFallback: false,
         tokenUsage: {
           promptTokens: totalPhasePromptTokens,
@@ -1215,6 +1365,8 @@ export async function streamLlmPhase(params: {
     thought: fallback.thought,
     toolCalls: [],
     subagentDeliverables: [],
+    subagentFiles: [],
+    subagentSummaryLines: [],
     usedFallback: true,
     tokenUsage: {
       promptTokens: fallbackPromptTokens,

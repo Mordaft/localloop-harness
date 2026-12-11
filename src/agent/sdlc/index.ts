@@ -7,6 +7,25 @@ export {
   type SubagentComponentDeliverable,
 } from './execution/llm-phase-streamer'
 export { emitSDLCProgress } from './execution/progress-emitter'
+export {
+  ComponentSubagentPool,
+  SUB_AGENT_TOOL_NAME,
+  SUB_AGENT_WORKING_TOOL_NAME,
+  DEFAULT_SUB_AGENT_WORKING_TIMEOUT_MS,
+  getSubAgentToolSpecs,
+  formatSubagentCompletionLine,
+  parseSubagentOutputFiles,
+  setSubagentRunnerOverride,
+  setSubagentWorkingTimeoutOverride,
+  getEffectiveSubagentWorkingTimeoutMs,
+  type SubagentWorkMode,
+  type SubagentImportSpec,
+  type SubagentFileTaskInput,
+  type SubagentEnrichmentContext,
+  type SubagentJobRecord,
+  type SubagentWorkingSnapshot,
+  type SubagentCustomLlmRunner,
+} from './execution/subagent-file-worker'
 
 // Generación de código y diseño técnico
 export {
@@ -149,6 +168,7 @@ export {
 } from './nodes/phase1-plan'
 
 export {
+  node_phase2_implement_component,
   node_phase2_technical_design,
   node_phase2_gatekeeper,
   node_phase2_gatekeeper_hitl,
@@ -206,9 +226,17 @@ export {
 } from './nodes/phase3-construction'
 
 export {
+  node_phase3_qa_builder,
+  setQaBuilderRunnerOverride,
+  type QaBuilderProjectExecutionResult,
+  type QaBuilderRunnerOverride,
+} from './nodes/phase3-qa-builder'
+
+export {
   node_phase4_e2e_runner,
   node_phase4_business_compile,
   node_phase4_business_decision,
+  node_phase4_manual_resolution_hitl,
 } from './nodes/phase4-e2e-audit'
 
 export { node_phase5_resilience, deriveRcaFromEvidence } from './nodes/phase5-resilience'

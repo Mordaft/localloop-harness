@@ -1310,10 +1310,10 @@ export function computeSdlcPhasesState(params: {
     return [
       { id: 0, label: '0. Descubrimiento', sublabel: 'HITL 1', status: 'completed' },
       { id: 1, label: '1. Estrategia & Plan', sublabel: 'DAG / HITL', status: 'completed' },
-      { id: 2, label: '2. Diseño & Gatekeeper', sublabel: 'Clean Arch', status: 'completed' },
-      { id: 3, label: '3. Construcción & Unit', sublabel: 'Sandbox JS', status: 'completed' },
-      { id: 4, label: '4. E2E & Negocio', sublabel: 'HITL 2', status: 'completed' },
-      { id: 5, label: '5. Resiliencia', sublabel: 'RCA / Deuda', status: 'completed' },
+      { id: 2, label: '2. Implementación', sublabel: 'Sub-Agentes', status: 'completed' },
+      { id: 3, label: '3. QA & Builder', sublabel: 'Build + Unit', status: 'completed' },
+      { id: 4, label: '4. Evaluación & E2E', sublabel: 'HITL', status: 'completed' },
+      { id: 5, label: '5. RCA & Fix', sublabel: 'Resolución', status: 'completed' },
       { id: 6, label: '6. Cierre & Docs', sublabel: 'doc/ y src/', status: 'completed' },
     ]
   }
@@ -1416,10 +1416,10 @@ export function computeSdlcPhasesState(params: {
   const phases: SdlcPhaseItem[] = [
     { id: 0, label: '0. Descubrimiento', sublabel: 'HITL 1', status: 'pending' },
     { id: 1, label: '1. Estrategia & Plan', sublabel: 'DAG / HITL', status: 'pending' },
-    { id: 2, label: '2. Diseño & Gatekeeper', sublabel: 'Clean Arch', status: 'pending' },
-    { id: 3, label: '3. Construcción & Unit', sublabel: 'Sandbox JS', status: 'pending' },
-    { id: 4, label: '4. E2E & Negocio', sublabel: 'HITL 2', status: 'pending' },
-    { id: 5, label: '5. Resiliencia', sublabel: 'RCA / Deuda', status: 'pending' },
+    { id: 2, label: '2. Implementación', sublabel: 'Sub-Agentes', status: 'pending' },
+    { id: 3, label: '3. QA & Builder', sublabel: 'Build + Unit', status: 'pending' },
+    { id: 4, label: '4. Evaluación & E2E', sublabel: 'HITL', status: 'pending' },
+    { id: 5, label: '5. RCA & Fix', sublabel: 'Resolución', status: 'pending' },
     { id: 6, label: '6. Cierre & Docs', sublabel: 'doc/ y src/', status: 'completed' === (currentPhase as string) ? 'completed' : 'pending' },
   ]
 

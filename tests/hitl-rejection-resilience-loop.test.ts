@@ -86,20 +86,15 @@ async function runHitlRejectionResilienceLoopTests(): Promise<void> {
   console.log('✓ Clasificación TECH_DEFECT e identificación de componente por ruta de archivo verificadas.')
 
   // -------------------------------------------------------------------------------------
-  // [Test 2] Ejecución de Fase 5 Resiliencia: Creación de tarea de desarrollo y salto a Fase 3
+  // [Test 2] Ejecución de Fase 5 Resiliencia: RCA simétrica a Fase 2 y salto a Fase 3 QA Builder
   // -------------------------------------------------------------------------------------
-  console.log('\n[Test 2] Verificando que Fase 5 crea tarea en componentsGraph y salta a Fase 3...')
+  console.log('\n[Test 2] Verificando que Fase 5 RCA resuelve defectos e incrementa contador hacia Fase 3 QA Builder...')
 
   const resilienceRes = await node_phase5_resilience(stateInPhase4 as SDLCStateType)
 
-  // Verificar que el componente en componentsGraph NO queda en VERIFIED
   assert(
-    resilienceRes.componentsGraph?.['comp_counter']?.status === 'READY',
-    'comp_counter debe pasar a estado READY para su reconstrucción',
-  )
-  assert(
-    resilienceRes.unitEvidences?.['comp_counter'] === undefined,
-    'Las evidencias unitarias previas de comp_counter deben eliminarse para exigir revalidación',
+    resilienceRes.phase5RcaCycles === 1,
+    `phase5RcaCycles debe incrementarse a 1 (obtenido: ${resilienceRes.phase5RcaCycles})`,
   )
   assert(
     resilienceRes.businessApproval === null,
@@ -107,17 +102,17 @@ async function runHitlRejectionResilienceLoopTests(): Promise<void> {
   )
   assert(
     resilienceRes.currentPhase === '3_COMPONENT_CONSTRUCTION',
-    'currentPhase debe ser 3_COMPONENT_CONSTRUCTION para saltar a Fase 3',
+    'currentPhase debe ser 3_COMPONENT_CONSTRUCTION para revalidar en Fase 3 QA Builder',
   )
   assert(
-    resilienceRes.activeComponentId === 'comp_counter',
-    'activeComponentId debe ser comp_counter',
+    resilienceRes.activeComponentId === null,
+    'activeComponentId debe ser null al volver a Fase 3 global QA Tester & Builder',
   )
   assert(
-    resilienceRes.activeSkill === 'Component_Implementer',
-    'activeSkill debe ser Component_Implementer',
+    resilienceRes.activeSkill === 'QA_Tester_Builder',
+    'activeSkill debe ser QA_Tester_Builder',
   )
-  console.log('✓ Tarea de desarrollo programada en componentsGraph y salto a Fase 3 configurado.')
+  console.log('✓ Fase 5 RCA ejecutada y retorno configurado hacia Fase 3 QA Tester & Builder.')
 
   // -------------------------------------------------------------------------------------
   // [Test 3] Ejecución de Fase 3 (Desarrollo y Prueba Unitaria) con los datos del RCA
@@ -183,10 +178,28 @@ async function runHitlRejectionResilienceLoopTests(): Promise<void> {
     unitEvidences: unitRes.unitEvidences!,
   }
 
-  const schedRes = await node_component_scheduler(stateForScheduler)
+  const schedToQa = await node_component_scheduler(stateForScheduler)
+  assert(
+    schedToQa.currentPhase === '3_COMPONENT_CONSTRUCTION' && schedToQa.activeSkill === 'QA_Tester_Builder',
+    'El scheduler debe avanzar a Fase 3 (QA Tester & Builder) al estar todos los componentes implementados sin QA Report',
+  )
+
+  const schedRes = await node_component_scheduler({
+    ...stateForScheduler,
+    qaBuildReport: {
+      passed: true,
+      cycleNumber: 1,
+      executedAt: new Date().toISOString(),
+      usedTether: false,
+      summaryMarkdown: 'OK',
+      projects: [],
+      allImplicatedPaths: [],
+      allErrors: [],
+    },
+  })
   assert(
     schedRes.currentPhase === '4_E2E_BUSINESS_AUDIT',
-    'El scheduler debe avanzar a Fase 4 al estar todos los componentes en VERIFIED',
+    'El scheduler debe avanzar a Fase 4 al estar todos los componentes en VERIFIED y QA Report aprobado',
   )
 
   // -------------------------------------------------------------------------------------
