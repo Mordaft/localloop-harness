@@ -21,7 +21,12 @@ import {
   isValidSourceCodeForPath,
 } from '../../../sandbox/code-runner'
 import { evaluateFileWritePolicy } from '../guardrails/role-policy'
-import { hasExplicitFileExtension, scopePathToProjectRoot } from '../project-paths'
+import {
+  hasExplicitFileExtension,
+  normalizePosixDir,
+  scopePathToProjectRoot,
+  toProjectRelativePath,
+} from '../project-paths'
 
 export const SUB_AGENT_TOOL_NAME = 'sub_agent'
 export const SUB_AGENT_WORKING_TOOL_NAME = 'sub_agent_working'
@@ -58,6 +63,12 @@ export interface SubagentFileTaskInput {
 export interface SubagentEnrichmentContext {
   sessionId?: number
   projectRootDir?: string
+  /** Directorio base de código fuente del componente/proyecto (ej. "personal-workboard/src"). */
+  sourceDir?: string
+  /** Directorio base de pruebas unitarias del componente/proyecto (ej. "personal-workboard/tests"). */
+  testDir?: string
+  /** Raíces conocidas de otros proyectos en soluciones multi-proyecto para no duplicar prefijos. */
+  knownProjectRoots?: string[]
   projectId?: string
   codingRules?: ProjectCodingRulesProfile
   learnedGuardrails?: LearnedGuardrail[]
@@ -301,11 +312,103 @@ export function formatSubagentCompletionLine(params: {
   return `Sub-agent tool ${verb} los ficheros ${rest} y ${last}`
 }
 
-function normalizePathWithRoot(rawPath: unknown, projectRootDir?: string): string | undefined {
+const ROOT_LEVEL_SOURCE_PREFIXES = [
+  'src/',
+  'app/',
+  'lib/',
+  'pkg/',
+  'cmd/',
+  'internal/',
+  'public/',
+  'assets/',
+  'pages/',
+  'components/',
+  'server/',
+  'client/',
+  'api/',
+  'web/',
+  'tests/',
+  'test/',
+  '__tests__/',
+  '.localloop/',
+]
+
+const ROOT_LEVEL_CONFIG_FILE_RE =
+  /^(?:index\.html|package\.json|tsconfig(?:\.[a-z0-9_-]+)?\.json|vite\.config\.[a-z]+|vitest\.config\.[a-z]+|jest\.config\.[a-z]+|pyproject\.toml|requirements\.txt|go\.mod|cargo\.toml|dockerfile|makefile|\.env(?:\.[a-z0-9_-]+)?)$/i
+
+/**
+ * Resuelve de forma determinista y sin duplicar prefijos la ruta de un fichero recibido
+ * por `sub_agent`, aceptando los tres formatos que puede emitir un LLM:
+ * 1) Ruta completa desde la raíz del workspace (`personal-workboard/src/domain/ids.ts`),
+ * 2) Ruta relativa a la raíz del proyecto (`src/domain/ids.ts`),
+ * 3) Ruta relativa al directorio de código o tests (`domain/ids.ts` o `domain/ids.test.ts`).
+ */
+export function resolveSubagentTargetPath(
+  rawPath: unknown,
+  kind: 'source' | 'test',
+  enrichment: Pick<SubagentEnrichmentContext, 'projectRootDir' | 'sourceDir' | 'testDir' | 'knownProjectRoots'>,
+): string | undefined {
   if (typeof rawPath !== 'string' || !rawPath.trim()) return undefined
   const clean = sanitizeWorkspacePath(rawPath)
   if (!clean) return undefined
-  return scopePathToProjectRoot(clean, projectRootDir)
+
+  const lower = clean.toLowerCase()
+  const normRoot = normalizePosixDir(enrichment.projectRootDir)
+  const normSourceDir = normalizePosixDir(enrichment.sourceDir)
+  const normTestDir = normalizePosixDir(enrichment.testDir)
+
+  // Si la ruta ya pertenece a una raíz conocida de otro proyecto (solución multi-proyecto), respetarla intacta
+  if (enrichment.knownProjectRoots && enrichment.knownProjectRoots.length > 0) {
+    for (const kr of enrichment.knownProjectRoots) {
+      const cleanKr = normalizePosixDir(kr)
+      if (cleanKr && (lower === cleanKr.toLowerCase() || lower.startsWith(`${cleanKr.toLowerCase()}/`))) {
+        return clean
+      }
+    }
+  }
+
+  // Si ya empieza por sourceDir o testDir exactos, respetar
+  if (normSourceDir && (lower === normSourceDir.toLowerCase() || lower.startsWith(`${normSourceDir.toLowerCase()}/`))) {
+    return clean
+  }
+  if (normTestDir && (lower === normTestDir.toLowerCase() || lower.startsWith(`${normTestDir.toLowerCase()}/`))) {
+    return clean
+  }
+
+  // Si ya empieza por projectRootDir, comprobar si ya incluye estructura o es fichero de proyecto
+  if (normRoot && (lower === normRoot.toLowerCase() || lower.startsWith(`${normRoot.toLowerCase()}/`))) {
+    return clean
+  }
+
+  const baseDir = kind === 'test' ? normTestDir : normSourceDir
+  if (baseDir) {
+    const relBase = normalizePosixDir(toProjectRelativePath(baseDir, normRoot))
+    if (relBase && (lower === relBase.toLowerCase() || lower.startsWith(`${relBase.toLowerCase()}/`))) {
+      return scopePathToProjectRoot(clean, normRoot)
+    }
+
+    if (kind === 'source') {
+      const hasKnownRootPrefix = ROOT_LEVEL_SOURCE_PREFIXES.some((p) => lower.startsWith(p))
+      const isRootConfigFile = !clean.includes('/') && ROOT_LEVEL_CONFIG_FILE_RE.test(clean)
+      if (hasKnownRootPrefix || isRootConfigFile) {
+        return scopePathToProjectRoot(clean, normRoot)
+      }
+      return scopePathToProjectRoot(clean, baseDir)
+    }
+
+    // kind === 'test'
+    const hasTestOrSourceRootPrefix =
+      lower.startsWith('tests/') ||
+      lower.startsWith('test/') ||
+      lower.startsWith('__tests__/') ||
+      lower.startsWith('src/')
+    if (hasTestOrSourceRootPrefix) {
+      return scopePathToProjectRoot(clean, normRoot)
+    }
+    return scopePathToProjectRoot(clean, baseDir)
+  }
+
+  return scopePathToProjectRoot(clean, normRoot)
 }
 
 function formatStringOrList(val: string | string[] | undefined): string {
@@ -512,16 +615,26 @@ export function parseSubagentOutputFiles(params: {
   const normalizeTarget = (p: string) => sanitizeWorkspacePath(p)?.toLowerCase() || ''
   const expectedSourceNorm = params.sourcePath ? normalizeTarget(params.sourcePath) : ''
   const expectedTestNorm = params.testPath ? normalizeTarget(params.testPath) : ''
+  const expectedSourceBase = expectedSourceNorm ? expectedSourceNorm.split('/').pop() || '' : ''
+  const expectedTestBase = expectedTestNorm ? expectedTestNorm.split('/').pop() || '' : ''
+
+  const matchesExpected = (norm: string, expectedNorm: string, expectedBase: string): boolean => {
+    if (!norm || !expectedNorm) return false
+    if (norm === expectedNorm) return true
+    if (expectedNorm.endsWith(`/${norm}`)) return true
+    if (expectedBase && (norm === expectedBase || norm.endsWith(`/${expectedBase}`))) return true
+    return false
+  }
 
   const assignMatched = (rawPath: string, rawCode: string) => {
     const cleanCode = extractCleanSourceCode(rawCode, rawPath || params.sourcePath || params.testPath || 'file.ts')
     if (!cleanCode.trim()) return
     const norm = normalizeTarget(rawPath)
-    if (params.sourcePath && (norm === expectedSourceNorm || norm.endsWith(`/${expectedSourceNorm.split('/').pop()}`))) {
+    if (params.sourcePath && matchesExpected(norm, expectedSourceNorm, expectedSourceBase)) {
       results.set(params.sourcePath, { path: params.sourcePath, content: cleanCode, kind: 'source' })
       return
     }
-    if (params.testPath && (norm === expectedTestNorm || norm.endsWith(`/${expectedTestNorm.split('/').pop()}`))) {
+    if (params.testPath && matchesExpected(norm, expectedTestNorm, expectedTestBase)) {
       results.set(params.testPath, { path: params.testPath, content: cleanCode, kind: 'test' })
       return
     }
@@ -655,21 +768,41 @@ export class ComponentSubagentPool {
     testPath?: string
     message: string
   } {
-    const componentId = String(rawInput.id_componente || '').trim() || 'unknown_component'
+    const rawRecord = (rawInput || {}) as unknown as Record<string, unknown>
+    const componentId =
+      String(rawInput.id_componente ?? rawRecord.componentId ?? rawRecord.component_id ?? '').trim() ||
+      'unknown_component'
     const mode: SubagentWorkMode =
       rawInput.mode === 'fix' || rawInput.mode === 'create'
         ? rawInput.mode
         : this.enrichment.defaultMode ?? 'create'
 
-    const sourcePath = normalizePathWithRoot(rawInput.ruta_codigo, this.enrichment.projectRootDir)
-    const testPath = normalizePathWithRoot(rawInput.ruta_test, this.enrichment.projectRootDir)
+    const rawSourcePath =
+      rawInput.ruta_codigo ??
+      rawRecord.source_path ??
+      rawRecord.sourcePath ??
+      rawRecord.code_path ??
+      rawRecord.codePath ??
+      rawRecord.file_path ??
+      rawRecord.filePath ??
+      rawRecord.ruta_fichero ??
+      rawRecord.path
+    const rawTestPath =
+      rawInput.ruta_test ??
+      rawRecord.test_path ??
+      rawRecord.testPath ??
+      rawRecord.ruta_pruebas ??
+      rawRecord.ruta_prueba
+
+    const sourcePath = resolveSubagentTargetPath(rawSourcePath, 'source', this.enrichment)
+    const testPath = resolveSubagentTargetPath(rawTestPath, 'test', this.enrichment)
 
     if (!sourcePath && !testPath) {
       return {
         jobId: '',
         status: 'rejected',
         componentId,
-        message: 'Error: debes indicar al menos "ruta_codigo" o "ruta_test" con extensión explícita.',
+        message: `Error: debes indicar al menos "ruta_codigo" o "ruta_test" con extensión explícita (argumentos recibidos: ${Object.keys(rawRecord).join(', ') || 'ninguno'}).`,
       }
     }
 
@@ -707,9 +840,22 @@ export class ComponentSubagentPool {
     const jobId = `sub_${componentId.replace(/[^a-zA-Z0-9_-]+/g, '_')}_${++this.seq}`
     const dependsOnFiles = Array.isArray(rawInput.depends_on_files)
       ? rawInput.depends_on_files
-          .map((p) => normalizePathWithRoot(p, this.enrichment.projectRootDir))
+          .map((p) => resolveSubagentTargetPath(p, 'source', this.enrichment))
           .filter((p): p is string => Boolean(p) && p !== sourcePath && p !== testPath)
       : []
+
+    trace('subagent.file_worker.enqueued', {
+      jobId,
+      componentId,
+      mode,
+      rawSourcePath: typeof rawSourcePath === 'string' ? rawSourcePath : undefined,
+      rawTestPath: typeof rawTestPath === 'string' ? rawTestPath : undefined,
+      resolvedSourcePath: sourcePath,
+      resolvedTestPath: testPath,
+      projectRootDir: this.enrichment.projectRootDir,
+      sourceDir: this.enrichment.sourceDir,
+      testDir: this.enrichment.testDir,
+    })
 
     const record: SubagentJobRecord = {
       jobId,
@@ -860,12 +1006,14 @@ export class ComponentSubagentPool {
       const written: GeneratedComponentFile[] = []
       const callbacks = this.enrichment.sessionId ? getSessionCallbacks(this.enrichment.sessionId) : undefined
 
+      const writeErrors: string[] = []
       for (const pf of parsedFiles) {
         if (!pf.content.trim() || !isValidSourceCodeForPath(pf.path, pf.content)) {
           continue
         }
+        let persisted = false
         try {
-          await executeFileSystemTool(
+          const fsRes = await executeFileSystemTool(
             'fs_write_file',
             {
               path: pf.path,
@@ -887,21 +1035,43 @@ export class ComponentSubagentPool {
               },
             },
           )
-        } catch {
+          if (fsRes.output.includes('"blocked_by_guardrail"')) {
+            trace('subagent.file_worker.write_blocked', {
+              jobId: record.jobId,
+              path: pf.path,
+              output: fsRes.output,
+            })
+            writeErrors.push(`Escritura bloqueada en "${pf.path}": ${fsRes.output}`)
+          } else {
+            persisted = true
+          }
+        } catch (fsErr) {
+          trace('subagent.file_worker.write_fallback', {
+            jobId: record.jobId,
+            path: pf.path,
+            error: fsErr instanceof Error ? fsErr.message : String(fsErr),
+          })
           await writeWorkspaceFileDirect(pf.path, pf.content)
+          persisted = true
         }
-        written.push({
-          path: pf.path,
-          content: pf.content,
-          description:
-            pf.kind === 'test'
-              ? `Pruebas unitarias de ${record.componentId} (${pf.path})`
-              : `Implementación de ${record.componentId} (${pf.path})`,
-        })
+        if (persisted) {
+          written.push({
+            path: pf.path,
+            content: pf.content,
+            description:
+              pf.kind === 'test'
+                ? `Pruebas unitarias de ${record.componentId} (${pf.path})`
+                : `Implementación de ${record.componentId} (${pf.path})`,
+          })
+        }
       }
 
       if (written.length === 0) {
-        throw new Error('La salida del sub-agente no contuvo código fuente válido para escribir.')
+        throw new Error(
+          writeErrors.length > 0
+            ? writeErrors.join(' | ')
+            : 'La salida del sub-agente no contuvo código fuente válido para escribir.',
+        )
       }
 
       // 5. Extraer firmas reales exportadas (para dependientes intra-componente y resumen)

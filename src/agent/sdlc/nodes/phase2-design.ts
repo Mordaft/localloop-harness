@@ -585,6 +585,9 @@ Pasos obligatorios:
     subagentEnrichment: {
       sessionId: state.sessionId,
       projectRootDir: scopedProjectRoot || undefined,
+      sourceDir: baseDir || undefined,
+      testDir: testDir || undefined,
+      knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
       projectId: ownerProject?.projectId || comp.projectId,
       codingRules: ownerCodingRules,
       learnedGuardrails: state.learnedGuardrails,

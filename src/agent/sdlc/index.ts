@@ -15,6 +15,7 @@ export {
   getSubAgentToolSpecs,
   formatSubagentCompletionLine,
   parseSubagentOutputFiles,
+  resolveSubagentTargetPath,
   setSubagentRunnerOverride,
   setSubagentWorkingTimeoutOverride,
   getEffectiveSubagentWorkingTimeoutMs,

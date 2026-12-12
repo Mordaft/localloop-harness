@@ -6,6 +6,8 @@ import {
   getSubAgentToolSpecs,
   node_component_scheduler,
   node_phase2_implement_component,
+  parseSubagentOutputFiles,
+  resolveSubagentTargetPath,
   setSubagentRunnerOverride,
   setSubagentWorkingTimeoutOverride,
   SUB_AGENT_TOOL_NAME,
@@ -41,6 +43,55 @@ async function runTests() {
     }),
     'Sub-agent tool ha corregido el fichero src/a.ts',
   )
+
+  // 2b. Verificar resolución de rutas relativas al directorio de código/tests, raíz de proyecto y workspace
+  const pathCtx = {
+    projectRootDir: 'personal-workboard',
+    sourceDir: 'personal-workboard/src',
+    testDir: 'personal-workboard/tests',
+    knownProjectRoots: ['personal-workboard', 'backend-api'],
+  }
+  assert.equal(
+    resolveSubagentTargetPath('domain-core/shared/ids.ts', 'source', pathCtx),
+    'personal-workboard/src/domain-core/shared/ids.ts',
+    'Ruta relativa al directorio de código debe prefijarse con sourceDir',
+  )
+  assert.equal(
+    resolveSubagentTargetPath('domain-core/shared/ids.test.ts', 'test', pathCtx),
+    'personal-workboard/tests/domain-core/shared/ids.test.ts',
+    'Ruta relativa al directorio de tests debe prefijarse con testDir',
+  )
+  assert.equal(
+    resolveSubagentTargetPath('src/domain-core/shared/ids.ts', 'source', pathCtx),
+    'personal-workboard/src/domain-core/shared/ids.ts',
+    'Ruta relativa a projectRootDir con src/ no debe duplicar src/',
+  )
+  assert.equal(
+    resolveSubagentTargetPath('personal-workboard/src/domain-core/shared/ids.ts', 'source', pathCtx),
+    'personal-workboard/src/domain-core/shared/ids.ts',
+    'Ruta completa desde workspace no debe duplicar prefijos',
+  )
+  assert.equal(
+    resolveSubagentTargetPath('./tests/domain-core/shared/ids.test.ts', 'test', pathCtx),
+    'personal-workboard/tests/domain-core/shared/ids.test.ts',
+    'Ruta con ./tests/ debe resolverse sin duplicar prefijos',
+  )
+  assert.equal(
+    resolveSubagentTargetPath('backend-api/src/server.ts', 'source', pathCtx),
+    'backend-api/src/server.ts',
+    'Ruta de otro proyecto conocido no debe prefijarse con projectRootDir ajeno',
+  )
+
+  // 2c. Verificar parseSubagentOutputFiles con nombres de fichero cortos sin barra (<<<FILE:ids.ts>>>)
+  const parsedBare = parseSubagentOutputFiles({
+    rawContent:
+      '<<<FILE:ids.ts>>>\nexport const x = 1\n<<<END_FILE>>>\n\n<<<FILE:ids.test.ts>>>\nimport { x } from "./ids.ts"\nconsole.log(x)\n<<<END_FILE>>>',
+    sourcePath: 'personal-workboard/src/domain-core/shared/ids.ts',
+    testPath: 'personal-workboard/tests/domain-core/shared/ids.test.ts',
+  })
+  assert.equal(parsedBare.length, 2, 'Debe emparejar ambos ficheros aunque el sub-agente omita directorios en <<<FILE:...>>>')
+  assert.equal(parsedBare[0].path, 'personal-workboard/src/domain-core/shared/ids.ts')
+  assert.equal(parsedBare[1].path, 'personal-workboard/tests/domain-core/shared/ids.test.ts')
 
   // 3. Verificar enriquecimiento automático ([S5] + lecciones aprendidas), ejecución asíncrona,
   //    dependencias internas (`depends_on_files`) y timeout de `sub_agent_working`

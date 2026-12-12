@@ -406,6 +406,15 @@ ${
       ? {
           sessionId: state.sessionId,
           projectRootDir: defaultProjectRoot,
+          sourceDir:
+            state.projects?.length === 1 && state.projects[0]?.sourceDirectory
+              ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].sourceDirectory}`.replace(/\/+/g, '/')
+              : undefined,
+          testDir:
+            state.projects?.length === 1 && state.projects[0]?.testDirectory
+              ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].testDirectory}`.replace(/\/+/g, '/')
+              : undefined,
+          knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
           codingRules: defaultCodingRules,
           learnedGuardrails: [
             ...(state.learnedGuardrails || []),

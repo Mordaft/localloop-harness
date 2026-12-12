@@ -138,9 +138,22 @@ async function internalExecuteFileSystemTool(
   }
 
   if (toolName === 'fs_read_file') {
-    const rawPath = args.path ?? args.filePath
+    const rawPath =
+      args.path ??
+      args.filePath ??
+      args.file_path ??
+      args.filepath ??
+      args.file ??
+      args.targetPath ??
+      args.target_path ??
+      args.filename ??
+      args.ruta
     const path = sanitizeWorkspacePath(rawPath)
-    if (!path) throw new Error('fs_read_file requiere el argumento "path" válido.')
+    if (!path) {
+      throw new Error(
+        `fs_read_file requiere el argumento "path" válido (recibido: ${JSON.stringify(rawPath)}, claves: [${Object.keys(args).join(', ')}]).`,
+      )
+    }
     const lineStart = typeof args.lineStart === 'number' ? args.lineStart : undefined
     const lineEnd = typeof args.lineEnd === 'number' ? args.lineEnd : undefined
     const result = await readWorkspaceFile(path, lineStart, lineEnd)
@@ -156,9 +169,24 @@ async function internalExecuteFileSystemTool(
   }
 
   if (toolName === 'fs_write_file') {
-    const rawPath = args.path ?? args.filePath ?? args.file
+    const rawPath =
+      args.path ??
+      args.filePath ??
+      args.file_path ??
+      args.filepath ??
+      args.file ??
+      args.targetPath ??
+      args.target_path ??
+      args.filename ??
+      args.ruta ??
+      args.ruta_codigo ??
+      args.ruta_fichero
     const path = sanitizeWorkspacePath(rawPath)
-    if (!path) throw new Error('fs_write_file requiere el argumento "path" válido.')
+    if (!path) {
+      throw new Error(
+        `fs_write_file requiere el argumento "path" válido (recibido: ${JSON.stringify(rawPath)}, claves: [${Object.keys(args).join(', ')}]).`,
+      )
+    }
 
     if (options.guardrailContext && (options.guardrailContext.roleId || options.guardrailContext.sdlcPhase)) {
       const policyCheck = evaluateFileWritePolicy({
