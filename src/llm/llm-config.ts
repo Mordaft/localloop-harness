@@ -4,6 +4,7 @@ export type LlmModelProfile = 'primary' | 'coding'
 
 export const DEFAULT_THINKING_TEMPERATURE = 0.6
 export const DEFAULT_INSTRUCT_TEMPERATURE = 0.2
+export const DEFAULT_CODING_MAX_TOKENS = 8192
 
 export function getRecommendedTemperatureForThinking(enableThinking: boolean): number {
   return enableThinking ? DEFAULT_THINKING_TEMPERATURE : DEFAULT_INSTRUCT_TEMPERATURE
@@ -27,6 +28,12 @@ export interface CodingLlmConfig {
   baseUrl: string
   model: string
   maxConcurrency: number
+  /**
+   * Máximo de tokens de salida por llamada del modelo de codificación/sub-agentes.
+   * Independiente del `maxTokens` del modelo principal (por defecto 8192) para evitar
+   * desbordar la ventana KV por slot en runtimes concurrentes (LM Studio / llama.cpp).
+   */
+  maxTokens?: number
   /**
    * Temperatura independiente para el modelo de programación.
    * Por defecto `0.2` cuando `enableThinking` es `false` (instruct/precisión) o `0.6` si es `true`.
@@ -100,6 +107,7 @@ export const defaultCodingLlmConfig: CodingLlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
   model: '',
   maxConcurrency: 2,
+  maxTokens: DEFAULT_CODING_MAX_TOKENS,
   temperature: DEFAULT_INSTRUCT_TEMPERATURE,
   enableThinking: false,
   supportsVision: undefined,
@@ -171,13 +179,19 @@ export function resolveEffectiveLlmConfig(
       'temperature' in cfg.codingModel
         ? normalizeOptionalTemperature(cfg.codingModel.temperature, codingTempFallback)
         : codingTempFallback
+    const codingMaxTokens =
+      typeof cfg.codingModel.maxTokens === 'number' &&
+      Number.isFinite(cfg.codingModel.maxTokens) &&
+      cfg.codingModel.maxTokens >= 512
+        ? Math.min(65536, Math.floor(cfg.codingModel.maxTokens))
+        : Math.min(cfg.maxTokens, DEFAULT_CODING_MAX_TOKENS)
     return {
       profile: 'coding',
       usesDedicatedCodingModel: true,
       baseUrl: cfg.codingModel.baseUrl,
       model: cfg.codingModel.model,
       temperature: codingTemperature,
-      maxTokens: cfg.maxTokens,
+      maxTokens: codingMaxTokens,
       maxConcurrency: cfg.codingModel.maxConcurrency,
       enableThinking: codingEnableThinking,
       renderThinking: cfg.renderThinking,
@@ -284,6 +298,12 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
       (candidate.maxConcurrency as number) <= 6
       ? (candidate.maxConcurrency as number)
       : defaultCodingLlmConfig.maxConcurrency
+  const maxTokens =
+    typeof candidate.maxTokens === 'number' &&
+      Number.isFinite(candidate.maxTokens) &&
+      candidate.maxTokens >= 512
+      ? Math.min(65536, Math.floor(candidate.maxTokens))
+      : DEFAULT_CODING_MAX_TOKENS
   const enableThinking =
     typeof candidate.enableThinking === 'boolean' ? candidate.enableThinking : false
   const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
@@ -299,6 +319,7 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
     baseUrl: normalizedBaseUrl || defaultCodingLlmConfig.baseUrl,
     model,
     maxConcurrency,
+    maxTokens,
     temperature,
     enableThinking,
     supportsVision,
@@ -313,6 +334,10 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
   const maxConcurrency = Number.isInteger(raw.maxConcurrency)
     ? Math.min(6, Math.max(1, raw.maxConcurrency))
     : defaultCodingLlmConfig.maxConcurrency
+  const maxTokens =
+    typeof raw.maxTokens === 'number' && Number.isFinite(raw.maxTokens) && raw.maxTokens >= 512
+      ? Math.min(65536, Math.floor(raw.maxTokens))
+      : DEFAULT_CODING_MAX_TOKENS
   const enableThinking = Boolean(raw.enableThinking)
   const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
   const temperature =
@@ -337,6 +362,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
       baseUrl: url.toString().replace(/\/$/, ''),
       model,
       maxConcurrency,
+      maxTokens,
       temperature,
       enableThinking,
       supportsVision,
@@ -360,6 +386,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
     baseUrl: normalizedBaseUrl,
     model,
     maxConcurrency,
+    maxTokens,
     temperature,
     enableThinking,
     supportsVision,

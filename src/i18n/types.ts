@@ -181,6 +181,8 @@ export interface TranslationDictionary {
     codingModelPlaceholder: string
     codingMaxConcurrencyLabel: string
     codingMaxConcurrencyHint: string
+    codingMaxTokensLabel: string
+    codingMaxTokensHint: string
     codingEnableThinkingLabel: string
     codingEnableThinkingHint: string
     codingEnableThinkingDisabled: string

@@ -12,6 +12,7 @@ import {
   type ChatMessage,
   type OpenAiToolSpec,
 } from '../../../llm/llm-client'
+import { DEFAULT_CODING_MAX_TOKENS, resolveEffectiveLlmConfig } from '../../../llm/llm-config'
 import { getSessionCallbacks } from '../../agent-graph'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import type { LearnedGuardrail, ProjectCodingRulesProfile } from '../../context/types'
@@ -475,6 +476,25 @@ function buildCompactLearnedGuardrailsBlock(guardrails?: LearnedGuardrail[]): st
   return `[LECCIONES APRENDIDAS DEL PROYECTO]\n${top.join('\n')}`
 }
 
+function truncateForSubagentBudget(text: string, maxChars: number): string {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return clean
+  const headLen = Math.floor(maxChars * 0.7)
+  const tailLen = Math.max(0, maxChars - headLen - 64)
+  return `${clean.slice(0, headLen)}\n... [recortado ${clean.length - maxChars} chars para respetar presupuesto de contexto] ...\n${clean.slice(clean.length - tailLen)}`
+}
+
+function isContextExceededError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase()
+  return (
+    msg.includes('context size') ||
+    msg.includes('context length') ||
+    msg.includes('exceeds the available context') ||
+    msg.includes('context_length_exceeded') ||
+    msg.includes('n_ctx')
+  )
+}
+
 function buildSubagentPrompts(params: {
   task: SubagentFileTaskInput
   mode: SubagentWorkMode
@@ -484,6 +504,7 @@ function buildSubagentPrompts(params: {
   existingSourceContent?: string
   existingTestContent?: string
   resolvedDependencyExports?: Array<{ path: string; exports: string[] }>
+  compactMode?: boolean
 }): { systemPrompt: string; userPrompt: string } {
   const {
     task,
@@ -494,10 +515,14 @@ function buildSubagentPrompts(params: {
     existingSourceContent,
     existingTestContent,
     resolvedDependencyExports,
+    compactMode,
   } = params
 
-  const rulesBlock = buildCompactCodingRulesBlock(enrichment.codingRules)
-  const lessonsBlock = buildCompactLearnedGuardrailsBlock(enrichment.learnedGuardrails)
+  const maxFieldChars = compactMode ? 2400 : 6000
+  const maxExistingFileChars = compactMode ? 9000 : 22000
+
+  const rulesBlock = compactMode ? '' : buildCompactCodingRulesBlock(enrichment.codingRules)
+  const lessonsBlock = compactMode ? '' : buildCompactLearnedGuardrailsBlock(enrichment.learnedGuardrails)
 
   const expectedSections: string[] = []
   if (sourcePath) {
@@ -544,25 +569,33 @@ function buildSubagentPrompts(params: {
   }
 
   if (task.responsabilidad_e_invariantes?.trim()) {
-    userParts.push(`\n[RESPONSABILIDAD E INVARIANTES]\n${task.responsabilidad_e_invariantes.trim()}`)
+    userParts.push(
+      `\n[RESPONSABILIDAD E INVARIANTES]\n${truncateForSubagentBudget(task.responsabilidad_e_invariantes, maxFieldChars)}`,
+    )
   }
 
   if (task.casos_prueba_clave && task.casos_prueba_clave.length > 0) {
     userParts.push(
-      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${task.casos_prueba_clave.map((c) => `- ${c}`).join('\n')}`,
+      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${task.casos_prueba_clave.slice(0, compactMode ? 6 : 14).map((c) => `- ${c}`).join('\n')}`,
     )
   }
 
-  if (task.limitaciones_lenguaje?.trim()) {
-    userParts.push(`\n[LIMITACIONES ADICIONALES DE LENGUAJE]\n${task.limitaciones_lenguaje.trim()}`)
+  if (!compactMode && task.limitaciones_lenguaje?.trim()) {
+    userParts.push(
+      `\n[LIMITACIONES ADICIONALES DE LENGUAJE]\n${truncateForSubagentBudget(task.limitaciones_lenguaje, 2400)}`,
+    )
   }
 
-  if (task.lecciones_aprendidas?.trim()) {
-    userParts.push(`\n[LECCIONES ADICIONALES]\n${task.lecciones_aprendidas.trim()}`)
+  if (!compactMode && task.lecciones_aprendidas?.trim()) {
+    userParts.push(
+      `\n[LECCIONES ADICIONALES]\n${truncateForSubagentBudget(task.lecciones_aprendidas, 2400)}`,
+    )
   }
 
   if (task.restricciones_especificas?.trim()) {
-    userParts.push(`\n[RESTRICCIONES ESPECÍFICAS DEL FICHERO]\n${task.restricciones_especificas.trim()}`)
+    userParts.push(
+      `\n[RESTRICCIONES ESPECÍFICAS DEL FICHERO]\n${truncateForSubagentBudget(task.restricciones_especificas, 2000)}`,
+    )
   }
 
   if (resolvedDependencyExports && resolvedDependencyExports.length > 0) {
@@ -578,16 +611,24 @@ function buildSubagentPrompts(params: {
 
   if (mode === 'fix') {
     if (task.errores_a_corregir?.trim()) {
-      userParts.push(`\n[ERRORES REPORTADOS A RESOLVER]\n${task.errores_a_corregir.trim()}`)
+      userParts.push(
+        `\n[ERRORES REPORTADOS A RESOLVER]\n${truncateForSubagentBudget(task.errores_a_corregir, maxFieldChars)}`,
+      )
     }
     if (task.instrucciones_reparacion?.trim()) {
-      userParts.push(`\n[INSTRUCCIONES DE REPARACIÓN]\n${task.instrucciones_reparacion.trim()}`)
+      userParts.push(
+        `\n[INSTRUCCIONES DE REPARACIÓN]\n${truncateForSubagentBudget(task.instrucciones_reparacion, maxFieldChars)}`,
+      )
     }
     if (sourcePath && existingSourceContent?.trim()) {
-      userParts.push(`\n[CONTENIDO ACTUAL DE ${sourcePath}]\n${existingSourceContent}`)
+      userParts.push(
+        `\n[CONTENIDO ACTUAL DE ${sourcePath}]\n${truncateForSubagentBudget(existingSourceContent, maxExistingFileChars)}`,
+      )
     }
     if (testPath && existingTestContent?.trim()) {
-      userParts.push(`\n[CONTENIDO ACTUAL DE ${testPath}]\n${existingTestContent}`)
+      userParts.push(
+        `\n[CONTENIDO ACTUAL DE ${testPath}]\n${truncateForSubagentBudget(existingTestContent, maxExistingFileChars)}`,
+      )
     }
   }
 
@@ -984,17 +1025,70 @@ export class ComponentSubagentPool {
         }
       } else {
         const gate = getConcurrencyGateForProfile('coding')
+        const codingResolved = resolveEffectiveLlmConfig('coding')
+        // Techo seguro por sub-agente 1-shot para no desbordar ventanas KV compartidas (ej. 64K / N slots en LM Studio)
+        const baseSubagentMaxTokens = Math.min(
+          codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS,
+          12288,
+        )
         const messages: ChatMessage[] = [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ]
-        const streamRes = await streamChatCompletion({
-          scopeId: `subagent_${record.jobId}`,
-          modelProfile: 'coding',
-          messages,
-          concurrencyGate: gate,
-          signal: this.enrichment.signal,
+        trace('subagent.file_worker.prompt_stats', {
+          jobId: record.jobId,
+          componentId: record.componentId,
+          promptChars: systemPrompt.length + userPrompt.length,
+          estimatedPromptTokens: Math.ceil((systemPrompt.length + userPrompt.length) / 4),
+          maxTokens: baseSubagentMaxTokens,
+          concurrencyLimit: gate.getLimit(),
         })
+        let streamRes
+        try {
+          streamRes = await streamChatCompletion({
+            scopeId: `subagent_${record.jobId}`,
+            modelProfile: 'coding',
+            messages,
+            maxTokens: baseSubagentMaxTokens,
+            concurrencyGate: gate,
+            signal: this.enrichment.signal,
+          })
+        } catch (streamErr) {
+          if (!isContextExceededError(streamErr)) {
+            throw streamErr
+          }
+          // Reintento automático compacto reduciendo max_tokens y recortando contexto auxiliar
+          const retryMaxTokens = Math.max(1024, Math.min(4096, Math.floor(baseSubagentMaxTokens / 2)))
+          const compactPrompts = buildSubagentPrompts({
+            task,
+            mode: record.mode,
+            sourcePath: record.sourcePath,
+            testPath: record.testPath,
+            enrichment: this.enrichment,
+            existingSourceContent,
+            existingTestContent,
+            resolvedDependencyExports,
+            compactMode: true,
+          })
+          trace('subagent.file_worker.context_retry', {
+            jobId: record.jobId,
+            previousMaxTokens: baseSubagentMaxTokens,
+            retryMaxTokens,
+            compactPromptChars: compactPrompts.systemPrompt.length + compactPrompts.userPrompt.length,
+            originalError: streamErr instanceof Error ? streamErr.message : String(streamErr),
+          })
+          streamRes = await streamChatCompletion({
+            scopeId: `subagent_${record.jobId}_compact_retry`,
+            modelProfile: 'coding',
+            messages: [
+              { role: 'system', content: compactPrompts.systemPrompt },
+              { role: 'user', content: compactPrompts.userPrompt },
+            ],
+            maxTokens: retryMaxTokens,
+            concurrencyGate: gate,
+            signal: this.enrichment.signal,
+          })
+        }
         parsedFiles = parseSubagentOutputFiles({
           rawContent: streamRes.contentBuffer || '',
           sourcePath: record.sourcePath,

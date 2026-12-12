@@ -256,10 +256,16 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
                     <p id="coding-model-hint" class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingModelPlaceholder}</p>
                   </div>
 
-                  <div class="md:col-span-2">
+                  <div>
                     <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingMaxConcurrency">${i18n.settings.codingMaxConcurrencyLabel}</label>
                     <input id="codingMaxConcurrency" name="codingMaxConcurrency" type="number" min="1" max="6" step="1" value="${codingConfig.maxConcurrency}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingMaxConcurrencyHint}</p>
+                  </div>
+
+                  <div>
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingMaxTokens">${i18n.settings.codingMaxTokensLabel}</label>
+                    <input id="codingMaxTokens" name="codingMaxTokens" type="number" min="512" max="65536" step="512" value="${codingConfig.maxTokens ?? 8192}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
+                    <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingMaxTokensHint}</p>
                   </div>
 
                   <div>
@@ -816,6 +822,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
           baseUrl: String(fd.get('codingRuntimeUrl') ?? codingConfig.baseUrl),
           model: String(fd.get('codingModel') ?? codingConfig.model),
           maxConcurrency: Number(fd.get('codingMaxConcurrency') ?? codingConfig.maxConcurrency),
+          maxTokens: Number(fd.get('codingMaxTokens') ?? codingConfig.maxTokens ?? 8192),
           temperature: parseOptionalTemperature(fd.get('codingTemperature')),
           enableThinking: fd.get('codingEnableThinking') === 'true',
           supportsVision: false,

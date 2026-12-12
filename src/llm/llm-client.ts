@@ -331,6 +331,8 @@ export async function streamChatCompletion(params: {
   toolChoice?: 'none' | 'auto' | 'required'
   concurrencyGate?: SlmConcurrencyGate
   requestTimeoutMs?: number
+  /** Límite explícito de tokens de salida para esta petición (si se omite usa `config.maxTokens`). */
+  maxTokens?: number
   onThinking?: (thought: string) => void | Promise<void>
   onContentDelta?: (contentSoFar: string, delta: string) => void | Promise<void>
   signal?: AbortSignal
@@ -365,9 +367,17 @@ export async function streamChatCompletion(params: {
 
   try {
     const config = resolveEffectiveLlmConfig(requestedProfile)
+    const effectiveMaxTokens =
+      typeof params.maxTokens === 'number' && Number.isFinite(params.maxTokens) && params.maxTokens >= 256
+        ? Math.floor(params.maxTokens)
+        : config.maxTokens
     const startedAt = performance.now()
     const hasTools = Boolean(tools && tools.length > 0)
     const toolChoice = hasTools ? (params.toolChoice ?? 'auto') : undefined
+    const promptChars = messages.reduce(
+      (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length),
+      0,
+    )
 
     trace('llm.stream.start', {
       scopeId: params.scopeId,
@@ -375,7 +385,9 @@ export async function streamChatCompletion(params: {
       model: config.model,
       baseUrl: config.baseUrl,
       temperature: config.temperature ?? 'runtime-default',
-      maxTokens: config.maxTokens,
+      maxTokens: effectiveMaxTokens,
+      promptChars,
+      estimatedPromptTokens: Math.ceil(promptChars / 4),
       maxConcurrency: config.maxConcurrency,
       enableThinking: config.enableThinking,
       toolsCount: tools?.length ?? 0,
@@ -399,8 +411,8 @@ export async function streamChatCompletion(params: {
       ...(typeof config.temperature === 'number' && Number.isFinite(config.temperature)
         ? { temperature: config.temperature }
         : {}),
-      max_tokens: config.maxTokens,
-      max_completion_tokens: config.maxTokens,
+      max_tokens: effectiveMaxTokens,
+      max_completion_tokens: effectiveMaxTokens,
       stream: true,
       cache_prompt: true,
       ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
