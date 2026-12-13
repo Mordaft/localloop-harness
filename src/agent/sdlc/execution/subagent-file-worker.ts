@@ -1020,17 +1020,40 @@ function extractTsExportClassification(content: string): {
 }
 
 function checkJsTsDelimiterBalance(code: string): string | null {
-  const stack: string[] = []
+  const stack: Array<{ ch: string; line: number }> = []
   let i = 0
+  let line = 1
   const n = code.length
   let prevNonWs = ''
+  let prevWord = ''
 
-  const canStartRegex = (ch: string): boolean =>
-    !ch || '=(,[!&|?:;{}\n'.includes(ch)
+  const regexPrefixWords = new Set([
+    'return',
+    'case',
+    'throw',
+    'typeof',
+    'in',
+    'of',
+    'delete',
+    'void',
+    'yield',
+    'await',
+    'else',
+    'do',
+    'new',
+  ])
+  const canStartRegex = (ch: string, word: string): boolean =>
+    !ch || '=(,[!&|?:;{}\n'.includes(ch) || regexPrefixWords.has(word)
 
   while (i < n) {
     const ch = code[i]
     const next = i + 1 < n ? code[i + 1] : ''
+
+    if (ch === '\n') {
+      line++
+      i++
+      continue
+    }
 
     // Line comment
     if (ch === '/' && next === '/') {
@@ -1041,7 +1064,10 @@ function checkJsTsDelimiterBalance(code: string): string | null {
     // Block comment
     if (ch === '/' && next === '*') {
       i += 2
-      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
+        if (code[i] === '\n') line++
+        i++
+      }
       i += 2
       continue
     }
@@ -1051,6 +1077,7 @@ function checkJsTsDelimiterBalance(code: string): string | null {
       i++
       while (i < n) {
         if (code[i] === '\\') {
+          if (code[i + 1] === '\n') line++
           i += 2
           continue
         }
@@ -1062,28 +1089,49 @@ function checkJsTsDelimiterBalance(code: string): string | null {
         i++
       }
       prevNonWs = quote
+      prevWord = ''
       continue
     }
-    // Template literal (simple skip, handling nested ${...} via stack tracking is unnecessary if we skip escaped backticks and track `${` expressions)
+    // Template literal (handles nested strings, comments, backticks inside ${...})
     if (ch === '`') {
       i++
       while (i < n) {
         if (code[i] === '\\') {
+          if (code[i + 1] === '\n') line++
           i += 2
           continue
         }
+        if (code[i] === '\n') {
+          line++
+          i++
+          continue
+        }
         if (code[i] === '$' && code[i + 1] === '{') {
-          // Skip template interpolation carefully
           i += 2
           let exprDepth = 1
           while (i < n && exprDepth > 0) {
-            if (code[i] === "'" || code[i] === '"') {
+            if (code[i] === '\n') {
+              line++
+              i++
+              continue
+            }
+            if (code[i] === '/' && code[i + 1] === '/') {
+              i += 2
+              while (i < n && code[i] !== '\n') i++
+              continue
+            }
+            if (code[i] === "'" || code[i] === '"' || code[i] === '`') {
               const q = code[i++]
               while (i < n && code[i] !== q) {
-                if (code[i] === '\\') i++
+                if (code[i] === '\\') {
+                  if (code[i + 1] === '\n') line++
+                  i += 2
+                  continue
+                }
+                if (code[i] === '\n') line++
                 i++
               }
-              i++
+              if (i < n) i++
               continue
             }
             if (code[i] === '{') exprDepth++
@@ -1099,10 +1147,11 @@ function checkJsTsDelimiterBalance(code: string): string | null {
         i++
       }
       prevNonWs = '`'
+      prevWord = ''
       continue
     }
     // Regex literal heuristic
-    if (ch === '/' && next !== '/' && next !== '*' && canStartRegex(prevNonWs)) {
+    if (ch === '/' && next !== '/' && next !== '*' && canStartRegex(prevNonWs, prevWord)) {
       let j = i + 1
       let inClass = false
       let closed = false
@@ -1124,29 +1173,172 @@ function checkJsTsDelimiterBalance(code: string): string | null {
       if (closed) {
         i = j
         prevNonWs = '/'
+        prevWord = ''
         continue
       }
     }
 
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_$]/.test(code[j])) j++
+      prevWord = code.slice(i, j)
+      prevNonWs = code[j - 1]
+      i = j
+      continue
+    }
+
     if (ch === '{' || ch === '(' || ch === '[') {
-      stack.push(ch)
+      stack.push({ ch, line })
     } else if (ch === '}' || ch === ')' || ch === ']') {
       const expected = ch === '}' ? '{' : ch === ')' ? '(' : '['
       const top = stack.pop()
-      if (top !== expected) {
-        return `Delimitador desbalanceado: se encontró '${ch}' sin su '${expected}' correspondiente.`
+      if (!top || top.ch !== expected) {
+        return `Delimitador desbalanceado en línea ${line}: se encontró '${ch}' sin su '${expected}' correspondiente.`
       }
     }
 
-    if (!/\s/.test(ch)) prevNonWs = ch
+    if (!/\s/.test(ch)) {
+      prevNonWs = ch
+      prevWord = ''
+    }
     i++
   }
 
   if (stack.length > 0) {
-    return `Código incompleto o truncado: faltan cerrar ${stack.length} delimitador(es) (${stack.slice(-3).join(', ')}).`
+    const tail = stack.slice(-3).map((s) => `'${s.ch}' (línea ${s.line})`).join(', ')
+    return `Código incompleto o truncado: faltan cerrar ${stack.length} delimitador(es) (${tail}).`
   }
   return null
 }
+
+/**
+ * Reemplaza el interior de comentarios y cadenas literales por espacios (preservando saltos de línea)
+ * para que las comprobaciones estáticas basadas en expresiones regulares no generen falsos positivos.
+ */
+function stripJsTsCommentsAndStrings(code: string): string {
+  const out: string[] = []
+  let i = 0
+  const n = code.length
+  while (i < n) {
+    const ch = code[i]
+    const next = i + 1 < n ? code[i + 1] : ''
+    if (ch === '/' && next === '/') {
+      while (i < n && code[i] !== '\n') {
+        out.push(' ')
+        i++
+      }
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ')
+      i += 2
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) {
+        out.push(code[i] === '\n' ? '\n' : ' ')
+        i++
+      }
+      if (i < n) {
+        out.push(' ', ' ')
+        i += 2
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      out.push(quote)
+      i++
+      while (i < n) {
+        if (code[i] === '\\') {
+          out.push(' ', code[i + 1] === '\n' ? '\n' : ' ')
+          i += 2
+          continue
+        }
+        if (quote === '`' && code[i] === '$' && code[i + 1] === '{') {
+          // Conservar expresiones dentro de `${...}` para detectar identificadores usados en templates
+          out.push(' ', ' ')
+          i += 2
+          let depth = 1
+          while (i < n && depth > 0) {
+            if (code[i] === '{') depth++
+            else if (code[i] === '}') {
+              depth--
+              if (depth === 0) {
+                out.push(' ')
+                i++
+                break
+              }
+            }
+            out.push(code[i])
+            i++
+          }
+          continue
+        }
+        if (code[i] === quote) {
+          out.push(quote)
+          i++
+          break
+        }
+        out.push(code[i] === '\n' ? '\n' : ' ')
+        i++
+      }
+      continue
+    }
+    out.push(ch)
+    i++
+  }
+  return out.join('')
+}
+
+const COMMON_BUILTIN_IDENTIFIERS = new Set([
+  'default',
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'Date',
+  'Math',
+  'JSON',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Function',
+  'Promise',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'RegExp',
+  'Record',
+  'Partial',
+  'Required',
+  'Readonly',
+  'Pick',
+  'Omit',
+  'Exclude',
+  'Extract',
+  'NonNullable',
+  'ReturnType',
+  'Parameters',
+  'Event',
+  'CustomEvent',
+  'HTMLElement',
+  'HTMLFormElement',
+  'HTMLButtonElement',
+  'HTMLInputElement',
+  'Element',
+  'Document',
+  'Window',
+  'File',
+  'Blob',
+  'URL',
+  'Uint8Array',
+  'ArrayBuffer',
+  'TextEncoder',
+  'TextDecoder',
+])
 
 /**
  * Validación estática determinista (0 LLM) sobre el código generado por un sub-agente
@@ -1181,6 +1373,8 @@ export function validateGeneratedSubagentCode(params: {
   const isTs = /\.(?:ts|tsx|mts|cts)$/i.test(lowerPath)
 
   if (isTsJs) {
+    const codeNoStrings = stripJsTsCommentsAndStrings(content)
+
     // Detectar error de sintaxis típico de LLM al copiar tipos TS en objetos literales: `{ file: false; passphrase: false }`
     if (
       /(?:return|=|:)\s*\{[^}\n]{1,180}:\s*(?:false|true|null|undefined|\d+|['"][^'"]*['"])\s*;\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*:/.test(
@@ -1192,14 +1386,19 @@ export function validateGeneratedSubagentCode(params: {
       )
     }
 
-    // Solo ejecutar el comprobador de balance de llaves cuando hay indicios reales de truncamiento
-    if (finishReason === 'length' || unclosedMarker) {
-      const balanceErr = checkJsTsDelimiterBalance(content)
-      if (balanceErr) {
-        issues.push(balanceErr)
-      } else if (unclosedMarker && finishReason === 'length') {
-        issues.push('Falta el cierre <<<END_FILE>>> tras truncado de generación.')
-      }
+    // Detectar asignación a optional chaining en lado izquierdo (TS2779): `this.btn?.disabled = true`
+    if (/\?\.[A-Za-z_$][A-Za-z0-9_$.]*\s*(?:=(?!=)|[+\-*\/]=)/.test(codeNoStrings)) {
+      issues.push(
+        'Error de sintaxis TypeScript/JS (TS2779): el lado izquierdo de una asignación no puede usar optional chaining (`obj?.prop = ...`). Comprueba primero con `if (obj) { obj.prop = ... }`.',
+      )
+    }
+
+    // Ejecutar siempre el comprobador de balance de delimitadores para disparar auto-reparación ante `}));` / `}}}}`
+    const balanceErr = checkJsTsDelimiterBalance(content)
+    if (balanceErr) {
+      issues.push(balanceErr)
+    } else if (unclosedMarker && finishReason === 'length') {
+      issues.push('Falta el cierre <<<END_FILE>>> tras truncado de generación.')
     }
 
     const rulesJoined = [
@@ -1217,6 +1416,20 @@ export function validateGeneratedSubagentCode(params: {
       rulesJoined.includes('erasablesyntaxonly') || rulesJoined.includes('enum declarations')
     if (isTs && forbidsEnum && /^\s*(?:export\s+)?(?:const\s+)?enum\s+[A-Za-z_$]/m.test(content)) {
       issues.push('Violación de erasableSyntaxOnly: contiene declaración `enum`. Sustitúyela por un objeto `as const` y unión literal.')
+    }
+
+    // Detectar imports `node:*` en código fuente de proyectos navegador sin @types/node (TS2591)
+    if (kind === 'source') {
+      const isBrowserOnlyProject =
+        /sin\s+@types\/node|no\s+incluir\s+@types\/node|no\s+@types\/node|\blib\b[^;\n]*\bdom\b|navegador|web\s+crypto/i.test(
+          rulesJoined,
+        ) && !/backend\s+node|servidor\s+node|express|fastify|nestjs/i.test(rulesJoined)
+      const nodeImportMatch = /^\s*import\s+[\s\S]*?\s+from\s+['"]node:([a-z0-9_/-]+)['"]/m.exec(content)
+      if (isBrowserOnlyProject && nodeImportMatch) {
+        issues.push(
+          `Importación de módulo Node ("node:${nodeImportMatch[1]}") incompatible con este proyecto navegador sin @types/node (TS2591): usa APIs estándar Web/ES2023 (ej. \`globalThis.crypto.getRandomValues(new Uint8Array(...))\` en lugar de \`node:crypto\`).`,
+        )
+      }
     }
 
     const requiresVerbatimTypeImports = rulesJoined.includes('verbatimmodulesyntax')
@@ -1237,12 +1450,34 @@ export function validateGeneratedSubagentCode(params: {
       }
     }
 
+    const allImportedLocalNames = new Set<string>()
     const importRe = /^\s*import\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm
     let im: RegExpExecArray | null
     while ((im = importRe.exec(content)) !== null) {
       const isWholeImportType = Boolean(im[1])
       const clause = (im[2] || '').trim()
       const spec = (im[3] || '').trim()
+
+      // Registrar todos los identificadores importados localmente (incluidos imports de terceros como vitest)
+      const nsMatch = /\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(clause)
+      if (nsMatch?.[1]) allImportedLocalNames.add(nsMatch[1])
+      const defaultPart = clause.split(/[,\{]/)[0]?.trim()
+      if (defaultPart && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(defaultPart)) {
+        allImportedLocalNames.add(defaultPart)
+      }
+      const anyBrace = /\{([^}]+)\}/.exec(clause)
+      if (anyBrace?.[1]) {
+        for (const rawItem of anyBrace[1].split(',')) {
+          const clean = rawItem.trim().replace(/^type\s+/, '').trim()
+          if (!clean) continue
+          const asParts = clean.split(/\s+as\s+/i)
+          const origName = asParts[0]?.trim()
+          const localName = (asParts[1] || asParts[0])?.trim()
+          if (origName) allImportedLocalNames.add(origName)
+          if (localName) allImportedLocalNames.add(localName)
+        }
+      }
+
       if (!spec.startsWith('./') && !spec.startsWith('../')) continue
       if (/\.(?:css|scss|less|svg|png|jpg|json|html)$/i.test(spec)) continue
 
@@ -1300,6 +1535,7 @@ export function validateGeneratedSubagentCode(params: {
         )
         const allExported = new Set([...valueSymbols, ...typeSymbols])
         const wrongTypeImports: string[] = []
+        const wrongValueAsTypeImports: string[] = []
         const missingSymbols: string[] = []
 
         for (const rawItem of braceMatch[1].split(',')) {
@@ -1321,6 +1557,23 @@ export function validateGeneratedSubagentCode(params: {
             !valueSymbols.has(importedName)
           ) {
             wrongTypeImports.push(importedName)
+          } else if (
+            isTs &&
+            (isWholeImportType || isInlineType) &&
+            valueSymbols.has(importedName) &&
+            !typeSymbols.has(importedName)
+          ) {
+            // Verificar si realmente se usa como valor en tiempo de ejecución (no solo como tipo)
+            const bodyNoImports = codeNoStrings.replace(
+              /^\s*import\s+(?:type\s+)?[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm,
+              '',
+            )
+            const valueUseRe = new RegExp(
+              `(?<![.\\w$])${importedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:\\(|\\[|\\.|\\binstanceof\\b)`,
+            )
+            if (valueUseRe.test(bodyNoImports)) {
+              wrongValueAsTypeImports.push(importedName)
+            }
           }
         }
 
@@ -1333,6 +1586,82 @@ export function validateGeneratedSubagentCode(params: {
           issues.push(
             `Violación de verbatimModuleSyntax al importar desde "${spec}": los símbolos solo-tipo [${wrongTypeImports.join(', ')}] DEBEN importarse con \`import type { ... }\`.`,
           )
+        }
+        if (wrongValueAsTypeImports.length > 0) {
+          issues.push(
+            `Error TS1361 al importar desde "${spec}": los valores/funciones en tiempo de ejecución [${wrongValueAsTypeImports.join(', ')}] NO pueden importarse con \`import type\`; impórtalos con \`import { ... }\`.`,
+          )
+        }
+      }
+    }
+
+    // Detectar símbolos exportados por dependencias reales que se usan en el fichero SIN haberse importado (TS2304)
+    if (depsByLower.size > 0) {
+      const bodyWithoutImports = codeNoStrings.replace(
+        /^\s*import\s+(?:type\s+)?[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm,
+        '',
+      )
+      const localDeclaredNames = new Set<string>()
+      const declRe =
+        /\b(?:const|let|var|function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+      let dm: RegExpExecArray | null
+      while ((dm = declRe.exec(bodyWithoutImports)) !== null) {
+        if (dm[1]) localDeclaredNames.add(dm[1])
+      }
+
+      const currentNormLower = normalizePosixDir(filePath).toLowerCase()
+      for (const dep of depsByLower.values()) {
+        if (dep.path.toLowerCase() === currentNormLower) continue
+        const { valueSymbols, typeSymbols } = extractTsExportClassification(dep.content)
+        const missingValSyms: string[] = []
+        const missingTypeSyms: string[] = []
+
+        for (const sym of valueSymbols) {
+          if (
+            sym.length < 3 ||
+            COMMON_BUILTIN_IDENTIFIERS.has(sym) ||
+            allImportedLocalNames.has(sym) ||
+            localDeclaredNames.has(sym)
+          ) {
+            continue
+          }
+          const esc = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          // Referencia como valor (llamada, acceso a índice/propiedad, argumento, comparación), excluyendo `.sym` y clave `sym:`
+          const refRe = new RegExp(`(?<![.\\w$])${esc}(?![\\w$])(?!\\s*:(?!:))`)
+          if (refRe.test(bodyWithoutImports)) {
+            missingValSyms.push(sym)
+          }
+        }
+
+        for (const sym of typeSymbols) {
+          if (
+            valueSymbols.has(sym) ||
+            sym.length < 3 ||
+            COMMON_BUILTIN_IDENTIFIERS.has(sym) ||
+            allImportedLocalNames.has(sym) ||
+            localDeclaredNames.has(sym)
+          ) {
+            continue
+          }
+          const esc = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const typeRefRe = new RegExp(
+            `(?:[:<,\\|&]\\s*|\\b(?:extends|implements|as|satisfies)\\s+)${esc}(?![\\w$])`,
+          )
+          if (typeRefRe.test(bodyWithoutImports)) {
+            missingTypeSyms.push(sym)
+          }
+        }
+
+        if (missingValSyms.length > 0 || missingTypeSyms.length > 0) {
+          const relImport = computeRelativeImportPath(filePath, dep.path)
+          const parts: string[] = []
+          if (missingValSyms.length > 0) {
+            parts.push(`valores [${missingValSyms.join(', ')}] con \`import { ${missingValSyms.join(', ')} } from "${relImport}"\``)
+          }
+          if (missingTypeSyms.length > 0) {
+            parts.push(`tipos [${missingTypeSyms.join(', ')}] con \`import type { ${missingTypeSyms.join(', ')} } from "${relImport}"\``)
+          }
+          issues.push(`Símbolo(s) usado(s) sin importar (TS2304): importa ${parts.join(' y ')}.`)
         }
       }
     }
@@ -1877,15 +2206,13 @@ export class ComponentSubagentPool {
       )
     }
 
-    // Bloquear escritura solo si persiste un error crítico de truncamiento/sintaxis rota
-    const hasFatalSyntaxOrTruncation = validation.issues.some(
-      (i) =>
-        i.includes('Delimitador desbalanceado') ||
-        i.includes('truncada por límite') ||
-        i.includes('Código incompleto o truncado'),
-    )
-    if (hasFatalSyntaxOrTruncation) {
-      throw new Error(`Código incompleto o sintácticamente roto en "${targetPath}": ${validation.issues.join(' | ')}`)
+    // Bloquear escritura solo si persiste truncamiento confirmado (no descartar un fichero completo por una heurística tras reparación)
+    const hasFatalTruncation =
+      validation.issues.some(
+        (i) => i.includes('truncada por límite') || i.includes('Código incompleto o truncado'),
+      ) && (streamRes.finishReason === 'length' || Boolean(candidate.unclosedMarker))
+    if (hasFatalTruncation) {
+      throw new Error(`Código incompleto o truncado en "${targetPath}": ${validation.issues.join(' | ')}`)
     }
 
     return {

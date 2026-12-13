@@ -96,6 +96,16 @@ async function runTests() {
   assert.equal(badTestCheck.ok, false)
   assert.ok(badTestCheck.issues.some((i) => i.includes('DOMParser')))
 
+  const badSemicolonObjCheck = validateGeneratedSubagentCode({
+    filePath: 'secure-store/src/obj.ts',
+    kind: 'source',
+    content: 'import type { Ghost } from "./types";\nexport function mk() { return { file: false; passphrase: false }; }\n',
+    codingRules: strictRules,
+  })
+  assert.equal(badSemicolonObjCheck.ok, false)
+  assert.ok(badSemicolonObjCheck.issues.some((i) => i.includes('objeto literal')))
+  assert.ok(badSemicolonObjCheck.issues.some((i) => i.includes('módulo inexistente')))
+
   // 2. Verificar formato silencioso y conciso de conversación
   assert.equal(
     formatSubagentCompletionLine({
@@ -630,6 +640,61 @@ async function runTests() {
   assert.equal(sched3.currentPhase, '3_COMPONENT_CONSTRUCTION')
   assert.equal(sched3.activeSkill, 'QA_Tester_Builder')
   assert.equal(sched3.activeComponentId, null)
+
+  // Test 7.5: Validaciones estáticas adicionales (TS1361 import type sobre función, TS2304 símbolo usado sin importar, TS2779 optional chaining LHS, TS2591 node:crypto, delimitador desbalanceado)
+  const searchDep = new Map<string, string>([
+    [
+      'secure-store/src/SearchUtils.ts',
+      `export interface MatchRange { start: number; end: number }\nexport function normalizeSearchText(s: string): string { return s.toLowerCase() }\nexport function findMatchRanges(t: string, q: string): MatchRange[] { return [] }`,
+    ],
+  ])
+  const badValueAsType = validateGeneratedSubagentCode({
+    filePath: 'secure-store/tests/SearchUtils.test.ts',
+    kind: 'test',
+    content: `import { describe, it, expect } from 'vitest'\nimport type { findMatchRanges } from '../src/SearchUtils.ts'\ndescribe('x', () => { it('a', () => { expect(normalizeSearchText('A')).toBe('a'); expect(findMatchRanges('a', 'a')).toEqual([]) }) })`,
+    dependencyContents: searchDep,
+  })
+  assert.equal(badValueAsType.ok, false)
+  assert.ok(badValueAsType.issues.some((i) => i.includes('TS1361')), 'Debe detectar import type sobre función usada en runtime')
+  assert.ok(
+    badValueAsType.issues.some((i) => i.includes('TS2304') && i.includes('normalizeSearchText')),
+    'Debe detectar símbolos exportados por dependencias usados sin importar',
+  )
+
+  const badOptChain = validateGeneratedSubagentCode({
+    filePath: 'secure-store/src/View.ts',
+    kind: 'source',
+    content: `export class View { btn?: HTMLButtonElement; update() { this.btn?.disabled = true } }`,
+  })
+  assert.equal(badOptChain.ok, false)
+  assert.ok(badOptChain.issues.some((i) => i.includes('TS2779')), 'Debe detectar asignación sobre optional chaining LHS')
+
+  const badNodeCrypto = validateGeneratedSubagentCode({
+    filePath: 'secure-store/src/PasswordGen.ts',
+    kind: 'source',
+    content: `import { randomBytes } from 'node:crypto'\nexport function gen(): string { return randomBytes(8).toString('hex') }`,
+    codingRules: {
+      applicable: true,
+      projectId: 'secure-store',
+      projectRootDir: 'secure-store',
+      compilerAndLanguageRules: ['lib: ["ES2023", "DOM"], sin @types/node'],
+      forbiddenPatterns: [],
+      moduleAndImportConventions: [],
+      lintAndQualityRules: [],
+      testingRules: [],
+      sourceFilesConsulted: ['tsconfig.json'],
+    },
+  })
+  assert.equal(badNodeCrypto.ok, false)
+  assert.ok(badNodeCrypto.issues.some((i) => i.includes('TS2591')), 'Debe detectar importación node:crypto en proyecto navegador')
+
+  const badDelimiter = validateGeneratedSubagentCode({
+    filePath: 'secure-store/tests/Sanitizer.test.ts',
+    kind: 'test',
+    content: `import { describe, it, expect } from 'vitest'\ndescribe('s', () => {\n  it('a', () => {\n    expect({ a: 1 }).toEqual({ a: 1 }}});\n  });\n});`,
+  })
+  assert.equal(badDelimiter.ok, false)
+  assert.ok(badDelimiter.issues.some((i) => i.includes('Delimitador desbalanceado')), 'Debe detectar llaves/paréntesis sobrantes')
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }
