@@ -580,8 +580,9 @@ Pasos obligatorios:
     systemPrompt: phase2DesignAssembled.systemPrompt,
     userPrompt: phase2DesignAssembled.userPrompt,
     tools: phase2Tools,
-    maxToolIterations: 6,
+    maxToolIterations: 8,
     unlimitedSubagentIterations: true,
+    requireSubagentExecution: true,
     subagentEnrichment: {
       sessionId: state.sessionId,
       projectRootDir: scopedProjectRoot || undefined,
@@ -711,9 +712,10 @@ Pasos obligatorios:
     updatedAt: new Date().toISOString(),
   }
 
+  const componentImplementedOk = llmDesign.usedFallback || implementedFiles.length > 0
   const updatedCompNode = {
     ...comp,
-    status: 'VERIFIED' as const,
+    status: (componentImplementedOk ? 'VERIFIED' : 'FAILED') as 'VERIFIED' | 'FAILED',
     specFilePath,
     fileInventory: finalFileInventory,
     targetPath: primaryImplFile?.path || comp.targetPath || primaryPath,

@@ -271,6 +271,8 @@ export async function streamLlmPhase(params: {
   maxToolIterations?: number
   /** Permite iteraciones sin límite artificial para rondas con progreso de `sub_agent` / `sub_agent_working` (Fase 2 y Fase 5). */
   unlimitedSubagentIterations?: boolean
+  /** Exige que se ejecute al menos un `sub_agent` antes de cerrar el turno; inyecta recordatorio automático si el modelo agota lecturas o cierra solo con prosa. */
+  requireSubagentExecution?: boolean
   /** Contexto de enriquecimiento automático que la tool `sub_agent` inyecta (reglas [S5], lecciones aprendidas, projectRootDir, timeout). */
   subagentEnrichment?: SubagentEnrichmentContext
   requireLiveLlm?: boolean
@@ -459,6 +461,7 @@ export async function streamLlmPhase(params: {
   const subagentDeliverables: SubagentComponentDeliverable[] = []
   const collectedSubagentSummaryLines: string[] = []
   let subagentPool: ComponentSubagentPool | null = null
+  const getActiveSubagentPool = (): ComponentSubagentPool | null => subagentPool
 
   const ensureSubagentPool = (): ComponentSubagentPool => {
     if (!subagentPool) {
@@ -526,20 +529,31 @@ export async function streamLlmPhase(params: {
     const writtenFileSignatures = new Set<string>()
     let finishedWithToolCalls = false
     const allowUnlimitedSubagents = Boolean(params.unlimitedSubagentIterations)
+    const enforceSubagentExecution =
+      Boolean(params.requireSubagentExecution) &&
+      publishedTools.some((t) => t.function.name === SUB_AGENT_TOOL_NAME)
     const ABSOLUTE_SUBAGENT_LOOP_CAP = 120
     let nonSubagentIterations = 0
     let stallSubagentRounds = 0
+    let subagentDispatchNudges = 0
+    let subagentFailureRetryNudges = 0
+    let explorationBudgetReached = false
+    let forceToolChoiceNext: 'auto' | 'required' | undefined
     let lastSubagentProgressSig = ''
 
     for (
       let iteration = 0;
       allowUnlimitedSubagents
-        ? iteration < ABSOLUTE_SUBAGENT_LOOP_CAP && nonSubagentIterations < maxToolIterations && stallSubagentRounds < 6
+        ? iteration < ABSOLUTE_SUBAGENT_LOOP_CAP && stallSubagentRounds < 6
         : iteration < maxToolIterations;
       iteration++
     ) {
       // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
       compactStaleToolOutputsInConversation(conversationMessages, toolMsgIterations, iteration)
+
+      const effectiveToolChoice =
+        forceToolChoiceNext ?? (iteration === 0 ? (params.toolChoice ?? 'auto') : 'auto')
+      forceToolChoiceNext = undefined
 
       const response = await streamChatCompletion({
         scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_iter_${iteration + 1}`,
@@ -547,7 +561,7 @@ export async function streamLlmPhase(params: {
         promptCacheKey,
         messages: conversationMessages,
         tools: publishedTools,
-        toolChoice: iteration === 0 ? (params.toolChoice ?? 'auto') : 'auto',
+        toolChoice: effectiveToolChoice,
         onThinking: (thought) => {
           accumulatedThought = thought
           if (sessionId) {
@@ -619,6 +633,51 @@ export async function streamLlmPhase(params: {
       }
 
       if (!response.toolCalls || response.toolCalls.length === 0) {
+        const currentPool = getActiveSubagentPool()
+        const totalDispatched = currentPool ? currentPool.getTotalJobCount() : 0
+        if (enforceSubagentExecution && totalDispatched === 0 && subagentDispatchNudges < 2) {
+          subagentDispatchNudges++
+          if (iterTrimmed.length > 0) {
+            conversationMessages.push({ role: 'assistant', content: response.contentBuffer })
+          }
+          conversationMessages.push({
+            role: 'user',
+            content: `Has redactado la especificación pero todavía NO has invocado "${SUB_AGENT_TOOL_NAME}" para materializar los ficheros en disco. Invoca AHORA la herramienta "${SUB_AGENT_TOOL_NAME}" por CADA fichero del inventario del diseño (puedes lanzar varias llamadas en paralelo en este mismo turno) y a continuación sincroniza con "${SUB_AGENT_WORKING_TOOL_NAME}" hasta que pending === 0.`,
+          })
+          forceToolChoiceNext = subagentDispatchNudges >= 2 ? 'required' : 'auto'
+          trace('subagent.orchestrator.nudge_missing_dispatch', {
+            phaseName,
+            iteration: iteration + 1,
+            nudge: subagentDispatchNudges,
+          })
+          continue
+        }
+        // Si hubo sub-agentes fallidos y todavía no hemos dado una ronda de subsanación al planificador,
+        // drenar pendientes y ofrecer 1 oportunidad de re-despacho quirúrgico.
+        if (enforceSubagentExecution && currentPool && subagentFailureRetryNudges < 1) {
+          const drainedCheck = await currentPool.drainAndCollectFiles()
+          if (drainedCheck.failedJobs.length > 0) {
+            subagentFailureRetryNudges++
+            if (iterTrimmed.length > 0) {
+              conversationMessages.push({ role: 'assistant', content: response.contentBuffer })
+            }
+            const failList = drainedCheck.failedJobs
+              .map(
+                (fj) =>
+                  `- ${[fj.sourcePath, fj.testPath].filter(Boolean).join(' / ') || fj.jobId}: ${fj.error}`,
+              )
+              .join('\n')
+            conversationMessages.push({
+              role: 'user',
+              content: `Antes de cerrar la tarea, los siguientes sub-agentes finalizaron con error o sin persistir todos sus ficheros:\n${failList}\n\nVuelve a invocar "${SUB_AGENT_TOOL_NAME}" únicamente para subsanar esos ficheros fallidos/faltantes y sincroniza con "${SUB_AGENT_WORKING_TOOL_NAME}" hasta que pending === 0.`,
+            })
+            trace('subagent.orchestrator.nudge_failed_jobs', {
+              phaseName,
+              failedCount: drainedCheck.failedJobs.length,
+            })
+            continue
+          }
+        }
         finishedWithToolCalls = false
         break
       }
@@ -1043,6 +1102,28 @@ export async function streamLlmPhase(params: {
           lastSubagentProgressSig = currentSig
         } else {
           nonSubagentIterations++
+          if (nonSubagentIterations >= maxToolIterations) {
+            const currentPool = getActiveSubagentPool()
+            const totalDispatched = currentPool ? currentPool.getTotalJobCount() : 0
+            if (enforceSubagentExecution && totalDispatched === 0 && !explorationBudgetReached) {
+              explorationBudgetReached = true
+              conversationMessages.push({
+                role: 'user',
+                content: `Has agotado las rondas de exploración/lectura previa (${nonSubagentIterations}). NO realices más consultas de lectura ni búsquedas. Invoca AHORA la herramienta "${SUB_AGENT_TOOL_NAME}" por CADA fichero necesario del diseño (puedes emitir múltiples llamadas en paralelo en este mismo turno) y luego llama a "${SUB_AGENT_WORKING_TOOL_NAME}" hasta obtener pending === 0.`,
+              })
+              trace('subagent.orchestrator.transition_to_dispatch', {
+                phaseName,
+                nonSubagentIterations,
+              })
+              continue
+            }
+            if (nonSubagentIterations >= maxToolIterations + 2) {
+              break
+            }
+            if (!enforceSubagentExecution) {
+              break
+            }
+          }
         }
       }
 
@@ -1054,6 +1135,16 @@ export async function streamLlmPhase(params: {
       // toda la ejecución y validación de pruebas pertenece exclusivamente al Paso 3.2 (phase3_unit_tests).
       if (!hasIterativeQueryTool) {
         if (hasNewConstructionWrite && iteration < maxToolIterations - 1) {
+          continue
+        }
+        const currentPool = getActiveSubagentPool()
+        const totalDispatched = currentPool ? currentPool.getTotalJobCount() : 0
+        if (enforceSubagentExecution && totalDispatched === 0 && subagentDispatchNudges < 2) {
+          subagentDispatchNudges++
+          conversationMessages.push({
+            role: 'user',
+            content: `Has registrado el diseño inicial pero todavía NO has invocado "${SUB_AGENT_TOOL_NAME}" para implementar los ficheros en disco. Invoca AHORA "${SUB_AGENT_TOOL_NAME}" por CADA fichero del diseño (puedes emitir varias llamadas en paralelo) y sincroniza después con "${SUB_AGENT_WORKING_TOOL_NAME}" hasta obtener pending === 0.`,
+          })
           continue
         }
         const isPhase3CodeStep =

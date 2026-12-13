@@ -2,6 +2,8 @@ import { trace } from '../../../diagnostics'
 import { FsWriteMode } from '../../../enums'
 import { executeFileSystemTool } from '../../../fs/fs-tools'
 import {
+  getActiveWorkspacePath,
+  getLastWorkspaceWriteTarget,
   readWorkspaceFile,
   sanitizeWorkspacePath,
   writeWorkspaceFileDirect,
@@ -13,6 +15,7 @@ import {
   type OpenAiToolSpec,
 } from '../../../llm/llm-client'
 import { DEFAULT_CODING_MAX_TOKENS, resolveEffectiveLlmConfig } from '../../../llm/llm-config'
+import { hashCodeSlice } from '../../../memory/engram-memory'
 import { getSessionCallbacks } from '../../agent-graph'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import type { LearnedGuardrail, ProjectCodingRulesProfile } from '../../context/types'
@@ -20,6 +23,7 @@ import type { GeneratedComponentFile } from '../../sdlc-state'
 import {
   extractCleanSourceCode,
   isValidSourceCodeForPath,
+  stripLeakedModelControlTokens,
 } from '../../../sandbox/code-runner'
 import { evaluateFileWritePolicy } from '../guardrails/role-policy'
 import {
@@ -135,6 +139,17 @@ export type SubagentCustomLlmRunner = (params: {
   completionTokens?: number
 }>
 
+export interface ResolvedDependencyContext {
+  path: string
+  exports: string[]
+  content?: string
+}
+
+export interface StaticSubagentValidationResult {
+  ok: boolean
+  issues: string[]
+}
+
 let customSubagentRunner: SubagentCustomLlmRunner | null = null
 let globalWorkingTimeoutMsOverride: number | null = null
 
@@ -161,6 +176,8 @@ export function getEffectiveSubagentWorkingTimeoutMs(explicitMs?: number): numbe
 
 /**
  * Especificaciones OpenAI-compatible de las herramientas `sub_agent` y `sub_agent_working`.
+ * Se evita `oneOf` en JSON Schema para maximizar la compatibilidad con runtimes locales
+ * (LM Studio / llama.cpp / Ollama / vLLM); el worker sigue aceptando string o arrays en runtime.
  */
 export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
   return [
@@ -169,7 +186,7 @@ export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
       function: {
         name: SUB_AGENT_TOOL_NAME,
         description:
-          'Despacha de forma ASÍNCRONA un sub-agente ligero de codificación para construir (Fase 2) o corregir (Fase 5) un fichero de código y/o su fichero de prueba unitaria. Debes invocarla obligatoriamente por cada fichero necesario (puedes lanzar varias llamadas en paralelo en el mismo turno). El harness inyecta automáticamente las reglas de lenguaje/compilador del scaffolding ([S5]), lecciones aprendidas y, en modo reparación, el contenido actual del fichero.',
+          'Despacha de forma ASÍNCRONA un sub-agente ligero de codificación para construir (Fase 2) o corregir (Fase 5) un fichero de código y/o su fichero de prueba unitaria. Debes invocarla obligatoriamente por cada fichero necesario (puedes lanzar varias llamadas en paralelo en el mismo turno). Cuando indicas `ruta_codigo` y `ruta_test`, el harness genera y valida primero el código fuente y después el test inyectando el código real persistido. Además inyecta automáticamente las reglas [S5], lecciones aprendidas, código real de `depends_on_files` y, en modo fix, el contenido actual del fichero.',
         parameters: {
           type: 'object',
           properties: {
@@ -197,34 +214,20 @@ export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
               type: 'array',
               items: { type: 'string' },
               description:
-                'Lista opcional de rutas relativas de otros ficheros del mismo componente que deben terminar antes para inyectar sus firmas exportadas reales.',
+                'Lista opcional de rutas relativas de otros ficheros (del mismo componente o ya existentes en disco) que deben completarse antes para inyectar su código/contratos reales.',
             },
             importaciones: {
+              type: 'string',
               description:
-                'Interfaces, tipos o módulos a importar (texto estructurado o lista de { from, symbols, type_only }).',
-              oneOf: [
-                { type: 'string' },
-                {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      from: { type: 'string' },
-                      symbols: { type: 'array', items: { type: 'string' } },
-                      type_only: { type: 'boolean' },
-                    },
-                    required: ['from', 'symbols'],
-                  },
-                },
-              ],
+                'Interfaces, tipos o módulos a importar (texto estructurado, ej. "import type { Foo } from \'./foo.ts\'").',
             },
             interfaces_exportadas: {
+              type: 'string',
               description: 'Interfaces, tipos y constantes que debe exportar este fichero (firmas exactas).',
-              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
             },
             metodos_publicos: {
+              type: 'string',
               description: 'Funciones, clases o métodos públicos que debe implementar (con firmas exactas).',
-              oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
             },
             responsabilidad_e_invariantes: {
               type: 'string',
@@ -412,6 +415,50 @@ export function resolveSubagentTargetPath(
   return scopePathToProjectRoot(clean, normRoot)
 }
 
+/**
+ * Calcula la ruta de importación relativa POSIX desde `fromFile` hacia `toFile`
+ * (ej. desde `secure-store/tests/a.test.ts` hacia `secure-store/src/a.ts` -> `../src/a.ts`).
+ */
+export function computeRelativeImportPath(fromFile: string, toFile: string): string {
+  const fromParts = normalizePosixDir(fromFile).split('/').filter(Boolean)
+  const toParts = normalizePosixDir(toFile).split('/').filter(Boolean)
+  if (fromParts.length === 0 || toParts.length === 0) return toFile
+
+  const fromDir = fromParts.slice(0, -1)
+  const toDir = toParts.slice(0, -1)
+  const toBase = toParts[toParts.length - 1]
+
+  let common = 0
+  while (
+    common < fromDir.length &&
+    common < toDir.length &&
+    fromDir[common].toLowerCase() === toDir[common].toLowerCase()
+  ) {
+    common++
+  }
+
+  const upCount = fromDir.length - common
+  const downParts = toDir.slice(common)
+  const prefix = upCount === 0 ? './' : '../'.repeat(upCount)
+  return `${prefix}${[...downParts, toBase].join('/')}`
+}
+
+function resolveRelativePathFromFile(fromFile: string, specifier: string): string {
+  const fromParts = normalizePosixDir(fromFile).split('/').filter(Boolean)
+  fromParts.pop()
+  const specParts = specifier.replace(/\\/g, '/').split('/')
+  const stack = [...fromParts]
+  for (const part of specParts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0) stack.pop()
+    } else {
+      stack.push(part)
+    }
+  }
+  return stack.join('/')
+}
+
 function formatStringOrList(val: string | string[] | undefined): string {
   if (!val) return ''
   if (typeof val === 'string') return val.trim()
@@ -444,32 +491,47 @@ function formatImportsField(val: string | SubagentImportSpec[] | undefined): str
   return ''
 }
 
-function buildCompactCodingRulesBlock(codingRules?: ProjectCodingRulesProfile): string {
+/**
+ * Construye el bloque `[S5]` de reglas de compilador/lenguaje/pruebas.
+ * Incluso en `compactMode`, preserva las restricciones críticas que rompen `tsc` o `vitest`
+ * (`erasableSyntaxOnly`, `verbatimModuleSyntax`, extensiones `.ts`, entorno Node sin jsdom).
+ */
+function buildCompactCodingRulesBlock(
+  codingRules?: ProjectCodingRulesProfile,
+  compactMode = false,
+): string {
   if (!codingRules || !codingRules.applicable) return ''
   const lines: string[] = []
+  const maxCompiler = compactMode ? 6 : 12
+  const maxForbidden = compactMode ? 5 : 8
+  const maxOther = compactMode ? 3 : 6
+
   if (codingRules.compilerAndLanguageRules.length > 0) {
-    lines.push(...codingRules.compilerAndLanguageRules.map((r) => `- ${r}`))
+    lines.push(...codingRules.compilerAndLanguageRules.slice(0, maxCompiler).map((r) => `- ${r}`))
   }
   if (codingRules.forbiddenPatterns?.length > 0) {
-    lines.push(...codingRules.forbiddenPatterns.slice(0, 6).map((r) => `- PROHIBIDO: ${r}`))
+    lines.push(...codingRules.forbiddenPatterns.slice(0, maxForbidden).map((r) => `- PROHIBIDO: ${r}`))
   }
   if (codingRules.moduleAndImportConventions?.length > 0) {
-    lines.push(...codingRules.moduleAndImportConventions.slice(0, 6).map((r) => `- ${r}`))
+    lines.push(...codingRules.moduleAndImportConventions.slice(0, maxOther).map((r) => `- ${r}`))
   }
-  if (codingRules.lintAndQualityRules?.length > 0) {
-    lines.push(...codingRules.lintAndQualityRules.slice(0, 6).map((r) => `- ${r}`))
+  if (!compactMode && codingRules.lintAndQualityRules?.length > 0) {
+    lines.push(...codingRules.lintAndQualityRules.slice(0, maxOther).map((r) => `- ${r}`))
   }
   if (codingRules.testingRules.length > 0) {
-    lines.push(...codingRules.testingRules.slice(0, 6).map((r) => `- ${r}`))
+    lines.push(...codingRules.testingRules.slice(0, maxOther).map((r) => `- ${r}`))
   }
   if (lines.length === 0) return ''
   return `[LIMITACIONES DE LENGUAJE, COMPILADOR Y PRUEBAS DEL PROYECTO (FASE 1.5)]\n${lines.join('\n')}`
 }
 
-function buildCompactLearnedGuardrailsBlock(guardrails?: LearnedGuardrail[]): string {
+function buildCompactLearnedGuardrailsBlock(
+  guardrails?: LearnedGuardrail[],
+  compactMode = false,
+): string {
   if (!guardrails || guardrails.length === 0) return ''
   const top = guardrails
-    .slice(-10)
+    .slice(compactMode ? -5 : -10)
     .map((g) => `- ${g.rule}`)
     .filter((r) => r.length > 3)
   if (top.length === 0) return ''
@@ -484,7 +546,7 @@ function truncateForSubagentBudget(text: string, maxChars: number): string {
   return `${clean.slice(0, headLen)}\n... [recortado ${clean.length - maxChars} chars para respetar presupuesto de contexto] ...\n${clean.slice(clean.length - tailLen)}`
 }
 
-function isContextExceededError(err: unknown): boolean {
+export function isContextExceededError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase()
   return (
     msg.includes('context size') ||
@@ -495,6 +557,33 @@ function isContextExceededError(err: unknown): boolean {
   )
 }
 
+function isRetryableSubagentRuntimeError(err: unknown): boolean {
+  if (isContextExceededError(err)) return true
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase()
+  if (msg.includes('aborterror') && !msg.includes('inactividad')) return false
+  return (
+    msg.includes('server_error') ||
+    msg.includes('respondió 500') ||
+    msg.includes('respondió 502') ||
+    msg.includes('respondió 503') ||
+    msg.includes('respondió 429') ||
+    msg.includes('tiempo de espera de inactividad') ||
+    msg.includes('econnreset') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('error en el stream') ||
+    msg.includes('slot')
+  )
+}
+
+export function buildSubagentSystemPromptKey(systemPrompt: string): string {
+  return `subagent_sys_${hashCodeSlice(systemPrompt)}`
+}
+
+/**
+ * Construye el prompt `system` (100% INMUTABLE por proyecto/componente para maximizar KV Cache sharing
+ * entre los 2-4 slots paralelos) y el prompt `user` específico del fichero objetivo.
+ */
 function buildSubagentPrompts(params: {
   task: SubagentFileTaskInput
   mode: SubagentWorkMode
@@ -503,9 +592,10 @@ function buildSubagentPrompts(params: {
   enrichment: SubagentEnrichmentContext
   existingSourceContent?: string
   existingTestContent?: string
-  resolvedDependencyExports?: Array<{ path: string; exports: string[] }>
+  resolvedDependencies?: ResolvedDependencyContext[]
+  concurrencyLimit?: number
   compactMode?: boolean
-}): { systemPrompt: string; userPrompt: string } {
+}): { systemPrompt: string; userPrompt: string; promptCacheKey: string } {
   const {
     task,
     mode,
@@ -514,15 +604,48 @@ function buildSubagentPrompts(params: {
     enrichment,
     existingSourceContent,
     existingTestContent,
-    resolvedDependencyExports,
-    compactMode,
+    resolvedDependencies,
+    concurrencyLimit = 2,
+    compactMode = false,
   } = params
 
+  const primaryTargetPath = sourcePath || testPath || ''
   const maxFieldChars = compactMode ? 2400 : 6000
-  const maxExistingFileChars = compactMode ? 9000 : 22000
+  const maxExistingFileChars = compactMode
+    ? 8000
+    : concurrencyLimit >= 4
+      ? 14000
+      : 20000
+  const maxTotalDepChars = compactMode
+    ? 4500
+    : concurrencyLimit >= 4
+      ? 9500
+      : concurrencyLimit >= 2
+        ? 14000
+        : 18000
 
-  const rulesBlock = compactMode ? '' : buildCompactCodingRulesBlock(enrichment.codingRules)
-  const lessonsBlock = compactMode ? '' : buildCompactLearnedGuardrailsBlock(enrichment.learnedGuardrails)
+  // MESSAGE 0 (SYSTEM): 100% idéntico entre todos los sub-agentes del mismo componente/proyecto
+  // para que LM Studio / llama.cpp reutilice el prefijo KV entre llamadas paralelas.
+  const rulesBlock = buildCompactCodingRulesBlock(enrichment.codingRules, compactMode)
+  const lessonsBlock = buildCompactLearnedGuardrailsBlock(enrichment.learnedGuardrails, compactMode)
+
+  const systemParts = [
+    `Eres un sub-agente especializado de codificación pura. Tu única tarea es generar o corregir exactamente el/los fichero(s) solicitados con código completo, compilable, fiel a los contratos reales de sus dependencias y sin placeholders ni explicaciones.`,
+    `REGLAS ESTRICTAS DE SALIDA:
+- Devuelve EXCLUSIVAMENTE bloques delimitados exactos con formato:
+  <<<FILE:ruta/del/fichero.ext>>>
+  (código fuente completo y compilable)
+  <<<END_FILE>>>
+- NO añadas introducciones, resúmenes, bloques Markdown \`\`\` ni texto fuera de <<<FILE:...>>> ... <<<END_FILE>>>.
+- NO emitas llamadas a herramientas ni etiquetas internas (<tool_call>, <|"|>, etc.).
+- Respeta literalmente los nombres de tipos, constantes, propiedades, funciones, rutas de importación y valores exportados en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS]. NUNCA inventes propiedades, acciones, firmas ni enums inexistentes.
+- Si se indica entorno Node puro para tests (sin jsdom/happy-dom), NO uses \`document\`, \`window\` ni \`DOMParser\` fuera de bloques \`describe.skipIf(typeof document === "undefined")\`; verifica el HTML mediante aserciones sobre la cadena.`,
+    rulesBlock,
+    lessonsBlock,
+  ].filter(Boolean)
+
+  const systemPrompt = systemParts.join('\n\n')
+  const promptCacheKey = buildSubagentSystemPromptKey(systemPrompt)
 
   const expectedSections: string[] = []
   if (sourcePath) {
@@ -532,25 +655,16 @@ function buildSubagentPrompts(params: {
   }
   if (testPath) {
     expectedSections.push(
-      `<<<FILE:${testPath}>>>\n(suite completa de pruebas unitarias con cobertura >85%)\n<<<END_FILE>>>`,
+      `<<<FILE:${testPath}>>>\n(suite completa de pruebas unitarias con cobertura >85%, importando exactamente los símbolos reales del fichero implementado)\n<<<END_FILE>>>`,
     )
   }
-
-  const systemParts = [
-    `Eres un sub-agente especializado de codificación pura. Tu única tarea es ${
-      mode === 'fix' ? 'corregir quirúrgicamente' : 'construir'
-    } exactamente el/los fichero(s) solicitados con código completo, compilable y sin placeholders ni explicaciones.`,
-    `FORMATO DE SALIDA OBLIGATORIO: Devuelve EXCLUSIVAMENTE los bloques delimitados exactos:\n${expectedSections.join('\n\n')}`,
-    `No añadas introducciones, resúmenes ni texto fuera de los delimitadores <<<FILE:...>>> ... <<<END_FILE>>>.`,
-    rulesBlock,
-    lessonsBlock,
-  ].filter(Boolean)
 
   const userParts: string[] = [
     `Componente: ${task.id_componente}`,
     `Modo: ${mode === 'fix' ? 'REPARACIÓN DE ERRORES (Fase 5)' : 'CONSTRUCCIÓN (Fase 2)'}`,
     ...(sourcePath ? [`Fichero de código objetivo: ${sourcePath}`] : []),
     ...(testPath ? [`Fichero de pruebas unitarias objetivo: ${testPath}`] : []),
+    `\n[FORMATO DE SALIDA EXACTO PARA ESTA TAREA]\n${expectedSections.join('\n\n')}`,
   ]
 
   const importsText = formatImportsField(task.importaciones)
@@ -574,21 +688,21 @@ function buildSubagentPrompts(params: {
     )
   }
 
-  if (task.casos_prueba_clave && task.casos_prueba_clave.length > 0) {
+  if (testPath && task.casos_prueba_clave && task.casos_prueba_clave.length > 0) {
     userParts.push(
-      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${task.casos_prueba_clave.slice(0, compactMode ? 6 : 14).map((c) => `- ${c}`).join('\n')}`,
+      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${task.casos_prueba_clave.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
     )
   }
 
   if (!compactMode && task.limitaciones_lenguaje?.trim()) {
     userParts.push(
-      `\n[LIMITACIONES ADICIONALES DE LENGUAJE]\n${truncateForSubagentBudget(task.limitaciones_lenguaje, 2400)}`,
+      `\n[LIMITACIONES ADICIONALES DE LENGUAJE]\n${truncateForSubagentBudget(task.limitaciones_lenguaje, 2000)}`,
     )
   }
 
   if (!compactMode && task.lecciones_aprendidas?.trim()) {
     userParts.push(
-      `\n[LECCIONES ADICIONALES]\n${truncateForSubagentBudget(task.lecciones_aprendidas, 2400)}`,
+      `\n[LECCIONES ADICIONALES]\n${truncateForSubagentBudget(task.lecciones_aprendidas, 2000)}`,
     )
   }
 
@@ -598,13 +712,40 @@ function buildSubagentPrompts(params: {
     )
   }
 
-  if (resolvedDependencyExports && resolvedDependencyExports.length > 0) {
-    const depLines = resolvedDependencyExports
-      .filter((d) => d.exports.length > 0)
-      .map((d) => `- ${d.path}: ${d.exports.join(' ; ')}`)
-    if (depLines.length > 0) {
+  // Inyectar firmas REALES + código fuente real de los ficheros dependientes (priorizando contratos/tipos)
+  if (resolvedDependencies && resolvedDependencies.length > 0) {
+    const sortedDeps = [...resolvedDependencies].sort((a, b) => {
+      const score = (p: string) =>
+        /\.types?\./i.test(p) ? 0 : /\.logic\./i.test(p) ? 1 : 2
+      return score(a.path) - score(b.path)
+    })
+
+    const depBlocks: string[] = []
+    let remainingBudget = maxTotalDepChars
+
+    for (let i = 0; i < sortedDeps.length; i++) {
+      const dep = sortedDeps[i]
+      const relImport = primaryTargetPath
+        ? computeRelativeImportPath(primaryTargetPath, dep.path)
+        : dep.path
+      const header = `- ${dep.path} (ruta relativa exacta para import: "${relImport}")`
+      const exportsSummary =
+        dep.exports.length > 0 ? `  Símbolos exportados: ${dep.exports.join(' ; ')}` : ''
+
+      const depsLeft = sortedDeps.length - i
+      const perDepBudget = Math.max(1200, Math.floor(remainingBudget / depsLeft))
+      let codeSnippet = ''
+      if (dep.content && dep.content.trim() && remainingBudget > 400) {
+        const sliced = truncateForSubagentBudget(dep.content, perDepBudget)
+        remainingBudget -= sliced.length
+        codeSnippet = `  [CÓDIGO REAL DE ${dep.path}]\n${sliced}`
+      }
+      depBlocks.push([header, exportsSummary, codeSnippet].filter(Boolean).join('\n'))
+    }
+
+    if (depBlocks.length > 0) {
       userParts.push(
-        `\n[FIRMAS REALES EXPORTADAS POR FICHEROS DEPENDIENTES YA GENERADOS]\n${depLines.join('\n')}`,
+        `\n[FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS]\nUsa ÚNICAMENTE los símbolos, tipos, literales y rutas relativas exactas que aparecen abajo:\n${depBlocks.join('\n\n')}`,
       )
     }
   }
@@ -633,24 +774,32 @@ function buildSubagentPrompts(params: {
   }
 
   return {
-    systemPrompt: systemParts.join('\n\n'),
+    systemPrompt,
     userPrompt: userParts.join('\n'),
+    promptCacheKey,
   }
 }
 
 /**
  * Extrae el código generado para `sourcePath` y/o `testPath` soportando:
- * 1) Delimitadores explícitos `<<<FILE:ruta>>> ... <<<END_FILE>>>`
+ * 1) Delimitadores explícitos `<<<FILE:ruta>>> ... <<<END_FILE>>>` (y recuperación si falta el último `<<<END_FILE>>>`)
  * 2) JSON estructurado `{ sourceCode, testCode }`
- * 3) Bloques Markdown cercados con o sin ruta anotada.
+ * 3) Bloques Markdown cercados con o sin ruta anotada
+ * 4) Fallback plano si solo había un fichero objetivo.
+ * Limpia automáticamente tokens de control filtrados por modelos locales (Gemma 4, Qwen, Llama).
  */
 export function parseSubagentOutputFiles(params: {
   rawContent: string
   sourcePath?: string
   testPath?: string
-}): Array<{ path: string; content: string; kind: 'source' | 'test' }> {
-  const results = new Map<string, { path: string; content: string; kind: 'source' | 'test' }>()
-  const text = (params.rawContent || '').replace(/\r\n/g, '\n').trim()
+}): Array<{ path: string; content: string; kind: 'source' | 'test'; unclosedMarker?: boolean }> {
+  const results = new Map<
+    string,
+    { path: string; content: string; kind: 'source' | 'test'; unclosedMarker?: boolean }
+  >()
+  const text = stripLeakedModelControlTokens(params.rawContent || '')
+    .replace(/\r\n/g, '\n')
+    .trim()
   if (!text) return []
 
   const normalizeTarget = (p: string) => sanitizeWorkspacePath(p)?.toLowerCase() || ''
@@ -667,34 +816,75 @@ export function parseSubagentOutputFiles(params: {
     return false
   }
 
-  const assignMatched = (rawPath: string, rawCode: string) => {
-    const cleanCode = extractCleanSourceCode(rawCode, rawPath || params.sourcePath || params.testPath || 'file.ts')
+  const assignMatched = (rawPath: string, rawCode: string, unclosedMarker = false) => {
+    const cleanCode = extractCleanSourceCode(
+      rawCode,
+      rawPath || params.sourcePath || params.testPath || 'file.ts',
+    )
     if (!cleanCode.trim()) return
     const norm = normalizeTarget(rawPath)
     if (params.sourcePath && matchesExpected(norm, expectedSourceNorm, expectedSourceBase)) {
-      results.set(params.sourcePath, { path: params.sourcePath, content: cleanCode, kind: 'source' })
+      results.set(params.sourcePath, {
+        path: params.sourcePath,
+        content: cleanCode,
+        kind: 'source',
+        ...(unclosedMarker ? { unclosedMarker: true } : {}),
+      })
       return
     }
     if (params.testPath && matchesExpected(norm, expectedTestNorm, expectedTestBase)) {
-      results.set(params.testPath, { path: params.testPath, content: cleanCode, kind: 'test' })
+      results.set(params.testPath, {
+        path: params.testPath,
+        content: cleanCode,
+        kind: 'test',
+        ...(unclosedMarker ? { unclosedMarker: true } : {}),
+      })
       return
     }
     // Si solo se pidió un fichero, asignar directamente
     if (params.sourcePath && !params.testPath) {
-      results.set(params.sourcePath, { path: params.sourcePath, content: cleanCode, kind: 'source' })
+      results.set(params.sourcePath, {
+        path: params.sourcePath,
+        content: cleanCode,
+        kind: 'source',
+        ...(unclosedMarker ? { unclosedMarker: true } : {}),
+      })
     } else if (params.testPath && !params.sourcePath) {
-      results.set(params.testPath, { path: params.testPath, content: cleanCode, kind: 'test' })
+      results.set(params.testPath, {
+        path: params.testPath,
+        content: cleanCode,
+        kind: 'test',
+        ...(unclosedMarker ? { unclosedMarker: true } : {}),
+      })
     }
   }
 
-  // 1) Delimitadores <<<FILE:path>>> ... <<<END_FILE>>>
-  const markerRe = /<<<FILE:([^>\n]+)>>>\s*\n([\s\S]*?)<<<END_FILE>>>/g
+  // 1) Delimitadores <<<FILE:path>>> ... <<<END_FILE>>> (o hasta el siguiente <<<FILE: / EOF)
+  const openMarkerRe = /<<<FILE:([^>\n]+)>>>\s*\n?/g
+  const openMatches: Array<{ path: string; bodyStart: number; matchStart: number }> = []
   let m: RegExpExecArray | null
-  while ((m = markerRe.exec(text)) !== null) {
-    assignMatched(m[1].trim(), m[2])
+  while ((m = openMarkerRe.exec(text)) !== null) {
+    openMatches.push({
+      path: m[1].trim(),
+      bodyStart: m.index + m[0].length,
+      matchStart: m.index,
+    })
   }
-  if (results.size > 0) {
-    return Array.from(results.values())
+  if (openMatches.length > 0) {
+    for (let i = 0; i < openMatches.length; i++) {
+      const cur = openMatches[i]
+      const nextStart = i + 1 < openMatches.length ? openMatches[i + 1].matchStart : text.length
+      const segment = text.slice(cur.bodyStart, nextStart)
+      const endIdx = segment.indexOf('<<<END_FILE>>>')
+      if (endIdx !== -1) {
+        assignMatched(cur.path, segment.slice(0, endIdx), false)
+      } else {
+        assignMatched(cur.path, segment, true)
+      }
+    }
+    if (results.size > 0) {
+      return Array.from(results.values())
+    }
   }
 
   // 2) JSON estructurado { sourceCode, testCode }
@@ -781,25 +971,460 @@ export function parseSubagentOutputFiles(params: {
   return Array.from(results.values())
 }
 
+function extractTsExportClassification(content: string): {
+  valueSymbols: Set<string>
+  typeSymbols: Set<string>
+  hasWildcardReExport: boolean
+} {
+  const valueSymbols = new Set<string>()
+  const typeSymbols = new Set<string>()
+  const hasWildcardReExport = /\bexport\s+\*\s+from\s+['"]/.test(content)
+
+  const valDeclRe =
+    /\bexport\s+(?:declare\s+)?(?:default\s+)?(?:async\s+)?(?:abstract\s+)?(?:class|function|const|let|var|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  let m: RegExpExecArray | null
+  while ((m = valDeclRe.exec(content)) !== null) {
+    if (m[1]) valueSymbols.add(m[1])
+  }
+
+  const typeDeclRe =
+    /\bexport\s+(?:declare\s+)?(?:interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  while ((m = typeDeclRe.exec(content)) !== null) {
+    if (m[1]) typeSymbols.add(m[1])
+  }
+
+  const braceExportRe = /\bexport\s+(type\s+)?\{([^}]+)\}/g
+  while ((m = braceExportRe.exec(content)) !== null) {
+    const isExportType = Boolean(m[1])
+    for (const raw of m[2].split(',')) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      const isInlineType = /^type\s+/.test(trimmed)
+      const clean = trimmed.replace(/^type\s+/, '').trim()
+      const asParts = clean.split(/\s+as\s+/i)
+      const exportedName = (asParts[1] || asParts[0]).trim()
+      if (!exportedName) continue
+      if (isExportType || isInlineType) {
+        typeSymbols.add(exportedName)
+      } else {
+        valueSymbols.add(exportedName)
+      }
+    }
+  }
+
+  if (/\bexport\s+default\b/.test(content)) {
+    valueSymbols.add('default')
+  }
+
+  return { valueSymbols, typeSymbols, hasWildcardReExport }
+}
+
+function checkJsTsDelimiterBalance(code: string): string | null {
+  const stack: string[] = []
+  let i = 0
+  const n = code.length
+  let prevNonWs = ''
+
+  const canStartRegex = (ch: string): boolean =>
+    !ch || '=(,[!&|?:;{}\n'.includes(ch)
+
+  while (i < n) {
+    const ch = code[i]
+    const next = i + 1 < n ? code[i + 1] : ''
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      i += 2
+      while (i < n && code[i] !== '\n') i++
+      continue
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i++
+      i += 2
+      continue
+    }
+    // Single / double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch
+      i++
+      while (i < n) {
+        if (code[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (code[i] === quote) {
+          i++
+          break
+        }
+        if (code[i] === '\n') break
+        i++
+      }
+      prevNonWs = quote
+      continue
+    }
+    // Template literal (simple skip, handling nested ${...} via stack tracking is unnecessary if we skip escaped backticks and track `${` expressions)
+    if (ch === '`') {
+      i++
+      while (i < n) {
+        if (code[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (code[i] === '$' && code[i + 1] === '{') {
+          // Skip template interpolation carefully
+          i += 2
+          let exprDepth = 1
+          while (i < n && exprDepth > 0) {
+            if (code[i] === "'" || code[i] === '"') {
+              const q = code[i++]
+              while (i < n && code[i] !== q) {
+                if (code[i] === '\\') i++
+                i++
+              }
+              i++
+              continue
+            }
+            if (code[i] === '{') exprDepth++
+            else if (code[i] === '}') exprDepth--
+            i++
+          }
+          continue
+        }
+        if (code[i] === '`') {
+          i++
+          break
+        }
+        i++
+      }
+      prevNonWs = '`'
+      continue
+    }
+    // Regex literal heuristic
+    if (ch === '/' && next !== '/' && next !== '*' && canStartRegex(prevNonWs)) {
+      let j = i + 1
+      let inClass = false
+      let closed = false
+      while (j < n && code[j] !== '\n') {
+        if (code[j] === '\\') {
+          j += 2
+          continue
+        }
+        if (code[j] === '[') inClass = true
+        else if (code[j] === ']') inClass = false
+        else if (code[j] === '/' && !inClass) {
+          closed = true
+          j++
+          while (j < n && /[a-z]/i.test(code[j])) j++
+          break
+        }
+        j++
+      }
+      if (closed) {
+        i = j
+        prevNonWs = '/'
+        continue
+      }
+    }
+
+    if (ch === '{' || ch === '(' || ch === '[') {
+      stack.push(ch)
+    } else if (ch === '}' || ch === ')' || ch === ']') {
+      const expected = ch === '}' ? '{' : ch === ')' ? '(' : '['
+      const top = stack.pop()
+      if (top !== expected) {
+        return `Delimitador desbalanceado: se encontró '${ch}' sin su '${expected}' correspondiente.`
+      }
+    }
+
+    if (!/\s/.test(ch)) prevNonWs = ch
+    i++
+  }
+
+  if (stack.length > 0) {
+    return `Código incompleto o truncado: faltan cerrar ${stack.length} delimitador(es) (${stack.slice(-3).join(', ')}).`
+  }
+  return null
+}
+
+/**
+ * Validación estática determinista (0 LLM) sobre el código generado por un sub-agente
+ * antes de persistirlo: detecta truncamientos, delimitadores rotos, fugas de sintaxis prohibida
+ * (`enum` bajo `erasableSyntaxOnly`, `verbatimModuleSyntax`, extensión `.ts`), imports a símbolos
+ * inexistentes en dependencias reales, y uso indebido de DOM/DOMParser en tests Node puros.
+ */
+export function validateGeneratedSubagentCode(params: {
+  filePath: string
+  kind: 'source' | 'test'
+  content: string
+  finishReason?: string | null
+  unclosedMarker?: boolean
+  dependencyContents?: Map<string, string>
+  codingRules?: ProjectCodingRulesProfile
+  task?: SubagentFileTaskInput
+}): StaticSubagentValidationResult {
+  const issues: string[] = []
+  const { filePath, kind, content, finishReason, unclosedMarker, dependencyContents, codingRules, task } = params
+
+  if (!content.trim() || !isValidSourceCodeForPath(filePath, content)) {
+    issues.push(`El contenido generado para "${filePath}" está vacío o no es código fuente válido.`)
+    return { ok: false, issues }
+  }
+
+  if (finishReason === 'length') {
+    issues.push('La salida del modelo fue truncada por límite de tokens (finish_reason="length"). Emite el fichero completo y conciso.')
+  }
+
+  const lowerPath = filePath.toLowerCase()
+  const isTsJs = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(lowerPath)
+  const isTs = /\.(?:ts|tsx|mts|cts)$/i.test(lowerPath)
+
+  if (isTsJs) {
+    // Detectar error de sintaxis típico de LLM al copiar tipos TS en objetos literales: `{ file: false; passphrase: false }`
+    if (
+      /(?:return|=|:)\s*\{[^}\n]{1,180}:\s*(?:false|true|null|undefined|\d+|['"][^'"]*['"])\s*;\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*:/.test(
+        content,
+      )
+    ) {
+      issues.push(
+        'Error de sintaxis en objeto literal: usaste punto y coma `;` en lugar de coma `,` para separar propiedades de un objeto (ej. `{ file: false, passphrase: false }`).',
+      )
+    }
+
+    // Solo ejecutar el comprobador de balance de llaves cuando hay indicios reales de truncamiento
+    if (finishReason === 'length' || unclosedMarker) {
+      const balanceErr = checkJsTsDelimiterBalance(content)
+      if (balanceErr) {
+        issues.push(balanceErr)
+      } else if (unclosedMarker && finishReason === 'length') {
+        issues.push('Falta el cierre <<<END_FILE>>> tras truncado de generación.')
+      }
+    }
+
+    const rulesJoined = [
+      ...(codingRules?.compilerAndLanguageRules || []),
+      ...(codingRules?.forbiddenPatterns || []),
+      ...(codingRules?.moduleAndImportConventions || []),
+      ...(codingRules?.testingRules || []),
+      task?.limitaciones_lenguaje || '',
+      task?.restricciones_especificas || '',
+    ]
+      .join('\n')
+      .toLowerCase()
+
+    const forbidsEnum =
+      rulesJoined.includes('erasablesyntaxonly') || rulesJoined.includes('enum declarations')
+    if (isTs && forbidsEnum && /^\s*(?:export\s+)?(?:const\s+)?enum\s+[A-Za-z_$]/m.test(content)) {
+      issues.push('Violación de erasableSyntaxOnly: contiene declaración `enum`. Sustitúyela por un objeto `as const` y unión literal.')
+    }
+
+    const requiresVerbatimTypeImports = rulesJoined.includes('verbatimmodulesyntax')
+    const allowsTsExtensions =
+      rulesJoined.includes('allowimportingtsextensions') || rulesJoined.includes('extensión .ts')
+
+    // Verificar TODOS los imports relativos (incluso si depends_on_files está vacío, para evitar imports alucinados como "./types")
+    const depsByLower = new Map<string, { path: string; content: string }>()
+    const depsByBase = new Map<string, { path: string; content: string }>()
+    if (dependencyContents) {
+      for (const [depPath, depCode] of dependencyContents.entries()) {
+        const norm = normalizePosixDir(depPath)
+        depsByLower.set(norm.toLowerCase(), { path: norm, content: depCode })
+        const base = norm.split('/').pop()?.toLowerCase()
+        if (base && !depsByBase.has(base)) {
+          depsByBase.set(base, { path: norm, content: depCode })
+        }
+      }
+    }
+
+    const importRe = /^\s*import\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm
+    let im: RegExpExecArray | null
+    while ((im = importRe.exec(content)) !== null) {
+      const isWholeImportType = Boolean(im[1])
+      const clause = (im[2] || '').trim()
+      const spec = (im[3] || '').trim()
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue
+      if (/\.(?:css|scss|less|svg|png|jpg|json|html)$/i.test(spec)) continue
+
+      const resolvedRaw = resolveRelativePathFromFile(filePath, spec)
+      const candidates = [
+        resolvedRaw,
+        `${resolvedRaw}.ts`,
+        `${resolvedRaw}.tsx`,
+        `${resolvedRaw}.js`,
+        resolvedRaw.replace(/\.js$/i, '.ts'),
+      ]
+      let matchedDep: { path: string; content: string } | undefined
+      for (const c of candidates) {
+        const hit = depsByLower.get(c.toLowerCase())
+        if (hit) {
+          matchedDep = hit
+          break
+        }
+      }
+
+      if (!matchedDep) {
+        const specBase = spec.split('/').pop()?.toLowerCase() || ''
+        const baseCandidates = [specBase, `${specBase}.ts`, specBase.replace(/\.js$/i, '.ts')]
+        for (const bc of baseCandidates) {
+          const hit = depsByBase.get(bc)
+          if (hit) {
+            const expectedRel = computeRelativeImportPath(filePath, hit.path)
+            issues.push(
+              `Ruta de importación incorrecta "${spec}": el fichero "${hit.path}" debe importarse como "${expectedRel}".`,
+            )
+            matchedDep = hit
+            break
+          }
+        }
+      } else if (isTs && allowsTsExtensions && !/\.[a-z0-9]+$/i.test(spec) && matchedDep.path.endsWith('.ts')) {
+        const expectedRel = computeRelativeImportPath(filePath, matchedDep.path)
+        issues.push(
+          `El import relativo "${spec}" debe incluir extensión explícita .ts ("${expectedRel}").`,
+        )
+      }
+
+      if (!matchedDep) {
+        const availableList =
+          depsByLower.size > 0
+            ? ` Dependencias reales disponibles: ${Array.from(depsByLower.values()).map((d) => `"${computeRelativeImportPath(filePath, d.path)}"`).join(', ')}.`
+            : ' Este fichero NO tiene dependencias locales: define los tipos/constantes necesarios en este mismo fichero sin importar módulos locales inexistentes.'
+        issues.push(`Import relativo a módulo inexistente "${spec}".${availableList}`)
+        continue
+      }
+
+      const braceMatch = /\{([^}]+)\}/.exec(clause)
+      if (braceMatch?.[1]) {
+        const { valueSymbols, typeSymbols, hasWildcardReExport } = extractTsExportClassification(
+          matchedDep.content,
+        )
+        const allExported = new Set([...valueSymbols, ...typeSymbols])
+        const wrongTypeImports: string[] = []
+        const missingSymbols: string[] = []
+
+        for (const rawItem of braceMatch[1].split(',')) {
+          const trimmed = rawItem.trim()
+          if (!trimmed) continue
+          const isInlineType = /^type\s+/.test(trimmed)
+          const clean = trimmed.replace(/^type\s+/, '').trim()
+          const importedName = clean.split(/\s+as\s+/i)[0].trim()
+          if (!importedName) continue
+
+          if (!hasWildcardReExport && !allExported.has(importedName)) {
+            missingSymbols.push(importedName)
+          } else if (
+            isTs &&
+            requiresVerbatimTypeImports &&
+            !isWholeImportType &&
+            !isInlineType &&
+            typeSymbols.has(importedName) &&
+            !valueSymbols.has(importedName)
+          ) {
+            wrongTypeImports.push(importedName)
+          }
+        }
+
+        if (missingSymbols.length > 0) {
+          issues.push(
+            `Símbolo(s) inexistente(s) importados desde "${spec}" (${matchedDep.path}): ${missingSymbols.join(', ')}. Símbolos realmente exportados: ${Array.from(allExported).slice(0, 24).join(', ')}.`,
+          )
+        }
+        if (wrongTypeImports.length > 0) {
+          issues.push(
+            `Violación de verbatimModuleSyntax al importar desde "${spec}": los símbolos solo-tipo [${wrongTypeImports.join(', ')}] DEBEN importarse con \`import type { ... }\`.`,
+          )
+        }
+      }
+    }
+
+    // Validaciones específicas para pruebas unitarias en entorno Node puro (sin jsdom)
+    if (kind === 'test') {
+      const mentionsNodeOnlyTests =
+        /sin\s+jsdom|sin\s+happy-dom|node\s+puro|sin\s+dom|typeof\s+document\s*===\s*['"]undefined['"]/i.test(
+          `${rulesJoined}\n${task?.responsabilidad_e_invariantes || ''}\n${task?.restricciones_especificas || ''}`,
+        )
+      if (/\.(?:skipIf|runIf)\([^)]*\)\s*\.\s*each\([^)]*\)\s*\.\s*forEach\s*\(/.test(content)) {
+        issues.push('Sintaxis inválida de Vitest: no encadenes `.skipIf(...).each(...).forEach(...)`; usa `it.skipIf(...)(...)` o `describe.skipIf(...)`.')
+      }
+      if (mentionsNodeOnlyTests) {
+        if (/\bnew\s+DOMParser\s*\(/.test(content) && !/typeof\s+DOMParser\b/.test(content)) {
+          issues.push(
+            'El proyecto ejecuta Vitest en Node puro (sin jsdom/happy-dom): `DOMParser` no existe en Node. Verifica el HTML usando aserciones sobre la cadena devuelta (ej. `expect(html).toContain(...)` / regex).',
+          )
+        }
+        const usesDomGlobal = /\bdocument\.(?:createElement|getElementById|querySelector|body)\b/.test(content)
+        const hasDomGuard =
+          /\bskipIf\s*\(/.test(content) ||
+          /typeof\s+document\s*[!=]==?\s*['"]undefined['"]/.test(content)
+        if (usesDomGlobal && !hasDomGuard) {
+          issues.push(
+            'El proyecto ejecuta Vitest en Node puro (sin jsdom/happy-dom): no uses `document.*` sin envolver esos casos en `describe.skipIf(typeof document === "undefined")`.',
+          )
+        }
+      }
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+  }
+}
+
 /**
  * Pool asíncrono de sub-agentes por componente/turno.
- * Permite despachar N ficheros sin bloquear el modelo `primary`, resolver dependencias
- * internas (`depends_on_files`), esperar con timeout configurable (`sub_agent_working`, 30s)
- * y recolectar todos los archivos escritos al cierre del turno.
+ * Permite despachar N ficheros en paralelo sin bloquear el modelo `primary`, resolver dependencias
+ * internas y de disco (`depends_on_files`), ejecutar código→test en 2 pasos atómicos para máxima
+ * coherencia, degradar a reintento serializado si el motor local satura el KV cache bajo concurrencia,
+ * esperar con timeout configurable (`sub_agent_working`, 30s) y recolectar todos los archivos escritos.
  */
 export class ComponentSubagentPool {
   private readonly jobsById = new Map<string, SubagentJobRecord>()
   private readonly jobIdsByFilePath = new Map<string, string>()
   private readonly enrichment: SubagentEnrichmentContext
   private seq = 0
+  /** Cola serializada de respaldo para reintentos cuando falla un slot paralelo (KV overflow / 5xx / timeout). */
+  private serializedRetryTail: Promise<void> = Promise.resolve()
 
   constructor(enrichment: SubagentEnrichmentContext = {}) {
     this.enrichment = enrichment
   }
 
+  private enqueueSerializedRetry<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.serializedRetryTail.then(fn, fn)
+    this.serializedRetryTail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  /**
+   * Detecta si esperar a `candidateDepJobId` desde `originJobId` formaría un ciclo de dependencias.
+   */
+  private wouldCreateDependencyCycle(originJobId: string, candidateDepJobId: string): boolean {
+    const visited = new Set<string>([originJobId])
+    const stack: string[] = [candidateDepJobId]
+    while (stack.length > 0) {
+      const curId = stack.pop()!
+      if (curId === originJobId) return true
+      if (visited.has(curId)) continue
+      visited.add(curId)
+      const curJob = this.jobsById.get(curId)
+      if (!curJob) continue
+      for (const depPath of curJob.dependsOnFiles) {
+        const nextId = this.jobIdsByFilePath.get(depPath.toLowerCase())
+        if (nextId) stack.push(nextId)
+      }
+    }
+    return false
+  }
+
   /**
    * Encola y arranca en segundo plano un sub-agente ligero para construir o corregir
    * un fichero de código y/o su fichero de prueba unitaria. Devuelve ACK inmediato.
+   * El arranque se difiere a un microtask para garantizar que todas las llamadas paralelas
+   * del mismo turno queden registradas antes de resolver `depends_on_files`.
    */
   enqueue(rawInput: SubagentFileTaskInput): {
     jobId: string
@@ -893,6 +1518,7 @@ export class ComponentSubagentPool {
       rawTestPath: typeof rawTestPath === 'string' ? rawTestPath : undefined,
       resolvedSourcePath: sourcePath,
       resolvedTestPath: testPath,
+      dependsOnFiles,
       projectRootDir: this.enrichment.projectRootDir,
       sourceDir: this.enrichment.sourceDir,
       testDir: this.enrichment.testDir,
@@ -917,14 +1543,18 @@ export class ComponentSubagentPool {
     if (sourcePath) this.jobIdsByFilePath.set(sourcePath.toLowerCase(), jobId)
     if (testPath) this.jobIdsByFilePath.set(testPath.toLowerCase(), jobId)
 
-    record.promise = this.executeJob(record, {
+    const normalizedTask: SubagentFileTaskInput = {
       ...rawInput,
       id_componente: componentId,
       mode,
       ruta_codigo: sourcePath,
       ruta_test: testPath,
       depends_on_files: dependsOnFiles,
-    })
+    }
+
+    // Diferir un microtask para que todas las llamadas paralelas del mismo turno queden registradas
+    // en `jobIdsByFilePath` antes de que `executeJob` resuelva sus `depends_on_files`.
+    record.promise = Promise.resolve().then(() => this.executeJob(record, normalizedTask))
 
     const targets = [sourcePath, testPath].filter((p): p is string => Boolean(p))
     return {
@@ -937,29 +1567,411 @@ export class ComponentSubagentPool {
     }
   }
 
+  private async persistSingleFile(
+    record: SubagentJobRecord,
+    pf: { path: string; content: string; kind: 'source' | 'test' },
+  ): Promise<GeneratedComponentFile> {
+    const callbacks = this.enrichment.sessionId ? getSessionCallbacks(this.enrichment.sessionId) : undefined
+    let persisted = false
+    try {
+      const fsRes = await executeFileSystemTool(
+        'fs_write_file',
+        {
+          path: pf.path,
+          content: pf.content,
+          reason:
+            record.mode === 'fix'
+              ? `Sub-agent fix (${record.componentId}): ${pf.path}`
+              : `Sub-agent create (${record.componentId}): ${pf.path}`,
+        },
+        {
+          sessionId: this.enrichment.sessionId || 0,
+          fsWriteMode: FsWriteMode.AUTO,
+          onProposalCreated: callbacks?.onProposalCreated,
+          guardrailContext: {
+            roleId: 'Component_Implementer',
+            sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+            projectRootDir: this.enrichment.projectRootDir,
+            projectId: this.enrichment.projectId,
+          },
+        },
+      )
+      if (fsRes.output.includes('"blocked_by_guardrail"')) {
+        trace('subagent.file_worker.write_blocked', {
+          jobId: record.jobId,
+          path: pf.path,
+          output: fsRes.output,
+        })
+        throw new Error(`Escritura bloqueada en "${pf.path}": ${fsRes.output}`)
+      }
+      persisted = true
+    } catch (fsErr) {
+      if (fsErr instanceof Error && fsErr.message.startsWith('Escritura bloqueada')) {
+        throw fsErr
+      }
+      trace('subagent.file_worker.write_fallback', {
+        jobId: record.jobId,
+        path: pf.path,
+        error: fsErr instanceof Error ? fsErr.message : String(fsErr),
+      })
+      await writeWorkspaceFileDirect(pf.path, pf.content)
+      persisted = true
+    }
+
+    if (!persisted) {
+      throw new Error(`No se pudo persistir el fichero "${pf.path}".`)
+    }
+
+    // Verificar persistencia física real cuando hay una ruta de workspace activa configurada
+    const activeWs = getActiveWorkspacePath()
+    const writeTarget = getLastWorkspaceWriteTarget(pf.path)
+    if (activeWs && writeTarget === 'virtual_only') {
+      trace('subagent.file_worker.disk_persistence_warning', {
+        jobId: record.jobId,
+        path: pf.path,
+        activeWorkspacePath: activeWs,
+        writeTarget,
+      })
+      throw new Error(
+        `El fichero "${pf.path}" no pudo persistirse en el disco del workspace (${activeWs}): permiso de carpeta o fallback Tether no disponible.`,
+      )
+    }
+
+    return {
+      path: pf.path,
+      content: pf.content,
+      description:
+        pf.kind === 'test'
+          ? `Pruebas unitarias de ${record.componentId} (${pf.path})`
+          : `Implementación de ${record.componentId} (${pf.path})`,
+    }
+  }
+
+  /**
+   * Invoca el modelo `coding` para un único fichero objetivo con:
+   * - Prefijo `system` inmutable + `promptCacheKey` para reutilizar KV cache entre slots paralelos.
+   * - Timeout de inactividad adaptado a la concurrencia activa.
+   * - Reintento adaptativo serializado (1 slot) si ocurre desbordamiento de KV (`context size exceeded`),
+   *   error transitorio del runtime bajo concurrencia o truncado.
+   * - Validación estática determinista + hasta 1 auto-reparación quirúrgica antes de devolver el código.
+   */
+  private async generateSingleTargetWithLlm(params: {
+    record: SubagentJobRecord
+    task: SubagentFileTaskInput
+    targetPath: string
+    kind: 'source' | 'test'
+    existingContent?: string
+    resolvedDependencies: ResolvedDependencyContext[]
+  }): Promise<{ path: string; content: string; kind: 'source' | 'test' }> {
+    const { record, task, targetPath, kind, existingContent, resolvedDependencies } = params
+    const gate = getConcurrencyGateForProfile('coding')
+    const concurrencyLimit = gate.getLimit()
+    const codingResolved = resolveEffectiveLlmConfig('coding')
+
+    // Para 1 fichero individual, 8192 tokens de salida es amplio y evita saturar KV compartida en paralelo
+    const baseSubagentMaxTokens = Math.min(
+      codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS,
+      8192,
+    )
+    // Escalar el timeout de inactividad con la concurrencia para tolerar prefills en cola en LM Studio
+    const requestTimeoutMs = Math.max(90_000, 60_000 + concurrencyLimit * 30_000)
+
+    const buildPromptsForStep = (compactMode: boolean) =>
+      buildSubagentPrompts({
+        task,
+        mode: record.mode,
+        sourcePath: kind === 'source' ? targetPath : undefined,
+        testPath: kind === 'test' ? targetPath : undefined,
+        enrichment: this.enrichment,
+        existingSourceContent: kind === 'source' ? existingContent : undefined,
+        existingTestContent: kind === 'test' ? existingContent : undefined,
+        resolvedDependencies,
+        concurrencyLimit,
+        compactMode,
+      })
+
+    const initialPrompts = buildPromptsForStep(false)
+
+    trace('subagent.file_worker.prompt_stats', {
+      jobId: record.jobId,
+      componentId: record.componentId,
+      targetPath,
+      kind,
+      promptChars: initialPrompts.systemPrompt.length + initialPrompts.userPrompt.length,
+      estimatedPromptTokens: Math.ceil(
+        (initialPrompts.systemPrompt.length + initialPrompts.userPrompt.length) / 4,
+      ),
+      maxTokens: baseSubagentMaxTokens,
+      concurrencyLimit,
+      promptCacheKey: initialPrompts.promptCacheKey,
+    })
+
+    const invokeOnce = async (
+      scopeSuffix: string,
+      messages: ChatMessage[],
+      maxTokens: number,
+      promptCacheKey: string,
+    ) =>
+      streamChatCompletion({
+        scopeId: `subagent_${record.jobId}_${kind}${scopeSuffix}`,
+        modelProfile: 'coding',
+        promptCacheKey,
+        messages,
+        maxTokens,
+        concurrencyGate: gate,
+        requestTimeoutMs,
+        signal: this.enrichment.signal,
+      })
+
+    let activePrompts = initialPrompts
+    let streamRes
+    try {
+      streamRes = await invokeOnce(
+        '',
+        [
+          { role: 'system', content: activePrompts.systemPrompt },
+          { role: 'user', content: activePrompts.userPrompt },
+        ],
+        baseSubagentMaxTokens,
+        activePrompts.promptCacheKey,
+      )
+    } catch (streamErr) {
+      if (!isRetryableSubagentRuntimeError(streamErr)) {
+        throw streamErr
+      }
+      // Reintento adaptativo serializado (1 slot a la vez) para aliviar presión KV en LM Studio
+      const isCtxErr = isContextExceededError(streamErr)
+      const retryMaxTokens = isCtxErr
+        ? Math.max(2048, Math.min(4096, Math.floor(baseSubagentMaxTokens * 0.6)))
+        : Math.max(2048, Math.min(6144, baseSubagentMaxTokens))
+      const retryPrompts = buildPromptsForStep(isCtxErr)
+      activePrompts = retryPrompts
+
+      trace('subagent.file_worker.adaptive_retry', {
+        jobId: record.jobId,
+        targetPath,
+        reason: isCtxErr ? 'context_exceeded' : 'parallel_runtime_error',
+        previousMaxTokens: baseSubagentMaxTokens,
+        retryMaxTokens,
+        compactPromptChars: retryPrompts.systemPrompt.length + retryPrompts.userPrompt.length,
+        originalError: streamErr instanceof Error ? streamErr.message : String(streamErr),
+      })
+
+      streamRes = await this.enqueueSerializedRetry(async () => {
+        await new Promise((r) => setTimeout(r, 450))
+        return invokeOnce(
+          '_serialized_retry',
+          [
+            { role: 'system', content: retryPrompts.systemPrompt },
+            { role: 'user', content: retryPrompts.userPrompt },
+          ],
+          retryMaxTokens,
+          retryPrompts.promptCacheKey,
+        )
+      })
+    }
+
+    const extractTarget = (raw: string) => {
+      const parsed = parseSubagentOutputFiles({
+        rawContent: raw,
+        sourcePath: kind === 'source' ? targetPath : undefined,
+        testPath: kind === 'test' ? targetPath : undefined,
+      })
+      return parsed.find((p) => p.path === targetPath) || parsed[0]
+    }
+
+    const depContentMap = new Map<string, string>()
+    for (const d of resolvedDependencies) {
+      if (d.content) depContentMap.set(d.path, d.content)
+    }
+
+    let candidate = extractTarget(streamRes.contentBuffer || '')
+    let validation = candidate
+      ? validateGeneratedSubagentCode({
+          filePath: targetPath,
+          kind,
+          content: candidate.content,
+          finishReason: streamRes.finishReason,
+          unclosedMarker: candidate.unclosedMarker,
+          dependencyContents: depContentMap,
+          codingRules: this.enrichment.codingRules,
+          task,
+        })
+      : {
+          ok: false,
+          issues: [`La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`],
+        }
+
+    // Hasta 1 auto-reparación quirúrgica inmediata si el validador estático detectó errores concretos
+    if (!validation.ok) {
+      trace('subagent.file_worker.static_self_repair', {
+        jobId: record.jobId,
+        targetPath,
+        kind,
+        issues: validation.issues,
+      })
+      const repairPrompt = [
+        `Tu respuesta anterior para "${targetPath}" falló la verificación estática previa a escritura por los siguientes motivos exactos:`,
+        ...validation.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
+        '',
+        `Devuelve AHORA la versión COMPLETA y CORREGIDA de "${targetPath}" resolviendo TODOS los puntos anteriores, usando EXCLUSIVAMENTE el formato:`,
+        `<<<FILE:${targetPath}>>>`,
+        `(código completo corregido)`,
+        `<<<END_FILE>>>`,
+      ].join('\n')
+
+      const repairMaxTokens =
+        streamRes.finishReason === 'length'
+          ? Math.min(codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS, 10240)
+          : baseSubagentMaxTokens
+
+      try {
+        const repairRes = await invokeOnce(
+          '_self_repair',
+          [
+            { role: 'system', content: activePrompts.systemPrompt },
+            { role: 'user', content: activePrompts.userPrompt },
+            ...(candidate?.content
+              ? [{ role: 'assistant' as const, content: `<<<FILE:${targetPath}>>>\n${truncateForSubagentBudget(candidate.content, 10000)}\n<<<END_FILE>>>` }]
+              : []),
+            { role: 'user', content: repairPrompt },
+          ],
+          repairMaxTokens,
+          activePrompts.promptCacheKey,
+        )
+        const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
+        if (repairedCandidate) {
+          const repairedValidation = validateGeneratedSubagentCode({
+            filePath: targetPath,
+            kind,
+            content: repairedCandidate.content,
+            finishReason: repairRes.finishReason,
+            unclosedMarker: repairedCandidate.unclosedMarker,
+            dependencyContents: depContentMap,
+            codingRules: this.enrichment.codingRules,
+            task,
+          })
+          // Aceptar el reparado si pasa o si reduce el número de incidencias sin quedar vacío
+          if (
+            repairedValidation.ok ||
+            repairedValidation.issues.length <= validation.issues.length
+          ) {
+            candidate = repairedCandidate
+            validation = repairedValidation
+          }
+        }
+      } catch (repairErr) {
+        trace('subagent.file_worker.static_self_repair_error', {
+          jobId: record.jobId,
+          targetPath,
+          error: repairErr instanceof Error ? repairErr.message : String(repairErr),
+        })
+      }
+    }
+
+    if (!candidate || !candidate.content.trim() || !isValidSourceCodeForPath(targetPath, candidate.content)) {
+      throw new Error(
+        validation.issues.length > 0
+          ? validation.issues.join(' | ')
+          : `La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`,
+      )
+    }
+
+    // Bloquear escritura solo si persiste un error crítico de truncamiento/sintaxis rota
+    const hasFatalSyntaxOrTruncation = validation.issues.some(
+      (i) =>
+        i.includes('Delimitador desbalanceado') ||
+        i.includes('truncada por límite') ||
+        i.includes('Código incompleto o truncado'),
+    )
+    if (hasFatalSyntaxOrTruncation) {
+      throw new Error(`Código incompleto o sintácticamente roto en "${targetPath}": ${validation.issues.join(' | ')}`)
+    }
+
+    return {
+      path: targetPath,
+      content: candidate.content,
+      kind,
+    }
+  }
+
   private async executeJob(record: SubagentJobRecord, task: SubagentFileTaskInput): Promise<void> {
     const requestedPaths = [record.sourcePath, record.testPath].filter((p): p is string => Boolean(p))
     try {
-      // 1. Esperar dependencias internas si fueron declaradas y existen en este pool
-      const resolvedDependencyExports: Array<{ path: string; exports: string[] }> = []
+      // 1. Esperar dependencias internas (sin ciclos) y cargar su código real (del pool o de disco)
+      const resolvedDependencies: ResolvedDependencyContext[] = []
+      const seenDepPaths = new Set<string>()
+
       if (record.dependsOnFiles.length > 0) {
-        const depJobs: SubagentJobRecord[] = []
+        const depJobsToWait: Array<{ depPath: string; job: SubagentJobRecord }> = []
+        const diskOnlyDeps: string[] = []
+
         for (const depPath of record.dependsOnFiles) {
           const depJobId = this.jobIdsByFilePath.get(depPath.toLowerCase())
           if (depJobId && depJobId !== record.jobId) {
             const depJob = this.jobsById.get(depJobId)
-            if (depJob) depJobs.push(depJob)
+            if (depJob && !this.wouldCreateDependencyCycle(record.jobId, depJobId)) {
+              depJobsToWait.push({ depPath, job: depJob })
+              continue
+            }
+          }
+          diskOnlyDeps.push(depPath)
+        }
+
+        if (depJobsToWait.length > 0) {
+          await Promise.allSettled(depJobsToWait.map((d) => d.job.promise))
+          for (const { depPath, job: dj } of depJobsToWait) {
+            const matchedFile =
+              dj.writtenFiles.find((wf) => wf.path.toLowerCase() === depPath.toLowerCase()) ||
+              dj.writtenFiles.find((wf) => wf.path === dj.sourcePath)
+
+            if (matchedFile) {
+              seenDepPaths.add(matchedFile.path.toLowerCase())
+              resolvedDependencies.push({
+                path: matchedFile.path,
+                exports: dj.exportedSymbols,
+                content: matchedFile.content,
+              })
+            } else if (dj.status === 'failed') {
+              // Verificar si existía previamente en disco; si no, fallar rápido para no generar código alucinado
+              const diskFallback = await readWorkspaceFile(depPath).catch(() => null)
+              if (diskFallback?.content) {
+                seenDepPaths.add(depPath.toLowerCase())
+                resolvedDependencies.push({
+                  path: depPath,
+                  exports: [],
+                  content: diskFallback.content,
+                })
+              } else {
+                throw new Error(
+                  `Dependencia requerida "${depPath}" falló (${dj.error || 'error desconocido'}) y no existe en disco.`,
+                )
+              }
+            }
           }
         }
-        if (depJobs.length > 0) {
-          await Promise.allSettled(depJobs.map((dj) => dj.promise))
-          for (const dj of depJobs) {
-            if (dj.sourcePath && dj.exportedSymbols.length > 0) {
-              resolvedDependencyExports.push({
-                path: dj.sourcePath,
-                exports: dj.exportedSymbols,
-              })
-            }
+
+        // Cargar dependencias ya existentes en disco (de otros componentes del DAG o rondas previas)
+        for (const depPath of diskOnlyDeps) {
+          if (seenDepPaths.has(depPath.toLowerCase())) continue
+          const readRes = await readWorkspaceFile(depPath).catch(() => null)
+          if (readRes?.content) {
+            seenDepPaths.add(depPath.toLowerCase())
+            const miniDigest = extractComponentInterfaceDigest({
+              component: {
+                id: record.componentId,
+                name: record.componentId,
+                description: '',
+                dependsOn: [],
+                status: 'IN_BUILD',
+                files: [{ path: depPath, content: readRes.content }],
+              },
+            })
+            resolvedDependencies.push({
+              path: depPath,
+              exports: miniDigest.files.flatMap((df) => df.exports || []).slice(0, 24),
+              content: readRes.content,
+            })
           }
         }
       }
@@ -980,21 +1992,21 @@ export class ComponentSubagentPool {
         }
       }
 
-      // 3. Construir prompt minimalista (1-shot, sin contexto SDLC global) enriquecido por el harness
-      const { systemPrompt, userPrompt } = buildSubagentPrompts({
-        task,
-        mode: record.mode,
-        sourcePath: record.sourcePath,
-        testPath: record.testPath,
-        enrichment: this.enrichment,
-        existingSourceContent,
-        existingTestContent,
-        resolvedDependencyExports,
-      })
-
-      let parsedFiles: Array<{ path: string; content: string; kind: 'source' | 'test' }> = []
+      const written: GeneratedComponentFile[] = []
+      const stepErrors: string[] = []
 
       if (customSubagentRunner) {
+        // Ruta determinista de pruebas unitarias con runner inyectado
+        const { systemPrompt, userPrompt } = buildSubagentPrompts({
+          task,
+          mode: record.mode,
+          sourcePath: record.sourcePath,
+          testPath: record.testPath,
+          enrichment: this.enrichment,
+          existingSourceContent,
+          existingTestContent,
+          resolvedDependencies,
+        })
         const customRes = await customSubagentRunner({
           jobId: record.jobId,
           task,
@@ -1002,6 +2014,7 @@ export class ComponentSubagentPool {
           userPrompt,
           enrichment: this.enrichment,
         })
+        let parsedFiles: Array<{ path: string; content: string; kind: 'source' | 'test' }> = []
         if (customRes.sourceCode && record.sourcePath) {
           parsedFiles.push({
             path: record.sourcePath,
@@ -1023,152 +2036,69 @@ export class ComponentSubagentPool {
             testPath: record.testPath,
           })
         }
+        for (const pf of parsedFiles) {
+          if (!pf.content.trim() || !isValidSourceCodeForPath(pf.path, pf.content)) {
+            stepErrors.push(`Contenido inválido descartado para "${pf.path}".`)
+            continue
+          }
+          const persistedFile = await this.persistSingleFile(record, pf)
+          written.push(persistedFile)
+        }
       } else {
-        const gate = getConcurrencyGateForProfile('coding')
-        const codingResolved = resolveEffectiveLlmConfig('coding')
-        // Techo seguro por sub-agente 1-shot para no desbordar ventanas KV compartidas (ej. 64K / N slots en LM Studio)
-        const baseSubagentMaxTokens = Math.min(
-          codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS,
-          12288,
-        )
-        const messages: ChatMessage[] = [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ]
-        trace('subagent.file_worker.prompt_stats', {
-          jobId: record.jobId,
-          componentId: record.componentId,
-          promptChars: systemPrompt.length + userPrompt.length,
-          estimatedPromptTokens: Math.ceil((systemPrompt.length + userPrompt.length) / 4),
-          maxTokens: baseSubagentMaxTokens,
-          concurrencyLimit: gate.getLimit(),
-        })
-        let streamRes
-        try {
-          streamRes = await streamChatCompletion({
-            scopeId: `subagent_${record.jobId}`,
-            modelProfile: 'coding',
-            messages,
-            maxTokens: baseSubagentMaxTokens,
-            concurrencyGate: gate,
-            signal: this.enrichment.signal,
-          })
-        } catch (streamErr) {
-          if (!isContextExceededError(streamErr)) {
-            throw streamErr
-          }
-          // Reintento automático compacto reduciendo max_tokens y recortando contexto auxiliar
-          const retryMaxTokens = Math.max(1024, Math.min(4096, Math.floor(baseSubagentMaxTokens / 2)))
-          const compactPrompts = buildSubagentPrompts({
+        // Ruta LLM real: ejecución atómica 1-fichero-por-llamada (primero código fuente, luego test con el código real)
+        let persistedSourceFile: GeneratedComponentFile | undefined
+        if (record.sourcePath) {
+          const generatedSource = await this.generateSingleTargetWithLlm({
+            record,
             task,
-            mode: record.mode,
-            sourcePath: record.sourcePath,
-            testPath: record.testPath,
-            enrichment: this.enrichment,
-            existingSourceContent,
-            existingTestContent,
-            resolvedDependencyExports,
-            compactMode: true,
+            targetPath: record.sourcePath,
+            kind: 'source',
+            existingContent: existingSourceContent,
+            resolvedDependencies,
           })
-          trace('subagent.file_worker.context_retry', {
-            jobId: record.jobId,
-            previousMaxTokens: baseSubagentMaxTokens,
-            retryMaxTokens,
-            compactPromptChars: compactPrompts.systemPrompt.length + compactPrompts.userPrompt.length,
-            originalError: streamErr instanceof Error ? streamErr.message : String(streamErr),
-          })
-          streamRes = await streamChatCompletion({
-            scopeId: `subagent_${record.jobId}_compact_retry`,
-            modelProfile: 'coding',
-            messages: [
-              { role: 'system', content: compactPrompts.systemPrompt },
-              { role: 'user', content: compactPrompts.userPrompt },
-            ],
-            maxTokens: retryMaxTokens,
-            concurrencyGate: gate,
-            signal: this.enrichment.signal,
-          })
+          persistedSourceFile = await this.persistSingleFile(record, generatedSource)
+          written.push(persistedSourceFile)
         }
-        parsedFiles = parseSubagentOutputFiles({
-          rawContent: streamRes.contentBuffer || '',
-          sourcePath: record.sourcePath,
-          testPath: record.testPath,
-        })
-      }
 
-      // 4. Validar y escribir cada fichero a disco
-      const written: GeneratedComponentFile[] = []
-      const callbacks = this.enrichment.sessionId ? getSessionCallbacks(this.enrichment.sessionId) : undefined
-
-      const writeErrors: string[] = []
-      for (const pf of parsedFiles) {
-        if (!pf.content.trim() || !isValidSourceCodeForPath(pf.path, pf.content)) {
-          continue
-        }
-        let persisted = false
-        try {
-          const fsRes = await executeFileSystemTool(
-            'fs_write_file',
-            {
-              path: pf.path,
-              content: pf.content,
-              reason:
-                record.mode === 'fix'
-                  ? `Sub-agent fix (${record.componentId}): ${pf.path}`
-                  : `Sub-agent create (${record.componentId}): ${pf.path}`,
-            },
-            {
-              sessionId: this.enrichment.sessionId || 0,
-              fsWriteMode: FsWriteMode.AUTO,
-              onProposalCreated: callbacks?.onProposalCreated,
-              guardrailContext: {
-                roleId: 'Component_Implementer',
-                sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-                projectRootDir: this.enrichment.projectRootDir,
-                projectId: this.enrichment.projectId,
+        if (record.testPath) {
+          const testDeps = [...resolvedDependencies]
+          if (persistedSourceFile) {
+            const srcDigest = extractComponentInterfaceDigest({
+              component: {
+                id: record.componentId,
+                name: record.componentId,
+                description: '',
+                dependsOn: [],
+                status: 'IN_BUILD',
+                files: [persistedSourceFile],
               },
-            },
-          )
-          if (fsRes.output.includes('"blocked_by_guardrail"')) {
-            trace('subagent.file_worker.write_blocked', {
-              jobId: record.jobId,
-              path: pf.path,
-              output: fsRes.output,
             })
-            writeErrors.push(`Escritura bloqueada en "${pf.path}": ${fsRes.output}`)
-          } else {
-            persisted = true
+            testDeps.push({
+              path: persistedSourceFile.path,
+              exports: srcDigest.files.flatMap((df) => df.exports || []).slice(0, 24),
+              content: persistedSourceFile.content,
+            })
           }
-        } catch (fsErr) {
-          trace('subagent.file_worker.write_fallback', {
-            jobId: record.jobId,
-            path: pf.path,
-            error: fsErr instanceof Error ? fsErr.message : String(fsErr),
-          })
-          await writeWorkspaceFileDirect(pf.path, pf.content)
-          persisted = true
-        }
-        if (persisted) {
-          written.push({
-            path: pf.path,
-            content: pf.content,
-            description:
-              pf.kind === 'test'
-                ? `Pruebas unitarias de ${record.componentId} (${pf.path})`
-                : `Implementación de ${record.componentId} (${pf.path})`,
-          })
+          try {
+            const generatedTest = await this.generateSingleTargetWithLlm({
+              record,
+              task,
+              targetPath: record.testPath,
+              kind: 'test',
+              existingContent: existingTestContent,
+              resolvedDependencies: testDeps,
+            })
+            const persistedTest = await this.persistSingleFile(record, generatedTest)
+            written.push(persistedTest)
+          } catch (testErr) {
+            stepErrors.push(
+              `Test "${record.testPath}": ${testErr instanceof Error ? testErr.message : String(testErr)}`,
+            )
+          }
         }
       }
 
-      if (written.length === 0) {
-        throw new Error(
-          writeErrors.length > 0
-            ? writeErrors.join(' | ')
-            : 'La salida del sub-agente no contuvo código fuente válido para escribir.',
-        )
-      }
-
-      // 5. Extraer firmas reales exportadas (para dependientes intra-componente y resumen)
+      // 5. Extraer firmas reales exportadas si se escribió código fuente (incluso si el test falló, el fuente queda disponible)
       const sourceWritten = written.find((f) => f.path === record.sourcePath)
       if (sourceWritten) {
         const miniDigest = extractComponentInterfaceDigest({
@@ -1183,8 +2113,19 @@ export class ComponentSubagentPool {
         })
         record.exportedSymbols = miniDigest.files.flatMap((df) => df.exports || []).slice(0, 24)
       }
-
       record.writtenFiles = written
+
+      // Verificar completitud estricta: TODOS los ficheros solicitados en este job deben haberse escrito
+      const writtenPathSet = new Set(written.map((w) => w.path.toLowerCase()))
+      const missingRequested = requestedPaths.filter((p) => !writtenPathSet.has(p.toLowerCase()))
+      if (missingRequested.length > 0) {
+        throw new Error(
+          stepErrors.length > 0
+            ? stepErrors.join(' | ')
+            : `Faltaron por persistir fichero(s) solicitados: ${missingRequested.join(', ')}.`,
+        )
+      }
+
       record.status = 'completed'
       record.finishedAt = Date.now()
       record.summaryLine = formatSubagentCompletionLine({
@@ -1206,7 +2147,7 @@ export class ComponentSubagentPool {
       record.error = err instanceof Error ? err.message : String(err)
       record.summaryLine = formatSubagentCompletionLine({
         mode: record.mode,
-        writtenPaths: [],
+        writtenPaths: record.writtenFiles.map((w) => w.path),
         error: record.error,
         requestedPaths,
       })
@@ -1214,6 +2155,7 @@ export class ComponentSubagentPool {
         jobId: record.jobId,
         componentId: record.componentId,
         mode: record.mode,
+        writtenCount: record.writtenFiles.length,
         error: record.error,
       })
       this.enrichment.onStatusLine?.(record.summaryLine, record)
@@ -1256,10 +2198,24 @@ export class ComponentSubagentPool {
     const running = refreshed.filter((j) => j.status === 'running').length
     const pending = queued + running
     const completed = refreshed.filter((j) => j.status === 'completed')
-    const failed = refreshed.filter((j) => j.status === 'failed')
+    const writtenPathSet = new Set<string>()
+    for (const job of refreshed) {
+      for (const wf of job.writtenFiles) {
+        writtenPathSet.add(wf.path.toLowerCase())
+      }
+    }
+    const failed = refreshed.filter((j) => {
+      if (j.status !== 'failed') return false
+      const req = [j.sourcePath, j.testPath].filter((p): p is string => Boolean(p))
+      // Si un reintento posterior ya escribió todos los ficheros de este job, considerarlo subsanado
+      if (req.length > 0 && req.every((p) => writtenPathSet.has(p.toLowerCase()))) {
+        return false
+      }
+      return true
+    })
 
     const completedFiles: SubagentWorkingSnapshot['completedFiles'] = []
-    for (const job of completed) {
+    for (const job of [...completed, ...failed]) {
       for (const wf of job.writtenFiles) {
         completedFiles.push({
           path: wf.path,
@@ -1324,19 +2280,26 @@ export class ComponentSubagentPool {
     }
     const byPath = new Map<string, GeneratedComponentFile>()
     const summaryLines: string[] = []
-    const failedJobs: Array<{ jobId: string; sourcePath?: string; testPath?: string; error: string }> = []
     for (const job of jobs) {
       if (job.summaryLine) summaryLines.push(job.summaryLine)
-      if (job.status === 'failed') {
-        failedJobs.push({
-          jobId: job.jobId,
-          sourcePath: job.sourcePath,
-          testPath: job.testPath,
-          error: job.error || 'Error desconocido',
-        })
-      }
       for (const wf of job.writtenFiles) {
         byPath.set(wf.path, wf)
+      }
+    }
+    const writtenLower = new Set(Array.from(byPath.keys()).map((p) => p.toLowerCase()))
+    const failedJobs: Array<{ jobId: string; sourcePath?: string; testPath?: string; error: string }> = []
+    for (const job of jobs) {
+      if (job.status === 'failed') {
+        const req = [job.sourcePath, job.testPath].filter((p): p is string => Boolean(p))
+        const superseded = req.length > 0 && req.every((p) => writtenLower.has(p.toLowerCase()))
+        if (!superseded) {
+          failedJobs.push({
+            jobId: job.jobId,
+            sourcePath: job.sourcePath,
+            testPath: job.testPath,
+            error: job.error || 'Error desconocido',
+          })
+        }
       }
     }
     return {

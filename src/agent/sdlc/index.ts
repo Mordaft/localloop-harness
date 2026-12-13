@@ -16,6 +16,10 @@ export {
   formatSubagentCompletionLine,
   parseSubagentOutputFiles,
   resolveSubagentTargetPath,
+  computeRelativeImportPath,
+  validateGeneratedSubagentCode,
+  buildSubagentSystemPromptKey,
+  isContextExceededError,
   setSubagentRunnerOverride,
   setSubagentWorkingTimeoutOverride,
   getEffectiveSubagentWorkingTimeoutMs,
@@ -26,6 +30,8 @@ export {
   type SubagentJobRecord,
   type SubagentWorkingSnapshot,
   type SubagentCustomLlmRunner,
+  type ResolvedDependencyContext,
+  type StaticSubagentValidationResult,
 } from './execution/subagent-file-worker'
 
 // Generación de código y diseño técnico

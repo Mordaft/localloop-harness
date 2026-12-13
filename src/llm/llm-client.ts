@@ -45,6 +45,13 @@ interface RawToolCallDelta {
 }
 
 interface ChatCompletionChunk {
+  error?:
+    | string
+    | {
+        message?: string
+        type?: string
+        code?: string | number
+      }
   choices?: Array<{
     index?: number
     finish_reason?: string | null
@@ -464,6 +471,8 @@ export async function streamChatCompletion(params: {
     let usageCompletionTokens = 0
     let usageTotalTokens = 0
     let usageCachedPromptTokens = 0
+    let streamErrorMessage: string | null = null
+    const getStreamErrorMessage = (): string | null => streamErrorMessage
 
     let inThinkTag = false
     let thinkTagBuffer = ''
@@ -683,7 +692,28 @@ export async function streamChatCompletion(params: {
       return clean
     }
 
+    function extractChunkErrorMessage(rawErr: ChatCompletionChunk['error']): string | null {
+      if (!rawErr) return null
+      if (typeof rawErr === 'string') return rawErr.trim() || 'Error desconocido en stream LLM.'
+      if (typeof rawErr === 'object') {
+        const msg = typeof rawErr.message === 'string' ? rawErr.message.trim() : ''
+        const code = rawErr.code !== undefined ? `[${rawErr.code}] ` : ''
+        if (msg) return `${code}${msg}`
+        try {
+          return JSON.stringify(rawErr)
+        } catch {
+          return 'Error desconocido en stream LLM.'
+        }
+      }
+      return String(rawErr)
+    }
+
     function handleParsedChunk(parsed: ChatCompletionChunk) {
+      const chunkErr = extractChunkErrorMessage(parsed.error)
+      if (chunkErr) {
+        streamErrorMessage = chunkErr
+        return
+      }
       if (parsed.usage) {
         if (typeof parsed.usage.prompt_tokens === 'number') {
           usagePromptTokens = parsed.usage.prompt_tokens
@@ -803,6 +833,14 @@ export async function streamChatCompletion(params: {
         } catch {
           // Skip unparseable SSE chunk
         }
+        const midErr = getStreamErrorMessage()
+        if (midErr) {
+          trace('llm.stream.midstream_error', {
+            scopeId: params.scopeId,
+            error: midErr.slice(0, 400),
+          })
+          throw new Error(`El runtime LLM devolvió un error en el stream: ${midErr}`)
+        }
       }
     }
 
@@ -827,6 +865,15 @@ export async function streamChatCompletion(params: {
       } catch {
         // Ignore
       }
+    }
+
+    const finalStreamErr = getStreamErrorMessage()
+    if (finalStreamErr) {
+      trace('llm.stream.midstream_error', {
+        scopeId: params.scopeId,
+        error: finalStreamErr.slice(0, 400),
+      })
+      throw new Error(`El runtime LLM devolvió un error en el stream: ${finalStreamErr}`)
     }
 
     if (thinkTagBuffer.length > 0) {

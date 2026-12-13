@@ -150,17 +150,30 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   server: {
+    allowedHosts: true,
+    cors: true,
     proxy: {
       // Todo lo que empiece por /api se redirige a tu servidor del modelo de codificación
       '/api-code': {
-        target: 'http://127.0.0.1:8880',
+        target: 'http://127.0.0.1:1234',
         changeOrigin: true,
         selfHandleResponse: true,
+        timeout: 300_000,
+        proxyTimeout: 300_000,
         // Elimina "/api-code" de la ruta antes de enviarla a Halogen
         rewrite: (path) => path.replace(/^\/api-code/, ''),
         configure: (proxy) => {
           proxy.on('proxyRes', (proxyRes, _req, res) => {
             pipeProxyResponseWithCoalescing(proxyRes, res, STREAM_PROXY_FLUSH_INTERVAL_MS)
+          })
+          proxy.on('error', (err, _req, res) => {
+            const serverRes = res as http.ServerResponse
+            if (serverRes && !serverRes.headersSent && typeof serverRes.writeHead === 'function') {
+              serverRes.writeHead(502, { 'Content-Type': 'application/json' })
+              serverRes.end(JSON.stringify({ error: { message: `Proxy /api-code error: ${err.message}` } }))
+            } else if (serverRes && !serverRes.writableEnded && typeof serverRes.end === 'function') {
+              serverRes.end()
+            }
           })
         },
       },
@@ -169,11 +182,22 @@ export default defineConfig({
         target: 'http://192.168.1.33:8731',
         changeOrigin: true,
         selfHandleResponse: true,
+        timeout: 300_000,
+        proxyTimeout: 300_000,
         // Elimina "/api-main" de la ruta antes de enviarla a Halogen
         rewrite: (path) => path.replace(/^\/api-main/, ''),
         configure: (proxy) => {
           proxy.on('proxyRes', (proxyRes, _req, res) => {
             pipeProxyResponseWithCoalescing(proxyRes, res, STREAM_PROXY_FLUSH_INTERVAL_MS)
+          })
+          proxy.on('error', (err, _req, res) => {
+            const serverRes = res as http.ServerResponse
+            if (serverRes && !serverRes.headersSent && typeof serverRes.writeHead === 'function') {
+              serverRes.writeHead(502, { 'Content-Type': 'application/json' })
+              serverRes.end(JSON.stringify({ error: { message: `Proxy /api-main error: ${err.message}` } }))
+            } else if (serverRes && !serverRes.writableEnded && typeof serverRes.end === 'function') {
+              serverRes.end()
+            }
           })
         },
       },

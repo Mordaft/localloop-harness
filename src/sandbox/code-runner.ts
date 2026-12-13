@@ -10,6 +10,7 @@ export {
   isValidSourceCodeForPath,
   sanitizeTsForBrowser,
   setWorkerBrowserSandboxDispatcher,
+  stripLeakedModelControlTokens,
   type BrowserSandboxDomSnapshot,
   type BrowserSandboxElementInfo,
   type BrowserSandboxOptions,

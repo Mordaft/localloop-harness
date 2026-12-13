@@ -239,17 +239,33 @@ export function isValidSourceCodeForPath(filePath: string, content: string): boo
 }
 
 /**
+ * Strips leaked native control/tool-call tokens emitted by local fine-tuned models
+ * (e.g. Gemma 4 `<|"|>,path:...}<tool_call|>`, `<|call:...|>` or ChatML `<|im_end|>`).
+ */
+export function stripLeakedModelControlTokens(raw: string): string {
+  if (!raw || typeof raw !== 'string') return ''
+  return raw
+    // Gemma 4 tool-call trailer leaked inside file blocks: <|"|>,path: "...",replace: false}<tool_call|>
+    .replace(/<\|"\|>[\s\S]*?(?:<tool_call\|>|<\|call_end\|>|<\|turn\|>|$)/gi, '')
+    // Gemma 4 / Qwen / Llama special control tokens
+    .replace(/<\|(?:call:[^|>\n]*|tool_call|call_end|end_of_turn|turn|thought|channel|im_end|im_start|eot_id|end_of_text|endoftext)\|>/gi, '')
+    .replace(/<tool_call\|>/gi, '')
+    .replace(/<\/?tool_call>/gi, '')
+}
+
+/**
  * Extracts pure, compilable source code for a target file path by stripping Markdown code fences,
- * surrounding prose, and hallucinated browser imports (such as `import { HTMLElement } from 'dom'`).
+ * surrounding prose, leaked model control tokens, and hallucinated browser imports.
  */
 export function extractCleanSourceCode(raw: string, filePath = ''): string {
   if (!raw || typeof raw !== 'string') return ''
+  const withoutControlTokens = stripLeakedModelControlTokens(raw)
   const lowerPath = filePath.toLowerCase()
   if (lowerPath.endsWith('.md') || lowerPath.endsWith('.txt')) {
-    return raw.trim()
+    return withoutControlTokens.trim()
   }
 
-  let cleaned = stripMarkdownCodeFences(raw)
+  let cleaned = stripMarkdownCodeFences(withoutControlTokens)
 
   // Remove stray opening or closing code fences if any remain
   cleaned = cleaned

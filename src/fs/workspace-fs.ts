@@ -592,6 +592,37 @@ export async function readWorkspaceFile(
 
 const BROWSER_RESTRICTED_SCRIPT_EXT_RE = /\.(cmd|bat|sh|exe|dll|msi|vbs|ps1|scr|com|pif)$/i
 
+export type WorkspaceWriteTarget = 'disk' | 'tether' | 'virtual_only'
+
+const lastWritePersistenceByPath = new Map<string, WorkspaceWriteTarget>()
+let serializedDiskWriteTail: Promise<void> = Promise.resolve()
+
+function enqueueSerializedDiskWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = serializedDiskWriteTail.then(task, task)
+  serializedDiskWriteTail = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+/**
+ * Devuelve dónde se persistió la última escritura de `filePath` (`disk`, `tether` o `virtual_only`).
+ * Útil para verificar si un sub-agente escribió realmente a disco o solo en memoria RAM.
+ */
+export function getLastWorkspaceWriteTarget(filePath: unknown): WorkspaceWriteTarget | undefined {
+  const normalized = sanitizeWorkspacePath(filePath)
+  if (!normalized) return undefined
+  return lastWritePersistenceByPath.get(normalized)
+}
+
+const TRANSIENT_FS_LOCK_ERROR_NAMES = new Set([
+  'NoModificationAllowedError',
+  'InvalidModificationError',
+  'InvalidStateError',
+  'AbortError',
+])
+
 export async function writeWorkspaceFileDirect(filePath: unknown, content: unknown): Promise<void> {
   const normalized = sanitizeWorkspacePath(filePath)
   if (!normalized) {
@@ -606,39 +637,46 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
 
   virtualFileSystem.set(normalized, stringContent)
 
-  // Recuperación perezosa del handle guardado en IndexedDB si aún no está cargado en este contexto (p. ej. Web Worker)
-  if (!activeDirectoryHandle) {
-    await restoreSavedWorkspaceDirectory().catch(() => undefined)
-  }
-
-  if (activeDirectoryHandle) {
-    const writeOnce = async () => {
-      const fileHandle = await resolveFileHandle(activeDirectoryHandle!, normalized, true)
-      const writable = await fileHandle.createWritable()
-      await writable.write(stringContent)
-      await writable.close()
-      trace('fs.file.written_to_disk', { path: normalized, bytes: stringContent.length })
+  await enqueueSerializedDiskWrite(async () => {
+    // Recuperación perezosa del handle guardado en IndexedDB si aún no está cargado en este contexto (p. ej. Web Worker)
+    if (!activeDirectoryHandle) {
+      await restoreSavedWorkspaceDirectory().catch(() => undefined)
     }
 
-    try {
-      await writeOnce()
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err)
-      const errName = err instanceof Error ? err.name : ''
+    if (activeDirectoryHandle) {
+      const writeOnce = async () => {
+        const fileHandle = await resolveFileHandle(activeDirectoryHandle!, normalized, true)
+        const writable = await fileHandle.createWritable()
+        await writable.write(stringContent)
+        await writable.close()
+        lastWritePersistenceByPath.set(normalized, 'disk')
+        trace('fs.file.written_to_disk', { path: normalized, bytes: stringContent.length })
+      }
 
-      // Reintento único ante bloqueo transitorio de escritura concurrente en Chromium (NoModificationAllowedError / InvalidStateError)
-      if (errName === 'NoModificationAllowedError' || errName === 'InvalidStateError') {
+      const retryDelaysMs = [60, 140, 260]
+      let lastErr: unknown
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
         try {
-          await new Promise((r) => setTimeout(r, 60))
           await writeOnce()
           return
-        } catch (retryErr: unknown) {
-          trace('fs.file.disk_write_retry_failed', {
-            path: normalized,
-            error: retryErr instanceof Error ? retryErr.message : String(retryErr),
-          })
+        } catch (err: unknown) {
+          lastErr = err
+          const errName = err instanceof Error ? err.name : ''
+          const errMsg = err instanceof Error ? err.message : String(err)
+          const isTransientLock =
+            TRANSIENT_FS_LOCK_ERROR_NAMES.has(errName) ||
+            /could not be modified|lock|being used by another process/i.test(errMsg)
+          if (isTransientLock && attempt < retryDelaysMs.length) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]))
+            continue
+          }
+          break
         }
       }
+
+      const err = lastErr
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const errName = err instanceof Error ? err.name : ''
 
       // El navegador (Chromium/Edge) bloquea la creación directa en disco de extensiones ejecutables o de script
       // (.cmd, .bat, .sh, .exe, etc.) mediante File System Access API arrojando "Name is not allowed" o SecurityError.
@@ -651,6 +689,7 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
           errName === 'SecurityError')
 
       if (isRestrictedScript) {
+        lastWritePersistenceByPath.set(normalized, 'virtual_only')
         trace('fs.file.disk_restricted_by_browser', {
           path: normalized,
           reason:
@@ -678,36 +717,39 @@ export async function writeWorkspaceFileDirect(filePath: unknown, content: unkno
         error: errMsg,
       })
       throw err
-    }
-  } else {
-    // Fallback de persistencia real a disco vía Tether MCP si el navegador perdió el permiso del handle
-    // (p. ej. al reanudar tras recargar la pestaña o reiniciar el navegador) pero conocemos `activeWorkspacePath`.
-    if (activeWorkspacePath) {
-      const writer = customTetherDiskWriterForTests ?? writeFileViaTetherMcp
-      const tetherRes = await writer(normalized, stringContent, activeWorkspacePath).catch(
-        (err): TetherDiskWriteResult => ({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      )
-      if (tetherRes.ok) {
-        trace('fs.file.written_to_disk_via_tether_fallback', {
+    } else {
+      // Fallback de persistencia real a disco vía Tether MCP si el navegador perdió el permiso del handle
+      // (p. ej. al reanudar tras recargar la pestaña o reiniciar el navegador) pero conocemos `activeWorkspacePath`.
+      if (activeWorkspacePath) {
+        const writer = customTetherDiskWriterForTests ?? writeFileViaTetherMcp
+        const tetherRes = await writer(normalized, stringContent, activeWorkspacePath).catch(
+          (err): TetherDiskWriteResult => ({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        )
+        if (tetherRes.ok) {
+          lastWritePersistenceByPath.set(normalized, 'tether')
+          trace('fs.file.written_to_disk_via_tether_fallback', {
+            path: normalized,
+            bytes: stringContent.length,
+            method: tetherRes.method || 'tether_cli',
+          })
+          return
+        }
+        lastWritePersistenceByPath.set(normalized, 'virtual_only')
+        trace('fs.file.written_to_virtual', {
           path: normalized,
           bytes: stringContent.length,
-          method: tetherRes.method || 'tether_cli',
+          tetherFallbackAttempted: true,
+          tetherFallbackError: tetherRes.error,
         })
         return
       }
-      trace('fs.file.written_to_virtual', {
-        path: normalized,
-        bytes: stringContent.length,
-        tetherFallbackAttempted: true,
-        tetherFallbackError: tetherRes.error,
-      })
-      return
+      lastWritePersistenceByPath.set(normalized, 'virtual_only')
+      trace('fs.file.written_to_virtual', { path: normalized, bytes: stringContent.length })
     }
-    trace('fs.file.written_to_virtual', { path: normalized, bytes: stringContent.length })
-  }
+  })
 }
 
 /**

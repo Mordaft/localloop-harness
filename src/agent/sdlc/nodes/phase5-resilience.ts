@@ -400,8 +400,9 @@ ${
     systemPrompt: phase5Assembled.systemPrompt,
     userPrompt: phase5Assembled.userPrompt,
     tools: phase5Tools,
-    maxToolIterations: 6,
+    maxToolIterations: 8,
     unlimitedSubagentIterations: isTechnicalFixMode,
+    requireSubagentExecution: isTechnicalFixMode,
     subagentEnrichment: isTechnicalFixMode
       ? {
           sessionId: state.sessionId,

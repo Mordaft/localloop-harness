@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import {
+  buildSubagentSystemPromptKey,
   ComponentSubagentPool,
+  computeRelativeImportPath,
   DEFAULT_SUB_AGENT_WORKING_TIMEOUT_MS,
   formatSubagentCompletionLine,
   getSubAgentToolSpecs,
@@ -12,9 +14,12 @@ import {
   setSubagentWorkingTimeoutOverride,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
+  validateGeneratedSubagentCode,
 } from '../src/agent/sdlc'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
-import { setRequireLiveLlm } from '../src/agent/sdlc/execution/llm-phase-streamer'
+import { setRequireLiveLlm, streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
+import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
+import { resetProfileConcurrencyGates } from '../src/llm/llm-client'
 import { clearVirtualFiles, readWorkspaceFile } from '../src/fs/workspace-fs'
 
 async function runTests() {
@@ -22,11 +27,74 @@ async function runTests() {
   setRequireLiveLlm(false)
   clearVirtualFiles()
 
-  // 1. Verificar timeout por defecto = 30s y specs de herramientas
+  // 1. Verificar timeout por defecto = 30s y specs de herramientas (sin oneOf incompatible)
   assert.equal(DEFAULT_SUB_AGENT_WORKING_TIMEOUT_MS, 30_000, 'El timeout inicial de sub_agent_working debe ser 30s')
   const toolSpecs = getSubAgentToolSpecs()
   assert.ok(toolSpecs.some((t) => t.function.name === SUB_AGENT_TOOL_NAME))
   assert.ok(toolSpecs.some((t) => t.function.name === SUB_AGENT_WORKING_TOOL_NAME))
+  assert.ok(!JSON.stringify(toolSpecs).includes('"oneOf"'), 'El esquema JSON de sub_agent no debe usar oneOf')
+
+  // 1b. Verificar saneamiento de tokens de control filtrados por modelos locales (Gemma 4) y cálculo de rutas relativas
+  const gemmaLeakedRaw =
+    '<<<FILE:secure-store/src/types.ts>>>\nexport type Phase = "idle" | "open";\n<|"|>,path: "secure-store/src/types.ts",replace: false}<tool_call|>\n<<<END_FILE>>>'
+  const parsedClean = parseSubagentOutputFiles({
+    rawContent: gemmaLeakedRaw,
+    sourcePath: 'secure-store/src/types.ts',
+  })
+  assert.equal(parsedClean.length, 1)
+  assert.ok(!parsedClean[0].content.includes('<|"|>'), 'Debe eliminar trailers de tool-call de Gemma 4')
+  assert.ok(!parsedClean[0].content.includes('<tool_call|>'))
+  assert.equal(
+    computeRelativeImportPath('secure-store/tests/access.test.ts', 'secure-store/src/access.ts'),
+    '../src/access.ts',
+  )
+  assert.equal(
+    computeRelativeImportPath('secure-store/src/access.ts', 'secure-store/src/access.types.ts'),
+    './access.types.ts',
+  )
+
+  // 1c. Verificar validador estático pre-persistencia (enum prohibido, verbatimModuleSyntax, export inexistente, DOMParser en Node)
+  const depMap = new Map<string, string>([
+    [
+      'secure-store/src/types.ts',
+      'export type VaultKind = "dat" | "kdbx";\nexport const ACCESS_PHASE = { idle: "idle" } as const;\n',
+    ],
+  ])
+  const strictRules = {
+    projectId: 'secure-store',
+    projectName: 'SecureStore',
+    projectRootDir: 'secure-store',
+    stackTitle: 'TS',
+    analyzedAt: new Date().toISOString(),
+    applicable: true,
+    summary: 'Strict',
+    sourceConfigFiles: ['secure-store/tsconfig.json'],
+    compilerAndLanguageRules: ['erasableSyntaxOnly: true', 'verbatimModuleSyntax: true', 'allowImportingTsExtensions: true'],
+    forbiddenPatterns: ['enum declarations'],
+    moduleAndImportConventions: ['importar con extensión .ts'],
+    lintAndQualityRules: [],
+    testingRules: ['vitest en entorno Node puro sin jsdom/happy-dom'],
+  }
+  const badSrcCheck = validateGeneratedSubagentCode({
+    filePath: 'secure-store/src/logic.ts',
+    kind: 'source',
+    content: 'import { VaultKind, NonExistent } from "./types.ts";\nexport enum BadEnum { A = 1 }\n',
+    dependencyContents: depMap,
+    codingRules: strictRules,
+  })
+  assert.equal(badSrcCheck.ok, false)
+  assert.ok(badSrcCheck.issues.some((i) => i.includes('erasableSyntaxOnly')))
+  assert.ok(badSrcCheck.issues.some((i) => i.includes('verbatimModuleSyntax')))
+  assert.ok(badSrcCheck.issues.some((i) => i.includes('NonExistent')))
+
+  const badTestCheck = validateGeneratedSubagentCode({
+    filePath: 'secure-store/tests/markup.test.ts',
+    kind: 'test',
+    content: 'import { describe, it, expect } from "vitest";\ndescribe("m", () => { it("dom", () => { const p = new DOMParser(); expect(p).toBeTruthy(); }); });',
+    codingRules: strictRules,
+  })
+  assert.equal(badTestCheck.ok, false)
+  assert.ok(badTestCheck.issues.some((i) => i.includes('DOMParser')))
 
   // 2. Verificar formato silencioso y conciso de conversación
   assert.equal(
@@ -192,12 +260,24 @@ async function runTests() {
     assert.ok(idsPrompt.systemPrompt.includes('erasableSyntaxOnly: prohibido enum'))
     assert.ok(idsPrompt.systemPrompt.includes('Incluir extensión .ts explícita'))
 
-    // Verificar inyección de firmas reales exportadas de ids.ts al dependiente board.ts
+    // Verificar que el prefijo system es 100% idéntico entre jobs paralelos (KV cache sharing)
     const boardPrompt = capturedPrompts.find((p) => p.userPrompt.includes('board.ts'))!
+    assert.equal(
+      idsPrompt.systemPrompt,
+      boardPrompt.systemPrompt,
+      'El systemPrompt de sub-agentes del mismo componente debe ser idéntico para compartir prefijo KV',
+    )
+    assert.equal(
+      buildSubagentSystemPromptKey(idsPrompt.systemPrompt),
+      buildSubagentSystemPromptKey(boardPrompt.systemPrompt),
+    )
+
+    // Verificar inyección de firmas reales + código fuente real del dependiente
     assert.ok(
       boardPrompt.userPrompt.includes('FIRMAS REALES EXPORTADAS') &&
-        boardPrompt.userPrompt.includes('newBoardId'),
-      'El fichero dependiente debe recibir los exports reales del fichero previo',
+        boardPrompt.userPrompt.includes('newBoardId') &&
+        boardPrompt.userPrompt.includes('CÓDIGO REAL DE personal-workboard/src/domain-core/shared/ids.ts'),
+      'El fichero dependiente debe recibir los exports reales y el código real del fichero previo',
     )
 
     // Verificar salida silenciosa concisa
@@ -209,9 +289,216 @@ async function runTests() {
     // Verificar escritura física/virtual en workspace
     const writtenBoard = await readWorkspaceFile('personal-workboard/src/domain-core/entities/board.ts')
     assert.ok(writtenBoard.content.includes('createBoard'))
+
+    // 3b. Verificar orden inverso de enqueue en mismo turno (dependiente antes que dependencia) + anti-deadlock de ciclos
+    const reverseOrder: string[] = []
+    setSubagentRunnerOverride(async ({ task }) => {
+      if (task.ruta_codigo?.endsWith('base.ts')) {
+        await new Promise((r) => setTimeout(r, 30))
+        reverseOrder.push('base')
+        return { sourceCode: 'export type BaseId = string\n' }
+      }
+      reverseOrder.push('consumer')
+      return { sourceCode: 'import type { BaseId } from "./base.ts"\nexport const id: BaseId = "1"\n' }
+    })
+    const reversePool = new ComponentSubagentPool({ projectRootDir: 'demo', sourceDir: 'demo/src' })
+    reversePool.enqueue({
+      id_componente: 'Demo.Core',
+      ruta_codigo: 'demo/src/consumer.ts',
+      depends_on_files: ['demo/src/base.ts'],
+    })
+    reversePool.enqueue({
+      id_componente: 'Demo.Core',
+      ruta_codigo: 'demo/src/base.ts',
+    })
+    const revDrained = await reversePool.drainAndCollectFiles('Demo.Core')
+    assert.equal(revDrained.failedJobs.length, 0)
+    assert.deepEqual(reverseOrder, ['base', 'consumer'], 'El dependiente encolado primero debe esperar a su dependencia del mismo turno')
   } finally {
     setSubagentRunnerOverride(null)
     setSubagentWorkingTimeoutOverride(null)
+  }
+
+  // 3c. Verificar reintento adaptativo serializado ante error SSE "Context size has been exceeded" en paralelo
+  {
+    const originalFetch = globalThis.fetch
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://coder.local:1234/v1',
+      model: 'local-coder',
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://coder.local:1234/v1',
+        model: 'local-coder',
+        maxConcurrency: 2,
+        maxTokens: 8192,
+      },
+    })
+    resetProfileConcurrencyGates()
+
+    const encoder = new TextEncoder()
+    const makeSse = (lines: string[]) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(lines.join('')))
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+
+    let callsSeen = 0
+    let retrySawRules = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callsSeen++
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages: Array<{ role: string; content: string }>
+      }
+      const userMsg = body.messages[1]?.content || ''
+      const sysMsg = body.messages[0]?.content || ''
+      const targetMatch = userMsg.match(/<<<FILE:([^>]+)>>>/)
+      const targetPath = targetMatch?.[1] || 'demo/src/a.ts'
+
+      // Simular saturación KV en las primeras 2 llamadas paralelas (HTTP 200 + SSE error)
+      if (callsSeen <= 2) {
+        return makeSse([
+          'data: {"error":{"code":500,"message":"Context size has been exceeded.","type":"server_error"}}\n\n',
+          'data: [DONE]\n\n',
+        ])
+      }
+      if (sysMsg.includes('erasableSyntaxOnly')) {
+        retrySawRules = true
+      }
+      return makeSse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:${targetPath}>>>\nexport const ok = true;\n<<<END_FILE>>>` }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ])
+    }) as typeof fetch
+
+    try {
+      const parallelPool = new ComponentSubagentPool({
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        codingRules: strictRules,
+      })
+      parallelPool.enqueue({ id_componente: 'Demo.Par', ruta_codigo: 'demo/src/p1.ts' })
+      parallelPool.enqueue({ id_componente: 'Demo.Par', ruta_codigo: 'demo/src/p2.ts' })
+      const parRes = await parallelPool.drainAndCollectFiles('Demo.Par')
+      assert.equal(parRes.failedJobs.length, 0, 'Ambos jobs deben recuperarse mediante reintento serializado tras error SSE de contexto')
+      assert.equal(parRes.files.length, 2)
+      assert.equal(retrySawRules, true, 'El reintento compacto debe conservar las reglas críticas [S5]')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
+  // 3d. Verificar transición de exploración -> despacho obligatorio de sub_agent en streamLlmPhase (bug Prueba 32)
+  {
+    const originalFetch = globalThis.fetch
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'primary-planner',
+    })
+    resetProfileConcurrencyGates()
+    setSubagentRunnerOverride(async ({ task }) => ({
+      sourceCode: `export const generatedFrom = "${task.ruta_codigo}";\n`,
+    }))
+
+    const encoder = new TextEncoder()
+    const makeSse = (chunks: Array<Record<string, unknown>>) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode([...chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`), 'data: [DONE]\n\n'].join('')),
+            )
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+
+    let step = 0
+    globalThis.fetch = (async () => {
+      step++
+      if (step === 1) {
+        // Agota maxToolIterations=1 con una herramienta de lectura (antes esto mataba el turno con tool_choice: none)
+        return makeSse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    { index: 0, id: 'call_read_1', type: 'function', function: { name: 'fs_list_dir', arguments: '{}' } },
+                  ],
+                },
+              },
+            ],
+          },
+        ])
+      }
+      if (step === 2) {
+        // Tras la transición automática a despacho, el modelo invoca sub_agent
+        return makeSse([
+          {
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_sub_1',
+                      type: 'function',
+                      function: {
+                        name: SUB_AGENT_TOOL_NAME,
+                        arguments: JSON.stringify({
+                          id_componente: 'Demo.Access',
+                          ruta_codigo: 'demo/src/access.ts',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ])
+      }
+      return makeSse([
+        { choices: [{ delta: { content: '### Diseño Técnico\nImplementado correctamente.' }, finish_reason: 'stop' }] },
+      ])
+    }) as typeof fetch
+
+    try {
+      const res = await streamLlmPhase({
+        sessionId: undefined,
+        phaseName: 'Fase 2: Test transición a sub_agent',
+        sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+        roleId: 'ComponentTechnical_Designer',
+        systemPrompt: 'Diseña e implementa.',
+        userPrompt: 'Implementa Demo.Access.',
+        tools: [
+          ...getSubAgentToolSpecs(),
+          {
+            type: 'function',
+            function: { name: 'fs_list_dir', description: 'List', parameters: { type: 'object', properties: {} } },
+          },
+        ],
+        maxToolIterations: 1,
+        unlimitedSubagentIterations: true,
+        requireSubagentExecution: true,
+        subagentEnrichment: { projectRootDir: 'demo', sourceDir: 'demo/src' },
+        requireLiveLlm: true,
+        defaultFallback: () => ({ content: 'fallback' }),
+      })
+      assert.equal(res.subagentFiles?.length, 1, 'Debe haber permitido invocar sub_agent tras agotar la exploración previa')
+      assert.equal(res.subagentFiles?.[0].path, 'demo/src/access.ts')
+    } finally {
+      globalThis.fetch = originalFetch
+      setSubagentRunnerOverride(null)
+    }
   }
 
   // 4. Verificar flujo unificado: Scheduler DAG -> Fase 2 Implementación -> Digest determinista -> Fase 3 QA & Builder
