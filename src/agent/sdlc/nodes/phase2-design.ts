@@ -536,9 +536,9 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       ? `MODO REMEDIACIÓN TRANSVERSAL (FASE 2): Analiza los errores detectados y despacha \`sub_agent\` (\`mode: "fix"\`) sobre cada archivo implicado, esperando con \`sub_agent_working\` hasta \`pending === 0\`. NO pegues código fuente en la conversación.`
       : `IMPORTANTE — FASE 2 IMPLEMENTACIÓN (DISEÑO + CONSTRUCCIÓN VÍA SUB-AGENTES):
 1. El usuario YA aprobó el alcance y el DAG en Fase 1. Esta fase es autónoma: define la especificación técnica del componente SIN hacer preguntas al usuario y SIN pegar código fuente en la conversación.
-2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\`: por CADA fichero que identifiques como necesario en el diseño (código fuente y pruebas unitarias), DEBES invocar la herramienta asíncrona \`sub_agent\` (\`mode: "create"\`). Puedes emitir tantas llamadas en paralelo y en tantas rondas como sean necesarias (sin límite), indicando \`id_componente\`, \`ruta_codigo\`, \`ruta_test\`, \`depends_on_files\` (si aplica), \`importaciones\`, \`interfaces_exportadas\`, \`metodos_publicos\`, \`responsabilidad_e_invariantes\` y \`casos_prueba_clave\`. El harness inyecta automáticamente las reglas de lenguaje de Fase 1.5 ([S5]) y las lecciones aprendidas.
+2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\`: por CADA fichero que identifiques como necesario en el diseño (código fuente y pruebas unitarias), DEBES invocar la herramienta asíncrona \`sub_agent\` (\`mode: "create"\`). Puedes emitir múltiples llamadas en paralelo en el mismo turno indicando \`id_componente: "${compId}"\`, \`ruta_codigo\`, \`ruta_test\`, \`depends_on_files\` (todos los ficheros internos de los que importa), \`importaciones\` (relativas a \`ruta_codigo\`), \`interfaces_exportadas\`, \`metodos_publicos\`, \`responsabilidad_e_invariantes\` y \`casos_prueba_clave\`. El harness inyecta automáticamente las reglas de lenguaje de Fase 1.5 ([S5]) y las lecciones aprendidas.
 3. SINCRONIZACIÓN OBLIGATORIA CON \`sub_agent_working\`: una vez lanzadas todas las invocaciones de \`sub_agent\`, DEBES llamar a \`sub_agent_working({ id_componente: "${compId}" })\`. Si vence el timeout (30s) y devuelve \`pending > 0\`, vuelve a llamarla hasta que \`pending === 0\`.
-4. VERIFICACIÓN DE COMPLETITUD: cuando \`pending === 0\`, comprueba que TODOS los ficheros del diseño se han implementado correctamente; si falta alguno o alguno falló, vuelve a invocar \`sub_agent\` para completarlo antes de cerrar la tarea.${projectScopeInstruction}`,
+4. CIERRE EFICIENTE SIN AUDITORÍA MANUAL FICHERO A FICHERO: cuando \`sub_agent_working\` devuelva \`pending === 0\` y \`failedCount === 0\` con todos los ficheros del diseño creados, NO leas de vuelta los ficheros generados con \`fs_read_file\` para revisarlos línea a línea (la compilación real \`tsc\` y \`vitest\` se ejecutan automáticamente en Fase 3). Reinvoca \`sub_agent\` únicamente si algún job reportó \`failed\` o falta algún fichero del diseño; en caso contrario, cierra inmediatamente la fase redactando la especificación técnica final.${projectScopeInstruction}`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: phase2Tools.map((t) => t.function.name),
     componentId: compId,
@@ -585,6 +585,7 @@ Pasos obligatorios:
     requireSubagentExecution: true,
     subagentEnrichment: {
       sessionId: state.sessionId,
+      defaultComponentId: compId,
       projectRootDir: scopedProjectRoot || undefined,
       sourceDir: baseDir || undefined,
       testDir: testDir || undefined,

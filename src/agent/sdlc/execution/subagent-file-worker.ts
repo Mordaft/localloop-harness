@@ -28,6 +28,7 @@ import {
 import { evaluateFileWritePolicy } from '../guardrails/role-policy'
 import {
   hasExplicitFileExtension,
+  isTestFilePath,
   normalizePosixDir,
   scopePathToProjectRoot,
   toProjectRelativePath,
@@ -67,6 +68,7 @@ export interface SubagentFileTaskInput {
 
 export interface SubagentEnrichmentContext {
   sessionId?: number
+  defaultComponentId?: string
   projectRootDir?: string
   /** Directorio base de código fuente del componente/proyecto (ej. "personal-workboard/src"). */
   sourceDir?: string
@@ -610,19 +612,22 @@ function buildSubagentPrompts(params: {
   } = params
 
   const primaryTargetPath = sourcePath || testPath || ''
+  const depCount = resolvedDependencies?.length || 0
   const maxFieldChars = compactMode ? 2400 : 6000
   const maxExistingFileChars = compactMode
-    ? 8000
-    : concurrencyLimit >= 4
-      ? 14000
-      : 20000
+    ? 6000
+    : depCount >= 5
+      ? 8000
+      : concurrencyLimit >= 4
+        ? 12000
+        : 16000
   const maxTotalDepChars = compactMode
     ? 4500
     : concurrencyLimit >= 4
-      ? 9500
+      ? 9000
       : concurrencyLimit >= 2
-        ? 14000
-        : 18000
+        ? 12000
+        : 16000
 
   // MESSAGE 0 (SYSTEM): 100% idéntico entre todos los sub-agentes del mismo componente/proyecto
   // para que LM Studio / llama.cpp reutilice el prefijo KV entre llamadas paralelas.
@@ -667,9 +672,15 @@ function buildSubagentPrompts(params: {
     `\n[FORMATO DE SALIDA EXACTO PARA ESTA TAREA]\n${expectedSections.join('\n\n')}`,
   ]
 
-  const importsText = formatImportsField(task.importaciones)
+  // Las importaciones de la tarea están redactadas respecto a `ruta_codigo`, NO respecto a `ruta_test`.
+  // Inyectarlas en un paso solo-test induce rutas relativas erróneas (ej. `./constants.ts` desde `tests/`).
+  const importsText = sourcePath ? formatImportsField(task.importaciones) : ''
   if (importsText) {
     userParts.push(`\n[IMPORTACIONES REQUERIDAS]\n${importsText}`)
+  } else if (testPath && !sourcePath) {
+    userParts.push(
+      `\n[REGLA DE IMPORTACIONES PARA PRUEBAS]\nUsa EXCLUSIVAMENTE las rutas relativas exactas indicadas en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS] (nunca copies rutas relativas de \`src/\` como \`./constants.ts\` o \`../types.ts\`). Usa \`vi.fn()\`/\`vi.spyOn()\` de \`vitest\`, nunca \`jest.fn()\`.`,
+    )
   }
 
   const exportsText = formatStringOrList(task.interfaces_exportadas)
@@ -688,9 +699,18 @@ function buildSubagentPrompts(params: {
     )
   }
 
-  if (testPath && task.casos_prueba_clave && task.casos_prueba_clave.length > 0) {
+  const testCasesList: string[] = Array.isArray(task.casos_prueba_clave)
+    ? task.casos_prueba_clave.map((c) => String(c || '').trim()).filter(Boolean)
+    : typeof (task.casos_prueba_clave as unknown) === 'string'
+      ? String(task.casos_prueba_clave)
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
+          .filter(Boolean)
+      : []
+
+  if (testPath && testCasesList.length > 0) {
     userParts.push(
-      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${task.casos_prueba_clave.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
+      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${testCasesList.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
     )
   }
 
@@ -733,12 +753,26 @@ function buildSubagentPrompts(params: {
         dep.exports.length > 0 ? `  Símbolos exportados: ${dep.exports.join(' ; ')}` : ''
 
       const depsLeft = sortedDeps.length - i
-      const perDepBudget = Math.max(1200, Math.floor(remainingBudget / depsLeft))
+      const perDepBudget = Math.min(
+        remainingBudget,
+        Math.max(400, Math.floor(remainingBudget / depsLeft)),
+      )
       let codeSnippet = ''
-      if (dep.content && dep.content.trim() && remainingBudget > 400) {
+      if (dep.content && dep.content.trim() && remainingBudget > 400 && sortedDeps.length <= 6) {
         const sliced = truncateForSubagentBudget(dep.content, perDepBudget)
-        remainingBudget -= sliced.length
+        remainingBudget = Math.max(0, remainingBudget - sliced.length)
         codeSnippet = `  [CÓDIGO REAL DE ${dep.path}]\n${sliced}`
+      } else if (dep.content && dep.content.trim() && remainingBudget > 400) {
+        // Cuando hay >6 dependencias (p.ej. barrel index.ts), inyectar únicamente un extracto acotado de declaraciones exportadas
+        const exportLines = dep.content
+          .split('\n')
+          .filter((l) => /^\s*export\b/.test(l))
+          .join('\n')
+        if (exportLines.trim()) {
+          const sliced = truncateForSubagentBudget(exportLines, Math.min(perDepBudget, 1200))
+          remainingBudget = Math.max(0, remainingBudget - sliced.length)
+          codeSnippet = `  [EXPORTACIONES DE ${dep.path}]\n${sliced}`
+        }
       }
       depBlocks.push([header, exportsSummary, codeSnippet].filter(Boolean).join('\n'))
     }
@@ -1418,8 +1452,16 @@ export function validateGeneratedSubagentCode(params: {
       issues.push('Violación de erasableSyntaxOnly: contiene declaración `enum`. Sustitúyela por un objeto `as const` y unión literal.')
     }
 
-    // Detectar imports `node:*` en código fuente de proyectos navegador sin @types/node (TS2591)
+    // Detectar código de pruebas unitarias filtrado dentro de un fichero de código fuente (src/)
     if (kind === 'source') {
+      const hasTestRunnerBlock =
+        /^\s*(?:describe|it|test)\s*\(\s*['"`]/m.test(content) ||
+        /^\s*import\s+[\s\S]*?\s+from\s+['"]vitest['"]/m.test(content)
+      if (hasTestRunnerBlock) {
+        issues.push(
+          `Error crítico: incluiste código de pruebas unitarias (\`describe\`/\`it\`/\`vitest\`) dentro del fichero de código fuente "${filePath}". Este fichero SOLO debe contener código de producción/exportaciones; elimina todos los tests de este fichero.`,
+        )
+      }
       const isBrowserOnlyProject =
         /sin\s+@types\/node|no\s+incluir\s+@types\/node|no\s+@types\/node|\blib\b[^;\n]*\bdom\b|navegador|web\s+crypto/i.test(
           rulesJoined,
@@ -1668,6 +1710,16 @@ export function validateGeneratedSubagentCode(params: {
 
     // Validaciones específicas para pruebas unitarias en entorno Node puro (sin jsdom)
     if (kind === 'test') {
+      if (/\bjest\.(?:fn|spyOn|mock)\s*\(/.test(codeNoStrings)) {
+        issues.push(
+          'El proyecto usa Vitest, no Jest: sustituye `jest.fn()` / `jest.spyOn()` por `vi.fn()` / `vi.spyOn()` importando `vi` desde `"vitest"`.',
+        )
+      }
+      if (/^\s*(?:describe|it|test)\s*\(\s*['"`][^'"`\n]+['"`]\s*\)\s*\{/m.test(content)) {
+        issues.push(
+          'Error de sintaxis en test Vitest: falta el callback `, () =>` antes de `{` en `describe(...)` / `it(...)` (escribe `it("...", () => {`).',
+        )
+      }
       const mentionsNodeOnlyTests =
         /sin\s+jsdom|sin\s+happy-dom|node\s+puro|sin\s+dom|typeof\s+document\s*===\s*['"]undefined['"]/i.test(
           `${rulesJoined}\n${task?.responsabilidad_e_invariantes || ''}\n${task?.restricciones_especificas || ''}`,
@@ -1766,6 +1818,7 @@ export class ComponentSubagentPool {
     const rawRecord = (rawInput || {}) as unknown as Record<string, unknown>
     const componentId =
       String(rawInput.id_componente ?? rawRecord.componentId ?? rawRecord.component_id ?? '').trim() ||
+      this.enrichment.defaultComponentId ||
       'unknown_component'
     const mode: SubagentWorkMode =
       rawInput.mode === 'fix' || rawInput.mode === 'create'
@@ -1833,11 +1886,17 @@ export class ComponentSubagentPool {
     }
 
     const jobId = `sub_${componentId.replace(/[^a-zA-Z0-9_-]+/g, '_')}_${++this.seq}`
-    const dependsOnFiles = Array.isArray(rawInput.depends_on_files)
+    const rawDependsOn: unknown[] = Array.isArray(rawInput.depends_on_files)
       ? rawInput.depends_on_files
-          .map((p) => resolveSubagentTargetPath(p, 'source', this.enrichment))
-          .filter((p): p is string => Boolean(p) && p !== sourcePath && p !== testPath)
-      : []
+      : typeof (rawInput.depends_on_files as unknown) === 'string'
+        ? String(rawInput.depends_on_files)
+            .split(/[,\n]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    const dependsOnFiles = rawDependsOn
+      .map((p) => resolveSubagentTargetPath(p, 'source', this.enrichment))
+      .filter((p): p is string => Boolean(p) && p !== sourcePath && p !== testPath)
 
     trace('subagent.file_worker.enqueued', {
       jobId,
@@ -2109,12 +2168,50 @@ export class ComponentSubagentPool {
       return parsed.find((p) => p.path === targetPath) || parsed[0]
     }
 
-    const depContentMap = new Map<string, string>()
-    for (const d of resolvedDependencies) {
-      if (d.content) depContentMap.set(d.path, d.content)
+    const buildValidationDepMap = async (candidateContent?: string): Promise<Map<string, string>> => {
+      const depContentMap = new Map<string, string>()
+      const targetNormLower = normalizePosixDir(targetPath).toLowerCase()
+      const addIfValid = (p: string, c: string) => {
+        const norm = normalizePosixDir(p)
+        if (!norm || !c.trim() || norm.toLowerCase() === targetNormLower) return
+        if (!depContentMap.has(norm)) depContentMap.set(norm, c)
+      }
+      for (const d of resolvedDependencies) {
+        if (d.content) addIfValid(d.path, d.content)
+      }
+      // Incluir ficheros ya completados en el pool del componente (evita falsos positivos si el planificador omitió un hermano en depends_on_files)
+      for (const otherJob of this.jobsById.values()) {
+        if (otherJob.jobId === record.jobId || otherJob.status !== 'completed') continue
+        for (const wf of otherJob.writtenFiles) {
+          if (wf.path && wf.content && !isTestFilePath(wf.path)) {
+            addIfValid(wf.path, wf.content)
+          }
+        }
+      }
+      // Resolver desde workspace cualquier import relativo referenciado en el código generado
+      if (candidateContent) {
+        const relImportRe = /^\s*(?:import|export)\s+[\s\S]*?\s+from\s+['"](\.\.?\/[^'"]+)['"]/gm
+        let rm: RegExpExecArray | null
+        while ((rm = relImportRe.exec(candidateContent)) !== null) {
+          const spec = rm[1]
+          if (/\.(?:css|scss|less|svg|png|jpg|json|html)$/i.test(spec)) continue
+          const resolvedRaw = resolveRelativePathFromFile(targetPath, spec)
+          const tryPaths = [resolvedRaw, `${resolvedRaw}.ts`, `${resolvedRaw}.tsx`, resolvedRaw.replace(/\.js$/i, '.ts')]
+          for (const tp of tryPaths) {
+            if (depContentMap.has(tp)) break
+            const diskRead = await readWorkspaceFile(tp).catch(() => null)
+            if (diskRead?.content) {
+              addIfValid(tp, diskRead.content)
+              break
+            }
+          }
+        }
+      }
+      return depContentMap
     }
 
     let candidate = extractTarget(streamRes.contentBuffer || '')
+    let depContentMap = await buildValidationDepMap(candidate?.content)
     let validation = candidate
       ? validateGeneratedSubagentCode({
           filePath: targetPath,
@@ -2170,6 +2267,7 @@ export class ComponentSubagentPool {
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
         if (repairedCandidate) {
+          depContentMap = await buildValidationDepMap(repairedCandidate.content)
           const repairedValidation = validateGeneratedSubagentCode({
             filePath: targetPath,
             kind,
@@ -2573,7 +2671,7 @@ export class ComponentSubagentPool {
     } else if (failed.length > 0) {
       message = `Quedan 0 sub-agentes trabajando. Completados: ${completed.length}, fallidos: ${failed.length}. Revisa los ficheros fallidos o faltantes y vuelve a invocar "${SUB_AGENT_TOOL_NAME}" para subsanarlos.`
     } else {
-      message = `Quedan 0 sub-agentes trabajando. Todos los sub-agentes finalizaron (${completedFiles.length} fichero(s) escritos). Verifica que todos los ficheros del diseño están implementados.`
+      message = `Quedan 0 sub-agentes trabajando. Todos los sub-agentes finalizaron sin fallos (${completedFiles.length} fichero(s) escritos). Si todos los ficheros del diseño ya están creados, cierra inmediatamente redactando la especificación técnica final sin releer ficheros con fs_read_file (Fase 3 ejecutará la compilación y pruebas reales).`
     }
 
     return {
@@ -2645,5 +2743,20 @@ export class ComponentSubagentPool {
     return this.getJobsForComponent(componentId).filter(
       (j) => j.status === 'queued' || j.status === 'running',
     ).length
+  }
+
+  getFailedCount(componentId?: string): number {
+    const jobs = this.getJobsForComponent(componentId)
+    const writtenLower = new Set<string>()
+    for (const j of jobs) {
+      for (const wf of j.writtenFiles) {
+        writtenLower.add(wf.path.toLowerCase())
+      }
+    }
+    return jobs.filter((j) => {
+      if (j.status !== 'failed') return false
+      const req = [j.sourcePath, j.testPath].filter((p): p is string => Boolean(p))
+      return !(req.length > 0 && req.every((p) => writtenLower.has(p.toLowerCase())))
+    }).length
   }
 }

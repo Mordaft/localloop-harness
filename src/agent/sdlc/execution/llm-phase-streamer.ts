@@ -532,8 +532,10 @@ export async function streamLlmPhase(params: {
     const enforceSubagentExecution =
       Boolean(params.requireSubagentExecution) &&
       publishedTools.some((t) => t.function.name === SUB_AGENT_TOOL_NAME)
-    const ABSOLUTE_SUBAGENT_LOOP_CAP = 120
+    const ABSOLUTE_SUBAGENT_LOOP_CAP = 28
     let nonSubagentIterations = 0
+    let postCompletionReadIterations = 0
+    let postCompletionCloseNudged = false
     let stallSubagentRounds = 0
     let subagentDispatchNudges = 0
     let subagentFailureRetryNudges = 0
@@ -685,17 +687,41 @@ export async function streamLlmPhase(params: {
       finishedWithToolCalls = true
       allExecutedToolCalls.push(...response.toolCalls)
 
-      conversationMessages.push({
-        role: 'assistant',
-        content: response.contentBuffer || '',
-        tool_calls: response.toolCalls.map((tc) => ({
+      const truncatedToolCallIds = new Set<string>()
+      const historyToolCalls = response.toolCalls.map((tc) => {
+        const raw = (tc.argumentsRaw || '').trim()
+        let safeArguments = JSON.stringify(tc.args || {})
+        if (raw) {
+          try {
+            JSON.parse(raw)
+            safeArguments = raw
+          } catch {
+            truncatedToolCallIds.add(tc.id)
+          }
+        }
+        return {
           id: tc.id,
           type: 'function' as const,
           function: {
             name: tc.name,
-            arguments: tc.argumentsRaw || JSON.stringify(tc.args),
+            arguments: safeArguments,
           },
-        })),
+        }
+      })
+
+      if (truncatedToolCallIds.size > 0) {
+        trace('llm.tool_calls.sanitized_truncated_json', {
+          phaseName,
+          iteration: iteration + 1,
+          truncatedCount: truncatedToolCallIds.size,
+          finishReason: response.finishReason,
+        })
+      }
+
+      conversationMessages.push({
+        role: 'assistant',
+        content: response.contentBuffer || '',
+        tool_calls: historyToolCalls,
       })
 
       let hasIterativeQueryTool = false
@@ -735,7 +761,14 @@ export async function streamLlmPhase(params: {
 
         let toolResultOutput = ''
         try {
-          if (useStableToolCatalog && !allowedRoleToolNames.has(tc.name)) {
+          if (truncatedToolCallIds.has(tc.id)) {
+            hasIterativeQueryTool = true
+            toolResultOutput = JSON.stringify({
+              status: 'truncated_arguments',
+              tool: tc.name,
+              message: `Error: los argumentos JSON de esta llamada a "${tc.name}" quedaron truncados por límite de salida (finish_reason="${response.finishReason || 'length'}"). Las demás llamadas válidas del turno ya se ejecutaron correctamente; vuelve a invocar únicamente esta llamada pendiente con una descripción más concisa.`,
+            })
+          } else if (useStableToolCatalog && !allowedRoleToolNames.has(tc.name)) {
             hasIterativeQueryTool = true
             toolResultOutput = JSON.stringify({
               error: `La herramienta "${tc.name}" no está autorizada para el rol activo (${effectiveRoleId}) en esta fase.`,
@@ -1102,9 +1135,39 @@ export async function streamLlmPhase(params: {
           lastSubagentProgressSig = currentSig
         } else {
           nonSubagentIterations++
+          const currentPool = getActiveSubagentPool()
+          const totalDispatched = currentPool ? currentPool.getTotalJobCount() : 0
+          const pendingNow = currentPool ? currentPool.getPendingCount() : 0
+          const failedNow = currentPool ? currentPool.getFailedCount() : 0
+
+          // Evitar bucles largos de auditoría manual con fs_read_file cuando los sub-agentes ya completaron sin fallos
+          if (
+            enforceSubagentExecution &&
+            totalDispatched > 0 &&
+            pendingNow === 0 &&
+            failedNow === 0
+          ) {
+            postCompletionReadIterations++
+            if (postCompletionReadIterations >= 2 && !postCompletionCloseNudged) {
+              postCompletionCloseNudged = true
+              conversationMessages.push({
+                role: 'user',
+                content:
+                  'Todos los sub-agentes ya completaron sus ficheros sin fallos (`pending === 0`, `failed === 0`). NO leas más ficheros con `fs_read_file` ni relances auditorías manuales aquí: la compilación real (`tsc`) y las pruebas (`vitest`) se ejecutan automáticamente en la Fase 3 siguiente. Emite AHORA la especificación técnica final en Markdown para cerrar la Fase 2.',
+              })
+              trace('subagent.orchestrator.nudge_close_after_completion', {
+                phaseName,
+                totalDispatched,
+                postCompletionReadIterations,
+              })
+              continue
+            }
+            if (postCompletionReadIterations >= 4) {
+              break
+            }
+          }
+
           if (nonSubagentIterations >= maxToolIterations) {
-            const currentPool = getActiveSubagentPool()
-            const totalDispatched = currentPool ? currentPool.getTotalJobCount() : 0
             if (enforceSubagentExecution && totalDispatched === 0 && !explorationBudgetReached) {
               explorationBudgetReached = true
               conversationMessages.push({

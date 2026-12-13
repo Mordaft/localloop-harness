@@ -696,6 +696,50 @@ async function runTests() {
   assert.equal(badDelimiter.ok, false)
   assert.ok(badDelimiter.issues.some((i) => i.includes('Delimitador desbalanceado')), 'Debe detectar llaves/paréntesis sobrantes')
 
+  // Test 7.6: Validaciones descubiertas en E2E real (tests filtrados en src/index.ts, jest.fn() en Vitest, it('...') { sin flecha)
+  const testCodeInSource = validateGeneratedSubagentCode({
+    filePath: 'secure-store/src/access/index.ts',
+    kind: 'source',
+    content: `import { describe, it, expect } from 'vitest'\ndescribe('barrel', () => { it('works', () => { expect(1).toBe(1) }) })`,
+  })
+  assert.equal(testCodeInSource.ok, false)
+  assert.ok(testCodeInSource.issues.some((i) => i.includes('pruebas unitarias')), 'Debe rechazar código describe/it dentro de src/')
+
+  const jestAndMissingArrow = validateGeneratedSubagentCode({
+    filePath: 'secure-store/tests/access/validation.test.ts',
+    kind: 'test',
+    content: `import { describe, it, expect } from 'vitest'\ndescribe('v', () => {\n  it('checks form') {\n    const fn = jest.fn()\n    expect(fn).toBeDefined()\n  }\n})`,
+  })
+  assert.equal(jestAndMissingArrow.ok, false)
+  assert.ok(jestAndMissingArrow.issues.some((i) => i.includes('vi.fn()')), 'Debe rechazar jest.fn() en Vitest')
+  assert.ok(jestAndMissingArrow.issues.some((i) => i.includes(', () =>')), 'Debe detectar it(...) { sin callback flecha')
+
+  // Test 7.7: casos_prueba_clave y depends_on_files toleran string plano (evita .slice().map is not a function)
+  setSubagentRunnerOverride(async ({ userPrompt }) => {
+    assert.ok(userPrompt.includes('caso A') && userPrompt.includes('caso B'), 'Debe convertir casos_prueba_clave string en lista')
+    return {
+      sourceCode: 'export const x = 1;',
+      testCode: "import { describe, it, expect } from 'vitest'\nimport { x } from '../src/x.ts'\ndescribe('x', () => { it('ok', () => expect(x).toBe(1)) })",
+    }
+  })
+  const strPool = new ComponentSubagentPool({
+    defaultComponentId: 'Demo.StrCases',
+    projectRootDir: 'demo',
+    sourceDir: 'demo/src',
+    testDir: 'demo/tests',
+  })
+  strPool.enqueue({
+    id_componente: '',
+    ruta_codigo: 'demo/src/x.ts',
+    ruta_test: 'demo/tests/x.test.ts',
+    casos_prueba_clave: '- caso A\n- caso B' as unknown as string[],
+    depends_on_files: '' as unknown as string[],
+  })
+  const strSnap = await strPool.waitForWorking('Demo.StrCases', 5000)
+  assert.equal(strSnap.failedCount, 0, 'casos_prueba_clave como string no debe lanzar TypeError')
+  assert.equal(strSnap.completedCount, 1)
+  setSubagentRunnerOverride(null)
+
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }
 
