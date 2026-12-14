@@ -9,6 +9,8 @@ export {
 export { emitSDLCProgress } from './execution/progress-emitter'
 export {
   ComponentSubagentPool,
+  findConsumerImportedSymbols,
+  hasSubagentRunnerOverride,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
   DEFAULT_SUB_AGENT_WORKING_TIMEOUT_MS,
@@ -233,8 +235,11 @@ export {
 } from './nodes/phase3-construction'
 
 export {
+  MAX_QA_REPAIR_ITERATIONS,
   node_phase3_qa_builder,
+  parseBuildAndTestErrorsByFile,
   setQaBuilderRunnerOverride,
+  type ParsedQaDiagnostics,
   type QaBuilderProjectExecutionResult,
   type QaBuilderRunnerOverride,
 } from './nodes/phase3-qa-builder'

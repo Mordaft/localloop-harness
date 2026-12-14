@@ -352,6 +352,31 @@ export interface GatekeeperDecision {
 
 export const MAX_PHASE5_RCA_CYCLES = 2
 
+export interface PersistedFileBuildSpec {
+  id_componente: string
+  ruta_codigo?: string
+  ruta_test?: string
+  depends_on_files?: string[]
+  importaciones?: string | Array<{ from: string; symbols: string[]; type_only?: boolean }>
+  interfaces_exportadas?: string | string[]
+  metodos_publicos?: string | string[]
+  responsabilidad_e_invariantes?: string
+  casos_prueba_clave?: string[]
+  limitaciones_lenguaje?: string
+  lecciones_aprendidas?: string
+  restricciones_especificas?: string
+}
+
+export interface QaRepairIterationRecord {
+  iteration: number
+  stage: 'build' | 'tests'
+  errorCountBefore: number
+  errorCountAfter: number
+  targetedFiles: string[]
+  repairedFiles: string[]
+  outcome: 'resolved' | 'improved' | 'grace_retry' | 'stagnated' | 'no_file_errors'
+}
+
 export interface QaProjectBuildReport {
   projectId: string
   projectName: string
@@ -371,6 +396,12 @@ export interface QaProjectBuildReport {
   coverageOk?: boolean
   implicatedPaths: string[]
   errors: string[]
+  /** Errores detallados agrupados por fichero normalizado del proyecto (para reparación dirigida e informe HITL). */
+  errorsByFile?: Record<string, string[]>
+  /** Trazabilidad de iteraciones de auto-reparación por sub-agentes ejecutadas dentro de Fase 3. */
+  repairIterations?: QaRepairIterationRecord[]
+  /** True si el bucle de auto-reparación de Fase 3 se estancó sin reducir el número de errores. */
+  stagnated?: boolean
 }
 
 export interface QaBuildReport {
@@ -384,6 +415,10 @@ export interface QaBuildReport {
   allImplicatedPaths: string[]
   allErrors: string[]
   requiresAssistedExecution?: boolean
+  /** Número total de iteraciones de reparación por sub-agentes realizadas dentro de este ciclo de Fase 3. */
+  repairIterationsCount?: number
+  /** True si Fase 3 detuvo el bucle iterativo al no reducirse el número de errores y escaló a HITL. */
+  stagnated?: boolean
 }
 
 export interface PendingManualResolutionHitl {
@@ -394,6 +429,10 @@ export interface PendingManualResolutionHitl {
   implicatedPaths: string[]
   errors: string[]
   createdAt: string
+  /** Origen del escalado HITL: estancamiento en bucle de Fase 3 o agotamiento de ciclos de Fase 4/5. */
+  sourcePhase?: '3_COMPONENT_CONSTRUCTION' | '4_E2E_BUSINESS_AUDIT'
+  /** Historial resumido de iteraciones de reparación de Fase 3 (errores antes -> después). */
+  repairHistorySummary?: string[]
 }
 
 export interface ManualResolutionHitlResponse {
@@ -813,6 +852,11 @@ export const SDLCState = Annotation.Root({
     default: () => ({}),
   }),
   componentInterfaceDigests: Annotation<Record<string, ComponentInterfaceDigest>>({
+    reducer: (curr, next) => ({ ...curr, ...next }),
+    default: () => ({}),
+  }),
+  /** Contratos originales de construcción (`SubagentFileTaskInput`) persistidos por fichero en Fase 2 para reutilizarlos en reparaciones de Fase 3/5 sin pérdida de contexto. */
+  fileTaskSpecsByPath: Annotation<Record<string, PersistedFileBuildSpec>>({
     reducer: (curr, next) => ({ ...curr, ...next }),
     default: () => ({}),
   }),

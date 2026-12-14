@@ -1,5 +1,6 @@
 import type {
   ComponentNode,
+  PendingManualResolutionHitl,
   PendingPhase2GatekeeperHitl,
   SdlcActivityEntry,
   SdlcActivityKind,
@@ -84,6 +85,7 @@ export interface LiveSdlcTimelineModel {
   activeComponentId: string | null
   nextNodes: string[]
   pendingPhase2GatekeeperHitl?: PendingPhase2GatekeeperHitl | null
+  pendingManualResolutionHitl?: PendingManualResolutionHitl | null
   timelineStartMs: number
   timelineEndMs: number
   totalDurationMs: number
@@ -336,6 +338,11 @@ export function withActivityTimeline<TState extends SDLCStateType>(
       } else if (nodeName === 'phase3_qa_builder') {
         if (result.currentPhase === '2_TECHNICAL_DESIGN_GATE' && !result.qaBuildReport) {
           skipRecording = true
+        } else if (result.pendingManualResolutionHitl) {
+          verificationRoute = result.qaBuildReport?.usedTether ? 'tether_cli' : 'assisted_hitl'
+          kind = 'hitl'
+          status = 'waiting'
+          summary = result.pendingManualResolutionHitl.reason
         } else if (result.qaBuildReport) {
           verificationRoute = result.qaBuildReport.usedTether ? 'tether_cli' : 'js_sandbox'
           status = result.qaBuildReport.passed ? 'completed' : 'failed'
@@ -1239,7 +1246,7 @@ export function buildLiveSdlcTimeline(
         : rawP3QaEntries
     if (iter === maxIter || p3QaEntries.length > 0) {
       const p3Status: SdlcActivityStatus =
-        safeState.pendingAssistedExecution &&
+        (safeState.pendingAssistedExecution || safeState.pendingManualResolutionHitl) &&
         currentPhase === '3_COMPONENT_CONSTRUCTION' &&
         !hasUnimplementedComponents
           ? 'waiting'
@@ -1398,6 +1405,7 @@ export function buildLiveSdlcTimeline(
     activeComponentId,
     nextNodes,
     pendingPhase2GatekeeperHitl: safeState.pendingPhase2GatekeeperHitl ?? null,
+    pendingManualResolutionHitl: safeState.pendingManualResolutionHitl ?? null,
     timelineStartMs,
     timelineEndMs,
     totalDurationMs,

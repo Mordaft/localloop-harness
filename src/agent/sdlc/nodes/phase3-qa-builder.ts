@@ -1,4 +1,5 @@
 import { trace } from '../../../diagnostics'
+import { SessionStatus } from '../../../enums'
 import {
   getActiveWorkspacePath,
   readWorkspaceFile,
@@ -10,24 +11,40 @@ import {
   isTetherAvailable,
   type McpAuthConnectContext,
 } from '../../../mcp/mcp-client'
+import { updateSessionMetrics } from '../../../memory/app-db'
 import { saveSdlcPhaseArtifact, type AtomicTestEvidence } from '../../../memory/engram-memory'
 import { extractPublicImportedPackagesFromFiles } from '../../context/context-assembler'
+import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import type {
+  ComponentInterfaceDigest,
+  ComponentNode,
   GeneratedComponentFile,
+  PendingManualResolutionHitl,
   ProjectWorkspaceSpec,
   QaBuildReport,
   QaProjectBuildReport,
+  QaRepairIterationRecord,
   SDLCStateType,
+  ShellInterpreter,
 } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
+import { getRequireLiveLlm } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
+import {
+  ComponentSubagentPool,
+  hasSubagentRunnerOverride,
+  type SubagentFileTaskInput,
+} from '../execution/subagent-file-worker'
 import {
   evaluateFileWritePolicy,
   parseCoverageOutput,
   resolveLocalloopDocPath,
 } from '../guardrails'
-import { wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
+import { isTestFilePath, normalizePosixDir } from '../project-paths'
+import { detectHostInterpreter, wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
 import { runStaticCrossComponentIntegrationAudit } from '../verification/compilation-verifier'
+
+export const MAX_QA_REPAIR_ITERATIONS = 8
 
 export interface QaBuilderProjectExecutionResult {
   installedDependencies: string[]
@@ -61,36 +78,313 @@ export function setQaBuilderRunnerOverride(runner: QaBuilderRunnerOverride | nul
   qaBuilderRunnerOverride = runner
 }
 
-const FILE_PATH_IN_ERROR_RE =
-  /([a-zA-Z0-9_.\-/\\]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs|java|kt|rb|php|vue|svelte|html|css))(?::\d+(?::\d+)?)?/g
+export interface ParsedQaDiagnostics {
+  totalErrorCount: number
+  errorsByFile: Record<string, string[]>
+  globalErrors: string[]
+  errorSignature: string
+  testsTotal?: number
+  testsPassed?: number
+  testsFailed?: number
+}
 
-function extractImplicatedPathsFromOutput(output: string, knownPaths: string[]): string[] {
-  const found = new Set<string>()
-  const knownLowerMap = new Map<string, string>()
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;]*[a-zA-Z]/g
+
+const FILE_PATH_IN_ERROR_RE =
+  /([a-zA-Z0-9_.\-/\\]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs|java|kt|rb|php|vue|svelte|html|css))(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?/g
+
+const SOURCE_OR_TEST_EXT_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs|java|kt|rb|php|vue|svelte|html|css)$/i
+
+export function stripAnsiCodes(raw: string): string {
+  return (raw || '').replace(ANSI_ESCAPE_RE, '')
+}
+
+function buildKnownPathResolver(
+  knownPaths: string[],
+  rootPrefix: string,
+): (rawCandidate: string) => string | null {
+  const exactLower = new Map<string, string>()
+  const relLower = new Map<string, string>()
+  const baseLower = new Map<string, string[]>()
+  const cleanRoot = rootPrefix.replace(/\/+$/, '').toLowerCase()
+
   for (const kp of knownPaths) {
-    knownLowerMap.set(kp.toLowerCase(), kp)
-    const base = kp.split('/').pop()?.toLowerCase()
-    if (base) knownLowerMap.set(base, kp)
+    const norm = normalizePosixDir(kp)
+    if (!norm) continue
+    exactLower.set(norm.toLowerCase(), norm)
+    if (cleanRoot && norm.toLowerCase().startsWith(`${cleanRoot}/`)) {
+      relLower.set(norm.slice(cleanRoot.length + 1).toLowerCase(), norm)
+    }
+    const base = norm.split('/').pop()?.toLowerCase()
+    if (base) {
+      const list = baseLower.get(base) || []
+      list.push(norm)
+      baseLower.set(base, list)
+    }
   }
 
+  return (rawCandidate: string): string | null => {
+    const cleaned = rawCandidate
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\/.*?(?=(?:src|tests?|__tests__|app|pkg|lib)\/)/i, '')
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '')
+    if (!cleaned || cleaned.includes('node_modules/') || !SOURCE_OR_TEST_EXT_RE.test(cleaned)) {
+      return null
+    }
+    const lower = cleaned.toLowerCase()
+    if (exactLower.has(lower)) return exactLower.get(lower)!
+    if (relLower.has(lower)) return relLower.get(lower)!
+    if (cleanRoot && !lower.startsWith(`${cleanRoot}/`)) {
+      const prefixed = `${cleanRoot}/${lower}`
+      if (exactLower.has(prefixed)) return exactLower.get(prefixed)!
+    }
+    // Buscar coincidencia por sufijo único dentro de knownPaths (ej. ruta absoluta del workspace)
+    for (const [knownL, knownCanon] of exactLower.entries()) {
+      if (lower.endsWith(`/${knownL}`)) return knownCanon
+    }
+    for (const [relL, knownCanon] of relLower.entries()) {
+      if (lower.endsWith(`/${relL}`)) return knownCanon
+    }
+    const base = lower.split('/').pop()
+    if (base && baseLower.get(base)?.length === 1) {
+      return baseLower.get(base)![0]
+    }
+    if (cleaned.includes('/')) {
+      return cleanRoot && !lower.startsWith(`${cleanRoot}/`)
+        ? `${rootPrefix}${cleaned}`
+        : cleaned
+    }
+    return null
+  }
+}
+
+/**
+ * Parsea la salida completa de build o pruebas unitarias (tsc, Vite/esbuild, Vitest, Jest,
+ * Pytest, Go, Rust, .NET y fallback genérico) y agrupa los errores exactos por fichero.
+ */
+export function parseBuildAndTestErrorsByFile(params: {
+  stage: 'build' | 'tests'
+  output: string
+  knownPaths: string[]
+  projectRootDir?: string
+}): ParsedQaDiagnostics {
+  const { stage, knownPaths, projectRootDir } = params
+  const rootPrefix =
+    projectRootDir && projectRootDir !== '.'
+      ? `${normalizePosixDir(projectRootDir).replace(/\/+$/, '')}/`
+      : ''
+  const resolvePath = buildKnownPathResolver(knownPaths, rootPrefix)
+  const cleanOutput = stripAnsiCodes(params.output || '')
+  const lines = cleanOutput.split(/\r?\n/)
+
+  const fileErrorsMap = new Map<string, string[]>()
+  const globalErrors: string[] = []
+  let parsedDiagnosticCount = 0
+  let testsTotal: number | undefined
+  let testsPassed: number | undefined
+  let testsFailed: number | undefined
+
+  const addFileError = (filePath: string, message: string, countAsDiagnostic = true) => {
+    const trimmed = message.trim()
+    if (!trimmed) return
+    const list = fileErrorsMap.get(filePath) || []
+    if (!list.includes(trimmed)) {
+      list.push(trimmed)
+      fileErrorsMap.set(filePath, list)
+      if (countAsDiagnostic) parsedDiagnosticCount++
+    }
+  }
+
+  // 1. Extraer métricas agregadas de runners de tests (Vitest / Jest / Pytest)
+  if (stage === 'tests') {
+    const vitestTestsMatch = cleanOutput.match(
+      /Tests\s+(?:(\d+)\s+failed\s*\|?\s*)?(?:(\d+)\s+passed)?(?:\s*\|\s*\d+\s+\w+)*\s*\((\d+)\)/i,
+    )
+    if (vitestTestsMatch) {
+      testsFailed = vitestTestsMatch[1] ? Number(vitestTestsMatch[1]) : 0
+      testsPassed = vitestTestsMatch[2] ? Number(vitestTestsMatch[2]) : 0
+      testsTotal = vitestTestsMatch[3] ? Number(vitestTestsMatch[3]) : (testsFailed + testsPassed)
+    } else {
+      const jestTestsMatch = cleanOutput.match(
+        /Tests:\s*(?:(\d+)\s+failed,\s*)?(?:(\d+)\s+passed,\s*)?(\d+)\s+total/i,
+      )
+      if (jestTestsMatch) {
+        testsFailed = jestTestsMatch[1] ? Number(jestTestsMatch[1]) : 0
+        testsPassed = jestTestsMatch[2] ? Number(jestTestsMatch[2]) : 0
+        testsTotal = jestTestsMatch[3] ? Number(jestTestsMatch[3]) : (testsFailed + testsPassed)
+      } else {
+        const pytestFailed = cleanOutput.match(/(\d+)\s+failed/i)?.[1]
+        const pytestPassed = cleanOutput.match(/(\d+)\s+passed/i)?.[1]
+        if (pytestFailed || pytestPassed) {
+          testsFailed = pytestFailed ? Number(pytestFailed) : 0
+          testsPassed = pytestPassed ? Number(pytestPassed) : 0
+          testsTotal = testsFailed + testsPassed
+        }
+      }
+    }
+  }
+
+  // 2. Recorrer línea a línea capturando diagnósticos por fichero y su contexto inmediato
+  let activeTestFile: string | null = null
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed) continue
+
+    // 2a. TypeScript / .NET: `src/foo.ts(12,5): error TS2339: ...` o `src/foo.ts:12:5 - error TS2339: ...`
+    const tsMatch = trimmed.match(
+      /^([^\s():]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|cs))(?:\((\d+),(\d+)\)|:(\d+):(\d+))\s*[-:]\s*(error\s+[A-Z]+\d+\s*:\s*.+|error\s*:\s*.+)$/i,
+    )
+    if (tsMatch) {
+      const resolved = resolvePath(tsMatch[1])
+      if (resolved) {
+        const ln = tsMatch[2] || tsMatch[4]
+        const col = tsMatch[3] || tsMatch[5]
+        const detailParts = [`L${ln}:${col} ${tsMatch[6].trim()}`]
+        // Capturar hasta 2 líneas indentadas de continuación (p. ej. "Type 'X' is not assignable to type 'Y'")
+        let k = i + 1
+        while (k < lines.length && k <= i + 2 && /^\s{2,}\S/.test(lines[k])) {
+          detailParts.push(lines[k].trim())
+          k++
+        }
+        addFileError(resolved, detailParts.join(' | '))
+        continue
+      }
+    }
+
+    // 2b. Vite / Rollup / esbuild / Go / Rust / Python: `path:line(:col): error/message`
+    const colonDiagMatch = trimmed.match(
+      /^(?:ERROR:\s*|error(?:\[[^\]]+\])?:\s*|-->\s*|file:\s*)?([a-zA-Z0-9_.\-/\\]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs|java|kt|vue|svelte|html|css)):(\d+)(?::(\d+))?\s*[:\-]?\s*(.*)$/i,
+    )
+    if (
+      colonDiagMatch &&
+      (stage === 'build' || /error|fail|expected|assert|typeerror|referenceerror|syntaxerror/i.test(trimmed))
+    ) {
+      const resolved = resolvePath(colonDiagMatch[1])
+      if (resolved) {
+        const msg = colonDiagMatch[4]?.trim() || trimmed
+        addFileError(resolved, `L${colonDiagMatch[2]}${colonDiagMatch[3] ? `:${colonDiagMatch[3]}` : ''} ${msg}`)
+        continue
+      }
+    }
+
+    // 2c. Vitest / Jest / Pytest: cabeceras de fallo `FAIL path` o `FAILED path::test - reason` o `❯ path:line:col`
+    if (stage === 'tests') {
+      const failHeaderMatch = trimmed.match(
+        /^(?:FAIL|FAILED|×|✕)\s+([^\s:>]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs))(?:::([^\s]+))?(.*)$/i,
+      )
+      if (failHeaderMatch) {
+        const resolved = resolvePath(failHeaderMatch[1])
+        if (resolved) {
+          activeTestFile = resolved
+          addFileError(resolved, trimmed)
+          continue
+        }
+      }
+
+      const vitestPointerMatch = trimmed.match(
+        /^[❯>]\s+([^\s:]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)):(\d+)(?::(\d+))?/,
+      )
+      if (vitestPointerMatch) {
+        const resolved = resolvePath(vitestPointerMatch[1])
+        if (resolved) {
+          activeTestFile = resolved
+          const ctxLines = [trimmed]
+          for (let back = Math.max(0, i - 3); back < i; back++) {
+            const prevTrim = lines[back].trim()
+            if (/AssertionError|TypeError|ReferenceError|RangeError|Error:|Expected|Received/i.test(prevTrim)) {
+              ctxLines.unshift(prevTrim)
+            }
+          }
+          addFileError(resolved, ctxLines.join(' | '))
+          continue
+        }
+      }
+
+      if (
+        activeTestFile &&
+        /^(?:AssertionError|TypeError|ReferenceError|SyntaxError|Error:|Expected:|Received:|\-\s+Expected|\+\s+Received)/i.test(
+          trimmed,
+        )
+      ) {
+        addFileError(activeTestFile, trimmed, false)
+        continue
+      }
+    }
+
+    // 2d. Captura genérica de líneas con mención explícita de error y ruta de fichero
+    if (/\b(error|failed|exception|cannot find|syntaxerror|typeerror|referenceerror)\b/i.test(trimmed)) {
+      const pathRe = new RegExp(FILE_PATH_IN_ERROR_RE.source, 'g')
+      let matchedAnyFile = false
+      let pm: RegExpExecArray | null
+      while ((pm = pathRe.exec(trimmed)) !== null) {
+        const resolved = resolvePath(pm[1])
+        if (resolved) {
+          matchedAnyFile = true
+          addFileError(resolved, trimmed)
+        }
+      }
+      if (!matchedAnyFile && globalErrors.length < 12) {
+        globalErrors.push(trimmed.slice(0, 400))
+      }
+    }
+  }
+
+  // Fallback si la salida no coincidió con patrones específicos pero contiene texto de error
+  if (fileErrorsMap.size === 0 && globalErrors.length === 0 && cleanOutput.trim().length > 0) {
+    const nonEmpty = lines
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .slice(0, 8)
+    globalErrors.push(...nonEmpty.map((l) => l.slice(0, 400)))
+  }
+
+  const errorsByFile: Record<string, string[]> = {}
+  const signatureParts: string[] = []
+  for (const [fp, errs] of Array.from(fileErrorsMap.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    errorsByFile[fp] = errs
+    for (const e of errs) {
+      signatureParts.push(`${fp}::${e.toLowerCase().replace(/\s+/g, ' ').slice(0, 140)}`)
+    }
+  }
+  if (signatureParts.length === 0) {
+    for (const ge of globalErrors) {
+      signatureParts.push(`global::${ge.toLowerCase().replace(/\s+/g, ' ').slice(0, 140)}`)
+    }
+  }
+
+  const totalErrorCount =
+    stage === 'tests' && typeof testsFailed === 'number' && testsFailed > 0
+      ? testsFailed
+      : parsedDiagnosticCount > 0
+        ? parsedDiagnosticCount
+        : globalErrors.length > 0
+          ? globalErrors.length
+          : 0
+
+  return {
+    totalErrorCount,
+    errorsByFile,
+    globalErrors,
+    errorSignature: signatureParts.join('\n'),
+    testsTotal,
+    testsPassed,
+    testsFailed,
+  }
+}
+
+function extractImplicatedPathsFromOutput(output: string, knownPaths: string[], rootPrefix = ''): string[] {
+  const resolvePath = buildKnownPathResolver(knownPaths, rootPrefix)
+  const found = new Set<string>()
+  const clean = stripAnsiCodes(output || '')
   let m: RegExpExecArray | null
   const re = new RegExp(FILE_PATH_IN_ERROR_RE.source, 'g')
-  while ((m = re.exec(output || '')) !== null) {
-    const raw = (m[1] || '').replace(/\\/g, '/').replace(/^\.\//, '')
-    if (!raw || raw.includes('node_modules/')) continue
-    const exact = knownLowerMap.get(raw.toLowerCase())
-    if (exact) {
-      found.add(exact)
-      continue
-    }
-    const base = raw.split('/').pop()?.toLowerCase()
-    if (base && knownLowerMap.has(base)) {
-      found.add(knownLowerMap.get(base)!)
-      continue
-    }
-    if (raw.includes('/')) {
-      found.add(raw)
-    }
+  while ((m = re.exec(clean)) !== null) {
+    const resolved = resolvePath(m[1] || '')
+    if (resolved) found.add(resolved)
   }
   return Array.from(found)
 }
@@ -140,7 +434,6 @@ function buildInstallDependencyCommand(
       manifestPath: `${rootPrefix}project.csproj`,
     }
   }
-  // Node / TS / JS por defecto
   if (pm === 'pnpm') {
     return { command: `pnpm add ${missingDeps.join(' ')}`, manifestPath: `${rootPrefix}package.json` }
   }
@@ -190,7 +483,6 @@ async function readDeclaredDependenciesFromManifests(
 
   const rootPrefix = project.rootDir && project.rootDir !== '.' ? `${project.rootDir.replace(/\/$/, '')}/` : ''
 
-  // package.json
   const pkgJson = await readWorkspaceFile(`${rootPrefix}package.json`).catch(() => null)
   if (pkgJson?.content) {
     try {
@@ -211,7 +503,6 @@ async function readDeclaredDependenciesFromManifests(
     }
   }
 
-  // requirements.txt
   const reqTxt = await readWorkspaceFile(`${rootPrefix}requirements.txt`).catch(() => null)
   if (reqTxt?.content) {
     for (const line of reqTxt.content.split(/\r?\n/)) {
@@ -221,7 +512,6 @@ async function readDeclaredDependenciesFromManifests(
     }
   }
 
-  // go.mod
   const goMod = await readWorkspaceFile(`${rootPrefix}go.mod`).catch(() => null)
   if (goMod?.content) {
     for (const m of goMod.content.matchAll(/^\s*([a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\/[^\s]+)\s+v/gm)) {
@@ -255,16 +545,156 @@ async function appendPythonRequirementsIfAllowed(
   return true
 }
 
+function findOwnerComponentIdForFile(
+  filePath: string,
+  componentsGraph: Record<string, ComponentNode>,
+  persistedSpecs?: Record<string, SubagentFileTaskInput>,
+): string {
+  const normLower = normalizePosixDir(filePath).toLowerCase()
+  if (persistedSpecs) {
+    for (const [k, spec] of Object.entries(persistedSpecs)) {
+      if (normalizePosixDir(k).toLowerCase() === normLower && spec.id_componente) {
+        return spec.id_componente
+      }
+    }
+  }
+  for (const [cid, comp] of Object.entries(componentsGraph)) {
+    const matches =
+      (comp.files || []).some((f) => normalizePosixDir(f.path).toLowerCase() === normLower) ||
+      (comp.targetPaths || []).some((p) => normalizePosixDir(p).toLowerCase() === normLower) ||
+      (comp.targetPath && normalizePosixDir(comp.targetPath).toLowerCase() === normLower)
+    if (matches) return cid
+  }
+  return Object.keys(componentsGraph)[0] || 'project_qa_fix'
+}
+
+function syncRepairedFilesIntoState(
+  repairedFiles: GeneratedComponentFile[],
+  componentsGraph: Record<string, ComponentNode>,
+  digests: Record<string, ComponentInterfaceDigest>,
+  effectiveProjectFiles: GeneratedComponentFile[],
+  state: SDLCStateType,
+): void {
+  const touchedCompIds = new Set<string>()
+  for (const rf of repairedFiles) {
+    const normRf = normalizePosixDir(rf.path)
+    const projIdx = effectiveProjectFiles.findIndex(
+      (pf) => normalizePosixDir(pf.path).toLowerCase() === normRf.toLowerCase(),
+    )
+    if (projIdx >= 0) effectiveProjectFiles[projIdx] = rf
+    else effectiveProjectFiles.push(rf)
+
+    const ownerId = findOwnerComponentIdForFile(rf.path, componentsGraph, state.fileTaskSpecsByPath)
+    const owner = componentsGraph[ownerId]
+    if (!owner) continue
+    const existing = [...(owner.files || [])]
+    const idx = existing.findIndex(
+      (f) => normalizePosixDir(f.path).toLowerCase() === normRf.toLowerCase(),
+    )
+    if (idx >= 0) existing[idx] = rf
+    else existing.push(rf)
+    componentsGraph[ownerId] = {
+      ...owner,
+      files: existing,
+      targetPaths: Array.from(new Set([...(owner.targetPaths || []), rf.path])),
+      status: 'VERIFIED',
+    }
+    touchedCompIds.add(ownerId)
+  }
+
+  for (const cid of touchedCompIds) {
+    const node = componentsGraph[cid]
+    if (node) {
+      digests[cid] = extractComponentInterfaceDigest({
+        component: node,
+        approvedDesign: state.technicalDesigns?.[cid]?.[0],
+      })
+    }
+  }
+}
+
+async function runPerFileSubagentRepairBatch(params: {
+  state: SDLCStateType
+  project: ProjectWorkspaceSpec
+  stage: 'build' | 'tests'
+  iteration: number
+  errorsByFile: Record<string, string[]>
+  effectiveProjectFiles: GeneratedComponentFile[]
+  componentsGraph: Record<string, ComponentNode>
+}): Promise<{ repairedFiles: GeneratedComponentFile[]; targetedFiles: string[] }> {
+  const { state, project, stage, iteration, errorsByFile, effectiveProjectFiles, componentsGraph } = params
+  const rootDir = project.rootDir && project.rootDir !== '.' ? normalizePosixDir(project.rootDir) : undefined
+  const testDir = project.testDirectory
+    ? `${rootDir ? `${rootDir}/` : ''}${project.testDirectory}`.replace(/\/+/g, '/')
+    : undefined
+  const sourceDir = project.sourceDirectory
+    ? `${rootDir ? `${rootDir}/` : ''}${project.sourceDirectory}`.replace(/\/+/g, '/')
+    : undefined
+  const codingRules =
+    (project.projectId ? state.projectCodingRules?.[project.projectId] : undefined) ||
+    project.codingRules ||
+    Object.values(state.projectCodingRules || {})[0]
+
+  const pool = new ComponentSubagentPool({
+    sessionId: state.sessionId,
+    projectRootDir: rootDir,
+    sourceDir,
+    testDir,
+    knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+    projectId: project.projectId,
+    codingRules,
+    learnedGuardrails: state.learnedGuardrails,
+    persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+    projectFiles: effectiveProjectFiles,
+    defaultMode: 'fix',
+  })
+
+  const targetedFiles = Object.keys(errorsByFile)
+  for (const filePath of targetedFiles) {
+    const fileErrors = errorsByFile[filePath] || []
+    if (fileErrors.length === 0) continue
+    const compId = findOwnerComponentIdForFile(filePath, componentsGraph, state.fileTaskSpecsByPath)
+    const isTest = isTestFilePath(filePath, testDir)
+    const compSpecMd = state.technicalSpecArtifacts?.[compId]?.specMarkdown
+
+    const taskInput: SubagentFileTaskInput = {
+      id_componente: compId,
+      mode: 'fix',
+      ...(isTest ? { ruta_test: filePath } : { ruta_codigo: filePath }),
+      errores_a_corregir: fileErrors.join('\n'),
+      instrucciones_reparacion:
+        `Iteración de auto-reparación Fase 3 #${iteration} (${stage === 'build' ? 'Compilación / Build' : 'Pruebas Unitarias'}): ` +
+        `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
+        `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.` +
+        (compSpecMd ? `\n\n[EXTRACTO ESPECIFICACIÓN FASE 2 — ${compId}]\n${compSpecMd.slice(0, 1400)}` : ''),
+    }
+    pool.enqueue(taskInput)
+  }
+
+  const drained = await pool.drainAndCollectFiles('__all__')
+  return {
+    repairedFiles: drained.files,
+    targetedFiles,
+  }
+}
+
 function formatQaBuildReportMarkdown(report: QaBuildReport): string {
-  const headerStatus = report.passed ? '✅ **APROBADO (Build limpio + Pruebas unitarias superadas)**' : '❌ **ERRORES DETECTADOS (Requiere evaluación en Fase 4 / RCA Fase 5)**'
+  const headerStatus = report.passed
+    ? '✅ **APROBADO (Build limpio + Pruebas unitarias superadas)**'
+    : report.stagnated
+      ? '🛑 **ESTANCADO — REQUIERE RESOLUCIÓN MANUAL (HITL)**'
+      : '❌ **ERRORES DETECTADOS (Requiere evaluación en Fase 4 / RCA Fase 5)**'
   const lines: string[] = [
     `### 🧪 Fase 3: QA Tester & Builder — Informe Global (Ciclo #${report.cycleNumber})`,
     '',
     `- **Veredicto QA & Build:** ${headerStatus}`,
     `- **Modo de ejecución:** ${report.usedTether ? 'Tether CLI en host real' : 'Auditoría Estática / Sandbox Offline'}`,
     `- **Fecha:** ${report.executedAt}`,
-    '',
   ]
+  if (report.repairIterationsCount && report.repairIterationsCount > 0) {
+    lines.push(`- **Iteraciones de auto-reparación (Sub-Agentes Fase 3):** ${report.repairIterationsCount}`)
+  }
+  lines.push('')
 
   for (const proj of report.projects) {
     lines.push(`#### Proyecto: \`${proj.projectName}\` (\`${proj.projectRootDir}\`)`)
@@ -279,12 +709,30 @@ function formatQaBuildReportMarkdown(report: QaBuildReport): string {
     if (typeof proj.coveragePercent === 'number') {
       lines.push(`- **Cobertura media:** ${proj.coveragePercent.toFixed(1)}%`)
     }
+    if (proj.repairIterations && proj.repairIterations.length > 0) {
+      lines.push(`- **Progresión de auto-reparación por fichero:**`)
+      for (const it of proj.repairIterations) {
+        const badge =
+          it.outcome === 'resolved'
+            ? '✅ resuelto'
+            : it.outcome === 'improved'
+              ? '📉 redujo errores'
+              : it.outcome === 'grace_retry'
+                ? '🔄 nuevos errores desenmascarados (1 reintento)'
+                : it.outcome === 'no_file_errors'
+                  ? '⚠️ error global/entorno (sin ficheros de código)'
+                  : '🛑 estancado'
+        lines.push(
+          `  - Iteración #${it.iteration} [${it.stage}]: ${it.errorCountBefore} → ${it.errorCountAfter} error(es) (${badge}) | Ficheros: ${it.targetedFiles.map((f) => `\`${f}\``).join(', ') || 'N/A'}`,
+        )
+      }
+    }
     if (proj.implicatedPaths.length > 0) {
       lines.push(`- **Ficheros implicados en errores:** ${proj.implicatedPaths.map((p) => `\`${p}\``).join(', ')}`)
     }
     if (proj.errors.length > 0) {
       lines.push(`- **Detalle de errores:**`)
-      for (const err of proj.errors.slice(0, 8)) {
+      for (const err of proj.errors.slice(0, 12)) {
         lines.push(`  - ${err}`)
       }
     }
@@ -296,16 +744,16 @@ function formatQaBuildReportMarkdown(report: QaBuildReport): string {
 
 /**
  * NODO FASE 3: QA Tester & Builder (Global, posterior a TODAS las implementaciones de Fase 2)
- * Responsabilidades estrictas:
- * 1. Resolver e instalar dependencias estándar faltantes modificando ÚNICAMENTE manifiestos/archivos
- *    de compilación vía Tether (ej. package.json, requirements.txt, pyproject.toml, go.mod).
- *    PROHIBIDO modificar ficheros fuente de la aplicación o ficheros de pruebas unitarias.
- * 2. Conseguir un build limpio global sin depender de iteraciones parciales.
- * 3. Ejecutar toda la suite de pruebas unitarias y cobertura.
- * 4. Emitir un Informe QA & Build estructurado (`qaBuildReport`) para que Fase 4 decida:
- *    - HITL de cierre formal (si verde),
- *    - Reconducción a Fase 5 RCA & Resolución (si hay errores y `phase5RcaCycles < 2`), o
- *    - HITL de resolución manual (si tras 2 ciclos persisten errores).
+ * Responsabilidades:
+ * 1. Resolver e instalar dependencias estándar faltantes en manifiestos vía Tether (pasando `shell: interp`).
+ * 2. Ejecutar build limpio global y suite completa de pruebas unitarias.
+ * 3. Ante errores atribuibles a ficheros fuente/test, lanzar un bucle iterativo dirigido
+ *    con 1 sub-agente de programación (`mode: 'fix'`) por fichero fallido, recuperando su contrato
+ *    original de Fase 2 (`fileTaskSpecsByPath`) y sus símbolos consumidos (guardrail anti-borrado),
+ *    iterando por etapa (`build` → `tests`) mientras se reduzca el número de errores.
+ * 4. Si los errores llegan a 0 -> avanza a Fase 4 (E2E & Aprobación Formal de Negocio).
+ *    Si el bucle se estanca (no bajan los errores) o hay un error global no atribuible a código
+ *    -> escala a HITL de resolución manual (`pendingManualResolutionHitl`) sin pasar código roto a Fase 4.
  */
 export async function node_phase3_qa_builder(
   state: SDLCStateType,
@@ -327,10 +775,23 @@ export async function node_phase3_qa_builder(
 
   trace(`[SDLCGraph] Fase 3 (QA Tester & Builder): Iniciando ciclo global #${cycleNumber}...`)
 
-  // Recolectar todos los ficheros generados por los componentes de Fase 2 / corregidos en Fase 5
+  // Copias mutables para sincronizar cualquier fichero corregido por los sub-agentes de Fase 3
+  const updatedComponentsGraph: Record<string, ComponentNode> = {}
+  for (const [cid, c] of Object.entries(state.componentsGraph || {})) {
+    updatedComponentsGraph[cid] = {
+      ...c,
+      dependsOn: [...(c.dependsOn || [])],
+      files: c.files ? c.files.map((f) => ({ ...f })) : undefined,
+      targetPaths: c.targetPaths ? [...c.targetPaths] : undefined,
+    }
+  }
+  const updatedDigests: Record<string, ComponentInterfaceDigest> = {
+    ...(state.componentInterfaceDigests || {}),
+  }
+
   const allFiles: GeneratedComponentFile[] = []
   const seenPaths = new Set<string>()
-  for (const comp of allComponents) {
+  for (const comp of Object.values(updatedComponentsGraph)) {
     for (const f of comp.files || []) {
       if (f.path && !seenPaths.has(f.path)) {
         seenPaths.add(f.path)
@@ -339,7 +800,6 @@ export async function node_phase3_qa_builder(
     }
   }
 
-  // Resolver lista de proyectos a validar
   const projects: ProjectWorkspaceSpec[] =
     state.projects && state.projects.length > 0
       ? state.projects
@@ -359,7 +819,6 @@ export async function node_phase3_qa_builder(
           },
         ]
 
-  // Comprobar disponibilidad de Tether CLI
   const workspacePath = state.workspacePath || getActiveWorkspacePath() || ''
   const authContext: McpAuthConnectContext = {
     agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-qa-builder',
@@ -373,50 +832,227 @@ export async function node_phase3_qa_builder(
   const cliTool = mcpReport ? findCliExecutionTool(mcpReport) : null
   const tetherReady = Boolean(mcpReport && isTetherAvailable(mcpReport) && cliTool)
 
+  // Activar el bucle iterativo de auto-reparación por sub-agentes en ejecución real con Tether/LLM vivo
+  // o en pruebas unitarias que inyectan `setSubagentRunnerOverride`.
+  const canRunSubagentRepairs =
+    hasSubagentRunnerOverride() || (tetherReady && !qaBuilderRunnerOverride && getRequireLiveLlm())
+
   const projectReports: QaProjectBuildReport[] = []
   let anyUsedTether = false
+  let anyStagnated = false
+  let totalRepairIterations = 0
 
   for (const project of projects) {
     const rootPrefix = project.rootDir && project.rootDir !== '.' ? `${project.rootDir.replace(/\/$/, '')}/` : ''
     const projectFiles =
       projects.length === 1
-        ? allFiles
+        ? [...allFiles]
         : allFiles.filter(
             (f) =>
               (rootPrefix && f.path.startsWith(rootPrefix)) ||
               (project.componentIds || []).some((cid) =>
-                (state.componentsGraph?.[cid]?.files || []).some((cf) => cf.path === f.path),
+                (updatedComponentsGraph[cid]?.files || []).some((cf) => cf.path === f.path),
               ),
           )
-    const effectiveProjectFiles = projectFiles.length > 0 ? projectFiles : allFiles
+    const effectiveProjectFiles = projectFiles.length > 0 ? projectFiles : [...allFiles]
 
     const importedPackages = extractPublicImportedPackagesFromFiles(effectiveProjectFiles)
     const declaredDeps = await readDeclaredDependenciesFromManifests(project, state)
     const declaredLower = new Set(Array.from(declaredDeps).map((d) => d.toLowerCase()))
     const missingDeps = importedPackages.filter((pkg) => !declaredLower.has(pkg.toLowerCase()))
 
+    const repairIterations: QaRepairIterationRecord[] = []
+    let projectStagnated = false
+
+    // =========================================================================
+    // RUTA A: Runner inyectado para pruebas deterministas (`qaBuilderRunnerOverride`)
+    // =========================================================================
     if (qaBuilderRunnerOverride) {
-      const res = await qaBuilderRunnerOverride({
-        state,
+      let res = await qaBuilderRunnerOverride({
+        state: { ...state, componentsGraph: updatedComponentsGraph },
         project,
         projectFiles: effectiveProjectFiles,
         missingDependencies: missingDeps,
       })
       if (res.usedTether) anyUsedTether = true
+
+      if (canRunSubagentRepairs && (!res.buildOk || !res.testsOk)) {
+        let nonImprovingStreak = 0
+        for (let iter = 1; iter <= MAX_QA_REPAIR_ITERATIONS; iter++) {
+          const stage: 'build' | 'tests' = !res.buildOk ? 'build' : 'tests'
+          const stageOutput = stage === 'build' ? res.buildOutput : res.testOutput
+          const knownPaths = effectiveProjectFiles.map((f) => f.path)
+          const parsedBefore = parseBuildAndTestErrorsByFile({
+            stage,
+            output: stageOutput,
+            knownPaths,
+            projectRootDir: project.rootDir,
+          })
+          const beforeCount =
+            stage === 'tests' && typeof res.testsFailed === 'number' && res.testsFailed > 0
+              ? res.testsFailed
+              : Math.max(1, parsedBefore.totalErrorCount)
+
+          const targetFiles = Object.keys(parsedBefore.errorsByFile)
+          if (targetFiles.length === 0) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: [],
+              repairedFiles: [],
+              outcome: 'no_file_errors',
+            })
+            projectStagnated = true
+            break
+          }
+
+          const batch = await runPerFileSubagentRepairBatch({
+            state,
+            project,
+            stage,
+            iteration: iter,
+            errorsByFile: parsedBefore.errorsByFile,
+            effectiveProjectFiles,
+            componentsGraph: updatedComponentsGraph,
+          })
+          totalRepairIterations++
+
+          if (batch.repairedFiles.length === 0) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: [],
+              outcome: 'stagnated',
+            })
+            projectStagnated = true
+            break
+          }
+
+          syncRepairedFilesIntoState(
+            batch.repairedFiles,
+            updatedComponentsGraph,
+            updatedDigests,
+            effectiveProjectFiles,
+            state,
+          )
+
+          const nextRes = await qaBuilderRunnerOverride({
+            state: { ...state, componentsGraph: updatedComponentsGraph },
+            project,
+            projectFiles: effectiveProjectFiles,
+            missingDependencies: [],
+          })
+          res = {
+            ...nextRes,
+            installedDependencies: Array.from(
+              new Set([...(res.installedDependencies || []), ...(nextRes.installedDependencies || [])]),
+            ),
+            modifiedManifests: Array.from(
+              new Set([...(res.modifiedManifests || []), ...(nextRes.modifiedManifests || [])]),
+            ),
+          }
+
+          const stageNowPassed = stage === 'build' ? res.buildOk : res.testsOk
+          if (stageNowPassed) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: 0,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'resolved',
+            })
+            nonImprovingStreak = 0
+            if (res.buildOk && res.testsOk) break
+            continue
+          }
+
+          const nextStageOutput = stage === 'build' ? res.buildOutput : res.testOutput
+          const parsedAfter = parseBuildAndTestErrorsByFile({
+            stage,
+            output: nextStageOutput,
+            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            projectRootDir: project.rootDir,
+          })
+          const afterCount =
+            stage === 'tests' && typeof res.testsFailed === 'number' && res.testsFailed > 0
+              ? res.testsFailed
+              : Math.max(1, parsedAfter.totalErrorCount)
+
+          if (afterCount < beforeCount) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'improved',
+            })
+            nonImprovingStreak = 0
+          } else if (parsedAfter.errorSignature !== parsedBefore.errorSignature && nonImprovingStreak === 0) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'grace_retry',
+            })
+            nonImprovingStreak = 1
+          } else {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'stagnated',
+            })
+            projectStagnated = true
+            break
+          }
+        }
+        if ((!res.buildOk || !res.testsOk) && !projectStagnated) {
+          projectStagnated = true
+        }
+      }
+
+      if (projectStagnated) anyStagnated = true
+
       const knownPaths = effectiveProjectFiles.map((f) => f.path)
       const combinedOut = `${res.buildOutput || ''}\n${res.testOutput || ''}`
+      const finalParsed = parseBuildAndTestErrorsByFile({
+        stage: !res.buildOk ? 'build' : 'tests',
+        output: !res.buildOk ? res.buildOutput : res.testOutput,
+        knownPaths,
+        projectRootDir: project.rootDir,
+      })
       const implicated =
-        res.implicatedPaths && res.implicatedPaths.length > 0
+        res.implicatedPaths && res.implicatedPaths.length > 0 && repairIterations.length === 0
           ? res.implicatedPaths
           : !res.buildOk || !res.testsOk
-            ? extractImplicatedPathsFromOutput(combinedOut, knownPaths)
+            ? Array.from(
+                new Set([
+                  ...Object.keys(finalParsed.errorsByFile),
+                  ...extractImplicatedPathsFromOutput(combinedOut, knownPaths, rootPrefix),
+                ]),
+              )
             : []
       const errors =
-        res.errors && res.errors.length > 0
+        res.errors && res.errors.length > 0 && repairIterations.length === 0
           ? res.errors
           : [
-              ...(!res.buildOk ? [`Error de build (${res.buildCommand || 'build'}): ${res.buildOutput.slice(0, 600)}`] : []),
-              ...(!res.testsOk ? [`Fallos en pruebas unitarias (${res.testCommand || 'test'}): ${res.testOutput.slice(0, 600)}`] : []),
+              ...(!res.buildOk ? [`Error de build (${res.buildCommand || 'build'}): ${stripAnsiCodes(res.buildOutput).slice(0, 800)}`] : []),
+              ...(!res.testsOk ? [`Fallos en pruebas unitarias (${res.testCommand || 'test'}): ${stripAnsiCodes(res.testOutput).slice(0, 800)}`] : []),
             ]
 
       projectReports.push({
@@ -427,21 +1063,27 @@ export async function node_phase3_qa_builder(
         modifiedManifests: res.modifiedManifests || [],
         buildCommand: res.buildCommand,
         buildOk: res.buildOk,
-        buildOutputSummary: (res.buildOutput || (res.buildOk ? 'Compilación limpia sin errores.' : 'Build fallido.')).slice(0, 600),
+        buildOutputSummary: (stripAnsiCodes(res.buildOutput) || (res.buildOk ? 'Compilación limpia sin errores.' : 'Build fallido.')).slice(0, 600),
         testCommand: res.testCommand,
         testsOk: res.testsOk,
-        testsTotal: res.testsTotal,
-        testsPassed: res.testsPassed,
-        testsFailed: res.testsFailed,
-        testOutputSummary: (res.testOutput || (res.testsOk ? 'Todas las pruebas unitarias superadas.' : 'Pruebas unitarias fallidas.')).slice(0, 600),
+        testsTotal: res.testsTotal ?? finalParsed.testsTotal,
+        testsPassed: res.testsPassed ?? finalParsed.testsPassed,
+        testsFailed: res.testsFailed ?? finalParsed.testsFailed,
+        testOutputSummary: (stripAnsiCodes(res.testOutput) || (res.testsOk ? 'Todas las pruebas unitarias superadas.' : 'Pruebas unitarias fallidas.')).slice(0, 600),
         coveragePercent: res.coveragePercent,
         coverageOk: res.coverageOk,
         implicatedPaths: implicated,
         errors,
+        errorsByFile: Object.keys(finalParsed.errorsByFile).length > 0 ? finalParsed.errorsByFile : undefined,
+        repairIterations: repairIterations.length > 0 ? repairIterations : undefined,
+        stagnated: projectStagnated || undefined,
       })
       continue
     }
 
+    // =========================================================================
+    // RUTA B: Ejecución real en host vía Tether CLI (con `shell: interp` alineado)
+    // =========================================================================
     const installedDependencies: string[] = []
     const modifiedManifests: string[] = []
     const buildCmd = resolveDefaultBuildCommand(project, state)
@@ -449,7 +1091,11 @@ export async function node_phase3_qa_builder(
 
     if (tetherReady && cliTool) {
       anyUsedTether = true
-      const interp = project.interpreter || 'powershell'
+      const interp: ShellInterpreter = project.interpreter || detectHostInterpreter()
+      const projectAuthContext: McpAuthConnectContext = {
+        ...authContext,
+        shell: interp,
+      }
 
       // 1. Resolver e instalar dependencias estándar faltantes en archivos de compilación/manifiestos vía Tether
       const depInstall = buildInstallDependencyCommand(project, missingDeps)
@@ -460,8 +1106,8 @@ export async function node_phase3_qa_builder(
           path: depInstall.manifestPath,
         })
         if (policy.allowed) {
-          const wrappedInstall = wrapCommandInProjectDir(depInstall.command, project.rootDir, interp)
-          const installExec = await executeCliViaMcp(wrappedInstall, authContext, cliTool).catch((err) => ({
+          const wrappedInstall = wrapCommandInProjectDir(project.rootDir || '.', depInstall.command, interp)
+          const installExec = await executeCliViaMcp(wrappedInstall, projectAuthContext, cliTool).catch((err) => ({
             ok: false,
             output: err instanceof Error ? err.message : String(err),
             exitCode: 1,
@@ -469,7 +1115,6 @@ export async function node_phase3_qa_builder(
           if (installExec.ok) {
             installedDependencies.push(...missingDeps)
             modifiedManifests.push(depInstall.manifestPath)
-            // En Python (pip), sincronizar también requirements.txt bajo política QA_BUILD_MANIFESTS_ONLY
             if (depInstall.manifestPath.toLowerCase().endsWith('requirements.txt')) {
               await appendPythonRequirementsIfAllowed(depInstall.manifestPath, missingDeps).catch(() => false)
             }
@@ -477,46 +1122,374 @@ export async function node_phase3_qa_builder(
         }
       }
 
-      // 2. Ejecutar build limpio global vía Tether (SIN modificar ficheros fuente)
-      const wrappedBuild = wrapCommandInProjectDir(buildCmd, project.rootDir, interp)
-      const buildExec = await executeCliViaMcp(wrappedBuild, authContext, cliTool).catch((err) => ({
-        ok: false,
-        output: err instanceof Error ? err.message : String(err),
-        exitCode: 1,
-      }))
-
-      // 3. Ejecutar suite completa de pruebas unitarias vía Tether (solo si build pasó, o intentar también si aplica)
-      let testOk = false
-      let testOutput = ''
-      let coveragePercent: number | undefined
-      if (buildExec.ok) {
-        const wrappedTest = wrapCommandInProjectDir(testCmd, project.rootDir, interp)
-        const testExec = await executeCliViaMcp(wrappedTest, authContext, cliTool).catch((err) => ({
+      const runBuildCmd = async () => {
+        const wrappedBuild = wrapCommandInProjectDir(project.rootDir || '.', buildCmd, interp)
+        return executeCliViaMcp(wrappedBuild, projectAuthContext, cliTool).catch((err) => ({
           ok: false,
           output: err instanceof Error ? err.message : String(err),
           exitCode: 1,
         }))
+      }
+
+      const runTestCmd = async () => {
+        const wrappedTest = wrapCommandInProjectDir(project.rootDir || '.', testCmd, interp)
+        return executeCliViaMcp(wrappedTest, projectAuthContext, cliTool).catch((err) => ({
+          ok: false,
+          output: err instanceof Error ? err.message : String(err),
+          exitCode: 1,
+        }))
+      }
+
+      // 2. Etapa BUILD + bucle iterativo de auto-reparación por fichero (mientras bajen los errores)
+      let buildExec = await runBuildCmd()
+      let iterCounter = 0
+
+      if (!buildExec.ok && canRunSubagentRepairs) {
+        let nonImprovingStreak = 0
+        while (!buildExec.ok && iterCounter < MAX_QA_REPAIR_ITERATIONS) {
+          iterCounter++
+          const parsedBefore = parseBuildAndTestErrorsByFile({
+            stage: 'build',
+            output: buildExec.output || '',
+            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            projectRootDir: project.rootDir,
+          })
+          const beforeCount = Math.max(1, parsedBefore.totalErrorCount)
+          const targetFiles = Object.keys(parsedBefore.errorsByFile)
+
+          if (targetFiles.length === 0) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: [],
+              repairedFiles: [],
+              outcome: 'no_file_errors',
+            })
+            projectStagnated = true
+            break
+          }
+
+          trace('sdlc.phase3.repair_iteration.start', {
+            projectId: project.projectId,
+            stage: 'build',
+            iteration: iterCounter,
+            errorCountBefore: beforeCount,
+            targetedFiles: targetFiles,
+          })
+
+          const batch = await runPerFileSubagentRepairBatch({
+            state,
+            project,
+            stage: 'build',
+            iteration: iterCounter,
+            errorsByFile: parsedBefore.errorsByFile,
+            effectiveProjectFiles,
+            componentsGraph: updatedComponentsGraph,
+          })
+          totalRepairIterations++
+
+          if (batch.repairedFiles.length === 0) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: [],
+              outcome: 'stagnated',
+            })
+            projectStagnated = true
+            break
+          }
+
+          syncRepairedFilesIntoState(
+            batch.repairedFiles,
+            updatedComponentsGraph,
+            updatedDigests,
+            effectiveProjectFiles,
+            state,
+          )
+
+          buildExec = await runBuildCmd()
+          if (buildExec.ok) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: 0,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'resolved',
+            })
+            break
+          }
+
+          const parsedAfter = parseBuildAndTestErrorsByFile({
+            stage: 'build',
+            output: buildExec.output || '',
+            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            projectRootDir: project.rootDir,
+          })
+          const afterCount = Math.max(1, parsedAfter.totalErrorCount)
+
+          if (afterCount < beforeCount) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'improved',
+            })
+            nonImprovingStreak = 0
+          } else if (parsedAfter.errorSignature !== parsedBefore.errorSignature && nonImprovingStreak === 0) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'grace_retry',
+            })
+            nonImprovingStreak = 1
+          } else {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCountBefore: beforeCount,
+              errorCountAfter: afterCount,
+              targetedFiles: batch.targetedFiles,
+              repairedFiles: batch.repairedFiles.map((f) => f.path),
+              outcome: 'stagnated',
+            })
+            projectStagnated = true
+            break
+          }
+        }
+        if (!buildExec.ok && !projectStagnated) {
+          projectStagnated = true
+        }
+      }
+
+      // 3. Etapa TESTS UNITARIOS + bucle iterativo de auto-reparación (solo si build pasó)
+      let testOk = false
+      let testOutput = ''
+      let coveragePercent: number | undefined
+      let testsTotal: number | undefined
+      let testsPassed: number | undefined
+      let testsFailed: number | undefined
+
+      if (buildExec.ok) {
+        let testExec = await runTestCmd()
         testOk = Boolean(testExec.ok)
         testOutput = testExec.output || ''
+
+        if (!testOk && canRunSubagentRepairs) {
+          let nonImprovingStreak = 0
+          while (!testOk && iterCounter < MAX_QA_REPAIR_ITERATIONS) {
+            iterCounter++
+            const parsedBefore = parseBuildAndTestErrorsByFile({
+              stage: 'tests',
+              output: testOutput,
+              knownPaths: effectiveProjectFiles.map((f) => f.path),
+              projectRootDir: project.rootDir,
+            })
+            const beforeCount = Math.max(1, parsedBefore.totalErrorCount)
+            const targetFiles = Object.keys(parsedBefore.errorsByFile)
+
+            if (targetFiles.length === 0) {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: beforeCount,
+                targetedFiles: [],
+                repairedFiles: [],
+                outcome: 'no_file_errors',
+              })
+              projectStagnated = true
+              break
+            }
+
+            trace('sdlc.phase3.repair_iteration.start', {
+              projectId: project.projectId,
+              stage: 'tests',
+              iteration: iterCounter,
+              errorCountBefore: beforeCount,
+              targetedFiles: targetFiles,
+            })
+
+            const batch = await runPerFileSubagentRepairBatch({
+              state,
+              project,
+              stage: 'tests',
+              iteration: iterCounter,
+              errorsByFile: parsedBefore.errorsByFile,
+              effectiveProjectFiles,
+              componentsGraph: updatedComponentsGraph,
+            })
+            totalRepairIterations++
+
+            if (batch.repairedFiles.length === 0) {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: beforeCount,
+                targetedFiles: batch.targetedFiles,
+                repairedFiles: [],
+                outcome: 'stagnated',
+              })
+              projectStagnated = true
+              break
+            }
+
+            syncRepairedFilesIntoState(
+              batch.repairedFiles,
+              updatedComponentsGraph,
+              updatedDigests,
+              effectiveProjectFiles,
+              state,
+            )
+
+            // Si la reparación tocó código fuente, reconfirmar que el build sigue verde antes de re-ejecutar tests
+            const touchedSource = batch.repairedFiles.some((f) => !isTestFilePath(f.path, project.testDirectory))
+            if (touchedSource) {
+              buildExec = await runBuildCmd()
+              if (!buildExec.ok) {
+                repairIterations.push({
+                  iteration: iterCounter,
+                  stage: 'build',
+                  errorCountBefore: 0,
+                  errorCountAfter: Math.max(
+                    1,
+                    parseBuildAndTestErrorsByFile({
+                      stage: 'build',
+                      output: buildExec.output || '',
+                      knownPaths: effectiveProjectFiles.map((f) => f.path),
+                      projectRootDir: project.rootDir,
+                    }).totalErrorCount,
+                  ),
+                  targetedFiles: batch.targetedFiles,
+                  repairedFiles: batch.repairedFiles.map((f) => f.path),
+                  outcome: 'stagnated',
+                })
+                projectStagnated = true
+                break
+              }
+            }
+
+            testExec = await runTestCmd()
+            testOk = Boolean(testExec.ok)
+            testOutput = testExec.output || ''
+
+            if (testOk) {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: 0,
+                targetedFiles: batch.targetedFiles,
+                repairedFiles: batch.repairedFiles.map((f) => f.path),
+                outcome: 'resolved',
+              })
+              break
+            }
+
+            const parsedAfter = parseBuildAndTestErrorsByFile({
+              stage: 'tests',
+              output: testOutput,
+              knownPaths: effectiveProjectFiles.map((f) => f.path),
+              projectRootDir: project.rootDir,
+            })
+            const afterCount = Math.max(1, parsedAfter.totalErrorCount)
+
+            if (afterCount < beforeCount) {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: afterCount,
+                targetedFiles: batch.targetedFiles,
+                repairedFiles: batch.repairedFiles.map((f) => f.path),
+                outcome: 'improved',
+              })
+              nonImprovingStreak = 0
+            } else if (parsedAfter.errorSignature !== parsedBefore.errorSignature && nonImprovingStreak === 0) {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: afterCount,
+                targetedFiles: batch.targetedFiles,
+                repairedFiles: batch.repairedFiles.map((f) => f.path),
+                outcome: 'grace_retry',
+              })
+              nonImprovingStreak = 1
+            } else {
+              repairIterations.push({
+                iteration: iterCounter,
+                stage: 'tests',
+                errorCountBefore: beforeCount,
+                errorCountAfter: afterCount,
+                targetedFiles: batch.targetedFiles,
+                repairedFiles: batch.repairedFiles.map((f) => f.path),
+                outcome: 'stagnated',
+              })
+              projectStagnated = true
+              break
+            }
+          }
+          if (!testOk && !projectStagnated) {
+            projectStagnated = true
+          }
+        }
+
         const parsedCov = parseCoverageOutput(testOutput)
         if (parsedCov.length > 0) {
           coveragePercent = parsedCov.reduce((acc, c) => acc + c.linePercent, 0) / parsedCov.length
         }
+        const parsedTestsMetrics = parseBuildAndTestErrorsByFile({
+          stage: 'tests',
+          output: testOutput,
+          knownPaths: effectiveProjectFiles.map((f) => f.path),
+          projectRootDir: project.rootDir,
+        })
+        testsTotal = parsedTestsMetrics.testsTotal
+        testsPassed = parsedTestsMetrics.testsPassed
+        testsFailed = parsedTestsMetrics.testsFailed
       } else {
         testOutput = 'Pruebas unitarias omitidas hasta resolver los errores de compilación del build.'
       }
 
+      if (projectStagnated) anyStagnated = true
+
       const knownPaths = effectiveProjectFiles.map((f) => f.path)
+      const finalParsed = parseBuildAndTestErrorsByFile({
+        stage: !buildExec.ok ? 'build' : 'tests',
+        output: !buildExec.ok ? buildExec.output || '' : testOutput,
+        knownPaths,
+        projectRootDir: project.rootDir,
+      })
       const implicated =
         !buildExec.ok || !testOk
-          ? extractImplicatedPathsFromOutput(`${buildExec.output || ''}\n${testOutput}`, knownPaths)
+          ? Array.from(
+              new Set([
+                ...Object.keys(finalParsed.errorsByFile),
+                ...extractImplicatedPathsFromOutput(`${buildExec.output || ''}\n${testOutput}`, knownPaths, rootPrefix),
+              ]),
+            )
           : []
       const errors: string[] = []
       if (!buildExec.ok) {
-        errors.push(`Error de build (${buildCmd}): ${(buildExec.output || 'exit code != 0').slice(0, 800)}`)
+        errors.push(`Error de build (${buildCmd}): ${(stripAnsiCodes(buildExec.output || '') || 'exit code != 0').slice(0, 800)}`)
       }
       if (buildExec.ok && !testOk) {
-        errors.push(`Error en pruebas unitarias (${testCmd}): ${(testOutput || 'exit code != 0').slice(0, 800)}`)
+        errors.push(`Error en pruebas unitarias (${testCmd}): ${(stripAnsiCodes(testOutput) || 'exit code != 0').slice(0, 800)}`)
       }
 
       projectReports.push({
@@ -527,19 +1500,29 @@ export async function node_phase3_qa_builder(
         modifiedManifests,
         buildCommand: buildCmd,
         buildOk: Boolean(buildExec.ok),
-        buildOutputSummary: (buildExec.output || (buildExec.ok ? 'Build limpio superado.' : 'Build fallido.')).slice(0, 600),
+        buildOutputSummary: (stripAnsiCodes(buildExec.output || '') || (buildExec.ok ? 'Build limpio superado.' : 'Build fallido.')).slice(0, 600),
         testCommand: testCmd,
         testsOk: testOk,
-        testOutputSummary: (testOutput || (testOk ? 'Pruebas unitarias superadas.' : 'Pruebas fallidas.')).slice(0, 600),
+        testsTotal,
+        testsPassed,
+        testsFailed,
+        testOutputSummary: (stripAnsiCodes(testOutput) || (testOk ? 'Pruebas unitarias superadas.' : 'Pruebas fallidas.')).slice(0, 600),
         coveragePercent,
         coverageOk: typeof coveragePercent === 'number' ? coveragePercent >= 75 : testOk,
         implicatedPaths: implicated,
         errors,
+        errorsByFile: Object.keys(finalParsed.errorsByFile).length > 0 ? finalParsed.errorsByFile : undefined,
+        repairIterations: repairIterations.length > 0 ? repairIterations : undefined,
+        stagnated: projectStagnated || undefined,
       })
     } else {
-      // Modo offline / sin Tether (p. ej. tests unitarios deterministas de LocalLoop):
-      // Ejecuta auditoría estática transversal de imports/exports sin modificar código fuente.
-      const staticAudit = await runStaticCrossComponentIntegrationAudit(state)
+      // =======================================================================
+      // RUTA C: Modo offline / sin Tether (auditoría estática de integración)
+      // =======================================================================
+      const staticAudit = await runStaticCrossComponentIntegrationAudit({
+        ...state,
+        componentsGraph: updatedComponentsGraph,
+      })
       const buildOk = staticAudit.ok
       const testsOk = staticAudit.ok
       const implicated = staticAudit.issues.map((i) => i.sourceFile).filter(Boolean)
@@ -585,6 +1568,8 @@ export async function node_phase3_qa_builder(
     projects: projectReports,
     allImplicatedPaths,
     allErrors,
+    repairIterationsCount: totalRepairIterations,
+    stagnated: !allPassed && anyStagnated,
   }
   report.summaryMarkdown = formatQaBuildReportMarkdown(report)
 
@@ -596,9 +1581,11 @@ export async function node_phase3_qa_builder(
 
   // Sincronizar evidencias unitarias agregadas por componente para trazabilidad en Fase 4 y Fase 6
   const updatedUnitEvidences: Record<string, AtomicTestEvidence> = { ...(state.unitEvidences || {}) }
-  for (const comp of allComponents) {
-    const compFilePaths = new Set((comp.files || []).map((f) => f.path))
-    const compHasError = !allPassed && allImplicatedPaths.some((ip) => compFilePaths.has(ip))
+  for (const comp of Object.values(updatedComponentsGraph)) {
+    const compFilePaths = new Set((comp.files || []).map((f) => normalizePosixDir(f.path).toLowerCase()))
+    const compHasError =
+      !allPassed &&
+      allImplicatedPaths.some((ip) => compFilePaths.has(normalizePosixDir(ip).toLowerCase()))
     updatedUnitEvidences[comp.id] = {
       ejecutada: true,
       exito: allPassed || !compHasError,
@@ -612,6 +1599,89 @@ export async function node_phase3_qa_builder(
         ? [`Fase 3 QA & Builder (ciclo #${cycleNumber}): build limpio y pruebas unitarias superadas.`]
         : allErrors.slice(0, 5),
       error: !allPassed && compHasError ? allErrors[0] : undefined,
+    }
+  }
+
+  // Escalar directamente a HITL de resolución manual si el bucle iterativo de Fase 3 se estancó
+  // (evitando pasar código roto a Fase 4 E2E o provocar parches destructivos sin contexto en Fase 5).
+  const shouldEscalateDirectlyToHitl = !allPassed && (anyStagnated || canRunSubagentRepairs)
+
+  if (shouldEscalateDirectlyToHitl) {
+    const repairHistorySummary = projectReports.flatMap((p) =>
+      (p.repairIterations || []).map(
+        (it) =>
+          `[${p.projectName}] Iteración #${it.iteration} (${it.stage}): ${it.errorCountBefore} → ${it.errorCountAfter} error(es) [${it.outcome}]`,
+      ),
+    )
+    const pendingManual: PendingManualResolutionHitl = {
+      sourcePhase: '3_COMPONENT_CONSTRUCTION',
+      reason:
+        totalRepairIterations > 0
+          ? `El bucle iterativo de Fase 3 ejecutó ${totalRepairIterations} iteración(es) de sub-agentes y se detuvo porque el número de errores dejó de reducirse.`
+          : 'Se detectaron errores globales/de entorno en Fase 3 que no son atribuibles a ficheros de código fuente individuales.',
+      cyclesExhausted: totalRepairIterations,
+      maxCycles: MAX_QA_REPAIR_ITERATIONS,
+      reportSummary: report.summaryMarkdown,
+      implicatedPaths: allImplicatedPaths,
+      errors: allErrors,
+      repairHistorySummary,
+      createdAt: new Date().toISOString(),
+    }
+
+    const hitlPromptMd =
+      `${report.summaryMarkdown}\n\n---\n` +
+      `### 🛠️ Fase 3: Intervención Manual Requerida (HITL — Resolución de Errores)\n\n` +
+      `${pendingManual.reason}\n\n` +
+      `Por favor, **resuelve manualmente los errores indicados en tu workspace** (o aporta instrucciones concretas) y pulsa **Confirmar y Revalidar Fase 3** para volver a ejecutar el build y las pruebas unitarias.`
+
+    const qaHitlMsg = {
+      role: 'assistant' as const,
+      content: hitlPromptMd,
+      thought: `Fase 3 detenida tras ${totalRepairIterations} iteración(es) sin reducción de errores. Escalando a HITL de resolución manual.`,
+    }
+
+    if (state.sessionId) {
+      await updateSessionMetrics(state.sessionId, {
+        currentPhase: '3_COMPONENT_CONSTRUCTION',
+        status: SessionStatus.WAITING_APPROVAL,
+      }).catch(() => {})
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      qaHitlMsg,
+      `Fase 3 QA & Builder: resolución manual requerida (HITL) tras ${totalRepairIterations} iteración(es)`,
+      '3_COMPONENT_CONSTRUCTION',
+      undefined,
+      `Fase 3: QA Tester & Builder — HITL Requerido`,
+    )
+
+    if (state.sessionId) {
+      try {
+        await saveSdlcPhaseArtifact({
+          sessionId: state.sessionId,
+          phaseName: '3_QA_TESTER_BUILDER',
+          artifactTitle: `Informe QA Tester & Builder (HITL) — Ciclo #${cycleNumber}`,
+          artifactType: 'qa_build_report',
+          payload: report as unknown as Record<string, unknown>,
+          tags: ['qa_build', 'stagnated', 'hitl', `cycle:${cycleNumber}`],
+        })
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      componentsGraph: updatedComponentsGraph,
+      componentInterfaceDigests: updatedDigests,
+      qaBuildReport: report,
+      unitEvidences: updatedUnitEvidences,
+      activeComponentId: null,
+      activeSkill: 'QA_Tester_Builder',
+      currentPhase: '3_COMPONENT_CONSTRUCTION',
+      pendingManualResolutionHitl: pendingManual,
+      manualResolutionHitlResponse: null,
+      messages: [...state.messages, qaHitlMsg],
     }
   }
 
@@ -648,6 +1718,8 @@ export async function node_phase3_qa_builder(
   }
 
   return {
+    componentsGraph: updatedComponentsGraph,
+    componentInterfaceDigests: updatedDigests,
     qaBuildReport: report,
     unitEvidences: updatedUnitEvidences,
     activeComponentId: null,

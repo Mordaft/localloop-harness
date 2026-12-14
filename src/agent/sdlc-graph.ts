@@ -123,10 +123,13 @@ const workflow = new StateGraph(SDLCState)
   // Fase 2 Implementación vuelve siempre al scheduler hasta completar todos los componentes del DAG
   .addEdge('phase2_implement_component', 'component_scheduler')
 
-  // Fase 3 QA Tester & Builder -> Fase 4 (o retorno a scheduler si faltan componentes / pausa HITL asistida)
+  // Fase 3 QA Tester & Builder -> Fase 4 (o HITL resolución manual si se estancó / retorno a scheduler si faltan componentes / pausa HITL asistida)
   .addConditionalEdges('phase3_qa_builder', (state) => {
     if (state.pendingAssistedExecution) {
       return 'phase3_assisted_execution'
+    }
+    if (state.pendingManualResolutionHitl) {
+      return 'phase4_manual_resolution_hitl'
     }
     if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE') {
       return 'component_scheduler'

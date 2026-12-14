@@ -84,6 +84,10 @@ export interface SubagentEnrichmentContext {
   codingRules?: ProjectCodingRulesProfile
   learnedGuardrails?: LearnedGuardrail[]
   defaultMode?: SubagentWorkMode
+  /** Especificaciones originales por fichero guardadas en Fase 2 para hidratar automáticamente tareas en `mode: 'fix'`. */
+  persistedFileTaskSpecs?: Record<string, SubagentFileTaskInput>
+  /** Ficheros actuales del proyecto para detectar símbolos consumidos por otros módulos (guardrail anti-borrado en `mode: 'fix'`). */
+  projectFiles?: GeneratedComponentFile[]
   /** Timeout parametrizable para `sub_agent_working` (por defecto 30_000 ms). */
   workingTimeoutMs?: number
   signal?: AbortSignal
@@ -161,6 +165,10 @@ let globalWorkingTimeoutMsOverride: number | null = null
 
 export function setSubagentRunnerOverride(runner: SubagentCustomLlmRunner | null): void {
   customSubagentRunner = runner
+}
+
+export function hasSubagentRunnerOverride(): boolean {
+  return customSubagentRunner !== null
 }
 
 export function setSubagentWorkingTimeoutOverride(timeoutMs: number | null): void {
@@ -586,6 +594,99 @@ export function buildSubagentSystemPromptKey(systemPrompt: string): string {
   return `subagent_sys_${hashCodeSlice(systemPrompt)}`
 }
 
+function findPersistedSpecForPath(
+  targetPath: string | undefined,
+  persistedSpecs?: Record<string, SubagentFileTaskInput>,
+): SubagentFileTaskInput | undefined {
+  if (!targetPath || !persistedSpecs) return undefined
+  const norm = normalizePosixDir(targetPath)
+  if (persistedSpecs[norm]) return persistedSpecs[norm]
+  const lower = norm.toLowerCase()
+  for (const [k, v] of Object.entries(persistedSpecs)) {
+    if (normalizePosixDir(k).toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskInput {
+  return {
+    id_componente: task.id_componente,
+    ...(task.ruta_codigo ? { ruta_codigo: task.ruta_codigo } : {}),
+    ...(task.ruta_test ? { ruta_test: task.ruta_test } : {}),
+    ...(task.depends_on_files && task.depends_on_files.length > 0
+      ? { depends_on_files: [...task.depends_on_files] }
+      : {}),
+    ...(task.importaciones ? { importaciones: task.importaciones } : {}),
+    ...(task.interfaces_exportadas ? { interfaces_exportadas: task.interfaces_exportadas } : {}),
+    ...(task.metodos_publicos ? { metodos_publicos: task.metodos_publicos } : {}),
+    ...(task.responsabilidad_e_invariantes
+      ? { responsabilidad_e_invariantes: task.responsabilidad_e_invariantes }
+      : {}),
+    ...(task.casos_prueba_clave && task.casos_prueba_clave.length > 0
+      ? { casos_prueba_clave: [...task.casos_prueba_clave] }
+      : {}),
+    ...(task.limitaciones_lenguaje ? { limitaciones_lenguaje: task.limitaciones_lenguaje } : {}),
+    ...(task.lecciones_aprendidas ? { lecciones_aprendidas: task.lecciones_aprendidas } : {}),
+    ...(task.restricciones_especificas
+      ? { restricciones_especificas: task.restricciones_especificas }
+      : {}),
+  }
+}
+
+/**
+ * Escanea otros ficheros del proyecto para identificar qué símbolos exportados de `targetPath`
+ * están siendo importados por consumidores externos (evita borrados destructivos en `mode: 'fix'`).
+ */
+export function findConsumerImportedSymbols(
+  targetPath: string,
+  projectFiles?: GeneratedComponentFile[],
+): Array<{ consumerPath: string; symbols: string[] }> {
+  if (!targetPath || !projectFiles || projectFiles.length === 0) return []
+  const normTarget = normalizePosixDir(targetPath)
+  const normTargetNoExt = normTarget.replace(/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '').toLowerCase()
+  const normTargetLower = normTarget.toLowerCase()
+  const results: Array<{ consumerPath: string; symbols: string[] }> = []
+
+  const importRe = /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"](\.\.?\/[^'"]+)['"]/gm
+  for (const pf of projectFiles) {
+    if (!pf?.path || !pf.content) continue
+    const normConsumer = normalizePosixDir(pf.path)
+    if (normConsumer.toLowerCase() === normTargetLower) continue
+    if (!/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(normConsumer)) continue
+
+    const symbols = new Set<string>()
+    let m: RegExpExecArray | null
+    importRe.lastIndex = 0
+    while ((m = importRe.exec(pf.content)) !== null) {
+      const clause = (m[1] || '').trim()
+      const spec = (m[2] || '').trim()
+      const resolved = normalizePosixDir(resolveRelativePathFromFile(normConsumer, spec))
+      const resolvedNoExt = resolved.replace(/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '').toLowerCase()
+      if (resolved.toLowerCase() !== normTargetLower && resolvedNoExt !== normTargetNoExt) {
+        continue
+      }
+      const braceMatch = clause.match(/\{([\s\S]*?)\}/)
+      if (braceMatch?.[1]) {
+        for (const item of braceMatch[1].split(',')) {
+          const clean = item.replace(/^\s*type\s+/, '').trim()
+          const importedName = clean.split(/\s+as\s+/i)[0]?.trim()
+          if (importedName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(importedName)) {
+            symbols.add(importedName)
+          }
+        }
+      }
+      const defaultPart = clause.replace(/\{[\s\S]*?\}/, '').replace(/\*[\s\S]*$/, '').replace(/,/g, '').trim()
+      if (defaultPart && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(defaultPart)) {
+        symbols.add('default')
+      }
+    }
+    if (symbols.size > 0) {
+      results.push({ consumerPath: normConsumer, symbols: Array.from(symbols) })
+    }
+  }
+  return results
+}
+
 /**
  * Construye el prompt `system` (100% INMUTABLE por proyecto/componente para maximizar KV Cache sharing
  * entre los 2-4 slots paralelos) y el prompt `user` específico del fichero objetivo.
@@ -599,6 +700,7 @@ function buildSubagentPrompts(params: {
   existingSourceContent?: string
   existingTestContent?: string
   resolvedDependencies?: ResolvedDependencyContext[]
+  consumerRefs?: Array<{ consumerPath: string; symbols: string[] }>
   concurrencyLimit?: number
   compactMode?: boolean
 }): { systemPrompt: string; userPrompt: string; promptCacheKey: string } {
@@ -611,6 +713,7 @@ function buildSubagentPrompts(params: {
     existingSourceContent,
     existingTestContent,
     resolvedDependencies,
+    consumerRefs,
     concurrencyLimit = 2,
     compactMode = false,
   } = params
@@ -670,7 +773,7 @@ function buildSubagentPrompts(params: {
 
   const userParts: string[] = [
     `Componente: ${task.id_componente}`,
-    `Modo: ${mode === 'fix' ? 'REPARACIÓN DE ERRORES (Fase 5)' : 'CONSTRUCCIÓN (Fase 2)'}`,
+    `Modo: ${mode === 'fix' ? 'REPARACIÓN DE ERRORES (Preservando contratos y requisitos originales)' : 'CONSTRUCCIÓN (Fase 2)'}`,
     ...(sourcePath ? [`Fichero de código objetivo: ${sourcePath}`] : []),
     ...(testPath ? [`Fichero de pruebas unitarias objetivo: ${testPath}`] : []),
     `\n[FORMATO DE SALIDA EXACTO PARA ESTA TAREA]\n${expectedSections.join('\n\n')}`,
@@ -789,6 +892,19 @@ function buildSubagentPrompts(params: {
   }
 
   if (mode === 'fix') {
+    userParts.push(
+      `\n[REGLA ANTI-BORRADO OBLIGATORIA EN MODO FIX]\n` +
+        `- PROHIBIDO eliminar, renombrar, comentar o vaciar clases, funciones, tipos, propiedades, métodos públicos o casos de prueba (\`it.skip\`/\`describe.skip\`) declarados en el contrato original solo para silenciar errores de compilación o pruebas.\n` +
+        `- Corrige la causa raíz alineando tipos, imports, llamadas e invariantes con las firmas reales de sus dependencias y los consumidores del proyecto.`,
+    )
+    if (consumerRefs && consumerRefs.length > 0) {
+      const consumerLines = consumerRefs
+        .slice(0, 10)
+        .map((c) => `- \`${c.consumerPath}\` importa: ${c.symbols.map((s) => `\`${s}\``).join(', ')}`)
+      userParts.push(
+        `\n[SÍMBOLOS CONSUMIDOS POR OTROS FICHEROS — PROHIBIDO ELIMINAR O RENOMBRAR]\n${consumerLines.join('\n')}`,
+      )
+    }
     if (task.errores_a_corregir?.trim()) {
       userParts.push(
         `\n[ERRORES REPORTADOS A RESOLVER]\n${truncateForSubagentBudget(task.errores_a_corregir, maxFieldChars)}`,
@@ -1393,9 +1509,22 @@ export function validateGeneratedSubagentCode(params: {
   dependencyContents?: Map<string, string>
   codingRules?: ProjectCodingRulesProfile
   task?: SubagentFileTaskInput
+  existingContent?: string
+  requiredExportedSymbols?: string[]
 }): StaticSubagentValidationResult {
   const issues: string[] = []
-  const { filePath, kind, content, finishReason, unclosedMarker, dependencyContents, codingRules, task } = params
+  const {
+    filePath,
+    kind,
+    content,
+    finishReason,
+    unclosedMarker,
+    dependencyContents,
+    codingRules,
+    task,
+    existingContent,
+    requiredExportedSymbols,
+  } = params
 
   if (!content.trim() || !isValidSourceCodeForPath(filePath, content)) {
     issues.push(`El contenido generado para "${filePath}" está vacío o no es código fuente válido.`)
@@ -1748,6 +1877,33 @@ export function validateGeneratedSubagentCode(params: {
         }
       }
     }
+
+    // Guardrail anti-borrado en modo `fix`:
+    // 1) En ficheros fuente, prohibir eliminar símbolos exportados que siguen siendo importados por otros ficheros.
+    if (kind === 'source' && requiredExportedSymbols && requiredExportedSymbols.length > 0) {
+      const { valueSymbols, typeSymbols } = extractTsExportClassification(content)
+      const hasDefaultExport = /\bexport\s+default\b/.test(content)
+      const missingConsumed = requiredExportedSymbols.filter((sym) => {
+        if (sym === 'default') return !hasDefaultExport
+        return !valueSymbols.has(sym) && !typeSymbols.has(sym)
+      })
+      if (missingConsumed.length > 0) {
+        issues.push(
+          `Guardrail anti-borrado: eliminaste o renombraste símbolo(s) exportado(s) requeridos por otros ficheros del proyecto: ${missingConsumed.map((s) => `\`${s}\``).join(', ')}. Restaura esos exports manteniendo compatibilidad con sus consumidores.`,
+        )
+      }
+    }
+
+    // 2) En ficheros de test en modo `fix`, prohibir desactivar tests existentes con `.skip(` o `.todo(`.
+    if (kind === 'test' && existingContent && task?.mode === 'fix') {
+      const hadSkip = /\b(?:it|test|describe)\.(?:skip|todo)\s*\(/.test(existingContent)
+      const nowHasSkip = /\b(?:it|test|describe)\.(?:skip|todo)\s*\(/.test(content)
+      if (!hadSkip && nowHasSkip) {
+        issues.push(
+          'Guardrail anti-borrado: en modo fix no puedes desactivar pruebas unitarias con `.skip(...)` ni `.todo(...)` para silenciar fallos; corrige el código o la aserción preservando todos los tests activos.',
+        )
+      }
+    }
   }
 
   return {
@@ -1766,6 +1922,7 @@ export function validateGeneratedSubagentCode(params: {
 export class ComponentSubagentPool {
   private readonly jobsById = new Map<string, SubagentJobRecord>()
   private readonly jobIdsByFilePath = new Map<string, string>()
+  private readonly taskSpecsByPath = new Map<string, SubagentFileTaskInput>()
   private readonly enrichment: SubagentEnrichmentContext
   private seq = 0
   /** Cola serializada de respaldo para reintentos cuando falla un slot paralelo (KV overflow / 5xx / timeout). */
@@ -1890,10 +2047,21 @@ export class ComponentSubagentPool {
     }
 
     const jobId = `sub_${componentId.replace(/[^a-zA-Z0-9_-]+/g, '_')}_${++this.seq}`
-    const rawDependsOn: unknown[] = Array.isArray(rawInput.depends_on_files)
-      ? rawInput.depends_on_files
-      : typeof (rawInput.depends_on_files as unknown) === 'string'
-        ? String(rawInput.depends_on_files)
+
+    // En modo `fix`, hidratar automáticamente cualquier campo contractual omitido desde la especificación
+    // original persistida en Fase 2 (`persistedFileTaskSpecs`), evitando reparaciones sin contexto.
+    const persistedSpec =
+      mode === 'fix'
+        ? findPersistedSpecForPath(sourcePath, this.enrichment.persistedFileTaskSpecs) ||
+          findPersistedSpecForPath(testPath, this.enrichment.persistedFileTaskSpecs)
+        : undefined
+
+    const rawDependsOnInput =
+      rawInput.depends_on_files !== undefined ? rawInput.depends_on_files : persistedSpec?.depends_on_files
+    const rawDependsOn: unknown[] = Array.isArray(rawDependsOnInput)
+      ? rawDependsOnInput
+      : typeof (rawDependsOnInput as unknown) === 'string'
+        ? String(rawDependsOnInput)
             .split(/[,\n]+/)
             .map((s) => s.trim())
             .filter(Boolean)
@@ -1911,6 +2079,7 @@ export class ComponentSubagentPool {
       resolvedSourcePath: sourcePath,
       resolvedTestPath: testPath,
       dependsOnFiles,
+      hydratedFromPersistedSpec: Boolean(persistedSpec),
       projectRootDir: this.enrichment.projectRootDir,
       sourceDir: this.enrichment.sourceDir,
       testDir: this.enrichment.testDir,
@@ -1936,13 +2105,42 @@ export class ComponentSubagentPool {
     if (testPath) this.jobIdsByFilePath.set(testPath.toLowerCase(), jobId)
 
     const normalizedTask: SubagentFileTaskInput = {
+      ...(persistedSpec ? stripEphemeralFixFields(persistedSpec) : {}),
       ...rawInput,
-      id_componente: componentId,
+      id_componente: componentId || persistedSpec?.id_componente || 'unknown_component',
       mode,
       ruta_codigo: sourcePath,
       ruta_test: testPath,
       depends_on_files: dependsOnFiles,
+      ...(rawInput.importaciones ?? persistedSpec?.importaciones
+        ? { importaciones: rawInput.importaciones ?? persistedSpec?.importaciones }
+        : {}),
+      ...(rawInput.interfaces_exportadas ?? persistedSpec?.interfaces_exportadas
+        ? { interfaces_exportadas: rawInput.interfaces_exportadas ?? persistedSpec?.interfaces_exportadas }
+        : {}),
+      ...(rawInput.metodos_publicos ?? persistedSpec?.metodos_publicos
+        ? { metodos_publicos: rawInput.metodos_publicos ?? persistedSpec?.metodos_publicos }
+        : {}),
+      ...(rawInput.responsabilidad_e_invariantes ?? persistedSpec?.responsabilidad_e_invariantes
+        ? {
+            responsabilidad_e_invariantes:
+              rawInput.responsabilidad_e_invariantes ?? persistedSpec?.responsabilidad_e_invariantes,
+          }
+        : {}),
+      ...(rawInput.casos_prueba_clave ?? persistedSpec?.casos_prueba_clave
+        ? { casos_prueba_clave: rawInput.casos_prueba_clave ?? persistedSpec?.casos_prueba_clave }
+        : {}),
+      ...(rawInput.restricciones_especificas ?? persistedSpec?.restricciones_especificas
+        ? {
+            restricciones_especificas:
+              rawInput.restricciones_especificas ?? persistedSpec?.restricciones_especificas,
+          }
+        : {}),
     }
+
+    const contractSnapshot = stripEphemeralFixFields(normalizedTask)
+    if (sourcePath) this.taskSpecsByPath.set(normalizePosixDir(sourcePath), contractSnapshot)
+    if (testPath) this.taskSpecsByPath.set(normalizePosixDir(testPath), contractSnapshot)
 
     // Diferir un microtask para que todas las llamadas paralelas del mismo turno queden registradas
     // en `jobIdsByFilePath` antes de que `executeJob` resuelva sus `depends_on_files`.
@@ -2071,6 +2269,14 @@ export class ComponentSubagentPool {
     // Escalar el timeout de inactividad con la concurrencia para tolerar prefills en cola en LM Studio
     const requestTimeoutMs = Math.max(90_000, 60_000 + concurrencyLimit * 30_000)
 
+    const consumerRefs =
+      record.mode === 'fix' && kind === 'source'
+        ? findConsumerImportedSymbols(targetPath, this.enrichment.projectFiles)
+        : []
+    const requiredExportedSymbols = Array.from(
+      new Set(consumerRefs.flatMap((c) => c.symbols)),
+    )
+
     const buildPromptsForStep = (compactMode: boolean) =>
       buildSubagentPrompts({
         task,
@@ -2081,6 +2287,7 @@ export class ComponentSubagentPool {
         existingSourceContent: kind === 'source' ? existingContent : undefined,
         existingTestContent: kind === 'test' ? existingContent : undefined,
         resolvedDependencies,
+        consumerRefs,
         concurrencyLimit,
         compactMode,
       })
@@ -2229,6 +2436,8 @@ export class ComponentSubagentPool {
           dependencyContents: depContentMap,
           codingRules: this.enrichment.codingRules,
           task,
+          existingContent,
+          requiredExportedSymbols,
         })
       : {
           ok: false,
@@ -2287,6 +2496,8 @@ export class ComponentSubagentPool {
             dependencyContents: depContentMap,
             codingRules: this.enrichment.codingRules,
             task,
+            existingContent,
+            requiredExportedSymbols,
           })
           // Aceptar el reparado si pasa o si reduce el número de incidencias sin quedar vacío
           if (
@@ -2432,6 +2643,10 @@ export class ComponentSubagentPool {
 
       if (customSubagentRunner) {
         // Ruta determinista de pruebas unitarias con runner inyectado
+        const customConsumerRefs =
+          record.mode === 'fix' && record.sourcePath
+            ? findConsumerImportedSymbols(record.sourcePath, this.enrichment.projectFiles)
+            : []
         const { systemPrompt, userPrompt } = buildSubagentPrompts({
           task,
           mode: record.mode,
@@ -2441,6 +2656,7 @@ export class ComponentSubagentPool {
           existingSourceContent,
           existingTestContent,
           resolvedDependencies,
+          consumerRefs: customConsumerRefs,
         })
         const customRes = await customSubagentRunner({
           jobId: record.jobId,
@@ -2743,6 +2959,14 @@ export class ComponentSubagentPool {
       failedJobs,
       totalJobs: jobs.length,
     }
+  }
+
+  getTaskSpecsByPath(): Record<string, SubagentFileTaskInput> {
+    const out: Record<string, SubagentFileTaskInput> = {}
+    for (const [k, v] of this.taskSpecsByPath.entries()) {
+      out[k] = v
+    }
+    return out
   }
 
   getTotalJobCount(): number {

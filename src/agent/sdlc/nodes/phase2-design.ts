@@ -568,6 +568,8 @@ Pasos obligatorios:
       projectId: ownerProject?.projectId || comp.projectId,
       codingRules: ownerCodingRules,
       learnedGuardrails: state.learnedGuardrails,
+      persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+      projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
       defaultMode: isCrossComponentRemediation ? 'fix' : 'create',
     },
     defaultFallback: () => ({
@@ -775,6 +777,9 @@ Pasos obligatorios:
       ...(state.componentInterfaceDigests || {}),
       [compId]: componentDigest,
     },
+    ...(llmDesign.subagentTaskSpecsByPath && Object.keys(llmDesign.subagentTaskSpecsByPath).length > 0
+      ? { fileTaskSpecsByPath: llmDesign.subagentTaskSpecsByPath }
+      : {}),
     activeComponentId: null,
     activeSkill: 'ComponentTechnical_Designer',
     currentPhase: '2_TECHNICAL_DESIGN_GATE',

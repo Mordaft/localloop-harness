@@ -1962,9 +1962,18 @@ async function renderWorkspaceScreenImpl(
 
   // Identificar si estamos en una fase Human-in-the-Loop sincronizado con session.currentPhase
   const lastMessage = messages[messages.length - 1]?.content ?? ''
+  const pendingManualHitl = timelineModel?.pendingManualResolutionHitl ?? null
+  const isManualResolutionHitlWaiting =
+    !running &&
+    !isInterruptedMidRun &&
+    effectiveStatus !== SessionStatus.ERROR &&
+    !hasUnimplementedComponents &&
+    Boolean(pendingManualHitl)
+
   const isPhase4Waiting =
     !running &&
     !isInterruptedMidRun &&
+    !isManualResolutionHitlWaiting &&
     effectiveStatus !== SessionStatus.ERROR &&
     !hasUnimplementedComponents &&
     (effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
@@ -2009,6 +2018,7 @@ async function renderWorkspaceScreenImpl(
 
   const isPhase3Waiting =
     !running &&
+    !isManualResolutionHitlWaiting &&
     !isPhase4Waiting &&
     !isPhase1Waiting &&
     !isPhase1_5Waiting &&
@@ -2059,6 +2069,7 @@ async function renderWorkspaceScreenImpl(
     !isPhase1Waiting &&
     !isAssistedHitlWaiting &&
     !isPhase2GatekeeperWaiting &&
+    !isManualResolutionHitlWaiting &&
     !isPhase4Waiting &&
     messages.length > 0 &&
     (effectiveCurrentPhase !== 'COMPLETED' || hasUnimplementedComponents) &&
@@ -2905,6 +2916,63 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
+            <!-- WIDGET INTERACTIVO HITL RESOLUCIÓN MANUAL (FASE 3 QA & BUILD / ESTANCAMIENTO) -->
+            ${isManualResolutionHitlWaiting && pendingManualHitl
+      ? `
+                  <div id="hitl-manual-resolution-card" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
+                    <div class="flex items-start gap-3">
+                      <div class="text-amber-400 mt-0.5">
+                        ${heroIcon('wrench-screwdriver', 'h-5 w-5')}
+                      </div>
+                      <div class="space-y-1">
+                        <h3 class="font-display text-sm font-bold text-text-primary">Resolución Manual Requerida (Fase 3 · QA &amp; Build — HITL)</h3>
+                        <p class="text-xs text-text-muted">${escapeHtml(pendingManualHitl.reason)}</p>
+                      </div>
+                    </div>
+
+                    ${pendingManualHitl.repairHistorySummary && pendingManualHitl.repairHistorySummary.length > 0
+          ? `
+                      <div class="rounded-xl border border-border-default bg-bg-card p-3.5 text-xs text-text-secondary space-y-1">
+                        <p class="font-bold text-text-primary">Progresión del bucle de auto-reparación:</p>
+                        ${pendingManualHitl.repairHistorySummary.map((line) => `<p class="font-mono text-[11px]">• ${escapeHtml(line)}</p>`).join('')}
+                      </div>
+                    `
+          : ''
+        }
+
+                    ${pendingManualHitl.implicatedPaths.length > 0
+          ? `
+                      <div class="rounded-xl border border-border-default bg-bg-app p-3 text-xs text-text-secondary space-y-1">
+                        <p class="font-bold text-text-primary">Ficheros implicados:</p>
+                        <div class="flex flex-wrap gap-1.5">
+                          ${pendingManualHitl.implicatedPaths.map((p) => `<code class="rounded border border-border-default bg-bg-card px-2 py-0.5 font-mono text-[11px] text-amber-300">${escapeHtml(p)}</code>`).join('')}
+                        </div>
+                      </div>
+                    `
+          : ''
+        }
+
+                    <div class="space-y-1">
+                      <label for="hitl-manual-notes-textarea" class="block text-[11px] font-semibold text-text-secondary">
+                        Notas de resolución o cambios aplicados (opcional)
+                      </label>
+                      <textarea id="hitl-manual-notes-textarea" rows="3" placeholder="Describe brevemente qué has corregido en el workspace (o deja vacío y pulsa Confirmar para relanzar build y tests)..." class="w-full rounded-xl border border-border-default bg-bg-app p-3 text-xs text-text-primary outline-none focus:border-primary"></textarea>
+                    </div>
+
+                    <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-border-default">
+                      <button id="hitl-manual-reset-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
+                        ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                        <span>${i18n.common.restartFromScratch}</span>
+                      </button>
+                      <button id="hitl-manual-confirm-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition shadow-sm">
+                        <span>✅ Errores resueltos — Revalidar Fase 3 (QA &amp; Build)</span>
+                      </button>
+                    </div>
+                  </div>
+                `
+      : ''
+    }
+
             <!-- WIDGET INTERACTIVO HITL 2: FASE 4 (APROBACIÓN FORMAL DE NEGOCIO) -->
             ${isPhase4Waiting
       ? `
@@ -3737,6 +3805,18 @@ async function renderWorkspaceScreenImpl(
   root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', handleResumeSdlcClick)
   root.querySelector<HTMLButtonElement>('#header-resume-sdlc-btn')?.addEventListener('click', handleResumeSdlcClick)
   root.querySelector<HTMLButtonElement>('#btn-error-resume-sdlc')?.addEventListener('click', handleResumeSdlcClick)
+
+  // HITL Resolución Manual (Fase 3 QA & Build): confirmar corrección manual y revalidar Fase 3
+  root.querySelector<HTMLButtonElement>('#hitl-manual-confirm-btn')?.addEventListener('click', async () => {
+    const notesEl = root.querySelector<HTMLTextAreaElement>('#hitl-manual-notes-textarea')
+    const notes = notesEl?.value.trim() || 'Errores resueltos manualmente en el workspace. Revalidar Fase 3.'
+    await dispatchHumanTurnAndRun(notes)
+  })
+  root.querySelector<HTMLButtonElement>('#hitl-manual-reset-btn')?.addEventListener('click', async () => {
+    if (window.confirm(i18n.common.resetProcessConfirm)) {
+      await dispatchHumanTurnAndRun('/reset')
+    }
+  })
 
   // Vincular carpeta desde el banner de advertencia si no estaba vinculada
   root.querySelector<HTMLButtonElement>('#btn-banner-link-workspace')?.addEventListener('click', async () => {

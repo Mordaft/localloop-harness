@@ -228,13 +228,17 @@ export function resolveStalledSdlcRecovery(
 
   const pendingManualResolutionHitl = storedValues.pendingManualResolutionHitl
   if (
-    phase === '4_E2E_BUSINESS_AUDIT' &&
+    (phase === '3_COMPONENT_CONSTRUCTION' || phase === '4_E2E_BUSINESS_AUDIT') &&
     !hasUnimplementedComponents &&
     pendingManualResolutionHitl &&
     updatePayload.manualResolutionHitlResponse
   ) {
     return {
-      asNode: 'phase4_business_compile',
+      asNode:
+        pendingManualResolutionHitl.sourcePhase === '3_COMPONENT_CONSTRUCTION' ||
+        phase === '3_COMPONENT_CONSTRUCTION'
+          ? 'phase3_qa_builder'
+          : 'phase4_business_compile',
       patch: {
         ...updatePayload,
         pendingManualResolutionHitl,
@@ -546,7 +550,7 @@ export async function executeSessionTurn(
           updatePayload.businessApproval = null
         } else if (
           pendingManualResolutionHitl &&
-          currentPhase === '4_E2E_BUSINESS_AUDIT' &&
+          (currentPhase === '3_COMPONENT_CONSTRUCTION' || currentPhase === '4_E2E_BUSINESS_AUDIT') &&
           trimmedPrompt
         ) {
           updatePayload.manualResolutionHitlResponse = {
@@ -762,7 +766,7 @@ export async function executeSessionTurn(
       } else if (
         (finalState.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
           finalState.currentPhase === '1_5_PROJECT_SCAFFOLDING') &&
-        Boolean(finalState.pendingAssistedExecution)
+        (Boolean(finalState.pendingAssistedExecution) || Boolean(finalState.pendingManualResolutionHitl))
       ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (

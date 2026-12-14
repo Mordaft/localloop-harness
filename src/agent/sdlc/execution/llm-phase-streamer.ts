@@ -283,6 +283,7 @@ export async function streamLlmPhase(params: {
   toolCalls: ParsedToolCall[]
   subagentDeliverables: SubagentComponentDeliverable[]
   subagentFiles?: GeneratedComponentFile[]
+  subagentTaskSpecsByPath?: Record<string, SubagentFileTaskInput>
   subagentSummaryLines?: string[]
   usedFallback?: boolean
   tokenUsage: {
@@ -1430,6 +1431,7 @@ export async function streamLlmPhase(params: {
         toolCalls: allExecutedToolCalls,
         subagentDeliverables,
         subagentFiles,
+        subagentTaskSpecsByPath: getActiveSubagentPool()?.getTaskSpecsByPath() || {},
         subagentSummaryLines: collectedSubagentSummaryLines,
         usedFallback: false,
         tokenUsage: {
@@ -1520,6 +1522,7 @@ export async function streamLlmPhase(params: {
     toolCalls: [],
     subagentDeliverables: [],
     subagentFiles: [],
+    subagentTaskSpecsByPath: {},
     subagentSummaryLines: [],
     usedFallback: true,
     tokenUsage: {

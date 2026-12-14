@@ -422,6 +422,8 @@ ${
             ...(state.learnedGuardrails || []),
             ...(learnedFromRca ? [learnedFromRca] : []),
           ],
+          persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+          projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
           defaultMode: 'fix',
         }
       : undefined,
