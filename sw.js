@@ -1,4 +1,4 @@
-const SW_VERSION = '1797240247031'
+const SW_VERSION = '1797249720972'
 const CACHE_NAME = `localloop-shell-${SW_VERSION}`
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './favicon.svg']
 
