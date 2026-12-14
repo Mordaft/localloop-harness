@@ -311,10 +311,23 @@ export async function node_phase3_qa_builder(
   state: SDLCStateType,
 ): Promise<Partial<SDLCStateType>> {
   const cycleNumber = (state.phase5RcaCycles ?? 0) + 1
+  const allComponents = Object.values(state.componentsGraph || {})
+  const unimplementedComponents = allComponents.filter((c) => c.status !== 'VERIFIED')
+  if (allComponents.length > 0 && unimplementedComponents.length > 0) {
+    trace(
+      `[SDLCGraph] Fase 3 (QA Tester & Builder) bloqueada: aún hay ${unimplementedComponents.length}/${allComponents.length} componente(s) sin implementar en Fase 2 (${unimplementedComponents.map((c) => `${c.id}:${c.status}`).join(', ')}). Retornando al scheduler de Fase 2...`,
+    )
+    return {
+      qaBuildReport: null,
+      activeComponentId: null,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
   trace(`[SDLCGraph] Fase 3 (QA Tester & Builder): Iniciando ciclo global #${cycleNumber}...`)
 
   // Recolectar todos los ficheros generados por los componentes de Fase 2 / corregidos en Fase 5
-  const allComponents = Object.values(state.componentsGraph || {})
   const allFiles: GeneratedComponentFile[] = []
   const seenPaths = new Set<string>()
   for (const comp of allComponents) {

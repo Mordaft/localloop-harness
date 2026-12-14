@@ -1,6 +1,6 @@
 import { END, START, StateGraph } from '@langchain/langgraph'
 import { getSharedIndexedDBSaver } from '../memory/indexeddb-saver'
-import { SDLCState } from './sdlc-state'
+import { MAX_PHASE5_RCA_CYCLES, SDLCState } from './sdlc-state'
 import {
   buildLiveSdlcTimeline,
   withActivityTimeline,
@@ -102,19 +102,19 @@ const workflow = new StateGraph(SDLCState)
     if (state.currentPhase === '1_5_PROJECT_SCAFFOLDING') {
       return 'phase1_5_scaffolding'
     }
-    if (state.currentPhase === '4_E2E_BUSINESS_AUDIT') {
+    const comps = Object.values(state.componentsGraph || {})
+    const hasUnimplemented = comps.length > 0 && comps.some((c) => c.status !== 'VERIFIED')
+    if (state.currentPhase === '4_E2E_BUSINESS_AUDIT' && !hasUnimplemented) {
       return 'phase4_e2e_runner'
     }
-    if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && !state.activeComponentId) {
+    if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && !state.activeComponentId && !hasUnimplemented) {
       return 'phase3_qa_builder'
     }
     if (state.activeComponentId) {
       return 'phase2_implement_component'
     }
-    const unresolvedFailed = Object.values(state.componentsGraph || {}).find(
-      (c) => c.status === 'FAILED',
-    )
-    if (unresolvedFailed) {
+    const unresolvedFailed = comps.find((c) => c.status === 'FAILED')
+    if (unresolvedFailed && (state.phase5RcaCycles ?? 0) < MAX_PHASE5_RCA_CYCLES) {
       return 'phase5_resilience'
     }
     return END
@@ -123,10 +123,13 @@ const workflow = new StateGraph(SDLCState)
   // Fase 2 Implementación vuelve siempre al scheduler hasta completar todos los componentes del DAG
   .addEdge('phase2_implement_component', 'component_scheduler')
 
-  // Fase 3 QA Tester & Builder -> Fase 4 (o pausa HITL asistida si aplica)
+  // Fase 3 QA Tester & Builder -> Fase 4 (o retorno a scheduler si faltan componentes / pausa HITL asistida)
   .addConditionalEdges('phase3_qa_builder', (state) => {
     if (state.pendingAssistedExecution) {
       return 'phase3_assisted_execution'
+    }
+    if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE') {
+      return 'component_scheduler'
     }
     return 'phase4_e2e_runner'
   })
@@ -137,6 +140,11 @@ const workflow = new StateGraph(SDLCState)
     }
     if (!state.phase1_5ScaffoldingCompleted && !state.activeComponentId) {
       return 'phase1_5_scaffolding'
+    }
+    const comps = Object.values(state.componentsGraph || {})
+    const hasUnimplemented = comps.length > 0 && comps.some((c) => c.status !== 'VERIFIED')
+    if (hasUnimplemented) {
+      return 'component_scheduler'
     }
     return 'phase3_qa_builder'
   })
@@ -169,10 +177,15 @@ const workflow = new StateGraph(SDLCState)
     return 'phase3_qa_builder'
   })
 
-  // Camino 2: Fase 5 RCA & Resolución -> vuelve a Fase 3 QA & Builder (o Fase 1 si es cambio de negocio)
+  // Camino 2: Fase 5 RCA & Resolución -> vuelve a scheduler (si faltan componentes) o Fase 3 QA & Builder (o Fase 1 si es cambio de negocio)
   .addConditionalEdges('phase5_resilience', (state) => {
+    if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE') {
+      return 'component_scheduler'
+    }
     if (state.currentPhase === '3_COMPONENT_CONSTRUCTION') {
-      return 'phase3_qa_builder'
+      const comps = Object.values(state.componentsGraph || {})
+      const hasUnimplemented = comps.length > 0 && comps.some((c) => c.status !== 'VERIFIED')
+      return hasUnimplemented ? 'component_scheduler' : 'phase3_qa_builder'
     }
     return 'phase1_strategy_and_plan'
   })

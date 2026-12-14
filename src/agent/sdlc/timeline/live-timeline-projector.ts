@@ -282,6 +282,8 @@ export function withActivityTimeline<TState extends SDLCStateType>(
       let verificationRoute: SdlcActivityEntry['verificationRoute']
       let label = meta.label
       let summary = ''
+      let entryPhase: SdlcPhase = meta.phase
+      let skipRecording = false
 
       if (isUnitRemediation) {
         label = `Auto-reparación #${Math.max(1, attempt - 1)}`
@@ -331,13 +333,30 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           }
           summary = ev.resumen || 'Pruebas unitarias verificadas.'
         }
+      } else if (nodeName === 'phase3_qa_builder') {
+        if (result.currentPhase === '2_TECHNICAL_DESIGN_GATE' && !result.qaBuildReport) {
+          skipRecording = true
+        } else if (result.qaBuildReport) {
+          verificationRoute = result.qaBuildReport.usedTether ? 'tether_cli' : 'js_sandbox'
+          status = result.qaBuildReport.passed ? 'completed' : 'failed'
+          summary = result.qaBuildReport.passed
+            ? `Ciclo #${result.qaBuildReport.cycleNumber}: build limpio y pruebas unitarias superadas.`
+            : `Ciclo #${result.qaBuildReport.cycleNumber}: ${result.qaBuildReport.allErrors.length} error(es) detectado(s).`
+        }
       } else if (nodeName === 'phase3_assisted_execution') {
+        const isPhase1_5Assisted =
+          result.currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
+          state.currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
+          state.pendingAssistedExecution?.phase === '1_5_PROJECT_SCAFFOLDING'
+        if (isPhase1_5Assisted) {
+          entryPhase = '1_5_PROJECT_SCAFFOLDING'
+        }
         status = result.pendingAssistedExecution ? 'waiting' : 'completed'
         verificationRoute =
           state.assistedExecutionResponse?.mode === 'tether_connected' ? 'tether_cli' : 'assisted_hitl'
         summary = result.pendingAssistedExecution
-          ? `Esperando conexión Tether o salida manual para ${effectiveCompId || 'componente'}.`
-          : `Respuesta asistida procesada (${state.assistedExecutionResponse?.mode || 'HITL'}).`
+          ? `Esperando conexión Tether o salida manual para ${isPhase1_5Assisted ? 'Fase 1.5 (Scaffolding)' : effectiveCompId || 'componente'}.`
+          : `Respuesta asistida procesada (${state.assistedExecutionResponse?.mode || 'HITL'}${isPhase1_5Assisted ? ' · Fase 1.5' : ''}).`
       } else if (nodeName === 'phase4_e2e_runner') {
         const e2e = result.e2eEvidences
         summary = e2e?.allAssertionsPassed
@@ -403,7 +422,7 @@ export function withActivityTimeline<TState extends SDLCStateType>(
 
       // Omitir el nodo técnico `component_scheduler` del timeline visual salvo que no haya otros registros,
       // para evitar ruido excesivo entre componentes.
-      const shouldRecord = nodeName !== 'component_scheduler'
+      const shouldRecord = nodeName !== 'component_scheduler' && !skipRecording
 
       const nextIteration =
         nodeName === 'phase5_resilience' ? currentIteration + 1 : currentIteration
@@ -421,7 +440,7 @@ export function withActivityTimeline<TState extends SDLCStateType>(
         id: entryId,
         nodeName,
         label,
-        phase: meta.phase,
+        phase: entryPhase,
         iteration: currentIteration,
         kind,
         status,
@@ -935,7 +954,22 @@ export function buildLiveSdlcTimeline(
       )
 
       // Fase 1.5: Scaffolding por Proyecto (entre Fase 1 y Fase 2)
-      const p15Entries = iterEntries.filter((e) => e.phase === '1_5_PROJECT_SCAFFOLDING')
+      // Re-clasifica también entradas históricas de `phase3_assisted_execution` sin componente ejecutadas durante Fase 1.5
+      const firstPhase2StartMs = iterEntries
+        .filter((e) => e.phase === '2_TECHNICAL_DESIGN_GATE' || Boolean(e.componentId))
+        .map((e) => parseIsoMs(e.startedAt))
+        .filter((x): x is number => x !== undefined)
+        .reduce<number | undefined>((min, v) => (min === undefined ? v : Math.min(min, v)), undefined)
+      const isLegacyPhase1_5Assisted = (e: SdlcActivityEntry): boolean => {
+        if (e.nodeName !== 'phase3_assisted_execution' || e.componentId) return false
+        if (e.phase === '1_5_PROJECT_SCAFFOLDING') return true
+        if (e.summary && /fase\s*1\.5|scaffolding/i.test(e.summary)) return true
+        const sMs = parseIsoMs(e.startedAt)
+        return firstPhase2StartMs !== undefined && sMs !== undefined && sMs <= firstPhase2StartMs
+      }
+      const p15Entries = iterEntries.filter(
+        (e) => e.phase === '1_5_PROJECT_SCAFFOLDING' || isLegacyPhase1_5Assisted(e),
+      )
       if (
         p15Entries.length > 0 ||
         currentPhase === '1_5_PROJECT_SCAFFOLDING' ||
@@ -1172,39 +1206,72 @@ export function buildLiveSdlcTimeline(
     }
 
     // Fase 3: QA Tester & Builder (global, posterior a todas las implementaciones de Fase 2)
-    const p3QaEntries = iterEntries.filter(
+    const hasUnimplementedComponents =
+      effectiveComponents.length > 0 && effectiveComponents.some((c) => c.status !== 'VERIFIED')
+    const iterFirstPhase2StartMs = iterEntries
+      .filter((e) => e.phase === '2_TECHNICAL_DESIGN_GATE' || Boolean(e.componentId))
+      .map((e) => parseIsoMs(e.startedAt))
+      .filter((x): x is number => x !== undefined)
+      .reduce<number | undefined>((min, v) => (min === undefined ? v : Math.min(min, v)), undefined)
+    const isPhase1_5AssistedHitl = (e: SdlcActivityEntry): boolean => {
+      if (e.nodeName !== 'phase3_assisted_execution' || e.componentId) return false
+      if (e.phase === '1_5_PROJECT_SCAFFOLDING') return true
+      if (e.summary && /fase\s*1\.5|scaffolding/i.test(e.summary)) return true
+      const sMs = parseIsoMs(e.startedAt)
+      return iterFirstPhase2StartMs !== undefined && sMs !== undefined && sMs <= iterFirstPhase2StartMs
+    }
+    const rawP3QaEntries = iterEntries.filter(
       (e) =>
         e.nodeName === 'phase3_qa_builder' ||
-        (e.phase === '3_COMPONENT_CONSTRUCTION' && !e.componentId),
+        (e.nodeName === 'phase3_assisted_execution' &&
+          !e.componentId &&
+          !isPhase1_5AssistedHitl(e) &&
+          !hasUnimplementedComponents),
     )
+    const qaReport = safeState.qaBuildReport
+    const p3QaEntries =
+      iter === maxIter && qaReport && !qaReport.passed && rawP3QaEntries.length > 0
+        ? rawP3QaEntries.map((entry, idx) =>
+            idx === rawP3QaEntries.length - 1 && entry.status === 'completed'
+              ? { ...entry, status: 'failed' as SdlcActivityStatus }
+              : entry,
+          )
+        : rawP3QaEntries
     if (iter === maxIter || p3QaEntries.length > 0) {
-      const qaReport = safeState.qaBuildReport
       const p3Status: SdlcActivityStatus =
-        safeState.pendingAssistedExecution && currentPhase === '3_COMPONENT_CONSTRUCTION'
+        safeState.pendingAssistedExecution &&
+        currentPhase === '3_COMPONENT_CONSTRUCTION' &&
+        !hasUnimplementedComponents
           ? 'waiting'
-          : currentPhase === '3_COMPONENT_CONSTRUCTION' && !activeComponentId
-            ? 'running'
-            : qaReport
-              ? qaReport.passed
-                ? 'completed'
-                : 'failed'
-              : currentPhase === '4_E2E_BUSINESS_AUDIT' ||
-                  currentPhase === '5_STRATEGIC_RESILIENCE' ||
-                  currentPhase === '6_DOCUMENTATION_PROJECTION' ||
-                  currentPhase === 'COMPLETED'
-                ? 'completed'
-                : 'planned'
-      const p3Subtitle = qaReport
-        ? qaReport.passed
-          ? `Ciclo #${qaReport.cycleNumber}: build limpio y todas las pruebas unitarias superadas`
-          : `Ciclo #${qaReport.cycleNumber}: ${qaReport.allErrors.length} error(es) reportados a Fase 4`
-        : 'Resolución de dependencias en manifiestos vía Tether, build limpio global y suite completa de pruebas unitarias'
+          : hasUnimplementedComponents
+            ? qaReport && !qaReport.passed
+              ? 'failed'
+              : 'planned'
+            : currentPhase === '3_COMPONENT_CONSTRUCTION' && !activeComponentId
+              ? 'running'
+              : qaReport
+                ? qaReport.passed
+                  ? 'completed'
+                  : 'failed'
+                : currentPhase === '4_E2E_BUSINESS_AUDIT' ||
+                    currentPhase === '5_STRATEGIC_RESILIENCE' ||
+                    currentPhase === '6_DOCUMENTATION_PROJECTION' ||
+                    currentPhase === 'COMPLETED'
+                  ? 'completed'
+                  : 'planned'
+      const p3Subtitle = hasUnimplementedComponents
+        ? `Pendiente: faltan ${effectiveComponents.filter((c) => c.status !== 'VERIFIED').length} componente(s) por implementar en Fase 2`
+        : qaReport
+          ? qaReport.passed
+            ? `Ciclo #${qaReport.cycleNumber}: build limpio y todas las pruebas unitarias superadas`
+            : `Ciclo #${qaReport.cycleNumber}: ${qaReport.allErrors.length} error(es) reportados a Fase 4`
+          : 'Resolución de dependencias en manifiestos vía Tether, build limpio global y suite completa de pruebas unitarias'
       addPhaseLane(
         `iter${iter}:phase3-qa`,
         'Fase 3 · QA Tester & Builder',
         p3Subtitle,
         '3_COMPONENT_CONSTRUCTION',
-        p3QaEntries,
+        hasUnimplementedComponents ? [] : p3QaEntries,
         p3Status,
         3,
         7,

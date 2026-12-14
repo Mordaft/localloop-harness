@@ -1,11 +1,12 @@
 import { trace } from '../../../diagnostics'
 import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
-import type {
-  ComponentInterfaceDigest,
-  GeneratedComponentFile,
-  ProjectProgressEvent,
-  RcaDiagnosis,
-  SDLCStateType,
+import {
+  MAX_PHASE5_RCA_CYCLES,
+  type ComponentInterfaceDigest,
+  type GeneratedComponentFile,
+  type ProjectProgressEvent,
+  type RcaDiagnosis,
+  type SDLCStateType,
 } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
@@ -481,7 +482,30 @@ ${
         })
       }
     }
+  } else if (isTechnicalFixMode && nextCycleCount <= MAX_PHASE5_RCA_CYCLES) {
+    // Si Fase 5 fue invocada desde Fase 2 por un componente FAILED y los sub-agentes no escribieron ficheros,
+    // devolver los componentes FAILED a READY para que el scheduler reintente su implementación en Fase 2
+    // con la nueva lección aprendida, evitando saltar prematuramente a Fase 3 con componentes sin implementar.
+    for (const [cid, cNode] of Object.entries(updatedGraph)) {
+      if (cNode.status === 'FAILED') {
+        updatedGraph[cid] = { ...cNode, status: 'READY' }
+      }
+    }
   }
+
+  const allUpdatedComponents = Object.values(updatedGraph)
+  const hasUnimplementedComponents =
+    allUpdatedComponents.length > 0 && allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
+  const nextTechnicalPhase: SDLCStateType['currentPhase'] = isTechnicalFixMode
+    ? hasUnimplementedComponents
+      ? '2_TECHNICAL_DESIGN_GATE'
+      : '3_COMPONENT_CONSTRUCTION'
+    : '1_STRATEGY_AND_PLAN'
+  const nextTechnicalSkill = isTechnicalFixMode
+    ? hasUnimplementedComponents
+      ? 'ComponentTechnical_Designer'
+      : 'QA_Tester_Builder'
+    : 'GovernanceProject_Planner'
 
   const fixSummaryLines = llmResilience.subagentSummaryLines || []
   const fixSummaryBlock =
@@ -527,7 +551,9 @@ ${
     timestamp: new Date().toISOString(),
     type: 'BACKLOG_UPDATED',
     evidenceSummary: isTechnicalFixMode
-      ? `Fase 5 RCA (ciclo #${nextCycleCount}): corregidos ${fixedFiles.length} fichero(s); retornando a Fase 3 QA & Builder.`
+      ? hasUnimplementedComponents
+        ? `Fase 5 RCA (ciclo #${nextCycleCount}): corregidos ${fixedFiles.length} fichero(s); retornando a Fase 2 para completar los componentes pendientes antes de Fase 3.`
+        : `Fase 5 RCA (ciclo #${nextCycleCount}): corregidos ${fixedFiles.length} fichero(s); retornando a Fase 3 QA & Builder.`
       : `Nueva historia de remediación agregada al backlog tras RCA: ${derivedRca.newBacklogItem!.title}`,
   }
 
@@ -535,7 +561,9 @@ ${
     state.sessionId,
     resilienceMsg,
     isTechnicalFixMode
-      ? `Fase 5 RCA (ciclo #${nextCycleCount}): ${fixedFiles.length} fichero(s) corregido(s), revalidando en Fase 3...`
+      ? hasUnimplementedComponents
+        ? `Fase 5 RCA (ciclo #${nextCycleCount}): retornando a Fase 2 para implementar componentes pendientes...`
+        : `Fase 5 RCA (ciclo #${nextCycleCount}): ${fixedFiles.length} fichero(s) corregido(s), revalidando en Fase 3...`
       : 'Ejecutando bucle de resiliencia RCA hacia Fase 1...',
     '5_STRATEGIC_RESILIENCE',
   )
@@ -578,8 +606,8 @@ ${
     progressEvents: [...(state.progressEvents || []), progressEvent],
     phaseEphemeralContext: {},
     messages: [...state.messages, resilienceMsg],
-    currentPhase: isTechnicalFixMode ? '3_COMPONENT_CONSTRUCTION' : '1_STRATEGY_AND_PLAN',
+    currentPhase: nextTechnicalPhase,
     activeComponentId: null,
-    activeSkill: isTechnicalFixMode ? 'QA_Tester_Builder' : 'GovernanceProject_Planner',
+    activeSkill: nextTechnicalSkill,
   }
 }

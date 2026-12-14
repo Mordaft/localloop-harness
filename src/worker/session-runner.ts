@@ -202,8 +202,37 @@ export function resolveStalledSdlcRecovery(
     }
   }
 
+  const rawGraph = (storedValues.componentsGraph || {}) as Record<string, any>
+  const recoveredGraph: Record<string, any> = {}
+  const repairCounts = { ...((storedValues.componentRepairCounts || {}) as Record<string, number>) }
+  let hasUnimplementedComponents = false
+
+  for (const [id, comp] of Object.entries(rawGraph)) {
+    const copy = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
+    if (
+      copy.status === 'IN_DESIGN' ||
+      copy.status === 'DESIGN_APPROVED' ||
+      copy.status === 'IN_BUILD' ||
+      copy.status === 'IN_DEVELOPMENT' ||
+      copy.status === 'UNIT_TESTING' ||
+      copy.status === 'FAILED'
+    ) {
+      copy.status = 'READY'
+      repairCounts[id] = 0
+    }
+    if (copy.status !== 'VERIFIED') {
+      hasUnimplementedComponents = true
+    }
+    recoveredGraph[id] = copy
+  }
+
   const pendingManualResolutionHitl = storedValues.pendingManualResolutionHitl
-  if (phase === '4_E2E_BUSINESS_AUDIT' && pendingManualResolutionHitl && updatePayload.manualResolutionHitlResponse) {
+  if (
+    phase === '4_E2E_BUSINESS_AUDIT' &&
+    !hasUnimplementedComponents &&
+    pendingManualResolutionHitl &&
+    updatePayload.manualResolutionHitlResponse
+  ) {
     return {
       asNode: 'phase4_business_compile',
       patch: {
@@ -214,18 +243,12 @@ export function resolveStalledSdlcRecovery(
     }
   }
 
-  if (phase === '2_TECHNICAL_DESIGN_GATE' || phase === '3_COMPONENT_CONSTRUCTION') {
-    if (storedValues.pendingPhase2GatekeeperHitl && updatePayload.phase2GatekeeperHitlResponse) {
-      return {
-        asNode: 'phase2_gatekeeper',
-        patch: {
-          ...updatePayload,
-          pendingPhase2GatekeeperHitl: storedValues.pendingPhase2GatekeeperHitl,
-          activeComponentId: storedValues.pendingPhase2GatekeeperHitl.componentId || storedValues.activeComponentId,
-        },
-        description: `Procesando decisión HITL del Gatekeeper (Fase 2.2) para ${storedValues.pendingPhase2GatekeeperHitl.componentId || ''}.`,
-      }
-    }
+  if (
+    phase === '2_TECHNICAL_DESIGN_GATE' ||
+    phase === '3_COMPONENT_CONSTRUCTION' ||
+    ((phase === '4_E2E_BUSINESS_AUDIT' || phase === '5_STRATEGIC_RESILIENCE') &&
+      hasUnimplementedComponents)
+  ) {
     if (storedValues.pendingAssistedExecution && updatePayload.assistedExecutionResponse) {
       return {
         asNode: 'phase3_assisted_execution',
@@ -235,29 +258,6 @@ export function resolveStalledSdlcRecovery(
           activeComponentId: storedValues.activeComponentId,
         },
         description: `Reanudando pruebas unitarias asistidas del componente ${storedValues.activeComponentId || ''}.`,
-      }
-    }
-
-    const rawGraph = (storedValues.componentsGraph || {}) as Record<string, any>
-    const recoveredGraph: Record<string, any> = {}
-    const repairCounts = { ...((storedValues.componentRepairCounts || {}) as Record<string, number>) }
-    let hasReady = false
-
-    for (const [id, comp] of Object.entries(rawGraph)) {
-      const copy = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
-      if (copy.status === 'IN_DESIGN' || copy.status === 'IN_DEVELOPMENT' || copy.status === 'UNIT_TESTING') {
-        copy.status = 'READY'
-      }
-      if (copy.status === 'READY') hasReady = true
-      recoveredGraph[id] = copy
-    }
-
-    if (!hasReady) {
-      for (const [id, comp] of Object.entries(recoveredGraph)) {
-        if (comp.status === 'FAILED') {
-          comp.status = 'READY'
-          repairCounts[id] = 0
-        }
       }
     }
 
@@ -271,8 +271,25 @@ export function resolveStalledSdlcRecovery(
         componentRepairCounts: repairCounts,
         activeComponentId: null,
         pendingAssistedExecution: null,
+        pendingManualResolutionHitl: null,
+        ...(hasUnimplementedComponents
+          ? {
+              qaBuildReport: null,
+              e2eEvidences: null,
+              businessApproval: null,
+              phase5RcaCycles: 0,
+              currentPhase: '2_TECHNICAL_DESIGN_GATE',
+              activeSkill: 'ComponentTechnical_Designer',
+            }
+          : {
+              qaBuildReport: null,
+              currentPhase: '3_COMPONENT_CONSTRUCTION',
+              activeSkill: 'QA_Tester_Builder',
+            }),
       },
-      description: 'Reanudando planificador de componentes (Fase 2/3) desde el último estado verificado.',
+      description: hasUnimplementedComponents
+        ? 'Reanudando implementación de componentes pendientes en Fase 2 antes de ejecutar Fase 3 (QA Tester & Builder).'
+        : 'Reanudando Fase 3 (QA Tester & Builder) desde el último estado verificado.',
     }
   }
 
@@ -592,6 +609,24 @@ export async function executeSessionTurn(
         return updatePayload
       }
 
+      const HITL_INTERRUPT_NODES = new Set([
+        'phase0_process_discovery',
+        'phase1_confirm_framework',
+        'phase3_assisted_execution',
+        'phase4_business_decision',
+        'phase4_manual_resolution_hitl',
+      ])
+      const storedComps = Object.values((storedValues.componentsGraph || {}) as Record<string, any>)
+      const hasUnimplementedStoredComponents =
+        storedComps.length > 0 && storedComps.some((c) => c?.status !== 'VERIFIED')
+      const isWaitingAtHitlInterrupt = pendingNextNodes.some((n) => HITL_INTERRUPT_NODES.has(n))
+      const isPhase4HitlWithMissingComponents =
+        (pendingNextNodes.includes('phase4_business_decision') ||
+          pendingNextNodes.includes('phase4_manual_resolution_hitl')) &&
+        hasUnimplementedStoredComponents
+      const canResumeDirectHitl =
+        hasPendingNodes && isWaitingAtHitlInterrupt && !isPhase4HitlWithMissingComponents
+
       let finalState: any
       if (isForcePhase4Cmd && hasStoredState) {
         // Relanzamiento forzado de Fase 4: reenganchamos en `component_scheduler` con `currentPhase = '4_E2E_BUSINESS_AUDIT'`
@@ -623,8 +658,8 @@ export async function executeSessionTurn(
         })
         await compiledSDLCGraph.updateState(threadConfig, forcePhase4Patch, 'component_scheduler')
         finalState = await compiledSDLCGraph.invoke(null, threadConfig)
-      } else if (hasPendingNodes) {
-        // Checkpoint activo con nodos pendientes en `next`: actualizar estado y reanudar directamente.
+      } else if (canResumeDirectHitl) {
+        // Checkpoint activo en pausa HITL intencional: actualizar estado y reanudar directamente.
         const updatePayload = buildResumeUpdatePayload()
         // En pausas HITL de Fase 1.5 (interruptBefore phase3_assisted_execution), atribuir explícitamente
         // la actualización a `phase1_5_scaffolding` evita ambigüedad de `asNode` en LangGraph y preserva el cursor.
@@ -638,16 +673,17 @@ export async function executeSessionTurn(
           await compiledSDLCGraph.updateState(threadConfig, updatePayload)
         }
         finalState = await compiledSDLCGraph.invoke(null, threadConfig)
-      } else if (hasStoredState && currentPhase !== 'COMPLETED') {
-        // Checkpoint detenido sin nodos pendientes (`next: []`) antes de COMPLETED
-        // (p. ej. tras error en nodo, recarga de página o parada prematura en END).
-        // Reenganchamos explícitamente el nodo de origen (`asNode`) para que LangGraph
-        // recalcule `next` y ejecute la continuación real en lugar de terminar en vacío.
+      } else if (hasStoredState && (currentPhase !== 'COMPLETED' || hasUnimplementedStoredComponents)) {
+        // Checkpoint detenido o interrumpido tras error en nodo no-HITL / recarga / componentes pendientes:
+        // Reenganchamos explícitamente el nodo de origen (`asNode`) recuperando componentes en IN_BUILD/FAILED
+        // sin perder ningún componente VERIFIED y sin saltar a Fase 3 antes de completar Fase 2.
         const updatePayload = buildResumeUpdatePayload()
         const recovery = resolveStalledSdlcRecovery(storedValues, currentPhase, updatePayload)
         trace('sdlc.resume.stalled_checkpoint', {
           sessionId,
           currentPhase,
+          pendingNextNodes,
+          hasUnimplementedStoredComponents,
           asNode: recovery.asNode,
           restartFromStart: Boolean(recovery.restartFromStart),
           description: recovery.description,
@@ -657,7 +693,7 @@ export async function executeSessionTurn(
           isThinking: true,
           thought: recovery.description,
           phase: 'thinking',
-          sdlcPhase: currentPhase,
+          sdlcPhase: recovery.patch?.currentPhase || currentPhase,
           updatedAt: Date.now(),
         })
         if (recovery.restartFromStart) {

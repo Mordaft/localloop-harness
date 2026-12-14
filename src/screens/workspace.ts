@@ -1234,8 +1234,17 @@ export function computeSdlcPhasesState(params: {
   thinkingPhase?: string
   thinkingThought?: string
   liveStreamPhase?: string
+  hasUnimplementedComponents?: boolean
 }): SdlcPhaseItem[] {
-  const { sessionStatus, currentPhase, turnsUsed, messages, running, liveStreamPhase } = params
+  const {
+    sessionStatus,
+    currentPhase,
+    turnsUsed,
+    messages,
+    running,
+    liveStreamPhase,
+    hasUnimplementedComponents,
+  } = params
 
   const allText = messages.map((m) => m.content).join('\n')
   const assistantText = messages
@@ -1297,12 +1306,13 @@ export function computeSdlcPhasesState(params: {
     turnsUsed >= 1
 
   const isCompleted =
-    sessionStatus === SessionStatus.COMPLETED ||
-    currentPhase === 'COMPLETED' ||
-    (!running &&
-      sessionStatus !== SessionStatus.WAITING_APPROVAL &&
-      explicitPhaseNum < 0 &&
-      msgHasP6)
+    !hasUnimplementedComponents &&
+    (sessionStatus === SessionStatus.COMPLETED ||
+      currentPhase === 'COMPLETED' ||
+      (!running &&
+        sessionStatus !== SessionStatus.WAITING_APPROVAL &&
+        explicitPhaseNum < 0 &&
+        msgHasP6))
 
   // 1. Si la sesión ha finalizado completamente (Fase 6 concluida)
   if (isCompleted) {
@@ -1431,6 +1441,17 @@ export function computeSdlcPhasesState(params: {
       (i === 4 && msgHasP4) ||
       (i === 5 && msgHasP5) ||
       (i === 6 && msgHasP6)
+
+    if (hasUnimplementedComponents && i >= 2) {
+      if (i === 2) {
+        phases[i].status = running ? 'active' : 'pending'
+      } else if (i === 5 && activePhase === 5 && running) {
+        phases[i].status = 'active'
+      } else {
+        phases[i].status = 'pending'
+      }
+      continue
+    }
 
     if (i === activePhase) {
       if (i === 0 && isPhase0Waiting) {
@@ -1930,6 +1951,11 @@ async function renderWorkspaceScreenImpl(
     )
     .catch(() => null)
   const effectiveCurrentPhase = timelineModel?.currentPhase || session.currentPhase
+  const hasUnimplementedComponents = Boolean(
+    timelineModel &&
+      timelineModel.summary.componentsTotal > 0 &&
+      timelineModel.summary.componentsVerified < timelineModel.summary.componentsTotal,
+  )
 
   // Filtrar mensajes plantilla y deduplicar mensajes repetidos (asistente y Definición Formal de Fase 0)
   const visibleMessages = filterVisibleSessionMessages(messages)
@@ -1939,6 +1965,8 @@ async function renderWorkspaceScreenImpl(
   const isPhase4Waiting =
     !running &&
     !isInterruptedMidRun &&
+    effectiveStatus !== SessionStatus.ERROR &&
+    !hasUnimplementedComponents &&
     (effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
       (!effectiveCurrentPhase &&
         effectiveStatus === SessionStatus.WAITING_APPROVAL &&
@@ -2025,6 +2053,20 @@ async function renderWorkspaceScreenImpl(
           messages.length <= 1 ||
           session.title.includes('Nueva sesión'))))
 
+  const canResumeSdlc =
+    !running &&
+    !isPhase0Waiting &&
+    !isPhase1Waiting &&
+    !isAssistedHitlWaiting &&
+    !isPhase2GatekeeperWaiting &&
+    !isPhase4Waiting &&
+    messages.length > 0 &&
+    (effectiveCurrentPhase !== 'COMPLETED' || hasUnimplementedComponents) &&
+    (effectiveStatus === SessionStatus.IDLE ||
+      effectiveStatus === SessionStatus.ERROR ||
+      isInterruptedMidRun ||
+      hasUnimplementedComponents)
+
   root.innerHTML = `
     <div class="flex h-screen overflow-hidden bg-bg-app text-text-primary">
       ${renderSidebar('sessions')}
@@ -2057,7 +2099,16 @@ async function renderWorkspaceScreenImpl(
           </div>
 
           <div class="flex items-center gap-2.5">
+            ${canResumeSdlc
+      ? `
+                <button id="header-resume-sdlc-btn" type="button" class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-400 transition hover:bg-emerald-500/25" title="Reanudar la ejecución SDLC desde el último checkpoint sin perder los componentes ya verificados">
+                  <span>▶ Reanudar ejecución</span>
+                </button>
+              `
+      : ''
+    }
             ${!running &&
+      !hasUnimplementedComponents &&
       (effectiveCurrentPhase === '4_E2E_BUSINESS_AUDIT' ||
         effectiveCurrentPhase === '5_STRATEGIC_RESILIENCE' ||
         effectiveCurrentPhase === '6_DOCUMENTATION_PROJECTION' ||
@@ -2132,13 +2183,14 @@ async function renderWorkspaceScreenImpl(
             ${renderLifecycleStepperHtml(
       computeSdlcPhasesState({
         sessionStatus: effectiveStatus,
-        currentPhase: session.currentPhase,
+        currentPhase: effectiveCurrentPhase,
         turnsUsed: session.turnsUsed,
         messages: visibleMessages,
         running,
         isThinking: Boolean(thinkingState?.isThinking),
         thinkingPhase: thinkingState?.phase,
         thinkingThought: thinkingState?.thought,
+        hasUnimplementedComponents,
       }),
     )}
           </div>
@@ -2190,12 +2242,22 @@ async function renderWorkspaceScreenImpl(
                     <span>El proceso se ha detenido por un error o invalidación de viabilidad técnica.</span>
                   </div>
                   <p class="text-xs text-text-secondary">
-                    Puedes iniciar el proceso desde cero en cualquier momento para replantear la iniciativa, recalibrar los requerimientos o corregir el entorno de ejecución.
+                    Puedes <strong>reanudar desde el último checkpoint</strong> (se conservarán los componentes ya verificados y se reintentarán los pendientes/fallidos) o iniciar el proceso desde cero.
                   </p>
-                  <button id="btn-error-reset-from-scratch" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-bg-card px-4 py-2 text-xs font-bold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition shadow-sm">
-                    ${heroIcon('arrow-path', 'h-4 w-4')}
-                    <span>${i18n.common.restartFromScratch}</span>
-                  </button>
+                  <div class="flex flex-wrap items-center gap-2.5">
+                    ${canResumeSdlc
+          ? `
+                      <button id="btn-error-resume-sdlc" type="button" class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/45 bg-emerald-500/15 px-4 py-2 text-xs font-bold text-emerald-400 hover:bg-emerald-500/25 transition shadow-sm">
+                        <span>▶ Reanudar desde el último checkpoint</span>
+                      </button>
+                    `
+          : ''
+        }
+                    <button id="btn-error-reset-from-scratch" class="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-bg-card px-4 py-2 text-xs font-bold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition shadow-sm">
+                      ${heroIcon('arrow-path', 'h-4 w-4')}
+                      <span>${i18n.common.restartFromScratch}</span>
+                    </button>
+                  </div>
                 </div>
               `
       : ''
@@ -2896,24 +2958,17 @@ async function renderWorkspaceScreenImpl(
       : ''
     }
 
-            <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida o interrumpida tras recarga antes de COMPLETED -->
-            ${!running &&
-      !isPhase0Waiting &&
-      !isPhase1Waiting &&
-      !isPhase3Waiting &&
-      !isPhase4Waiting &&
-      effectiveCurrentPhase !== 'COMPLETED' &&
-      (effectiveStatus === SessionStatus.IDLE || effectiveStatus === SessionStatus.ERROR || isInterruptedMidRun) &&
-      messages.length > 0
+            <!-- WIDGET DE REANUDACIÓN: Sesión SDLC detenida, interrumpida o con componentes pendientes antes de COMPLETED -->
+            ${canResumeSdlc
       ? `
                   <div id="sdlc-resume-card" class="max-w-3xl w-full rounded-2xl border border-primary/30 bg-bg-card p-4 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div class="space-y-0.5 min-w-0">
                       <div class="text-xs font-bold text-text-primary flex items-center gap-1.5">
                         ${heroIcon('arrow-path', 'h-4 w-4 text-primary shrink-0')}
-                        <span>${isInterruptedMidRun ? 'Ejecución SDLC interrumpida a medias (tras recarga) en' : 'Ejecución SDLC detenida en'} <code class="font-mono text-primary">${escapeHtml(effectiveCurrentPhase || 'SDLC')}</code></span>
+                        <span>${hasUnimplementedComponents ? `Quedan ${(timelineModel?.summary.componentsTotal ?? 0) - (timelineModel?.summary.componentsVerified ?? 0)} componente(s) sin implementar en` : isInterruptedMidRun ? 'Ejecución SDLC interrumpida a medias (tras recarga) en' : 'Ejecución SDLC detenida en'} <code class="font-mono text-primary">${escapeHtml(hasUnimplementedComponents ? '2_TECHNICAL_DESIGN_GATE' : effectiveCurrentPhase || 'SDLC')}</code></span>
                       </div>
                       <p class="text-[11px] text-text-muted">
-                        El último checkpoint está guardado. Puedes reanudar el grafo desde este punto sin perder el progreso verificado.
+                        El último checkpoint está guardado. Al reanudar se conservarán los componentes ya verificados y se completarán los pendientes/fallidos antes de pasar a Fase 3 (QA &amp; Builder).
                       </p>
                     </div>
                     <button id="btn-resume-sdlc" type="button" class="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-primary/40 bg-primary/15 px-3.5 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition">
@@ -3675,10 +3730,13 @@ async function renderWorkspaceScreenImpl(
     })
   }
 
-  // Reanudar ejecución SDLC desde el último checkpoint guardado
-  root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', async () => {
+  // Reanudar ejecución SDLC desde el último checkpoint guardado (chat, error banner y cabecera)
+  const handleResumeSdlcClick = async () => {
     await dispatchHumanTurnAndRun('/resume')
-  })
+  }
+  root.querySelector<HTMLButtonElement>('#btn-resume-sdlc')?.addEventListener('click', handleResumeSdlcClick)
+  root.querySelector<HTMLButtonElement>('#header-resume-sdlc-btn')?.addEventListener('click', handleResumeSdlcClick)
+  root.querySelector<HTMLButtonElement>('#btn-error-resume-sdlc')?.addEventListener('click', handleResumeSdlcClick)
 
   // Vincular carpeta desde el banner de advertencia si no estaba vinculada
   root.querySelector<HTMLButtonElement>('#btn-banner-link-workspace')?.addEventListener('click', async () => {

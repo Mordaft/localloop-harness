@@ -111,7 +111,9 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
       comp.status === 'READY' ||
       comp.status === 'BLOCKED' ||
       comp.status === 'IN_DESIGN' ||
-      comp.status === 'DESIGN_APPROVED'
+      comp.status === 'DESIGN_APPROVED' ||
+      ((comp.status === 'IN_BUILD' || comp.status === 'UNIT_TESTING') &&
+        state.activeComponentId !== comp.id)
     ) {
       const allDepsCompleted =
         cleanDeps.length === 0 ||
@@ -204,5 +206,11 @@ export async function node_component_scheduler(state: SDLCStateType): Promise<Pa
     activeComponentId: null,
     parallelDesignComponentId: null,
     parallelBuildComponentId: null,
+    ...(!allImplemented && Object.keys(graph).length > 0
+      ? {
+          currentPhase: '2_TECHNICAL_DESIGN_GATE' as const,
+          activeSkill: 'ComponentTechnical_Designer',
+        }
+      : {}),
   }
 }
