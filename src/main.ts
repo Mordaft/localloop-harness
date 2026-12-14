@@ -4,10 +4,6 @@ import { installDiagnosticsGlobal } from './diagnostics'
 import { initI18n, onLanguageChange, t } from './i18n'
 import { syncModernWebGuidance } from './memory/web-guidance-manager'
 import { applyPwaUpdate, initPwaUpdate, isPwaUpdateReady, onPwaUpdateReady } from './pwa-update'
-import { renderSessionsDashboard, updateThinkingPillInDom } from './screens/dashboard'
-import { renderMemoryExplorer } from './screens/memory-explorer'
-import { renderSettingsScreen } from './screens/settings'
-import { renderAgentWorkspace } from './screens/workspace'
 import './style.css'
 import {
   isSessionRunning,
@@ -15,6 +11,8 @@ import {
   onAgentThinking,
   syncWorkerEnvironment,
 } from './worker/agent-bridge'
+
+let updateThinkingPillRef: ((sessionId: number) => void) | null = null
 
 const savedTheme = localStorage.getItem('theme')
 if (savedTheme === 'light') {
@@ -104,18 +102,23 @@ async function renderCurrentRoute(): Promise<void> {
   const route = parseHashRoute(window.location.hash)
 
   if (route.name === 'sessions') {
+    const { renderSessionsDashboard, updateThinkingPillInDom } = await import('./screens/dashboard')
+    updateThinkingPillRef = updateThinkingPillInDom
     await renderSessionsDashboard(app!, () => {
       void renderCurrentRoute()
     })
   } else if (route.name === 'workspace') {
+    const { renderAgentWorkspace } = await import('./screens/workspace')
     await renderAgentWorkspace(app!, route.sessionId, () => {
       void renderCurrentRoute()
     })
   } else if (route.name === 'memory') {
+    const { renderMemoryExplorer } = await import('./screens/memory-explorer')
     await renderMemoryExplorer(app!, () => {
       void renderCurrentRoute()
     })
   } else {
+    const { renderSettingsScreen } = await import('./screens/settings')
     await renderSettingsScreen(app!, () => {
       void renderCurrentRoute()
     })
@@ -143,7 +146,7 @@ onAgentProgress((sessionId) => {
 })
 
 onAgentThinking((state) => {
-  updateThinkingPillInDom(state.sessionId)
+  updateThinkingPillRef?.(state.sessionId)
 })
 
 onPwaUpdateReady(() => {

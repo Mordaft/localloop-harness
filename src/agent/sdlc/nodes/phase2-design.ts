@@ -36,9 +36,18 @@ import { hasExplicitFileExtension, isTestFilePath, resolveComponentProjectContex
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
+import {
+  PHASE2_HITL_ACCEPT_DEBT_MARKER,
+  PHASE2_HITL_INSTRUCTIONS_MARKER,
+  formatPhase2GatekeeperHitlSubmission,
+} from '../hitl-markers'
+export {
+  PHASE2_HITL_ACCEPT_DEBT_MARKER,
+  PHASE2_HITL_INSTRUCTIONS_MARKER,
+  formatPhase2GatekeeperHitlSubmission,
+}
+
 export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
-export const PHASE2_HITL_ACCEPT_DEBT_MARKER = '[FASE2_GATEKEEPER_ACEPTAR_DEUDA]'
-export const PHASE2_HITL_INSTRUCTIONS_MARKER = '[FASE2_GATEKEEPER_INSTRUCCIONES]'
 
 export interface Phase2GatekeeperFeedbackContext {
   componentId: string
@@ -52,40 +61,6 @@ export interface Phase2GatekeeperFeedbackContext {
     instruction: string
   }>
   generalNotes?: string
-}
-
-/**
- * Formatea la respuesta del usuario en el HITL de Fase 2.2 (Gatekeeper) en un mensaje estructurado
- * que `session-runner.ts` puede parsear de forma determinista.
- */
-export function formatPhase2GatekeeperHitlSubmission(params: {
-  decision: 'accept_with_debt' | 'provide_instructions'
-  componentId: string
-  instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
-  generalNotes?: string
-}): string {
-  if (params.decision === 'accept_with_debt') {
-    const notes = params.generalNotes?.trim()
-    return [
-      `${PHASE2_HITL_ACCEPT_DEBT_MARKER} Componente: \`${params.componentId}\``,
-      'Decisión: Aceptar el diseño anotando los puntos pendientes como deuda técnica formal.',
-      ...(notes ? [`Notas adicionales: ${notes}`] : []),
-    ].join('\n')
-  }
-
-  const lines = [
-    `${PHASE2_HITL_INSTRUCTIONS_MARKER} Componente: \`${params.componentId}\``,
-    'Decisión: Aplicar instrucciones humanas por punto conflictivo y actualizar el diseño en Fase 2.1.',
-  ]
-  for (const item of params.instructionsByConflict || []) {
-    const instr = item.instruction.trim()
-    if (!instr) continue
-    lines.push(`- [${item.conflictId}] (${item.point}): ${instr}`)
-  }
-  if (params.generalNotes?.trim()) {
-    lines.push(`Notas adicionales: ${params.generalNotes.trim()}`)
-  }
-  return lines.join('\n')
 }
 
 /**

@@ -4,15 +4,12 @@ import { SessionStatus } from '../enums'
 import { getActiveWorkspacePath, getWorkspaceDirectoryHandle } from '../fs/workspace-fs'
 import { getLlmConfig } from '../llm/llm-config'
 import { resetSessionFromScratch, updateSessionMetrics, type AgentSession } from '../memory/app-db'
+import { persistUserTurnMessage } from '../memory/session-messages'
 import { executeBrowserSandbox } from '../sandbox/browser-sandbox'
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './agent.worker'
-import {
-  abortRunningSession,
-  executeSessionTurn,
-  isSessionCurrentlyRunning,
-  persistUserTurnMessage,
-  type AgentThinkingState,
-} from './session-runner'
+import type { AgentThinkingState } from './session-runner'
+
+let fallbackSessionRunner: typeof import('./session-runner') | null = null
 
 type ProgressListener = (sessionId: number) => void
 type ThinkingListener = (state: AgentThinkingState) => void
@@ -185,7 +182,10 @@ export function getSessionThinkingState(sessionId: number): AgentThinkingState |
 }
 
 export function isSessionRunning(sessionId: number): boolean {
-  return runningSessionsInUi.has(sessionId) || isSessionCurrentlyRunning(sessionId)
+  return (
+    runningSessionsInUi.has(sessionId) ||
+    Boolean(fallbackSessionRunner?.isSessionCurrentlyRunning(sessionId))
+  )
 }
 
 export interface RunAgentSessionTurnOptions {
@@ -233,9 +233,11 @@ export async function runAgentSessionTurn(
     return
   }
 
-  // Fallback for environments where Web Worker is unavailable
+  // Fallback for environments where Web Worker is unavailable (lazy-loaded to keep main bundle lean)
   try {
-    await executeSessionTurn(
+    const runner = fallbackSessionRunner ?? (await import('./session-runner'))
+    fallbackSessionRunner = runner
+    await runner.executeSessionTurn(
       sessionId,
       userPrompt,
       {
@@ -264,7 +266,7 @@ export async function runAgentSessionTurn(
 
 export function cancelAgentSession(sessionId: number): void {
   runningSessionsInUi.delete(sessionId)
-  abortRunningSession(sessionId)
+  fallbackSessionRunner?.abortRunningSession(sessionId)
   postToWorker({ type: 'CANCEL_SESSION', sessionId })
   updateThinkingState({
     sessionId,

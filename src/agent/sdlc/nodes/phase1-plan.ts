@@ -137,8 +137,8 @@ function parseDeclaredSolutionProjects(
   return parsed
 }
 
-/** Marcador determinista enviado por el botón de aprobación directa del HITL de Fase 1 */
-export const PHASE1_DIRECT_APPROVAL_MARKER = '[LOCALLOOP_PHASE1_APPROVE]'
+import { PHASE1_DIRECT_APPROVAL_MARKER } from '../hitl-markers'
+export { PHASE1_DIRECT_APPROVAL_MARKER }
 
 function extractExplicitProjectSlugFromText(...texts: Array<string | undefined | null>): string | null {
   const combined = texts.filter(Boolean).join('\n')

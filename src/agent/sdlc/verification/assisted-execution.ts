@@ -14,9 +14,18 @@ import {
 } from '../project-paths'
 import { wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
 
+import {
+  MANUAL_EXECUTION_SUBMIT_MARKER,
+  TETHER_CONNECTED_RETRY_MARKER,
+  formatManualExecutionSubmissionPrompt,
+} from '../hitl-markers'
+export {
+  MANUAL_EXECUTION_SUBMIT_MARKER,
+  TETHER_CONNECTED_RETRY_MARKER,
+  formatManualExecutionSubmissionPrompt,
+}
+
 export const ASSISTED_EXECUTION_TOOL_NAME = 'request_assisted_execution'
-export const TETHER_CONNECTED_RETRY_MARKER = '[LOCALLOOP_TETHER_CONNECTED_RETRY]'
-export const MANUAL_EXECUTION_SUBMIT_MARKER = '[LOCALLOOP_ASSISTED_EXECUTION_RESULT]'
 
 export function getAssistedExecutionToolSpec(): OpenAiToolSpec {
   return {
@@ -381,25 +390,6 @@ export function buildAssistedUnitExecutionPromptMarkdown(params: {
     `\n#### 🔀 Caminos Alternativos Disponibles\n` +
     `1. **Conectar Tether MCP (Método Alternativo Automático):** Activa y autoriza el daemon local de **Tether MCP** en Configuración y pulsa **Reanudar con Tether MCP** para que LocalLoop ejecute automáticamente las pruebas de \`${compId}\` y del resto de componentes del grafo.\n` +
     `2. **Ejecución Manual Asistida (Herramienta HITL):** Ejecuta manualmente el comando \`${request.command}\` en la terminal de tu workspace, confirma su ejecución y pega la salida obtenida en el panel inferior. LocalLoop procesará tu salida exactamente como una herramienta equivalente a Tether CLI (validándola con el auditor LLD y realimentando la corrección si hubiera errores).`
-  )
-}
-
-/**
- * Serializa la respuesta del formulario HITL de Ejecución Manual Asistida en un mensaje estructurado legible en el chat.
- */
-export function formatManualExecutionSubmissionPrompt(params: {
-  command: string
-  exitCode: number
-  output: string
-  componentId?: string
-}): string {
-  const cleanOut = params.output.trim() || '(Ejecución completada sin salida en consola)'
-  return (
-    `${MANUAL_EXECUTION_SUBMIT_MARKER}\n` +
-    `**Confirmación de Ejecución Manual Asistida${params.componentId ? ` (\`${params.componentId}\`)` : ''}**\n` +
-    `- Comando ejecutado: \`${params.command.trim()}\`\n` +
-    `- Código de salida: \`${params.exitCode}\`\n` +
-    `\`\`\`log\n${cleanOut}\n\`\`\``
   )
 }
 

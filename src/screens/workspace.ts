@@ -49,9 +49,8 @@ import {
   formatPhase2GatekeeperHitlSubmission,
   PHASE1_DIRECT_APPROVAL_MARKER,
   TETHER_CONNECTED_RETRY_MARKER,
-} from '../agent/sdlc'
+} from '../agent/sdlc/hitl-markers'
 import { renderMermaidInDom } from '../mermaid'
-import { getLiveSdlcTimelineForThread } from '../worker/session-runner'
 import {
   attachSdlcTimelineListeners,
   createDefaultTimelineUiState,
@@ -1921,11 +1920,15 @@ async function renderWorkspaceScreenImpl(
     timelineUiState = createDefaultTimelineUiState()
     timelineUiStateBySession.set(sessionId, timelineUiState)
   }
-  const timelineModel = await getLiveSdlcTimelineForThread(session.threadId, {
-    fallbackPhase: session.currentPhase,
-    phase0Data: session.phase0Data,
-    sessionCreatedAt: session.createdAt,
-  }).catch(() => null)
+  const timelineModel = await import('../worker/session-runner')
+    .then(({ getLiveSdlcTimelineForThread }) =>
+      getLiveSdlcTimelineForThread(session.threadId, {
+        fallbackPhase: session.currentPhase,
+        phase0Data: session.phase0Data,
+        sessionCreatedAt: session.createdAt,
+      }),
+    )
+    .catch(() => null)
   const effectiveCurrentPhase = timelineModel?.currentPhase || session.currentPhase
 
   // Filtrar mensajes plantilla y deduplicar mensajes repetidos (asistente y Definición Formal de Fase 0)

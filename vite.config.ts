@@ -144,6 +144,56 @@ function pwaVersionPlugin(): Plugin {
   }
 }
 
+const sharedCodeSplitting = {
+  groups: [
+    {
+      name: 'vendor-zod',
+      test: /[\\/]node_modules[\\/]zod[\\/]/,
+      priority: 50,
+    },
+    {
+      name: 'vendor-langsmith',
+      test: /[\\/]node_modules[\\/]langsmith[\\/]/,
+      priority: 45,
+    },
+    {
+      name: 'vendor-langchain-core',
+      test: /[\\/]node_modules[\\/]@langchain[\\/]core[\\/]/,
+      priority: 40,
+    },
+    {
+      name: 'vendor-langgraph',
+      test: /[\\/]node_modules[\\/]@langchain[\\/]langgraph/,
+      priority: 35,
+    },
+    {
+      name: 'vendor-dexie',
+      test: /[\\/]node_modules[\\/]dexie[\\/]/,
+      priority: 30,
+    },
+    {
+      name: 'vendor-engram',
+      test: /[\\/]node_modules[\\/](?:lunr|engram-ts)[\\/]/,
+      priority: 25,
+    },
+    {
+      name: 'core-mcp-llm',
+      test: /[\\/]src[\\/](?:mcp|llm|sandbox)[\\/]/,
+      priority: 22,
+    },
+    {
+      name: 'sdlc-execution',
+      test: /[\\/]src[\\/]agent[\\/]sdlc[\\/](?:execution|scaffold|verification|codegen)[\\/]/,
+      priority: 20,
+    },
+    {
+      name: 'sdlc-nodes',
+      test: /[\\/]src[\\/]agent[\\/]sdlc[\\/]nodes[\\/]/,
+      priority: 18,
+    },
+  ],
+}
+
 export default defineConfig({
   base: './',
   define: {
@@ -206,30 +256,17 @@ export default defineConfig({
   plugins: [mcpLocalProxyPlugin(), pwaVersionPlugin()],
   worker: {
     format: 'es',
+    rolldownOptions: {
+      output: {
+        codeSplitting: sharedCodeSplitting,
+      },
+    },
   },
   build: {
     chunkSizeWarningLimit: 1000,
     rolldownOptions: {
       output: {
-        codeSplitting: {
-          groups: [
-            {
-              name: 'dexie',
-              test: /[\\/]node_modules[\\/]dexie/,
-              priority: 10,
-            },
-            {
-              name: 'langgraph',
-              test: /[\\/]node_modules[\\/]@langchain[\\/]langgraph/,
-              priority: 30,
-            },
-            {
-              name: 'langchain-core',
-              test: /[\\/]node_modules[\\/](?:@langchain[\\/]core|langsmith)/,
-              priority: 20,
-            },
-          ],
-        },
+        codeSplitting: sharedCodeSplitting,
       },
     },
   },
