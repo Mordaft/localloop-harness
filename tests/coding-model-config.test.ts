@@ -525,6 +525,44 @@ async function runTests() {
     }
   }
 
+  // 9. Persistencia de codingModel.maxTokens > 8192 (incluyendo valores no múltiplos de 512) en localStorage y resolución efectiva
+  {
+    const memStorage = new Map<string, string>()
+    const originalLocalStorage = (globalThis as any).localStorage
+    ;(globalThis as any).localStorage = {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        memStorage.set(k, v)
+      },
+      removeItem: (k: string) => {
+        memStorage.delete(k)
+      },
+    }
+    try {
+      const savedHigh = saveLlmConfig({
+        ...defaultLlmConfig,
+        baseUrl: 'http://primary.local:11434/v1',
+        model: 'primary-architect',
+        codingModel: {
+          enabled: true,
+          baseUrl: 'http://coder.local:1234/v1',
+          model: 'qwen4-35b-a3b-balanced',
+          maxConcurrency: 2,
+          maxTokens: 16000,
+          temperature: 0.1,
+          enableThinking: false,
+        },
+      })
+      assert.strictEqual(savedHigh.codingModel?.maxTokens, 16000, 'Debe guardar 16000 sin recortar a 8192 ni exigir múltiplos de 512')
+      const rawStored = JSON.parse(memStorage.get('localloop-llm-config') || '{}')
+      assert.strictEqual(rawStored.codingModel?.maxTokens, 16000, 'Debe persistirse codingModel.maxTokens=16000 en localStorage')
+      const resolvedHigh = resolveEffectiveLlmConfig('coding')
+      assert.strictEqual(resolvedHigh.maxTokens, 16000, 'resolveEffectiveLlmConfig(coding) debe devolver 16000')
+    } finally {
+      ;(globalThis as any).localStorage = originalLocalStorage
+    }
+  }
+
   console.log('✓ Todas las pruebas de Modelo Dedicado de Programación y Pruebas Unitarias pasaron exitosamente.')
 }
 

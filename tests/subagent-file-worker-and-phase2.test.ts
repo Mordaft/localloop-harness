@@ -403,6 +403,72 @@ async function runTests() {
     }
   }
 
+  // 3c-bis. Verificar que el sub-agente respeta `codingModel.maxTokens` > 8192 sin recortarlo a 8192
+  {
+    const originalFetch = globalThis.fetch
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://coder.local:1234/v1',
+      model: 'local-coder',
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://coder.local:1234/v1',
+        model: 'local-coder',
+        maxConcurrency: 2,
+        maxTokens: 16384,
+      },
+    })
+    resetProfileConcurrencyGates()
+
+    const encoder = new TextEncoder()
+    const makeSse = (lines: string[]) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(lines.join('')))
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+
+    const seenMaxTokens: number[] = []
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number }
+      if (typeof body.max_tokens === 'number') {
+        seenMaxTokens.push(body.max_tokens)
+      }
+      if (seenMaxTokens.length === 1) {
+        // Simular corte por longitud para validar que el reintento amplía el presupuesto en vez de recortar a 10240
+        return makeSse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:demo/src/big.ts>>>\nexport const a = 1` }, finish_reason: 'length' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ])
+      }
+      return makeSse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:demo/src/big.ts>>>\nexport const a = 1;\n<<<END_FILE>>>` }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ])
+    }) as typeof fetch
+
+    try {
+      const bigPool = new ComponentSubagentPool({
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+      })
+      bigPool.enqueue({ id_componente: 'Demo.Big', ruta_codigo: 'demo/src/big.ts' })
+      const bigRes = await bigPool.drainAndCollectFiles('Demo.Big')
+      assert.equal(bigRes.failedJobs.length, 0)
+      assert.equal(seenMaxTokens[0], 16384, 'La llamada inicial del sub-agente debe respetar codingModel.maxTokens (16384) sin caparlo a 8192')
+      assert.ok(
+        seenMaxTokens[1] > 16384,
+        `Ante finish_reason=length el reintento debe ampliar el presupuesto por encima de 16384 (recibido: ${seenMaxTokens[1]})`,
+      )
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
   // 3d. Verificar transición de exploración -> despacho obligatorio de sub_agent en streamLlmPhase (bug Prueba 32)
   {
     const originalFetch = globalThis.fetch

@@ -10,8 +10,10 @@ import { FsWriteMode, type FsWriteMode as FsWriteModeType } from '../enums'
 import { verifyActiveWorkspaceExistsOnDisk } from '../fs/workspace-fs'
 import { formatText, t } from '../i18n'
 import {
+  DEFAULT_CODING_MAX_TOKENS,
   DEFAULT_INSTRUCT_TEMPERATURE,
   DEFAULT_THINKING_TEMPERATURE,
+  MAX_CODING_MAX_TOKENS,
   defaultCodingLlmConfig,
   getLlmConfig,
   getRecommendedTemperatureForThinking,
@@ -40,8 +42,8 @@ import { syncWorkerEnvironment } from '../worker/agent-bridge'
 import { bindLangToggle, renderLangToggle, renderSidebar, toggleTheme } from './shared'
 
 export async function renderSettingsScreen(root: HTMLElement, rerender: () => void): Promise<void> {
-  const config = getLlmConfig()
-  const codingConfig = config.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: config.baseUrl }
+  let config = getLlmConfig()
+  let codingConfig = config.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: config.baseUrl }
   const isCodingEnabled = Boolean(codingConfig.enabled)
   const brand = getBrandConfig()
   const mcpServers = await listMcpServers()
@@ -168,7 +170,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
 
                 <div>
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="temperature">${i18n.settings.tempLabel}</label>
-                  <input id="temperature" name="temperature" type="number" min="0" max="2" step="0.05" value="${config.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
+                  <input id="temperature" name="temperature" type="number" min="0" max="2" step="any" value="${config.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.tempHint}</p>
                 </div>
 
@@ -264,7 +266,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
 
                   <div>
                     <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingMaxTokens">${i18n.settings.codingMaxTokensLabel}</label>
-                    <input id="codingMaxTokens" name="codingMaxTokens" type="number" min="512" max="65536" step="512" value="${codingConfig.maxTokens ?? 8192}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
+                    <input id="codingMaxTokens" name="codingMaxTokens" type="number" min="512" max="${MAX_CODING_MAX_TOKENS}" step="1" value="${codingConfig.maxTokens ?? DEFAULT_CODING_MAX_TOKENS}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" ${isCodingEnabled ? 'required' : ''} />
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingMaxTokensHint}</p>
                   </div>
 
@@ -279,7 +281,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
 
                   <div>
                     <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="codingTemperature">${i18n.settings.codingTempLabel}</label>
-                    <input id="codingTemperature" name="codingTemperature" type="number" min="0" max="2" step="0.05" value="${codingConfig.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
+                    <input id="codingTemperature" name="codingTemperature" type="number" min="0" max="2" step="any" value="${codingConfig.temperature ?? ''}" placeholder="${i18n.settings.tempAutoPlaceholder}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" />
                     <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.codingTempHint}</p>
                   </div>
                 </div>
@@ -314,13 +316,13 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
 
                 <div>
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxTokenBudget">${i18n.settings.maxTokenBudgetLabel}</label>
-                  <input id="maxTokenBudget" name="maxTokenBudget" type="number" min="2048" max="512000" step="512" value="${config.maxTokenBudget}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
+                  <input id="maxTokenBudget" name="maxTokenBudget" type="number" min="2048" max="512000" step="1" value="${config.maxTokenBudget}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxTokenBudgetHint}</p>
                 </div>
 
                 <div>
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="maxTokens">${i18n.settings.maxTokensLabel}</label>
-                  <input id="maxTokens" name="maxTokens" type="number" min="256" max="131072" step="128" value="${config.maxTokens}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
+                  <input id="maxTokens" name="maxTokens" type="number" min="256" max="131072" step="1" value="${config.maxTokens}" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none focus:border-primary" required />
                   <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.maxTokensHint}</p>
                 </div>
 
@@ -608,6 +610,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   const codingModelSelect = root.querySelector<HTMLSelectElement>('#codingModel')
   const codingModelHint = root.querySelector<HTMLElement>('#coding-model-hint')
   const codingMaxConcurrencyInput = root.querySelector<HTMLInputElement>('#codingMaxConcurrency')
+  const codingMaxTokensInput = root.querySelector<HTMLInputElement>('#codingMaxTokens')
   const codingEnableThinkingSelect = root.querySelector<HTMLSelectElement>('#codingEnableThinking')
   const codingTemperatureInput = root.querySelector<HTMLInputElement>('#codingTemperature')
   const testCodingLlmBtn = root.querySelector<HTMLButtonElement>('#test-coding-llm-btn')
@@ -698,6 +701,7 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
     if (codingRuntimeUrlInput) codingRuntimeUrlInput.required = enabled
     if (codingModelSelect) codingModelSelect.required = enabled
     if (codingMaxConcurrencyInput) codingMaxConcurrencyInput.required = enabled
+    if (codingMaxTokensInput) codingMaxTokensInput.required = enabled
     if (codingBadgeEl) {
       codingBadgeEl.textContent = enabled
         ? `● ${i18n.settings.codingBadgeActive}`
@@ -788,18 +792,45 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
     }
   })
 
-  root.querySelector<HTMLFormElement>('#llm-settings-form')?.addEventListener('submit', (ev) => {
+  const llmSettingsForm = root.querySelector<HTMLFormElement>('#llm-settings-form')
+  llmSettingsForm?.addEventListener(
+    'invalid',
+    (ev) => {
+      const target = ev.target as HTMLInputElement | HTMLSelectElement | null
+      if (!target) return
+      const labelEl = target.id ? root.querySelector<HTMLLabelElement>(`label[for="${target.id}"]`) : null
+      const fieldLabel = labelEl?.textContent?.trim() || target.name || target.id || 'Campo'
+      if (headerStatusEl) {
+        headerStatusEl.textContent = `✕ ${fieldLabel}: ${target.validationMessage || i18n.settings.errorSave}`
+        headerStatusEl.className = 'inline text-xs font-medium text-red-500'
+      }
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    },
+    true,
+  )
+
+  llmSettingsForm?.addEventListener('submit', (ev) => {
     ev.preventDefault()
     const fd = new FormData(ev.currentTarget as HTMLFormElement)
     const parseOptionalTemperature = (raw: FormDataEntryValue | null): number | undefined => {
       if (raw === null) return undefined
-      const trimmed = String(raw).trim()
+      const trimmed = String(raw).trim().replace(',', '.')
       if (!trimmed) return undefined
       const parsed = Number(trimmed)
       return Number.isFinite(parsed) ? parsed : undefined
     }
+    const parsePositiveInt = (
+      raw: FormDataEntryValue | string | null | undefined,
+      fallback: number,
+    ): number => {
+      if (raw === null || raw === undefined) return fallback
+      const trimmed = String(raw).trim()
+      if (!trimmed) return fallback
+      const parsed = Number(trimmed)
+      return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback
+    }
     try {
-      saveLlmConfig({
+      const saved = saveLlmConfig({
         baseUrl: String(fd.get('runtimeUrl') ?? config.baseUrl),
         model: String(fd.get('model') ?? config.model),
         enableThinking: fd.get('enableThinking') !== 'false',
@@ -810,24 +841,35 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
             : fd.get('supportsVision') === 'true',
         stableToolCatalog: fd.get('stableToolCatalog') === 'true',
         temperature: parseOptionalTemperature(fd.get('temperature')),
-        maxTokens: Number(fd.get('maxTokens') ?? config.maxTokens),
-        maxTurns: Number(fd.get('maxTurns') ?? config.maxTurns),
-        maxTokenBudget: Number(fd.get('maxTokenBudget') ?? config.maxTokenBudget),
-        maxDepth: Number(fd.get('maxDepth') ?? config.maxDepth),
-        maxConcurrency: Number(fd.get('maxConcurrency') ?? config.maxConcurrency),
+        maxTokens: parsePositiveInt(fd.get('maxTokens'), config.maxTokens),
+        maxTurns: parsePositiveInt(fd.get('maxTurns'), config.maxTurns),
+        maxTokenBudget: parsePositiveInt(fd.get('maxTokenBudget'), config.maxTokenBudget),
+        maxDepth: parsePositiveInt(fd.get('maxDepth'), config.maxDepth),
+        maxConcurrency: parsePositiveInt(fd.get('maxConcurrency'), config.maxConcurrency),
         fsWriteMode: (fd.get('fsWriteMode') as FsWriteModeType) ?? FsWriteMode.CONFIRM,
         systemPrompt: config.systemPrompt,
         codingModel: {
           enabled: fd.get('codingModelEnabled') === 'on',
           baseUrl: String(fd.get('codingRuntimeUrl') ?? codingConfig.baseUrl),
           model: String(fd.get('codingModel') ?? codingConfig.model),
-          maxConcurrency: Number(fd.get('codingMaxConcurrency') ?? codingConfig.maxConcurrency),
-          maxTokens: Number(fd.get('codingMaxTokens') ?? codingConfig.maxTokens ?? 8192),
+          maxConcurrency: parsePositiveInt(
+            fd.get('codingMaxConcurrency'),
+            codingConfig.maxConcurrency,
+          ),
+          maxTokens: parsePositiveInt(
+            fd.get('codingMaxTokens') ?? codingMaxTokensInput?.value,
+            codingConfig.maxTokens ?? DEFAULT_CODING_MAX_TOKENS,
+          ),
           temperature: parseOptionalTemperature(fd.get('codingTemperature')),
           enableThinking: fd.get('codingEnableThinking') === 'true',
           supportsVision: false,
         },
       })
+      config = saved
+      codingConfig = saved.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: saved.baseUrl }
+      if (codingMaxTokensInput && codingConfig.maxTokens) {
+        codingMaxTokensInput.value = String(codingConfig.maxTokens)
+      }
       syncWorkerEnvironment()
 
       const successNotice = i18n.settings.savedSuccess

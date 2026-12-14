@@ -5,6 +5,15 @@ export type LlmModelProfile = 'primary' | 'coding'
 export const DEFAULT_THINKING_TEMPERATURE = 0.6
 export const DEFAULT_INSTRUCT_TEMPERATURE = 0.2
 export const DEFAULT_CODING_MAX_TOKENS = 8192
+export const MAX_CODING_MAX_TOKENS = 131072
+
+function normalizeCodingMaxTokens(raw: unknown, fallback = DEFAULT_CODING_MAX_TOKENS): number {
+  if (raw === undefined || raw === null) return fallback
+  if (typeof raw === 'string' && raw.trim() === '') return fallback
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim())
+  if (!Number.isFinite(num) || num < 512) return fallback
+  return Math.min(MAX_CODING_MAX_TOKENS, Math.floor(num))
+}
 
 export function getRecommendedTemperatureForThinking(enableThinking: boolean): number {
   return enableThinking ? DEFAULT_THINKING_TEMPERATURE : DEFAULT_INSTRUCT_TEMPERATURE
@@ -179,12 +188,10 @@ export function resolveEffectiveLlmConfig(
       'temperature' in cfg.codingModel
         ? normalizeOptionalTemperature(cfg.codingModel.temperature, codingTempFallback)
         : codingTempFallback
-    const codingMaxTokens =
-      typeof cfg.codingModel.maxTokens === 'number' &&
-      Number.isFinite(cfg.codingModel.maxTokens) &&
-      cfg.codingModel.maxTokens >= 512
-        ? Math.min(65536, Math.floor(cfg.codingModel.maxTokens))
-        : Math.min(cfg.maxTokens, DEFAULT_CODING_MAX_TOKENS)
+    const codingMaxTokens = normalizeCodingMaxTokens(
+      cfg.codingModel.maxTokens,
+      Math.min(cfg.maxTokens, DEFAULT_CODING_MAX_TOKENS),
+    )
     return {
       profile: 'coding',
       usesDedicatedCodingModel: true,
@@ -298,12 +305,7 @@ function normalizeCodingModelForRead(raw: unknown): CodingLlmConfig | undefined 
       (candidate.maxConcurrency as number) <= 6
       ? (candidate.maxConcurrency as number)
       : defaultCodingLlmConfig.maxConcurrency
-  const maxTokens =
-    typeof candidate.maxTokens === 'number' &&
-      Number.isFinite(candidate.maxTokens) &&
-      candidate.maxTokens >= 512
-      ? Math.min(65536, Math.floor(candidate.maxTokens))
-      : DEFAULT_CODING_MAX_TOKENS
+  const maxTokens = normalizeCodingMaxTokens(candidate.maxTokens, DEFAULT_CODING_MAX_TOKENS)
   const enableThinking =
     typeof candidate.enableThinking === 'boolean' ? candidate.enableThinking : false
   const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
@@ -334,10 +336,7 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
   const maxConcurrency = Number.isInteger(raw.maxConcurrency)
     ? Math.min(6, Math.max(1, raw.maxConcurrency))
     : defaultCodingLlmConfig.maxConcurrency
-  const maxTokens =
-    typeof raw.maxTokens === 'number' && Number.isFinite(raw.maxTokens) && raw.maxTokens >= 512
-      ? Math.min(65536, Math.floor(raw.maxTokens))
-      : DEFAULT_CODING_MAX_TOKENS
+  const maxTokens = normalizeCodingMaxTokens(raw.maxTokens, DEFAULT_CODING_MAX_TOKENS)
   const enableThinking = Boolean(raw.enableThinking)
   const recommendedTemp = getRecommendedTemperatureForThinking(enableThinking)
   const temperature =

@@ -14,7 +14,11 @@ import {
   type ChatMessage,
   type OpenAiToolSpec,
 } from '../../../llm/llm-client'
-import { DEFAULT_CODING_MAX_TOKENS, resolveEffectiveLlmConfig } from '../../../llm/llm-config'
+import {
+  DEFAULT_CODING_MAX_TOKENS,
+  MAX_CODING_MAX_TOKENS,
+  resolveEffectiveLlmConfig,
+} from '../../../llm/llm-config'
 import { hashCodeSlice } from '../../../memory/engram-memory'
 import { getSessionCallbacks } from '../../agent-graph'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
@@ -2056,11 +2060,14 @@ export class ComponentSubagentPool {
     const concurrencyLimit = gate.getLimit()
     const codingResolved = resolveEffectiveLlmConfig('coding')
 
-    // Para 1 fichero individual, 8192 tokens de salida es amplio y evita saturar KV compartida en paralelo
-    const baseSubagentMaxTokens = Math.min(
-      codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS,
-      8192,
-    )
+    // Respetar el límite configurado por el usuario en `codingModel.maxTokens` (por defecto 8192)
+    // para que ficheros extensos no se truncen artificialmente.
+    const baseSubagentMaxTokens =
+      typeof codingResolved.maxTokens === 'number' &&
+      Number.isFinite(codingResolved.maxTokens) &&
+      codingResolved.maxTokens >= 512
+        ? Math.min(MAX_CODING_MAX_TOKENS, Math.floor(codingResolved.maxTokens))
+        : DEFAULT_CODING_MAX_TOKENS
     // Escalar el timeout de inactividad con la concurrencia para tolerar prefills en cola en LM Studio
     const requestTimeoutMs = Math.max(90_000, 60_000 + concurrencyLimit * 30_000)
 
@@ -2130,8 +2137,8 @@ export class ComponentSubagentPool {
       // Reintento adaptativo serializado (1 slot a la vez) para aliviar presión KV en LM Studio
       const isCtxErr = isContextExceededError(streamErr)
       const retryMaxTokens = isCtxErr
-        ? Math.max(2048, Math.min(4096, Math.floor(baseSubagentMaxTokens * 0.6)))
-        : Math.max(2048, Math.min(6144, baseSubagentMaxTokens))
+        ? Math.max(2048, Math.min(baseSubagentMaxTokens, Math.floor(baseSubagentMaxTokens * 0.6)))
+        : baseSubagentMaxTokens
       const retryPrompts = buildPromptsForStep(isCtxErr)
       activePrompts = retryPrompts
 
@@ -2248,7 +2255,10 @@ export class ComponentSubagentPool {
 
       const repairMaxTokens =
         streamRes.finishReason === 'length'
-          ? Math.min(codingResolved.maxTokens || DEFAULT_CODING_MAX_TOKENS, 10240)
+          ? Math.min(
+              MAX_CODING_MAX_TOKENS,
+              Math.max(baseSubagentMaxTokens + 4096, Math.floor(baseSubagentMaxTokens * 1.5)),
+            )
           : baseSubagentMaxTokens
 
       try {
