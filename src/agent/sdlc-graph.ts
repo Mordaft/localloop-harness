@@ -180,8 +180,11 @@ const workflow = new StateGraph(SDLCState)
     return 'phase3_qa_builder'
   })
 
-  // Camino 2: Fase 5 RCA & Resolución -> vuelve a scheduler (si faltan componentes) o Fase 3 QA & Builder (o Fase 1 si es cambio de negocio)
+  // Camino 2: Fase 5 RCA & Resolución -> HITL si se bloqueó sin ficheros reparables, o scheduler (Fase 2) / Fase 3 QA & Builder / Fase 1
   .addConditionalEdges('phase5_resilience', (state) => {
+    if (state.pendingManualResolutionHitl) {
+      return 'phase4_manual_resolution_hitl'
+    }
     if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE') {
       return 'component_scheduler'
     }

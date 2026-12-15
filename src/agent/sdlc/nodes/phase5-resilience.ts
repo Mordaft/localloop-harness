@@ -4,6 +4,9 @@ import {
   MAX_PHASE5_RCA_CYCLES,
   type ComponentInterfaceDigest,
   type GeneratedComponentFile,
+  type PendingManualResolutionHitl,
+  type Phase5ComponentRemediationTask,
+  type Phase5RemediationPlan,
   type ProjectProgressEvent,
   type RcaDiagnosis,
   type SDLCStateType,
@@ -16,9 +19,329 @@ import {
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import { recordAndPersistLearnedGuardrail } from '../../context/error-learning'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
-import { getSubAgentToolSpecs } from '../execution/subagent-file-worker'
+import {
+  getSubAgentToolSpecs,
+  hasSubagentRunnerOverride,
+} from '../execution/subagent-file-worker'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
+
+/** Umbral de componentes afectados a partir del cual Fase 5 replanifica ordenadamente en Fase 2 -> Fase 3. */
+export const PHASE5_REPLAN_COMPONENT_THRESHOLD = 2
+/** Umbral de ficheros implicados o defectos distintos a partir del cual Fase 5 delega la reparación masiva a Fase 3 (o Fase 2 -> Fase 3). */
+export const PHASE5_REPLAN_DEFECT_THRESHOLD = 3
+
+export interface Phase5DefectScopeAnalysis {
+  affectedComponentIds: string[]
+  affectedFilePaths: string[]
+  fileDefectsByPath: Record<string, string[]>
+  componentFilesMap: Record<string, string[]>
+  totalDefectsDetected: number
+}
+
+function normalizePosixPath(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+/g, '/')
+}
+
+/**
+ * Analiza todas las fuentes de defectos disponibles en Fase 5 (QaBuildReport, Gate de Fase 4,
+ * unitEvidences, feedback del stakeholder y diagnóstico del LLM) para mapear con precisión
+ * qué ficheros y qué componentes del DAG están afectados y cuántos defectos distintos existen.
+ */
+export function analyzePhase5DefectsScope(params: {
+  state: SDLCStateType
+  derivedRca: RcaDiagnosis
+  stakeholderFeedback: string
+  llmDiagnosisText?: string
+}): Phase5DefectScopeAnalysis {
+  const { state, derivedRca, stakeholderFeedback, llmDiagnosisText } = params
+  const graph = state.componentsGraph || {}
+  const dagOrder = Object.keys(graph)
+  const qaReport = state.qaBuildReport
+  const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
+
+  // 1. Índice de ficheros conocidos del proyecto -> componente propietario
+  const knownFiles: Array<{ canonicalPath: string; lowerPath: string; componentId: string }> = []
+  const seenKnown = new Set<string>()
+  const registerKnownFile = (rawPath: string | undefined, componentId: string) => {
+    const norm = normalizePosixPath(rawPath || '')
+    if (!norm) return
+    const key = norm.toLowerCase()
+    if (seenKnown.has(key)) return
+    seenKnown.add(key)
+    knownFiles.push({ canonicalPath: norm, lowerPath: key, componentId })
+  }
+
+  for (const cid of dagOrder) {
+    const comp = graph[cid]
+    if (!comp) continue
+    for (const f of comp.files || []) registerKnownFile(f.path, cid)
+    for (const p of comp.targetPaths || []) registerKnownFile(p, cid)
+    registerKnownFile(comp.targetPath, cid)
+  }
+  for (const [specPath, spec] of Object.entries(state.fileTaskSpecsByPath || {})) {
+    if (spec?.id_componente) {
+      registerKnownFile(specPath, spec.id_componente)
+      registerKnownFile(spec.ruta_codigo, spec.id_componente)
+      registerKnownFile(spec.ruta_test, spec.id_componente)
+    }
+  }
+
+  const resolveKnownFile = (
+    rawPath: string,
+  ): { canonicalPath: string; componentId?: string } | null => {
+    const norm = normalizePosixPath(rawPath)
+    if (!norm || /^https?:\/\//i.test(norm) || norm.startsWith('.localloop/')) return null
+    const lower = norm.toLowerCase()
+    const exact = knownFiles.find((k) => k.lowerPath === lower)
+    if (exact) return { canonicalPath: exact.canonicalPath, componentId: exact.componentId }
+    const suffix = knownFiles.find(
+      (k) => k.lowerPath.endsWith(`/${lower}`) || lower.endsWith(`/${k.lowerPath}`),
+    )
+    if (suffix) return { canonicalPath: suffix.canonicalPath, componentId: suffix.componentId }
+    if (/\.[a-z0-9]{1,8}$/i.test(norm) && norm.includes('/')) {
+      return { canonicalPath: norm }
+    }
+    return null
+  }
+
+  const fileDefectsByPath: Record<string, string[]> = {}
+  const affectedComponentSet = new Set<string>()
+  const distinctDefectKeys = new Set<string>()
+
+  const addFileDefect = (rawPath: string, defect: string) => {
+    const resolved = resolveKnownFile(rawPath)
+    if (!resolved) return
+    const cleanDefect = defect.trim().slice(0, 600)
+    if (!cleanDefect) return
+    const list = fileDefectsByPath[resolved.canonicalPath] || []
+    if (!list.some((existing) => existing.toLowerCase() === cleanDefect.toLowerCase())) {
+      list.push(cleanDefect)
+    }
+    fileDefectsByPath[resolved.canonicalPath] = list
+    if (resolved.componentId) {
+      affectedComponentSet.add(resolved.componentId)
+    }
+    distinctDefectKeys.add(`${resolved.canonicalPath.toLowerCase()}::${cleanDefect.slice(0, 120).toLowerCase()}`)
+  }
+
+  // 2. Errores estructurados del QaBuildReport de Fase 3
+  for (const proj of qaReport?.projects || []) {
+    if (proj.errorsByFile && Object.keys(proj.errorsByFile).length > 0) {
+      for (const [fp, errs] of Object.entries(proj.errorsByFile)) {
+        for (const err of errs || []) {
+          addFileDefect(fp, err)
+        }
+      }
+    }
+    for (const imp of proj.implicatedPaths || []) {
+      const fallbackErr = proj.errors?.[0] || derivedRca.failureSummary
+      if (!fileDefectsByPath[normalizePosixPath(imp)]) {
+        addFileDefect(imp, fallbackErr)
+      }
+    }
+  }
+  for (const err of qaReport?.allErrors || []) {
+    if (err.trim()) distinctDefectKeys.add(`qa::${err.trim().slice(0, 120).toLowerCase()}`)
+  }
+
+  // 3. Errores del Gate de Calidad de Producción de Fase 4
+  const gateFailedStageSummaries: string[] = Array.isArray(productionGate?.stages)
+    ? productionGate.stages
+        .filter((s: any) => !s.ok && !s.skipped)
+        .map((s: any) => `${s.stage}: ${String(s.outputSummary || '').trim().slice(0, 260)}`)
+    : []
+  for (const st of gateFailedStageSummaries) {
+    distinctDefectKeys.add(`gate::${st.slice(0, 120).toLowerCase()}`)
+  }
+  if (Array.isArray(productionGate?.implicatedPaths)) {
+    const gateErr = gateFailedStageSummaries[0] || String(state.e2eEvidences?.error || derivedRca.failureSummary)
+    for (const imp of productionGate.implicatedPaths) {
+      addFileDefect(imp, gateErr)
+    }
+  }
+
+  // 4. Componentes FAILED o con pruebas unitarias fallidas
+  for (const [cid, ev] of Object.entries(state.unitEvidences || {})) {
+    if (ev && ev.exito === false && graph[cid]) {
+      affectedComponentSet.add(cid)
+      const errText = ev.error || `Fallo en pruebas unitarias del componente ${cid}`
+      distinctDefectKeys.add(`unit::${cid}::${errText.slice(0, 100).toLowerCase()}`)
+      const comp = graph[cid]
+      const primary = comp.targetPath || comp.files?.[0]?.path || comp.targetPaths?.[0]
+      if (primary) addFileDefect(primary, errText)
+    }
+  }
+  for (const cid of dagOrder) {
+    const comp = graph[cid]
+    if (comp?.status === 'FAILED') {
+      affectedComponentSet.add(cid)
+      distinctDefectKeys.add(`comp_failed::${cid}`)
+      const primary = comp.targetPath || comp.files?.[0]?.path || comp.targetPaths?.[0]
+      if (primary) addFileDefect(primary, derivedRca.failureSummary)
+    }
+  }
+
+  // 5. Rutas y defectos mencionados en diagnóstico técnico, feedback del stakeholder o informe LLM de Fase 5
+  const textSources: Array<{ text: string; isStakeholderOrLlm: boolean }> = [
+    { text: String(productionGate?.diagnosticOutput || ''), isStakeholderOrLlm: false },
+    { text: String(state.e2eEvidences?.error || ''), isStakeholderOrLlm: false },
+    { text: stakeholderFeedback || '', isStakeholderOrLlm: true },
+    { text: llmDiagnosisText || '', isStakeholderOrLlm: true },
+  ]
+  const pathTokenRe =
+    /(?:^|[\s(`'"\[])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|cs|java|kt|vue|svelte|html|css|scss|json))(?=[:(\s`'"\],;]|$)/gm
+
+  for (const src of textSources) {
+    if (!src.text.trim()) continue
+    const lines = src.text.split(/\r?\n/)
+    for (const line of lines) {
+      const trimmedLine = line.trim()
+      if (!trimmedLine) continue
+      pathTokenRe.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = pathTokenRe.exec(trimmedLine)) !== null) {
+        const candidate = m[1]
+        if (!candidate) continue
+        const resolved = resolveKnownFile(candidate)
+        if (!resolved) continue
+        // Para textos de prosa (stakeholder / LLM), solo enlazar si es un fichero conocido del proyecto o si es stakeholder explícito
+        if (src.isStakeholderOrLlm && !resolved.componentId && !stakeholderFeedback.includes(candidate)) {
+          continue
+        }
+        addFileDefect(resolved.canonicalPath, trimmedLine.replace(/^[-*\d.)\s]+/, '').trim() || derivedRca.failureSummary)
+      }
+    }
+  }
+
+  // Contar viñetas de defectos múltiples en feedback del stakeholder
+  if (stakeholderFeedback.trim()) {
+    const lowerFb = stakeholderFeedback.toLowerCase()
+    const bulletDefects = stakeholderFeedback
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^(?:[-*]|\d+[.)])\s+\S/.test(l))
+    for (const bd of bulletDefects) {
+      distinctDefectKeys.add(`fb::${bd.slice(0, 120).toLowerCase()}`)
+    }
+    for (const cid of dagOrder) {
+      const comp = graph[cid]
+      if (!comp) continue
+      const mentionsId = lowerFb.includes(cid.toLowerCase())
+      const mentionsName = comp.name && comp.name.length >= 4 && lowerFb.includes(comp.name.toLowerCase())
+      if (mentionsId || mentionsName) {
+        affectedComponentSet.add(cid)
+        const compFiles = [
+          ...(comp.files?.map((f) => f.path) || []),
+          ...(comp.targetPaths || []),
+          ...(comp.targetPath ? [comp.targetPath] : []),
+        ].filter(Boolean)
+        const hasAnyFileAlready = compFiles.some((p) => Boolean(fileDefectsByPath[normalizePosixPath(p)]))
+        if (!hasAnyFileAlready && compFiles[0]) {
+          addFileDefect(compFiles[0], stakeholderFeedback.slice(0, 400))
+        }
+      }
+    }
+  }
+
+  // Ordenar componentes afectados respetando el orden topológico del DAG
+  const affectedComponentIds = dagOrder.filter((cid) => affectedComponentSet.has(cid))
+  const affectedFilePaths = Object.keys(fileDefectsByPath)
+
+  const componentFilesMap: Record<string, string[]> = {}
+  for (const cid of affectedComponentIds) {
+    const ownedPaths = affectedFilePaths.filter((fp) => {
+      const res = resolveKnownFile(fp)
+      return res?.componentId === cid
+    })
+    if (ownedPaths.length > 0) {
+      componentFilesMap[cid] = ownedPaths
+    } else {
+      const comp = graph[cid]
+      const fallbackFiles = Array.from(
+        new Set(
+          [
+            ...(comp?.files?.map((f) => normalizePosixPath(f.path)) || []),
+            ...(comp?.targetPaths?.map((p) => normalizePosixPath(p)) || []),
+            ...(comp?.targetPath ? [normalizePosixPath(comp.targetPath)] : []),
+          ].filter(Boolean),
+        ),
+      )
+      componentFilesMap[cid] = fallbackFiles
+    }
+  }
+
+  const totalDefectsDetected = Math.max(distinctDefectKeys.size, affectedFilePaths.length)
+
+  return {
+    affectedComponentIds,
+    affectedFilePaths,
+    fileDefectsByPath,
+    componentFilesMap,
+    totalDefectsDetected,
+  }
+}
+
+function buildPhase5RemediationPlan(params: {
+  state: SDLCStateType
+  scope: Phase5DefectScopeAnalysis
+  strategy: Phase5RemediationPlan['strategy']
+  cycleNumber: number
+  reason: string
+  derivedRca: RcaDiagnosis
+  llmDiagnosisExcerpt?: string
+}): Phase5RemediationPlan {
+  const { state, scope, strategy, cycleNumber, reason, derivedRca, llmDiagnosisExcerpt } = params
+  const graph = state.componentsGraph || {}
+  const componentTasks: Record<string, Phase5ComponentRemediationTask> = {}
+
+  for (const cid of scope.affectedComponentIds) {
+    const comp = graph[cid]
+    const targetFiles = scope.componentFilesMap[cid] || []
+    const perFileLines = targetFiles
+      .map((fp) => {
+        const errs = scope.fileDefectsByPath[fp] || []
+        return errs.length > 0 ? `- \`${fp}\`: ${errs.join(' | ')}` : `- \`${fp}\`: ${derivedRca.failureSummary}`
+      })
+      .join('\n')
+
+    const preferFixMode = Boolean(
+      (comp?.files && comp.files.length > 0) ||
+        targetFiles.some((fp) => Boolean(state.fileTaskSpecsByPath?.[fp])),
+    )
+
+    componentTasks[cid] = {
+      componentId: cid,
+      targetFiles,
+      defectsSummary: perFileLines || derivedRca.failureSummary,
+      remediationInstructions:
+        `Plan de remediación Fase 5 (Ciclo #${cycleNumber}) para componente \`${cid}\`:\n` +
+        `Causa raíz: ${derivedRca.failureSummary}\n` +
+        `Acción recomendada: ${derivedRca.remedyRecommendation}\n` +
+        `Ficheros y defectos asignados:\n${perFileLines || `- ${derivedRca.detail}`}\n` +
+        (llmDiagnosisExcerpt ? `\n[DIAGNÓSTICO RCA FASE 5]\n${llmDiagnosisExcerpt.slice(0, 1200)}\n` : '') +
+        `OBLIGATORIO: corrige todos los ficheros implicados usando \`sub_agent\` en modo \`fix\` preservando los contratos originales y todos los símbolos consumidos por otros componentes.`,
+      preferFixMode,
+    }
+  }
+
+  return {
+    cycleNumber,
+    strategy,
+    reason,
+    totalDefectsDetected: scope.totalDefectsDetected,
+    affectedComponentIds: scope.affectedComponentIds,
+    affectedFilePaths: scope.affectedFilePaths,
+    componentTasks,
+    fileDefectsByPath:
+      Object.keys(scope.fileDefectsByPath).length > 0 ? scope.fileDefectsByPath : undefined,
+    createdAt: new Date().toISOString(),
+  }
+}
 
 /**
  * Formatea la evidencia estructurada del Gate de Calidad para Producción (Fase 4)
@@ -100,19 +423,22 @@ export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
       : []
     const firstErr =
       failedUnits[0]?.[1]?.error ||
+      qaReport?.allErrors?.[0] ||
       (failedGateStages.length > 0 ? failedGateStages.join(' | ') : undefined) ||
       e2eError ||
       (isCompilationOrBuildDefect ? stakeholderFeedback : 'Aserción técnica no superada')
     failureSummary =
       failedCompNodes.length > 0
         ? `Defecto técnico detectado en componente(s): ${failedNames.join(', ')}. Error: ${firstErr}`
-        : isAutomatedPhase4GateFailure
-          ? `Fallo en Gate de Calidad para Producción (Fase 4): ${firstErr}`
-          : `Defecto de compilación o ejecución detectado en la aplicación: "${firstErr}"`
+        : isQaReportFailure && !productionGate
+          ? `Fallo en QA Tester & Builder (Fase 3): ${firstErr}`
+          : isAutomatedPhase4GateFailure
+            ? `Fallo en Gate de Calidad para Producción (Fase 4): ${firstErr}`
+            : `Defecto de compilación o ejecución detectado en la aplicación: "${firstErr}"`
     detail = isAutomatedPhase4GateFailure
-      ? `Bloqueo automático en Fase 4 (${productionGate.usedTether ? 'Tether CLI' : 'Auditoría Estática de Integración'}). ${
+      ? `Bloqueo automático (${(productionGate?.usedTether ?? qaReport?.usedTether) ? 'Tether CLI' : 'Auditoría Estática de Integración'}). ${
           failedGateStages.length > 0 ? `Etapas fallidas: ${failedGateStages.join(' ; ')}. ` : ''
-        }Diagnóstico: ${String(productionGate.diagnosticOutput || e2eError || '').slice(0, 1200)}`
+        }Diagnóstico: ${String(productionGate?.diagnosticOutput || qaReport?.summaryMarkdown || e2eError || firstErr || '').slice(0, 1200)}`
       : `Evidencia de fallo en ejecución/build: ${
           failedUnits[0]?.[1]?.logs?.slice(-2).join(' | ') || firstErr
         }. Feedback stakeholder: "${stakeholderFeedback || 'Rechazado por fallo técnico'}"`
@@ -120,7 +446,9 @@ export function deriveRcaFromEvidence(state: SDLCStateType): RcaDiagnosis {
       failedNames.join(', ') ||
       (Array.isArray(productionGate?.implicatedPaths) && productionGate.implicatedPaths.length > 0
         ? productionGate.implicatedPaths.join(', ')
-        : 'los módulos afectados')
+        : qaReport?.allImplicatedPaths && qaReport.allImplicatedPaths.length > 0
+          ? qaReport.allImplicatedPaths.join(', ')
+          : 'los módulos afectados')
     } y revalidar las pruebas y el Gate de Producción de Fase 4.`
     remedyTitle = `Corrección de defecto técnico: ${failedCompNodes[0]?.name || 'Integración / Gate de Producción'}`
   } else if (
@@ -290,10 +618,28 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     productionGate?.passed === false ||
     derivedRca.rootCauseCategory === 'TECH_DEFECT'
 
+  const initialDefectScope = analyzePhase5DefectsScope({
+    state,
+    derivedRca,
+    stakeholderFeedback,
+  })
+
+  const shouldPreemptivelyReplanMultiComponent =
+    isTechnicalFixMode &&
+    initialDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
+  const shouldPreemptivelyReplanPhase3 =
+    isTechnicalFixMode &&
+    !shouldPreemptivelyReplanMultiComponent &&
+    (initialDefectScope.affectedFilePaths.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
+      initialDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD)
+  const isPreemptiveReplanMode =
+    shouldPreemptivelyReplanMultiComponent || shouldPreemptivelyReplanPhase3
+
   const implicatedPaths = Array.from(
     new Set<string>([
       ...(qaReport?.allImplicatedPaths || []),
       ...(Array.isArray(productionGate?.implicatedPaths) ? productionGate.implicatedPaths : []),
+      ...initialDefectScope.affectedFilePaths,
     ]),
   ).filter(Boolean)
 
@@ -305,7 +651,7 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 
   const subagentToolSpecs = getSubAgentToolSpecs()
   const phase5Tools = [...resolvedSkill.tools]
-  if (isTechnicalFixMode) {
+  if (isTechnicalFixMode && !isPreemptiveReplanMode) {
     for (const spec of subagentToolSpecs) {
       if (!phase5Tools.some((t) => t.function.name === spec.function.name)) {
         phase5Tools.push(spec)
@@ -363,13 +709,25 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     sdlcPhase: '5_STRATEGIC_RESILIENCE',
     roleId: 'RootCause_Analyzer',
     rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: isTechnicalFixMode
-      ? `MODO FASE 5 RCA & RESOLUCIÓN (EQUIVALENTE A FASE 2 PARA CORRECCIÓN DE ERRORES):
+    roleAddendum: isPreemptiveReplanMode
+      ? shouldPreemptivelyReplanMultiComponent
+        ? `MODO FASE 5 RCA & REPLANIFICACIÓN MULTI-COMPONENTE (FASE 2 -> FASE 3):
+1. Se han detectado ${initialDefectScope.totalDefectsDetected} defecto(s) repartidos en ${initialDefectScope.affectedComponentIds.length} componentes (${initialDefectScope.affectedComponentIds.join(', ')}).
+2. NO intentes corregir todos los ficheros en este único turno. El orquestador replanificará automáticamente SOLO los componentes afectados en orden DAG en Fase 2 (modo \`fix\`) y luego ejecutará la verificación y auto-reparación iterativa en Fase 3.
+3. Redacta un diagnóstico RCA conciso y accionable detallando, para CADA componente y fichero afectado, cuál es la causa raíz exacta y qué corrección concreta debe aplicarse preservando los contratos y símbolos consumidos.
+4. NO pegues bloques de código fuente en la conversación.`
+        : `MODO FASE 5 RCA & REPLANIFICACIÓN DIRECTA A FASE 3 (OLEADA DE SUB-AGENTES POR FICHERO):
+1. Se han detectado ${initialDefectScope.totalDefectsDetected} defecto(s) en ${initialDefectScope.affectedFilePaths.length} fichero(s).
+2. NO intentes parchear todo en un único turno de Fase 5. El orquestador enviará el plan de defectos fichero a fichero a Fase 3 para lanzar 1 sub-agente de programación (\`mode: "fix"\`) en paralelo por cada fichero afectado con su contrato original de Fase 2 y ejecutar el bucle iterativo de convergencia.
+3. Redacta un diagnóstico RCA claro indicando, por cada fichero implicado, la causa raíz y el cambio exacto requerido.
+4. NO pegues bloques de código fuente en la conversación.`
+      : isTechnicalFixMode
+        ? `MODO FASE 5 RCA & RESOLUCIÓN (EQUIVALENTE A FASE 2 PARA CORRECCIÓN DE ERRORES):
 1. Analiza estrictamente los errores del Informe QA & Build de Fase 3 y diseña la resolución concreta indicando qué arreglar en CADA fichero con error.
 2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\` (\`mode: "fix"\`): por CADA fichero (código y/o test) que requiera corrección, invoca la herramienta asíncrona \`sub_agent\` con \`mode: "fix"\`, indicando \`id_componente\`, \`ruta_codigo\` / \`ruta_test\`, \`errores_a_corregir\` e \`instrucciones_reparacion\` exactas (el harness inyecta automáticamente el contenido actual del fichero desde disco, las reglas [S5] y las lecciones aprendidas). Puedes invocarla tantas veces como necesites sin límite.
 3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "__all__" })\` hasta que \`pending === 0\` y verifica que todos los ficheros implicados han sido corregidos.
 4. NO pegues bloques de código fuente en la conversación.`
-      : `Tu función es diagnosticar las razones exactas del rechazo de negocio analizando estrictamente las evidencias existentes y proponer la re-especificación para Fase 1.`,
+        : `Tu función es diagnosticar las razones exactas del rechazo de negocio analizando estrictamente las evidencias existentes y proponer la re-especificación para Fase 1.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: phase5Tools.map((t) => t.function.name),
     componentId: targetCompId || undefined,
@@ -379,20 +737,25 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 - Categoría causa raíz: ${derivedRca.rootCauseCategory}
 - Detalle de evidencia: ${derivedRca.detail}
 - Acción correctiva propuesta: ${derivedRca.remedyRecommendation}
-- Ficheros implicados detectados: ${implicatedPaths.length > 0 ? implicatedPaths.join(', ') : '(analizar salida completa abajo)'}
+- Componentes afectados detectados (${initialDefectScope.affectedComponentIds.length}): ${initialDefectScope.affectedComponentIds.length > 0 ? initialDefectScope.affectedComponentIds.join(', ') : '(analizar salida abajo)'}
+- Ficheros implicados detectados (${implicatedPaths.length}): ${implicatedPaths.length > 0 ? implicatedPaths.join(', ') : '(analizar salida completa abajo)'}
 ${qaReportEvidenceMd ? `\n[INFORME QA TESTER & BUILD — FASE 3]\n${qaReportEvidenceMd}\n` : ''}${productionGateEvidenceMd ? `\n${productionGateEvidenceMd}\n` : ''}
 ${
-  isTechnicalFixMode
-    ? `Diseña la resolución de los errores, invoca \`sub_agent\` (\`mode: "fix"\`) por cada fichero que deba corregirse y sincroniza con \`sub_agent_working\` hasta \`pending === 0\`.`
-    : `Redacta el informe formal de RCA en Markdown explicando la causa raíz de negocio y la acción correctiva para Fase 1.`
+  isPreemptiveReplanMode
+    ? `Redacta el diagnóstico RCA y el plan concreto de corrección por componente/fichero para que la replanificación automática (${shouldPreemptivelyReplanMultiComponent ? 'Fase 2 en orden DAG → Fase 3' : 'oleada de sub-agentes por fichero en Fase 3'}) ejecute las modificaciones de código de forma determinista.`
+    : isTechnicalFixMode
+      ? `Diseña la resolución de los errores, invoca \`sub_agent\` (\`mode: "fix"\`) por cada fichero que deba corregirse y sincroniza con \`sub_agent_working\` hasta \`pending === 0\`.`
+      : `Redacta el informe formal de RCA en Markdown explicando la causa raíz de negocio y la acción correctiva para Fase 1.`
 }`,
   })
 
   const llmResilience = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: isTechnicalFixMode
-      ? `Fase 5: RCA & Resolución de Errores (Ciclo #${nextCycleCount})`
-      : `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
+    phaseName: isPreemptiveReplanMode
+      ? `Fase 5: RCA & Replanificación de Remediación (Ciclo #${nextCycleCount})`
+      : isTechnicalFixMode
+        ? `Fase 5: RCA & Resolución de Errores (Ciclo #${nextCycleCount})`
+        : `Fase 5: Análisis de Causa Raíz (RCA) — [Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '5_STRATEGIC_RESILIENCE',
     roleId: 'RootCause_Analyzer',
     modelProfile: 'primary',
@@ -401,32 +764,33 @@ ${
     systemPrompt: phase5Assembled.systemPrompt,
     userPrompt: phase5Assembled.userPrompt,
     tools: phase5Tools,
-    maxToolIterations: 8,
-    unlimitedSubagentIterations: isTechnicalFixMode,
-    requireSubagentExecution: isTechnicalFixMode,
-    subagentEnrichment: isTechnicalFixMode
-      ? {
-          sessionId: state.sessionId,
-          projectRootDir: defaultProjectRoot,
-          sourceDir:
-            state.projects?.length === 1 && state.projects[0]?.sourceDirectory
-              ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].sourceDirectory}`.replace(/\/+/g, '/')
-              : undefined,
-          testDir:
-            state.projects?.length === 1 && state.projects[0]?.testDirectory
-              ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].testDirectory}`.replace(/\/+/g, '/')
-              : undefined,
-          knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
-          codingRules: defaultCodingRules,
-          learnedGuardrails: [
-            ...(state.learnedGuardrails || []),
-            ...(learnedFromRca ? [learnedFromRca] : []),
-          ],
-          persistedFileTaskSpecs: state.fileTaskSpecsByPath,
-          projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
-          defaultMode: 'fix',
-        }
-      : undefined,
+    maxToolIterations: isPreemptiveReplanMode ? 3 : 8,
+    unlimitedSubagentIterations: isTechnicalFixMode && !isPreemptiveReplanMode,
+    requireSubagentExecution: isTechnicalFixMode && !isPreemptiveReplanMode,
+    subagentEnrichment:
+      isTechnicalFixMode && !isPreemptiveReplanMode
+        ? {
+            sessionId: state.sessionId,
+            projectRootDir: defaultProjectRoot,
+            sourceDir:
+              state.projects?.length === 1 && state.projects[0]?.sourceDirectory
+                ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].sourceDirectory}`.replace(/\/+/g, '/')
+                : undefined,
+            testDir:
+              state.projects?.length === 1 && state.projects[0]?.testDirectory
+                ? `${defaultProjectRoot ? `${defaultProjectRoot}/` : ''}${state.projects[0].testDirectory}`.replace(/\/+/g, '/')
+                : undefined,
+            knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+            codingRules: defaultCodingRules,
+            learnedGuardrails: [
+              ...(state.learnedGuardrails || []),
+              ...(learnedFromRca ? [learnedFromRca] : []),
+            ],
+            persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+            projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
+            defaultMode: 'fix',
+          }
+        : undefined,
     defaultFallback: fallbackResilience,
   })
 
@@ -495,29 +859,150 @@ ${
     }
   }
 
+  // Re-evaluar el alcance de defectos incorporando lo diagnosticado por el LLM en Fase 5
+  const postDefectScope = analyzePhase5DefectsScope({
+    state,
+    derivedRca,
+    stakeholderFeedback,
+    llmDiagnosisText: llmResilience.usedFallback ? undefined : llmResilience.content,
+  })
+  const llmDiagnosisExcerpt = llmResilience.usedFallback ? undefined : llmResilience.content.trim()
+
+  let phase5RemediationPlan: Phase5RemediationPlan | null = null
+  let pendingManualHitlFromPhase5: PendingManualResolutionHitl | null = null
+
+  const fixedPathsLower = new Set(fixedFiles.map((f) => normalizePosixPath(f.path).toLowerCase()))
+  const remainingFileDefects: Record<string, string[]> = {}
+  for (const [fp, errs] of Object.entries(postDefectScope.fileDefectsByPath)) {
+    if (!fixedPathsLower.has(normalizePosixPath(fp).toLowerCase())) {
+      remainingFileDefects[fp] = errs
+    }
+  }
+  const remainingAffectedFiles = Object.keys(remainingFileDefects)
+
+  if (isTechnicalFixMode) {
+    // 1. Replanificación Multi-Componente (Fase 2 en orden DAG -> Fase 3):
+    //    Cuando hay >= 2 componentes afectados y no se corrigieron directamente en Fase 5.
+    if (
+      fixedFiles.length === 0 &&
+      postDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
+    ) {
+      phase5RemediationPlan = buildPhase5RemediationPlan({
+        state,
+        scope: postDefectScope,
+        strategy: 'replan_phase2_then_phase3',
+        cycleNumber: nextCycleCount,
+        reason: `Fase 5 detectó ${postDefectScope.totalDefectsDetected} defecto(s) distribuidos en ${postDefectScope.affectedComponentIds.length} componentes (${postDefectScope.affectedComponentIds.join(', ')}). Replanificando su corrección en Fase 2 (orden DAG, modo fix) seguida de validación y auto-reparación en Fase 3.`,
+        derivedRca,
+        llmDiagnosisExcerpt,
+      })
+      for (const cid of postDefectScope.affectedComponentIds) {
+        const cNode = updatedGraph[cid]
+        if (cNode) {
+          updatedGraph[cid] = { ...cNode, status: 'READY' }
+        }
+      }
+      trace('[SDLCGraph] Fase 5 activó replanificación multi-componente hacia Fase 2 -> Fase 3', {
+        affectedComponentIds: postDefectScope.affectedComponentIds,
+        affectedFilePaths: postDefectScope.affectedFilePaths,
+        totalDefectsDetected: postDefectScope.totalDefectsDetected,
+      })
+    } else if (
+      // 2. Replanificación Directa a Fase 3 (oleada determinista de sub-agentes por fichero):
+      //    a) Cuando hay múltiples ficheros/defectos (>= umbral) en un mismo componente, O
+      //    b) Red de seguridad anti-bucle: Fase 5 solo identificó el problema sin modificar ficheros
+      //       (fixedFiles.length === 0) en ejecución real/con sub-agentes, O
+      //    c) Fase 5 corrigió solo parte de los ficheros implicados y quedaron ficheros pendientes.
+      remainingAffectedFiles.length > 0 &&
+      (shouldPreemptivelyReplanPhase3 ||
+        remainingAffectedFiles.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
+        postDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
+        !llmResilience.usedFallback ||
+        hasSubagentRunnerOverride() ||
+        fixedFiles.length > 0)
+    ) {
+      const remainingScope: Phase5DefectScopeAnalysis = {
+        ...postDefectScope,
+        affectedFilePaths: remainingAffectedFiles,
+        fileDefectsByPath: remainingFileDefects,
+      }
+      phase5RemediationPlan = buildPhase5RemediationPlan({
+        state,
+        scope: remainingScope,
+        strategy: 'direct_phase3_subagent_repair',
+        cycleNumber: nextCycleCount,
+        reason:
+          fixedFiles.length === 0
+            ? `Fase 5 identificó ${postDefectScope.totalDefectsDetected} defecto(s) en ${remainingAffectedFiles.length} fichero(s) sin aplicar cambios directos; delegando oleada determinista de sub-agentes (modo fix) a Fase 3 para garantizar la modificación de ficheros y convergencia.`
+            : `Fase 5 corrigió ${fixedFiles.length} fichero(s), pero restan ${remainingAffectedFiles.length} fichero(s) implicados; delegando su reparación dirigida a Fase 3.`,
+        derivedRca,
+        llmDiagnosisExcerpt,
+      })
+      trace('[SDLCGraph] Fase 5 delegó cola determinista de reparación por fichero hacia Fase 3', {
+        strategy: phase5RemediationPlan.strategy,
+        remainingAffectedFiles,
+        totalDefectsDetected: postDefectScope.totalDefectsDetected,
+      })
+    } else if (
+      // 3. Guardrail anti-bucle infinito: si el LLM en vivo no modificó ningún fichero ni identificó
+      //    ficheros/componentes reparables y agotó los ciclos RCA, escalar directamente a HITL.
+      fixedFiles.length === 0 &&
+      !llmResilience.usedFallback &&
+      postDefectScope.affectedFilePaths.length === 0 &&
+      postDefectScope.affectedComponentIds.length === 0 &&
+      nextCycleCount >= MAX_PHASE5_RCA_CYCLES
+    ) {
+      pendingManualHitlFromPhase5 = {
+        reason: `Fase 5 completó ${nextCycleCount}/${MAX_PHASE5_RCA_CYCLES} ciclos sin poder modificar ni aislar ficheros reparables automáticamente.`,
+        cyclesExhausted: nextCycleCount,
+        maxCycles: MAX_PHASE5_RCA_CYCLES,
+        reportSummary: (llmDiagnosisExcerpt || derivedRca.detail).slice(0, 2400),
+        implicatedPaths,
+        errors: [derivedRca.failureSummary],
+        createdAt: new Date().toISOString(),
+        sourcePhase: '5_STRATEGIC_RESILIENCE',
+      }
+    }
+  }
+
   const allUpdatedComponents = Object.values(updatedGraph)
   const hasUnimplementedComponents =
     allUpdatedComponents.length > 0 && allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
-  const nextTechnicalPhase: SDLCStateType['currentPhase'] = isTechnicalFixMode
-    ? hasUnimplementedComponents
-      ? '2_TECHNICAL_DESIGN_GATE'
-      : '3_COMPONENT_CONSTRUCTION'
-    : '1_STRATEGY_AND_PLAN'
-  const nextTechnicalSkill = isTechnicalFixMode
-    ? hasUnimplementedComponents
-      ? 'ComponentTechnical_Designer'
-      : 'QA_Tester_Builder'
-    : 'GovernanceProject_Planner'
+  const nextTechnicalPhase: SDLCStateType['currentPhase'] = pendingManualHitlFromPhase5
+    ? '4_E2E_BUSINESS_AUDIT'
+    : isTechnicalFixMode
+      ? hasUnimplementedComponents
+        ? '2_TECHNICAL_DESIGN_GATE'
+        : '3_COMPONENT_CONSTRUCTION'
+      : '1_STRATEGY_AND_PLAN'
+  const nextTechnicalSkill = pendingManualHitlFromPhase5
+    ? 'BusinessOutcome_Auditor'
+    : isTechnicalFixMode
+      ? hasUnimplementedComponents
+        ? 'ComponentTechnical_Designer'
+        : 'QA_Tester_Builder'
+      : 'GovernanceProject_Planner'
 
   const fixSummaryLines = llmResilience.subagentSummaryLines || []
   const fixSummaryBlock =
     fixSummaryLines.length > 0
       ? `\n\n---\n### 🛠️ Correcciones Aplicadas (Sub-Agentes)\n${fixSummaryLines.map((l) => `- ${l}`).join('\n')}`
       : ''
+  const replanSummaryBlock = phase5RemediationPlan
+    ? `\n\n---\n### 🔁 Replanificación Automática de Remediación\n` +
+      `- **Estrategia:** \`${phase5RemediationPlan.strategy === 'replan_phase2_then_phase3' ? 'Fase 2 (orden DAG, modo fix) → Fase 3 (QA + auto-reparación)' : 'Fase 3 (oleada determinista de sub-agentes por fichero + bucle iterativo)'}\`\n` +
+      `- **Motivo:** ${phase5RemediationPlan.reason}\n` +
+      (phase5RemediationPlan.affectedComponentIds.length > 0
+        ? `- **Componentes planificados:** ${phase5RemediationPlan.affectedComponentIds.map((c) => `\`${c}\``).join(', ')}\n`
+        : '') +
+      (phase5RemediationPlan.affectedFilePaths.length > 0
+        ? `- **Ficheros objetivo:** ${phase5RemediationPlan.affectedFilePaths.map((p) => `\`${p}\``).join(', ')}\n`
+        : '')
+    : ''
 
   const resilienceMsg = {
     role: 'assistant' as const,
-    content: `${llmResilience.content}${fixSummaryBlock}`,
+    content: `${llmResilience.content}${fixSummaryBlock}${replanSummaryBlock}`,
     thought: llmResilience.thought,
   }
 
@@ -594,6 +1079,7 @@ ${
     rcaDiagnosis: derivedRca,
     rcaHistory: [derivedRca],
     phase5RcaCycles: nextCycleCount,
+    phase5RemediationPlan,
     ...(learnedFromRca ? { learnedGuardrails: [learnedFromRca] } : {}),
     projectPlan: {
       milestones: state.projectPlan?.milestones || [],
@@ -604,7 +1090,7 @@ ${
     qaBuildReport: null,
     businessApproval: null,
     e2eEvidences: null,
-    pendingManualResolutionHitl: null,
+    pendingManualResolutionHitl: pendingManualHitlFromPhase5,
     progressEvents: [...(state.progressEvents || []), progressEvent],
     phaseEphemeralContext: {},
     messages: [...state.messages, resilienceMsg],

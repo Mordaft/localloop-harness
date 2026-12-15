@@ -369,7 +369,7 @@ export interface PersistedFileBuildSpec {
 
 export interface QaRepairIterationRecord {
   iteration: number
-  stage: 'build' | 'tests'
+  stage: 'build' | 'tests' | 'phase5_replan'
   errorCountBefore: number
   errorCountAfter: number
   targetedFiles: string[]
@@ -429,10 +429,38 @@ export interface PendingManualResolutionHitl {
   implicatedPaths: string[]
   errors: string[]
   createdAt: string
-  /** Origen del escalado HITL: estancamiento en bucle de Fase 3 o agotamiento de ciclos de Fase 4/5. */
-  sourcePhase?: '3_COMPONENT_CONSTRUCTION' | '4_E2E_BUSINESS_AUDIT'
+  /** Origen del escalado HITL: estancamiento en bucle de Fase 3, Fase 5 sin ficheros modificables o agotamiento de ciclos de Fase 4/5. */
+  sourcePhase?: '3_COMPONENT_CONSTRUCTION' | '4_E2E_BUSINESS_AUDIT' | '5_STRATEGIC_RESILIENCE'
   /** Historial resumido de iteraciones de reparación de Fase 3 (errores antes -> después). */
   repairHistorySummary?: string[]
+}
+
+export interface Phase5ComponentRemediationTask {
+  componentId: string
+  targetFiles: string[]
+  defectsSummary: string
+  remediationInstructions: string
+  /** True cuando el componente ya tiene código y debe corregirse preservando contratos/consumidores (mode: 'fix'). */
+  preferFixMode: boolean
+}
+
+export interface Phase5RemediationPlan {
+  cycleNumber: number
+  /**
+   * - `replan_phase2_then_phase3`: replanifica solo los componentes afectados en Fase 2 (en orden DAG y modo fix)
+   *   antes de revalidar y auto-reparar en Fase 3.
+   * - `direct_phase3_subagent_repair`: delega la lista de ficheros con defectos directamente a una oleada
+   *   determinista de sub-agentes (`mode: 'fix'`) al inicio de Fase 3 antes del build y tests.
+   */
+  strategy: 'replan_phase2_then_phase3' | 'direct_phase3_subagent_repair'
+  reason: string
+  totalDefectsDetected: number
+  affectedComponentIds: string[]
+  affectedFilePaths: string[]
+  componentTasks: Record<string, Phase5ComponentRemediationTask>
+  /** Mapa filePath -> lista de defectos/instrucciones para reparación dirigida por fichero en Fase 3. */
+  fileDefectsByPath?: Record<string, string[]>
+  createdAt: string
 }
 
 export interface ManualResolutionHitlResponse {
@@ -817,6 +845,10 @@ export const SDLCState = Annotation.Root({
   // FASE 5: Resiliencia Estratégica (RCA -> Re-especificación -> Backlog)
   rcaDiagnosis: Annotation<RcaDiagnosis | null>({
     reducer: (_, next) => next,
+    default: () => null,
+  }),
+  phase5RemediationPlan: Annotation<Phase5RemediationPlan | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
   }),
   rcaHistory: Annotation<RcaDiagnosis[]>({

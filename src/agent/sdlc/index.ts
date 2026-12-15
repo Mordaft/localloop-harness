@@ -251,7 +251,14 @@ export {
   node_phase4_manual_resolution_hitl,
 } from './nodes/phase4-e2e-audit'
 
-export { node_phase5_resilience, deriveRcaFromEvidence } from './nodes/phase5-resilience'
+export {
+  PHASE5_REPLAN_COMPONENT_THRESHOLD,
+  PHASE5_REPLAN_DEFECT_THRESHOLD,
+  analyzePhase5DefectsScope,
+  deriveRcaFromEvidence,
+  node_phase5_resilience,
+  type Phase5DefectScopeAnalysis,
+} from './nodes/phase5-resilience'
 
 export { node_phase6_doc_projection } from './documentation/doc-projector'
 

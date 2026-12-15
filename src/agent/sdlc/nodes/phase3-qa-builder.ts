@@ -616,13 +616,23 @@ function syncRepairedFilesIntoState(
 async function runPerFileSubagentRepairBatch(params: {
   state: SDLCStateType
   project: ProjectWorkspaceSpec
-  stage: 'build' | 'tests'
+  stage: 'build' | 'tests' | 'phase5_replan'
   iteration: number
   errorsByFile: Record<string, string[]>
   effectiveProjectFiles: GeneratedComponentFile[]
   componentsGraph: Record<string, ComponentNode>
+  extraInstructions?: string
 }): Promise<{ repairedFiles: GeneratedComponentFile[]; targetedFiles: string[] }> {
-  const { state, project, stage, iteration, errorsByFile, effectiveProjectFiles, componentsGraph } = params
+  const {
+    state,
+    project,
+    stage,
+    iteration,
+    errorsByFile,
+    effectiveProjectFiles,
+    componentsGraph,
+    extraInstructions,
+  } = params
   const rootDir = project.rootDir && project.rootDir !== '.' ? normalizePosixDir(project.rootDir) : undefined
   const testDir = project.testDirectory
     ? `${rootDir ? `${rootDir}/` : ''}${project.testDirectory}`.replace(/\/+/g, '/')
@@ -657,15 +667,20 @@ async function runPerFileSubagentRepairBatch(params: {
     const isTest = isTestFilePath(filePath, testDir)
     const compSpecMd = state.technicalSpecArtifacts?.[compId]?.specMarkdown
 
+    const stageLabel =
+      stage === 'phase5_replan'
+        ? `Replanificación Fase 5 → Fase 3 (oleada dirigida)`
+        : `Iteración de auto-reparación Fase 3 #${iteration} (${stage === 'build' ? 'Compilación / Build' : 'Pruebas Unitarias'})`
     const taskInput: SubagentFileTaskInput = {
       id_componente: compId,
       mode: 'fix',
       ...(isTest ? { ruta_test: filePath } : { ruta_codigo: filePath }),
       errores_a_corregir: fileErrors.join('\n'),
       instrucciones_reparacion:
-        `Iteración de auto-reparación Fase 3 #${iteration} (${stage === 'build' ? 'Compilación / Build' : 'Pruebas Unitarias'}): ` +
+        `${stageLabel}: ` +
         `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
         `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.` +
+        (extraInstructions ? `\n\n[PLAN DE REMEDIACIÓN FASE 5]\n${extraInstructions}` : '') +
         (compSpecMd ? `\n\n[EXTRACTO ESPECIFICACIÓN FASE 2 — ${compId}]\n${compSpecMd.slice(0, 1400)}` : ''),
     }
     pool.enqueue(taskInput)
@@ -722,8 +737,10 @@ function formatQaBuildReportMarkdown(report: QaBuildReport): string {
                 : it.outcome === 'no_file_errors'
                   ? '⚠️ error global/entorno (sin ficheros de código)'
                   : '🛑 estancado'
+        const stageDisplay =
+          it.stage === 'phase5_replan' ? 'replan-F5→F3' : it.stage
         lines.push(
-          `  - Iteración #${it.iteration} [${it.stage}]: ${it.errorCountBefore} → ${it.errorCountAfter} error(es) (${badge}) | Ficheros: ${it.targetedFiles.map((f) => `\`${f}\``).join(', ') || 'N/A'}`,
+          `  - Iteración #${it.iteration} [${stageDisplay}]: ${it.errorCountBefore} → ${it.errorCountAfter} error(es) (${badge}) | Ficheros: ${it.targetedFiles.map((f) => `\`${f}\``).join(', ') || 'N/A'}`,
         )
       }
     }
@@ -863,6 +880,70 @@ export async function node_phase3_qa_builder(
 
     const repairIterations: QaRepairIterationRecord[] = []
     let projectStagnated = false
+
+    // =========================================================================
+    // OLEADA PREVIA DE REPLANIFICACIÓN DESDE FASE 5 (Fase 5 -> Fase 3):
+    // Cuando Fase 5 detectó múltiples defectos o terminó sin modificar ficheros,
+    // despacha determinísticamente 1 sub-agente (`mode: 'fix'`) por fichero antes de build/tests.
+    // =========================================================================
+    const phase5FileDefects = state.phase5RemediationPlan?.fileDefectsByPath
+    if (canRunSubagentRepairs && phase5FileDefects && Object.keys(phase5FileDefects).length > 0) {
+      const projectPhase5ErrorsByFile: Record<string, string[]> = {}
+      for (const [fp, errs] of Object.entries(phase5FileDefects)) {
+        if (!errs || errs.length === 0) continue
+        const normFp = normalizePosixDir(fp)
+        const belongsToProject =
+          projects.length === 1 ||
+          (rootPrefix && normFp.startsWith(rootPrefix)) ||
+          (project.componentIds || []).some((cid) =>
+            (updatedComponentsGraph[cid]?.files || []).some(
+              (cf) => normalizePosixDir(cf.path).toLowerCase() === normFp.toLowerCase(),
+            ),
+          )
+        if (belongsToProject) {
+          projectPhase5ErrorsByFile[normFp] = errs
+        }
+      }
+      const replanTargetFiles = Object.keys(projectPhase5ErrorsByFile)
+      if (replanTargetFiles.length > 0) {
+        trace(
+          `[SDLCGraph] Fase 3 ejecutando oleada previa de replanificación Fase 5 sobre ${replanTargetFiles.length} fichero(s): ${replanTargetFiles.join(', ')}`,
+        )
+        const preBatch = await runPerFileSubagentRepairBatch({
+          state,
+          project,
+          stage: 'phase5_replan',
+          iteration: 0,
+          errorsByFile: projectPhase5ErrorsByFile,
+          effectiveProjectFiles,
+          componentsGraph: updatedComponentsGraph,
+          extraInstructions: state.phase5RemediationPlan?.reason,
+        })
+        totalRepairIterations++
+        if (preBatch.repairedFiles.length > 0) {
+          syncRepairedFilesIntoState(
+            preBatch.repairedFiles,
+            updatedComponentsGraph,
+            updatedDigests,
+            effectiveProjectFiles,
+            state,
+          )
+        }
+        const totalDefectsBefore = Object.values(projectPhase5ErrorsByFile).reduce(
+          (sum, list) => sum + list.length,
+          0,
+        )
+        repairIterations.push({
+          iteration: 0,
+          stage: 'phase5_replan',
+          errorCountBefore: totalDefectsBefore,
+          errorCountAfter: Math.max(0, replanTargetFiles.length - preBatch.repairedFiles.length),
+          targetedFiles: preBatch.targetedFiles,
+          repairedFiles: preBatch.repairedFiles.map((f) => f.path),
+          outcome: preBatch.repairedFiles.length > 0 ? 'improved' : 'stagnated',
+        })
+      }
+    }
 
     // =========================================================================
     // RUTA A: Runner inyectado para pruebas deterministas (`qaBuilderRunnerOverride`)
@@ -1676,6 +1757,7 @@ export async function node_phase3_qa_builder(
       componentInterfaceDigests: updatedDigests,
       qaBuildReport: report,
       unitEvidences: updatedUnitEvidences,
+      phase5RemediationPlan: null,
       activeComponentId: null,
       activeSkill: 'QA_Tester_Builder',
       currentPhase: '3_COMPONENT_CONSTRUCTION',
@@ -1722,6 +1804,7 @@ export async function node_phase3_qa_builder(
     componentInterfaceDigests: updatedDigests,
     qaBuildReport: report,
     unitEvidences: updatedUnitEvidences,
+    phase5RemediationPlan: null,
     activeComponentId: null,
     activeSkill: 'E2EAutomation_Runner',
     currentPhase: '4_E2E_BUSINESS_AUDIT',

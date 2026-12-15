@@ -1,0 +1,496 @@
+import assert from 'node:assert/strict'
+import {
+  PHASE5_REPLAN_COMPONENT_THRESHOLD,
+  PHASE5_REPLAN_DEFECT_THRESHOLD,
+  analyzePhase5DefectsScope,
+  deriveRcaFromEvidence,
+  node_component_scheduler,
+  node_phase2_implement_component,
+  node_phase3_qa_builder,
+  node_phase5_resilience,
+  setQaBuilderRunnerOverride,
+  setSubagentRunnerOverride,
+} from '../src/agent/sdlc'
+import type { SDLCStateType } from '../src/agent/sdlc-state'
+import { setRequireLiveLlm } from '../src/agent/sdlc/execution/llm-phase-streamer'
+import {
+  clearVirtualFiles,
+  readWorkspaceFile,
+  writeWorkspaceFileDirect,
+} from '../src/fs/workspace-fs'
+
+function makeMultiComponentState(): SDLCStateType {
+  return {
+    sessionId: 505,
+    threadId: 'thread-phase5-replan',
+    workspacePath: '/tmp/ws-replan',
+    currentPhase: '5_STRATEGIC_RESILIENCE',
+    activeSkill: 'RootCause_Analyzer',
+    discoveryCompleted: true,
+    discoveryInputValid: true,
+    useCases: [
+      {
+        id: 'UC-1',
+        title: 'Simular partida y renderizar HUD',
+        actor: 'Jugador',
+        happyPath: ['Iniciar partida', 'Calcular física', 'Actualizar HUD'],
+        exceptions: [],
+        expectedBusinessOutcome: 'Física y HUD sincronizados sin errores',
+        acceptanceCriteriaGherkin: 'Given partida activa When se dispara Then física y HUD reflejan el estado',
+      },
+    ],
+    marketArchStandard: 'Clean Architecture',
+    phase0Data: null,
+    designDocument: null,
+    mcpServerConfig: { connected: false },
+    componentsGraph: {
+      'Billiards.Types': {
+        id: 'Billiards.Types',
+        name: 'Types',
+        description: 'Tipos compartidos sanos',
+        dependsOn: [],
+        status: 'VERIFIED',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        targetPath: 'billiards/src/types.ts',
+        targetPaths: ['billiards/src/types.ts'],
+        files: [
+          {
+            path: 'billiards/src/types.ts',
+            content: 'export interface Ball { id: number; x: number; y: number }\n',
+          },
+        ],
+      },
+      'Billiards.Engine': {
+        id: 'Billiards.Engine',
+        name: 'Engine',
+        description: 'Motor físico con fichero sano + fichero roto',
+        dependsOn: ['Billiards.Types'],
+        status: 'VERIFIED',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        targetPath: 'billiards/src/engine.ts',
+        targetPaths: ['billiards/src/engine.ts', 'billiards/src/engine-utils.ts'],
+        files: [
+          {
+            path: 'billiards/src/engine.ts',
+            content: 'export function stepPhysics(v: number): number { return v * 0 }\n',
+          },
+          {
+            path: 'billiards/src/engine-utils.ts',
+            content: 'export function clampSpeed(v: number): number { return Math.min(10, v) }\n',
+          },
+        ],
+      },
+      'Billiards.Hud': {
+        id: 'Billiards.Hud',
+        name: 'Hud',
+        description: 'HUD dependiente del motor',
+        dependsOn: ['Billiards.Engine'],
+        status: 'VERIFIED',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        targetPath: 'billiards/src/hud.ts',
+        targetPaths: ['billiards/src/hud.ts'],
+        files: [
+          {
+            path: 'billiards/src/hud.ts',
+            content:
+              "import { stepPhysics } from './engine'\nexport function renderSpeed(v: number): string { return String(stepPhysics(v)) }\n",
+          },
+        ],
+      },
+    },
+    projectPlan: { milestones: [], backlog: [] },
+    frameworkConfig: {
+      framework: 'TypeScript + Vite',
+      runtime: 'node',
+      projectStructureSummary: 'src/',
+      setupScriptsGenerated: true,
+    },
+    projectScaffold: null,
+    declaredDependencies: {},
+    declaredDevDependencies: {},
+    phase1FrameworkAgreed: true,
+    hitlMode: 'critical_only',
+    projects: [
+      {
+        projectId: 'billiards',
+        name: 'Billiards',
+        rootDir: 'billiards',
+        sourceDirectory: 'src',
+        testDirectory: 'tests',
+        runtime: 'node',
+        archetype: 'WEB_APP',
+        frameworkTitle: 'TypeScript + Vite',
+        hasUI: true,
+        packageManager: 'pnpm',
+        componentIds: ['Billiards.Types', 'Billiards.Engine', 'Billiards.Hud'],
+        buildCmd: 'pnpm build',
+        testCmd: 'pnpm test',
+      },
+    ],
+    phase2DesignApproved: true,
+    phase1_5ScaffoldingCompleted: true,
+    scaffoldingCursor: null,
+    technicalSpecArtifacts: {},
+    coverageWaivers: {},
+    coverageEvaluations: {},
+    activeComponentId: null,
+    parallelDesignComponentId: null,
+    parallelBuildComponentId: null,
+    technicalDesigns: {},
+    gatekeeperDecisions: {},
+    phase2RedesignCounts: {},
+    pendingPhase2GatekeeperHitl: null,
+    phase2GatekeeperHitlResponse: null,
+    technicalDebtList: [],
+    unitEvidences: {},
+    componentRepairCounts: {},
+    pendingAssistedExecution: null,
+    assistedExecutionResponse: null,
+    qaBuildReport: null,
+    phase5RcaCycles: 0,
+    pendingManualResolutionHitl: null,
+    manualResolutionHitlResponse: null,
+    e2eEvidences: null,
+    businessApproval: null,
+    rcaDiagnosis: null,
+    phase5RemediationPlan: null,
+    rcaHistory: [],
+    initialGlobalLessons: [],
+    globalPhase0Anchor: null,
+    phase1ProposalDraft: null,
+    globalPhase1Anchor: null,
+    projectCodingRules: {},
+    componentInterfaceDigests: {},
+    fileTaskSpecsByPath: {
+      'billiards/src/engine.ts': {
+        id_componente: 'Billiards.Engine',
+        ruta_codigo: 'billiards/src/engine.ts',
+        metodos_publicos: ['stepPhysics(v: number): number'],
+        responsabilidad_e_invariantes: 'Debe avanzar la velocidad preservando el signo y aplicando fricción',
+      },
+      'billiards/src/hud.ts': {
+        id_componente: 'Billiards.Hud',
+        ruta_codigo: 'billiards/src/hud.ts',
+        depends_on_files: ['billiards/src/engine.ts'],
+        metodos_publicos: ['renderSpeed(v: number): string'],
+        responsabilidad_e_invariantes: 'Formatear velocidad con unidad m/s',
+      },
+    },
+    learnedGuardrails: [],
+    phaseEphemeralContext: {},
+    progressEvents: [],
+    iterationNumber: 1,
+    activityTimeline: [],
+    messages: [],
+    pendingToolCalls: [],
+    turnsUsed: 0,
+    maxTurns: 20,
+  }
+}
+
+async function runTests() {
+  console.log('=== Test: Phase 5 Auto-Replanning to Phase 2 (DAG) & Phase 3 (Direct Per-File Wave) ===')
+  setRequireLiveLlm(false)
+  clearVirtualFiles()
+  assert.equal(PHASE5_REPLAN_COMPONENT_THRESHOLD, 2)
+  assert.equal(PHASE5_REPLAN_DEFECT_THRESHOLD, 3)
+
+  // =========================================================================
+  // 1. Replanificación Multi-Componente (Fase 5 -> Fase 2 en orden DAG -> Fase 3)
+  // =========================================================================
+  const multiState = makeMultiComponentState()
+  multiState.e2eEvidences = {
+    allAssertionsPassed: false,
+    error: 'Múltiples defectos E2E en billiards/src/engine.ts y billiards/src/hud.ts',
+    productionReadinessGate: {
+      passed: false,
+      usedTether: true,
+      command: 'pnpm test',
+      implicatedPaths: ['billiards/src/engine.ts', 'billiards/src/hud.ts'],
+      diagnosticOutput:
+        'billiards/src/engine.ts: stepPhysics devuelve 0 en lugar de aplicar fricción\n' +
+        'billiards/src/hud.ts: renderSpeed omite el sufijo " m/s"',
+      stages: [
+        {
+          stage: 'E2E Physics',
+          ok: false,
+          skipped: false,
+          outputSummary: 'stepPhysics devolvió 0',
+        },
+        {
+          stage: 'E2E HUD',
+          ok: false,
+          skipped: false,
+          outputSummary: 'renderSpeed no incluye m/s',
+        },
+      ],
+    },
+  }
+
+  for (const comp of Object.values(multiState.componentsGraph)) {
+    for (const f of comp.files || []) {
+      await writeWorkspaceFileDirect(f.path, f.content)
+    }
+  }
+
+  const rca = deriveRcaFromEvidence(multiState)
+  const scope = analyzePhase5DefectsScope({
+    state: multiState,
+    derivedRca: rca,
+    stakeholderFeedback: '',
+  })
+  assert.deepEqual(
+    scope.affectedComponentIds,
+    ['Billiards.Engine', 'Billiards.Hud'],
+    'Debe aislar solo los 2 componentes afectados respetando el orden topológico del DAG',
+  )
+
+  const p5Out = await node_phase5_resilience(multiState)
+  assert.equal(
+    p5Out.currentPhase,
+    '2_TECHNICAL_DESIGN_GATE',
+    'Con >= 2 componentes afectados, Fase 5 debe replanificar hacia Fase 2',
+  )
+  assert.equal(p5Out.phase5RemediationPlan?.strategy, 'replan_phase2_then_phase3')
+  assert.equal(
+    p5Out.componentsGraph?.['Billiards.Types']?.status,
+    'VERIFIED',
+    'El componente sano no afectado debe conservar estado VERIFIED',
+  )
+  assert.equal(p5Out.componentsGraph?.['Billiards.Engine']?.status, 'READY')
+  assert.equal(p5Out.componentsGraph?.['Billiards.Hud']?.status, 'READY')
+
+  let state: SDLCStateType = { ...multiState, ...p5Out }
+
+  // Despachar componentes en Fase 2 vía scheduler + sub-agentes deterministas (sin depender de que el LLM primario invoque sub_agent)
+  const repairedOrder: string[] = []
+  setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+    const target = task.ruta_codigo || task.ruta_test || ''
+    repairedOrder.push(target)
+    if (target.endsWith('engine.ts')) {
+      assert.ok(
+        userPrompt.includes('stepPhysics'),
+        'El sub-agente en modo fix de Fase 2 debe recibir el contrato original y consumidores de stepPhysics',
+      )
+      return {
+        sourceCode: 'export function stepPhysics(v: number): number { return v * 0.95 }\n',
+      }
+    }
+    if (target.endsWith('hud.ts')) {
+      return {
+        sourceCode:
+          "import { stepPhysics } from './engine'\nexport function renderSpeed(v: number): string { return `${stepPhysics(v)} m/s` }\n",
+      }
+    }
+    return { sourceCode: '// unchanged\n' }
+  })
+
+  try {
+    // Paso DAG 1: Scheduler debe escoger Billiards.Engine (Billiards.Hud depende de él)
+    const sched1 = await node_component_scheduler(state)
+    assert.equal(sched1.activeComponentId, 'Billiards.Engine')
+    state = { ...state, ...sched1 }
+
+    const p2Engine = await node_phase2_implement_component(state)
+    assert.equal(p2Engine.componentsGraph?.['Billiards.Engine']?.status, 'VERIFIED')
+    // El fichero sano engine-utils.ts debe conservarse intacto tras la fusión quirúrgica
+    const engineFiles = p2Engine.componentsGraph?.['Billiards.Engine']?.files || []
+    assert.ok(
+      engineFiles.some((f) => f.path.endsWith('engine-utils.ts')),
+      'La remediación quirúrgica en Fase 2 NO debe perder ficheros sanos del mismo componente',
+    )
+    assert.ok(
+      engineFiles.some((f) => f.path.endsWith('engine.ts') && f.content.includes('v * 0.95')),
+      'engine.ts debe haberse modificado determinísticamente en Fase 2',
+    )
+    state = { ...state, ...p2Engine }
+
+    // Paso DAG 2: Scheduler ahora escoge Billiards.Hud
+    const sched2 = await node_component_scheduler(state)
+    assert.equal(sched2.activeComponentId, 'Billiards.Hud')
+    state = { ...state, ...sched2 }
+
+    const p2Hud = await node_phase2_implement_component(state)
+    assert.equal(p2Hud.componentsGraph?.['Billiards.Hud']?.status, 'VERIFIED')
+    assert.equal(
+      p2Hud.phase5RemediationPlan,
+      null,
+      'Al completar todos los componentes del plan de Fase 5, phase5RemediationPlan debe quedar limpio',
+    )
+    state = { ...state, ...p2Hud }
+
+    // Paso DAG 3: Todos VERIFIED -> Scheduler avanza a Fase 3 QA Builder
+    const sched3 = await node_component_scheduler(state)
+    assert.equal(sched3.currentPhase, '3_COMPONENT_CONSTRUCTION')
+    assert.equal(sched3.activeSkill, 'QA_Tester_Builder')
+    assert.deepEqual(repairedOrder, ['billiards/src/engine.ts', 'billiards/src/hud.ts'])
+  } finally {
+    setSubagentRunnerOverride(null)
+  }
+
+  // =========================================================================
+  // 2. Múltiples defectos en 1 componente (o Fase 5 sin ediciones) -> Replanificación Directa a Fase 3
+  // =========================================================================
+  clearVirtualFiles()
+  const singleCompManyDefects: SDLCStateType = {
+    ...makeMultiComponentState(),
+    componentsGraph: {
+      'Single.Core': {
+        id: 'Single.Core',
+        name: 'Single Core',
+        description: 'Componente con 3 ficheros defectuosos',
+        dependsOn: [],
+        status: 'VERIFIED',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        targetPath: 'billiards/src/a.ts',
+        targetPaths: ['billiards/src/a.ts', 'billiards/src/b.ts', 'billiards/src/c.ts'],
+        files: [
+          { path: 'billiards/src/a.ts', content: 'export const A = "BROKEN"\n' },
+          { path: 'billiards/src/b.ts', content: 'export const B = "BROKEN"\n' },
+          { path: 'billiards/src/c.ts', content: 'export const C = "BROKEN"\n' },
+        ],
+      },
+    },
+    projects: [
+      {
+        projectId: 'billiards',
+        name: 'Billiards',
+        rootDir: 'billiards',
+        sourceDirectory: 'src',
+        testDirectory: 'tests',
+        runtime: 'node',
+        archetype: 'WEB_APP',
+        frameworkTitle: 'TypeScript + Vite',
+        hasUI: false,
+        packageManager: 'pnpm',
+        componentIds: ['Single.Core'],
+        buildCmd: 'pnpm build',
+        testCmd: 'pnpm test',
+      },
+    ],
+    fileTaskSpecsByPath: {},
+    qaBuildReport: {
+      passed: false,
+      cycleNumber: 1,
+      executedAt: new Date().toISOString(),
+      usedTether: true,
+      summaryMarkdown: '3 errores en 3 ficheros',
+      allImplicatedPaths: ['billiards/src/a.ts', 'billiards/src/b.ts', 'billiards/src/c.ts'],
+      allErrors: [
+        'billiards/src/a.ts: A debe valer "OK"',
+        'billiards/src/b.ts: B debe valer "OK"',
+        'billiards/src/c.ts: C debe valer "OK"',
+      ],
+      projects: [
+        {
+          projectId: 'billiards',
+          projectName: 'Billiards',
+          projectRootDir: 'billiards',
+          installedDependencies: [],
+          modifiedManifests: [],
+          buildOk: false,
+          buildOutputSummary: '3 errores',
+          testsOk: false,
+          testOutputSummary: 'Omitidos',
+          implicatedPaths: ['billiards/src/a.ts', 'billiards/src/b.ts', 'billiards/src/c.ts'],
+          errors: [
+            'billiards/src/a.ts: A debe valer "OK"',
+            'billiards/src/b.ts: B debe valer "OK"',
+            'billiards/src/c.ts: C debe valer "OK"',
+          ],
+          errorsByFile: {
+            'billiards/src/a.ts': ['A debe valer "OK"'],
+            'billiards/src/b.ts': ['B debe valer "OK"'],
+            'billiards/src/c.ts': ['C debe valer "OK"'],
+          },
+        },
+      ],
+    },
+  }
+
+  for (const f of singleCompManyDefects.componentsGraph['Single.Core'].files || []) {
+    await writeWorkspaceFileDirect(f.path, f.content)
+  }
+
+  const p5Direct = await node_phase5_resilience(singleCompManyDefects)
+  assert.equal(p5Direct.currentPhase, '3_COMPONENT_CONSTRUCTION')
+  assert.equal(
+    p5Direct.phase5RemediationPlan?.strategy,
+    'direct_phase3_subagent_repair',
+    'Con >= 3 ficheros/defectos en 1 componente, Fase 5 debe delegar una oleada directa de reparación a Fase 3',
+  )
+  assert.equal(
+    Object.keys(p5Direct.phase5RemediationPlan?.fileDefectsByPath || {}).length,
+    3,
+  )
+
+  const preWaveFixed: string[] = []
+  setSubagentRunnerOverride(async ({ task }) => {
+    const target = task.ruta_codigo || ''
+    preWaveFixed.push(target)
+    const sym = target.endsWith('a.ts') ? 'A' : target.endsWith('b.ts') ? 'B' : 'C'
+    return {
+      sourceCode: `export const ${sym} = "OK"\n`,
+    }
+  })
+
+  setQaBuilderRunnerOverride(async ({ projectFiles }) => {
+    const stillBroken = projectFiles.filter((f) => f.content.includes('BROKEN'))
+    return {
+      installedDependencies: [],
+      modifiedManifests: [],
+      buildCommand: 'pnpm build',
+      buildOk: stillBroken.length === 0,
+      buildOutput:
+        stillBroken.length === 0
+          ? 'Build OK'
+          : stillBroken.map((f) => `${f.path}(1,1): error TS9999: Still broken`).join('\n'),
+      testCommand: 'pnpm test',
+      testsOk: stillBroken.length === 0,
+      testOutput: stillBroken.length === 0 ? '3 passed' : 'Tests failed',
+      usedTether: true,
+    }
+  })
+
+  try {
+    const qaAfterReplan = await node_phase3_qa_builder({
+      ...singleCompManyDefects,
+      ...p5Direct,
+    })
+    assert.equal(
+      preWaveFixed.length,
+      3,
+      'Fase 3 debe ejecutar la oleada determinista de sub-agentes sobre los 3 ficheros antes del build',
+    )
+    assert.equal(
+      qaAfterReplan.qaBuildReport?.passed,
+      true,
+      'Tras la oleada previa de Fase 5 -> Fase 3, el build y tests deben pasar a la primera sin bucle de solo identificación',
+    )
+    assert.equal(
+      qaAfterReplan.phase5RemediationPlan,
+      null,
+      'Fase 3 debe limpiar phase5RemediationPlan al concluir',
+    )
+    assert.equal(
+      qaAfterReplan.qaBuildReport?.projects[0]?.repairIterations?.[0]?.stage,
+      'phase5_replan',
+    )
+    const diskA = await readWorkspaceFile('billiards/src/a.ts')
+    assert.ok(diskA.content.includes('"OK"'))
+  } finally {
+    setSubagentRunnerOverride(null)
+    setQaBuilderRunnerOverride(null)
+  }
+
+  console.log('ALL PHASE 5 AUTO-REPLANNING TESTS PASSED!')
+}
+
+runTests().catch((err) => {
+  console.error('TEST FAILED:', err)
+  process.exit(1)
+})

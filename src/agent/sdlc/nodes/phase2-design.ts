@@ -30,7 +30,12 @@ import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { generateComponentCode } from '../codegen/component-codegen'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
-import { getSubAgentToolSpecs } from '../execution/subagent-file-worker'
+import {
+  ComponentSubagentPool,
+  getSubAgentToolSpecs,
+  hasSubagentRunnerOverride,
+  type SubagentFileTaskInput,
+} from '../execution/subagent-file-worker'
 import { resolveLocalloopDocPath } from '../guardrails'
 import { hasExplicitFileExtension, isTestFilePath, resolveComponentProjectContext, scopePathToProjectRoot } from '../project-paths'
 import { writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
@@ -295,6 +300,11 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
   trace(`[SDLCGraph] Fase 2 (Implementación): Diseñando e implementando ${compId} vía sub-agentes...`)
 
   const isCrossComponentRemediation = comp?.remediationScope === 'cross_component_integration'
+  const phase5Plan = state.phase5RemediationPlan
+  const phase5RemediationTask = phase5Plan?.componentTasks?.[compId]
+  const isPhase5Remediation = Boolean(phase5RemediationTask)
+  const useSurgicalFixMode =
+    isCrossComponentRemediation || Boolean(phase5RemediationTask?.preferFixMode)
   const phase4GateRemedy = ephemeral.phase4GateRemediation as
     | {
         crossComponentMode?: boolean
@@ -509,7 +519,13 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isCrossComponentRemediation
       ? `MODO REMEDIACIÓN TRANSVERSAL (FASE 2): Analiza los errores detectados y despacha \`sub_agent\` (\`mode: "fix"\`) sobre cada archivo implicado, esperando con \`sub_agent_working\` hasta \`pending === 0\`. NO pegues código fuente en la conversación.`
-      : `IMPORTANTE — FASE 2 IMPLEMENTACIÓN (DISEÑO + CONSTRUCCIÓN VÍA SUB-AGENTES):
+      : isPhase5Remediation
+        ? `MODO REMEDIACIÓN PLANIFICADA DESDE FASE 5 (FASE 2 — QUIRÚRGICO):
+1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}) para corregir defectos concretos preservando todos los contratos existentes y los símbolos consumidos por otros componentes.
+2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\` (\`mode: "${phase5RemediationTask!.preferFixMode ? 'fix' : 'create'}"\`): invoca \`sub_agent\` por CADA fichero objetivo listado abajo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`), pasando \`id_componente: "${compId}"\`, \`errores_a_corregir\` e \`instrucciones_reparacion\` exactas.
+3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.
+4. NO borres símbolos exportados ni casos de prueba existentes y NO pegues código fuente en la conversación.${projectScopeInstruction}`
+        : `IMPORTANTE — FASE 2 IMPLEMENTACIÓN (DISEÑO + CONSTRUCCIÓN VÍA SUB-AGENTES):
 1. El usuario YA aprobó el alcance y el DAG en Fase 1. Esta fase es autónoma: define la especificación técnica del componente SIN hacer preguntas al usuario y SIN pegar código fuente en la conversación.
 2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\`: por CADA fichero que identifiques como necesario en el diseño (código fuente y pruebas unitarias), DEBES invocar la herramienta asíncrona \`sub_agent\` (\`mode: "create"\`). Puedes emitir múltiples llamadas en paralelo en el mismo turno indicando \`id_componente: "${compId}"\`, \`ruta_codigo\`, \`ruta_test\`, \`depends_on_files\` (todos los ficheros internos de los que importa), \`importaciones\` (relativas a \`ruta_codigo\`), \`interfaces_exportadas\`, \`metodos_publicos\`, \`responsabilidad_e_invariantes\` y \`casos_prueba_clave\`. El harness inyecta automáticamente las reglas de lenguaje de Fase 1.5 ([S5]) y las lecciones aprendidas.
 3. SINCRONIZACIÓN OBLIGATORIA CON \`sub_agent_working\`: una vez lanzadas todas las invocaciones de \`sub_agent\`, DEBES llamar a \`sub_agent_working({ id_componente: "${compId}" })\`. Si vence el timeout (30s) y devuelve \`pending > 0\`, vuelve a llamarla hasta que \`pending === 0\`.
@@ -523,7 +539,15 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
 Objetivo: ${comp.description}
 ${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
 Identifica cada fichero con error e invoca \`sub_agent\` (\`mode: "fix"\`) para corregirlos, sincronizando con \`sub_agent_working\` hasta \`pending === 0\`.`
-      : `Componente objetivo: ${comp.name} (\`${compId}\`)
+      : isPhase5Remediation
+        ? `Remediación planificada desde Fase 5 para componente: ${comp.name} (\`${compId}\`)
+Motivo global del plan: ${phase5Plan?.reason || 'Múltiples defectos detectados en Fase 5'}
+Ficheros objetivo a corregir: ${phase5RemediationTask!.targetFiles.length > 0 ? phase5RemediationTask!.targetFiles.join(', ') : primaryPath}
+
+${phase5RemediationTask!.remediationInstructions}
+
+Invoca obligatoriamente \`sub_agent\` (\`mode: "${phase5RemediationTask!.preferFixMode ? 'fix' : 'create'}"\`) sobre cada fichero objetivo y sincroniza con \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.`
+        : `Componente objetivo: ${comp.name} (\`${compId}\`)
 Descripción: ${comp.description}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
 Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
@@ -537,7 +561,9 @@ Pasos obligatorios:
 
   const designPhaseLabel = isCrossComponentRemediation
     ? `Fase 2: Implementación Transversal (${compId})`
-    : `Fase 2: Implementación (${compId})`
+    : isPhase5Remediation
+      ? `Fase 2: Remediación Planificada (${compId})`
+      : `Fase 2: Implementación (${compId})`
 
   const llmDesign = await streamLlmPhase({
     sessionId: state.sessionId,
@@ -570,7 +596,7 @@ Pasos obligatorios:
       learnedGuardrails: state.learnedGuardrails,
       persistedFileTaskSpecs: state.fileTaskSpecsByPath,
       projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
-      defaultMode: isCrossComponentRemediation ? 'fix' : 'create',
+      defaultMode: useSurgicalFixMode ? 'fix' : 'create',
     },
     defaultFallback: () => ({
       content: buildFallbackSpecMarkdown(proposals[0]),
@@ -604,6 +630,66 @@ Pasos obligatorios:
   // Recolectar ficheros generados por los sub-agentes (o fallback determinista offline para tests)
   let implementedFiles = [...(llmDesign.subagentFiles || [])]
   const summaryLines = [...(llmDesign.subagentSummaryLines || [])]
+
+  // Garantía anti-bucle en Remediación Planificada desde Fase 5:
+  // si el LLM de Fase 2 no invocó `sub_agent` sobre alguno de los ficheros objetivo del plan,
+  // los despachamos determinísticamente vía `ComponentSubagentPool` (mode: 'fix') para garantizar la modificación.
+  if (
+    isPhase5Remediation &&
+    phase5RemediationTask &&
+    phase5RemediationTask.targetFiles.length > 0 &&
+    (!llmDesign.usedFallback || hasSubagentRunnerOverride())
+  ) {
+    const alreadyFixedLower = new Set(
+      implementedFiles.map((f) => f.path.replace(/\\/g, '/').toLowerCase()),
+    )
+    const missedTargets = phase5RemediationTask.targetFiles.filter(
+      (fp) => !alreadyFixedLower.has(fp.replace(/\\/g, '/').toLowerCase()),
+    )
+    if (missedTargets.length > 0) {
+      trace(
+        `[SDLCGraph] Fase 2 remediación planificada (${compId}): ejecutando sub-agentes deterministas para ${missedTargets.length} fichero(s) pendientes (${missedTargets.join(', ')})...`,
+      )
+      const fallbackPool = new ComponentSubagentPool({
+        sessionId: state.sessionId,
+        defaultComponentId: compId,
+        projectRootDir: scopedProjectRoot || undefined,
+        sourceDir: baseDir || undefined,
+        testDir: testDir || undefined,
+        knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+        projectId: ownerProject?.projectId || comp.projectId,
+        codingRules: ownerCodingRules,
+        learnedGuardrails: state.learnedGuardrails,
+        persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+        projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
+        defaultMode: phase5RemediationTask.preferFixMode ? 'fix' : 'create',
+      })
+      for (const targetFile of missedTargets) {
+        const isTest = isTestFilePath(targetFile, testDir)
+        const fileDefects = phase5Plan?.fileDefectsByPath?.[targetFile] || []
+        const taskInput: SubagentFileTaskInput = {
+          id_componente: compId,
+          mode: phase5RemediationTask.preferFixMode ? 'fix' : 'create',
+          ...(isTest ? { ruta_test: targetFile } : { ruta_codigo: targetFile }),
+          errores_a_corregir:
+            fileDefects.length > 0 ? fileDefects.join('\n') : phase5RemediationTask.defectsSummary,
+          instrucciones_reparacion: phase5RemediationTask.remediationInstructions,
+        }
+        fallbackPool.enqueue(taskInput)
+      }
+      const drainedFallback = await fallbackPool.drainAndCollectFiles(compId)
+      for (const rf of drainedFallback.files) {
+        const idx = implementedFiles.findIndex(
+          (f) => f.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
+        )
+        if (idx >= 0) implementedFiles[idx] = rf
+        else implementedFiles.push(rf)
+      }
+      for (const line of drainedFallback.summaryLines) {
+        if (!summaryLines.includes(line)) summaryLines.push(line)
+      }
+    }
+  }
 
   if (implementedFiles.length === 0 && llmDesign.usedFallback) {
     const defaultGen = generateComponentCode(comp, {
@@ -690,6 +776,23 @@ Pasos obligatorios:
     updatedAt: new Date().toISOString(),
   }
 
+  // En modo remediación quirúrgica, fusionar los ficheros reparados con los ficheros existentes del componente
+  // para nunca perder ficheros sanos del mismo componente que no requerían modificación.
+  const mergedComponentFiles = (() => {
+    if (!useSurgicalFixMode || !comp.files || comp.files.length === 0) {
+      return implementedFiles.length > 0 ? implementedFiles : comp.files
+    }
+    const merged = comp.files.map((f) => ({ ...f }))
+    for (const rf of implementedFiles) {
+      const idx = merged.findIndex(
+        (existing) => existing.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
+      )
+      if (idx >= 0) merged[idx] = rf
+      else merged.push(rf)
+    }
+    return merged
+  })()
+
   const componentImplementedOk = llmDesign.usedFallback || implementedFiles.length > 0
   const updatedCompNode = {
     ...comp,
@@ -697,8 +800,39 @@ Pasos obligatorios:
     specFilePath,
     fileInventory: finalFileInventory,
     targetPath: primaryImplFile?.path || comp.targetPath || primaryPath,
-    targetPaths: implementedFiles.length > 0 ? implementedFiles.map((f) => f.path) : comp.targetPaths,
-    files: implementedFiles.length > 0 ? implementedFiles : comp.files,
+    targetPaths:
+      mergedComponentFiles && mergedComponentFiles.length > 0
+        ? Array.from(new Set(mergedComponentFiles.map((f) => f.path)))
+        : comp.targetPaths,
+    files: mergedComponentFiles,
+  }
+
+  // Actualizar el plan de remediación de Fase 5 eliminando el componente ya procesado y sus ficheros reparados
+  let nextPhase5RemediationPlan = state.phase5RemediationPlan ?? null
+  if (isPhase5Remediation && phase5Plan) {
+    const remainingTasks = { ...(phase5Plan.componentTasks || {}) }
+    delete remainingTasks[compId]
+    const repairedPathsLower = new Set(
+      implementedFiles.map((f) => f.path.replace(/\\/g, '/').toLowerCase()),
+    )
+    const remainingFileDefects: Record<string, string[]> = {}
+    for (const [fp, errs] of Object.entries(phase5Plan.fileDefectsByPath || {})) {
+      if (!repairedPathsLower.has(fp.replace(/\\/g, '/').toLowerCase())) {
+        remainingFileDefects[fp] = errs
+      }
+    }
+    const hasRemainingTasks = Object.keys(remainingTasks).length > 0
+    const hasRemainingFiles = Object.keys(remainingFileDefects).length > 0
+    nextPhase5RemediationPlan =
+      hasRemainingTasks || hasRemainingFiles
+        ? {
+            ...phase5Plan,
+            componentTasks: remainingTasks,
+            affectedComponentIds: phase5Plan.affectedComponentIds.filter((id) => id !== compId),
+            affectedFilePaths: Object.keys(remainingFileDefects),
+            fileDefectsByPath: hasRemainingFiles ? remainingFileDefects : undefined,
+          }
+        : null
   }
 
   const updatedComponentsGraph = {
@@ -769,6 +903,7 @@ Pasos obligatorios:
   return {
     componentsGraph: updatedComponentsGraph,
     technicalDesigns: updatedDesigns,
+    ...(isPhase5Remediation ? { phase5RemediationPlan: nextPhase5RemediationPlan } : {}),
     technicalSpecArtifacts: {
       ...(state.technicalSpecArtifacts || {}),
       [compId]: specArtifactRef,
