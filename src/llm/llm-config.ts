@@ -38,9 +38,8 @@ export interface CodingLlmConfig {
   model: string
   maxConcurrency: number
   /**
-   * Máximo de tokens de salida por llamada del modelo de codificación/sub-agentes.
-   * Independiente del `maxTokens` del modelo principal (por defecto 8192) para evitar
-   * desbordar la ventana KV por slot en runtimes concurrentes (LM Studio / llama.cpp).
+   * Límite máximo de tokens de ENTRADA (prompt/contexto) por llamada del modelo de codificación/sub-agentes.
+   * No limita los tokens de salida para evitar truncar ficheros completos.
    */
   maxTokens?: number
   /**
@@ -63,6 +62,7 @@ export interface LlmConfig {
    * Si es `undefined`, se omite `temperature` en la petición para delegar al preset del runtime local.
    */
   temperature?: number
+  /** Límite máximo de tokens de ENTRADA (contexto/prompt) por llamada. La salida no se limita. */
   maxTokens: number
   maxTurns: number
   maxTokenBudget: number
@@ -94,6 +94,7 @@ export interface ResolvedLlmEndpointConfig {
   model: string
   /** `undefined` indica delegar el muestreo al preset del runtime local. */
   temperature?: number
+  /** Límite máximo de tokens de ENTRADA (contexto/prompt) por llamada. La salida no se limita. */
   maxTokens: number
   maxConcurrency: number
   enableThinking: boolean

@@ -14,11 +14,7 @@ import {
   type ChatMessage,
   type OpenAiToolSpec,
 } from '../../../llm/llm-client'
-import {
-  DEFAULT_CODING_MAX_TOKENS,
-  MAX_CODING_MAX_TOKENS,
-  resolveEffectiveLlmConfig,
-} from '../../../llm/llm-config'
+import { resolveEffectiveLlmConfig } from '../../../llm/llm-config'
 import { hashCodeSlice } from '../../../memory/engram-memory'
 import { getSessionCallbacks } from '../../agent-graph'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
@@ -1531,13 +1527,15 @@ export function validateGeneratedSubagentCode(params: {
     return { ok: false, issues }
   }
 
-  if (finishReason === 'length') {
-    issues.push('La salida del modelo fue truncada por límite de tokens (finish_reason="length"). Emite el fichero completo y conciso.')
-  }
-
   const lowerPath = filePath.toLowerCase()
   const isTsJs = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(lowerPath)
   const isTs = /\.(?:ts|tsx|mts|cts)$/i.test(lowerPath)
+
+  // Solo reportar truncamiento si el fichero quedó realmente incompleto (sin cierre <<<END_FILE>>>);
+  // nunca rechazar ni reintentar un fichero completo y válido solo por finish_reason="length".
+  if (!isTsJs && finishReason === 'length' && unclosedMarker) {
+    issues.push('La salida del modelo fue truncada antes de cerrar <<<END_FILE>>>.')
+  }
 
   if (isTsJs) {
     const codeNoStrings = stripJsTsCommentsAndStrings(content)
@@ -2258,14 +2256,6 @@ export class ComponentSubagentPool {
     const concurrencyLimit = gate.getLimit()
     const codingResolved = resolveEffectiveLlmConfig('coding')
 
-    // Respetar el límite configurado por el usuario en `codingModel.maxTokens` (por defecto 8192)
-    // para que ficheros extensos no se truncen artificialmente.
-    const baseSubagentMaxTokens =
-      typeof codingResolved.maxTokens === 'number' &&
-      Number.isFinite(codingResolved.maxTokens) &&
-      codingResolved.maxTokens >= 512
-        ? Math.min(MAX_CODING_MAX_TOKENS, Math.floor(codingResolved.maxTokens))
-        : DEFAULT_CODING_MAX_TOKENS
     // Escalar el timeout de inactividad con la concurrencia para tolerar prefills en cola en LM Studio
     const requestTimeoutMs = Math.max(90_000, 60_000 + concurrencyLimit * 30_000)
 
@@ -2303,7 +2293,7 @@ export class ComponentSubagentPool {
       estimatedPromptTokens: Math.ceil(
         (initialPrompts.systemPrompt.length + initialPrompts.userPrompt.length) / 4,
       ),
-      maxTokens: baseSubagentMaxTokens,
+      maxInputTokens: codingResolved.maxTokens,
       concurrencyLimit,
       promptCacheKey: initialPrompts.promptCacheKey,
     })
@@ -2311,7 +2301,6 @@ export class ComponentSubagentPool {
     const invokeOnce = async (
       scopeSuffix: string,
       messages: ChatMessage[],
-      maxTokens: number,
       promptCacheKey: string,
     ) =>
       streamChatCompletion({
@@ -2319,7 +2308,6 @@ export class ComponentSubagentPool {
         modelProfile: 'coding',
         promptCacheKey,
         messages,
-        maxTokens,
         concurrencyGate: gate,
         requestTimeoutMs,
         signal: this.enrichment.signal,
@@ -2334,18 +2322,14 @@ export class ComponentSubagentPool {
           { role: 'system', content: activePrompts.systemPrompt },
           { role: 'user', content: activePrompts.userPrompt },
         ],
-        baseSubagentMaxTokens,
         activePrompts.promptCacheKey,
       )
     } catch (streamErr) {
       if (!isRetryableSubagentRuntimeError(streamErr)) {
         throw streamErr
       }
-      // Reintento adaptativo serializado (1 slot a la vez) para aliviar presión KV en LM Studio
+      // Reintento adaptativo serializado (1 slot a la vez) compactando únicamente la ENTRADA si hubo overflow de contexto
       const isCtxErr = isContextExceededError(streamErr)
-      const retryMaxTokens = isCtxErr
-        ? Math.max(2048, Math.min(baseSubagentMaxTokens, Math.floor(baseSubagentMaxTokens * 0.6)))
-        : baseSubagentMaxTokens
       const retryPrompts = buildPromptsForStep(isCtxErr)
       activePrompts = retryPrompts
 
@@ -2353,8 +2337,6 @@ export class ComponentSubagentPool {
         jobId: record.jobId,
         targetPath,
         reason: isCtxErr ? 'context_exceeded' : 'parallel_runtime_error',
-        previousMaxTokens: baseSubagentMaxTokens,
-        retryMaxTokens,
         compactPromptChars: retryPrompts.systemPrompt.length + retryPrompts.userPrompt.length,
         originalError: streamErr instanceof Error ? streamErr.message : String(streamErr),
       })
@@ -2367,7 +2349,6 @@ export class ComponentSubagentPool {
             { role: 'system', content: retryPrompts.systemPrompt },
             { role: 'user', content: retryPrompts.userPrompt },
           ],
-          retryMaxTokens,
           retryPrompts.promptCacheKey,
         )
       })
@@ -2425,6 +2406,18 @@ export class ComponentSubagentPool {
     }
 
     let candidate = extractTarget(streamRes.contentBuffer || '')
+    let latestFinishReason = streamRes.finishReason
+    if (!candidate) {
+      trace('subagent.file_worker.empty_output', {
+        jobId: record.jobId,
+        targetPath,
+        kind,
+        finishReason: streamRes.finishReason,
+        reasoningChars: streamRes.reasoningChars,
+        contentChars: (streamRes.contentBuffer || '').length,
+        toolCallsCount: streamRes.toolCalls.length,
+      })
+    }
     let depContentMap = await buildValidationDepMap(candidate?.content)
     let validation = candidate
       ? validateGeneratedSubagentCode({
@@ -2452,23 +2445,22 @@ export class ComponentSubagentPool {
         kind,
         issues: validation.issues,
       })
+      const emptyReasoningHint =
+        !candidate && streamRes.reasoningChars > 0
+          ? [
+              'IMPORTANTE: Tu respuesta anterior se agotó en razonamiento interno sin emitir el bloque de código. Omite razonamientos extensos y escribe el código fuente inmediatamente.',
+            ]
+          : []
       const repairPrompt = [
         `Tu respuesta anterior para "${targetPath}" falló la verificación estática previa a escritura por los siguientes motivos exactos:`,
         ...validation.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
+        ...emptyReasoningHint,
         '',
         `Devuelve AHORA la versión COMPLETA y CORREGIDA de "${targetPath}" resolviendo TODOS los puntos anteriores, usando EXCLUSIVAMENTE el formato:`,
         `<<<FILE:${targetPath}>>>`,
         `(código completo corregido)`,
         `<<<END_FILE>>>`,
       ].join('\n')
-
-      const repairMaxTokens =
-        streamRes.finishReason === 'length'
-          ? Math.min(
-              MAX_CODING_MAX_TOKENS,
-              Math.max(baseSubagentMaxTokens + 4096, Math.floor(baseSubagentMaxTokens * 1.5)),
-            )
-          : baseSubagentMaxTokens
 
       try {
         const repairRes = await invokeOnce(
@@ -2481,7 +2473,6 @@ export class ComponentSubagentPool {
               : []),
             { role: 'user', content: repairPrompt },
           ],
-          repairMaxTokens,
           activePrompts.promptCacheKey,
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
@@ -2506,6 +2497,7 @@ export class ComponentSubagentPool {
           ) {
             candidate = repairedCandidate
             validation = repairedValidation
+            latestFinishReason = repairRes.finishReason
           }
         }
       } catch (repairErr) {
@@ -2525,11 +2517,14 @@ export class ComponentSubagentPool {
       )
     }
 
-    // Bloquear escritura solo si persiste truncamiento confirmado (no descartar un fichero completo por una heurística tras reparación)
+    // Bloquear escritura solo si persiste código realmente incompleto/sin cerrar tras la reparación
     const hasFatalTruncation =
       validation.issues.some(
-        (i) => i.includes('truncada por límite') || i.includes('Código incompleto o truncado'),
-      ) && (streamRes.finishReason === 'length' || Boolean(candidate.unclosedMarker))
+        (i) =>
+          i.includes('truncada antes de cerrar') ||
+          i.includes('Falta el cierre <<<END_FILE>>>') ||
+          i.includes('Código incompleto o truncado'),
+      ) && (latestFinishReason === 'length' || Boolean(candidate.unclosedMarker))
     if (hasFatalTruncation) {
       throw new Error(`Código incompleto o truncado en "${targetPath}": ${validation.issues.join(' | ')}`)
     }

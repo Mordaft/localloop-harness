@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import {
   SlmConcurrencyGate,
+  enforceInputTokenLimit,
   safeParseJsonObject,
   streamChatCompletion,
 } from '../src/llm/llm-client'
+import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 
 console.log('--- Iniciando pruebas de Cliente LLM OpenAI-Compatible Streaming ---')
 
@@ -114,6 +116,73 @@ async function runTests() {
       )
     } finally {
       globalThis.fetch = originalFetch
+    }
+  }
+
+  // Test 5: Output tokens are NEVER capped in request payload; token limit applies strictly to input messages
+  {
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://llm.local:11434/v1',
+      model: 'local-model',
+      maxTokens: 512,
+    })
+
+    const shortMsgs = [
+      { role: 'system' as const, content: 'Eres un asistente.' },
+      { role: 'user' as const, content: 'Hola mundo' },
+    ]
+    const untouched = enforceInputTokenLimit(shortMsgs, 512)
+    assert.equal(untouched.trimmed, false, 'Un prompt por debajo del límite de entrada no debe recortarse')
+
+    const hugeUserContent = 'A'.repeat(6000)
+    const trimmed = enforceInputTokenLimit(
+      [
+        { role: 'system' as const, content: 'Reglas del sistema.' },
+        { role: 'user' as const, content: hugeUserContent },
+      ],
+      512,
+    )
+    assert.equal(trimmed.trimmed, true, 'Un prompt que supera el límite de entrada debe recortarse')
+    assert.ok(
+      trimmed.finalEstimatedTokens <= 550,
+      `El prompt recortado debe ajustarse al límite de entrada (obtenido: ${trimmed.finalEstimatedTokens})`,
+    )
+
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"respuesta completa"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'),
+        )
+        controller.close()
+      },
+    })
+    let capturedBody: Record<string, unknown> = {}
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }) as typeof fetch
+
+    try {
+      await streamChatCompletion({
+        scopeId: 'test_input_only_limit',
+        messages: [
+          { role: 'system', content: 'Reglas del sistema.' },
+          { role: 'user', content: hugeUserContent },
+        ],
+      })
+      assert.equal('max_tokens' in capturedBody, false, 'No se debe enviar max_tokens al LLM')
+      assert.equal('max_completion_tokens' in capturedBody, false, 'No se debe enviar max_completion_tokens al LLM')
+      const sentMsgs = capturedBody.messages as Array<{ role: string; content: string }>
+      assert.ok(sentMsgs[1].content.length < hugeUserContent.length, 'La entrada debe haberse acotado al límite configurado')
+    } finally {
+      globalThis.fetch = originalFetch
+      setWorkerLlmConfig({ ...defaultLlmConfig })
     }
   }
 

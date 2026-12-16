@@ -403,7 +403,8 @@ async function llmRouterNode(state: AgentGraphState): Promise<Partial<AgentGraph
   })
 
   const nextTurns = state.turnsUsed + 1
-  const nextTokens = state.tokensUsed + response.estimatedTokens
+  // Aplicar el presupuesto de tokens únicamente sobre tokens de entrada (promptTokens)
+  const nextTokens = state.tokensUsed + response.promptTokens
 
   const assistantMsg: ChatMessage = {
     role: 'assistant',

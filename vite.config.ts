@@ -205,7 +205,7 @@ export default defineConfig({
     proxy: {
       // Todo lo que empiece por /api se redirige a tu servidor del modelo de codificación
       '/api-code': {
-        target: 'http://127.0.0.1:1234',
+        target: 'http://127.0.0.1:8880',
         changeOrigin: true,
         selfHandleResponse: true,
         timeout: 300_000,

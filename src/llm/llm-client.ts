@@ -324,6 +324,118 @@ export function estimateMessageTokens(messages: ChatMessage[], completionText = 
   return Math.max(1, Math.ceil((inputChars + completionText.length) / 4))
 }
 
+function trimTextPreservingEnds(text: string, maxChars: number, marker: string): string {
+  if (text.length <= maxChars) return text
+  const safeMax = Math.max(256, maxChars)
+  const available = Math.max(128, safeMax - marker.length)
+  const headLen = Math.floor(available * 0.65)
+  const tailLen = Math.max(0, available - headLen)
+  return `${text.slice(0, headLen)}${marker}${tailLen > 0 ? text.slice(text.length - tailLen) : ''}`
+}
+
+function setMessageTextContent(msg: ChatMessage, maxChars: number, marker: string): ChatMessage {
+  if (typeof msg.content === 'string') {
+    if (msg.content.length <= maxChars) return msg
+    return { ...msg, content: trimTextPreservingEnds(msg.content, maxChars, marker) }
+  }
+  if (Array.isArray(msg.content)) {
+    let remaining = maxChars
+    const nextParts = msg.content.map((part) => {
+      if (part.type !== 'text') return part
+      if (part.text.length <= remaining) {
+        remaining -= part.text.length
+        return part
+      }
+      const trimmed = trimTextPreservingEnds(part.text, Math.max(256, remaining), marker)
+      remaining = 0
+      return { ...part, text: trimmed }
+    })
+    return { ...msg, content: nextParts }
+  }
+  return msg
+}
+
+/**
+ * Aplica el límite de tokens ÚNICAMENTE a los mensajes de entrada (prompt/contexto).
+ * Si el prompt cabe en `maxInputTokens`, devuelve los mensajes intactos para preservar el KV cache.
+ * Nunca limita los tokens de salida del modelo.
+ */
+export function enforceInputTokenLimit(
+  messages: ChatMessage[],
+  maxInputTokens?: number,
+): {
+  messages: ChatMessage[]
+  trimmed: boolean
+  originalEstimatedTokens: number
+  finalEstimatedTokens: number
+} {
+  const originalEstimatedTokens = estimateMessageTokens(messages, '')
+  if (
+    typeof maxInputTokens !== 'number' ||
+    !Number.isFinite(maxInputTokens) ||
+    maxInputTokens < 256 ||
+    originalEstimatedTokens <= maxInputTokens
+  ) {
+    return {
+      messages,
+      trimmed: false,
+      originalEstimatedTokens,
+      finalEstimatedTokens: originalEstimatedTokens,
+    }
+  }
+
+  let current: ChatMessage[] = messages.map((m) => ({ ...m }))
+  const marker = `\n...[entrada recortada para respetar el límite de ${Math.floor(maxInputTokens)} tokens de entrada]...\n`
+
+  // 1) Compactar resultados de herramientas extensos (más antiguos primero)
+  for (let i = 0; i < current.length && estimateMessageTokens(current, '') > maxInputTokens; i++) {
+    if (current[i].role === 'tool' && typeof current[i].content === 'string' && current[i].content.length > 1600) {
+      current[i] = setMessageTextContent(current[i], 1600, marker)
+    }
+  }
+
+  // 2) Descartar turnos intermedios más antiguos conservando el mensaje system (índice 0) y los últimos mensajes
+  const hasLeadingSystem = current[0]?.role === 'system'
+  const protectedHead = hasLeadingSystem ? 1 : 0
+  while (
+    estimateMessageTokens(current, '') > maxInputTokens &&
+    current.length > protectedHead + 2
+  ) {
+    current.splice(protectedHead, 1)
+  }
+
+  // 3) Si aún supera el límite (p.ej. un único prompt user muy largo), recortar mensajes no-system preservando inicio y fin
+  if (estimateMessageTokens(current, '') > maxInputTokens) {
+    const targetChars = Math.max(1024, Math.floor(maxInputTokens * 4))
+    const systemChars = hasLeadingSystem
+      ? estimateMessageTokens([current[0]], '') * 4
+      : 0
+    const nonSystemCount = Math.max(1, current.length - protectedHead)
+
+    if (systemChars < targetChars * 0.85) {
+      const remainingForNonSystem = Math.max(512, targetChars - systemChars)
+      const perMsgBudget = Math.max(256, Math.floor(remainingForNonSystem / nonSystemCount))
+      for (let i = protectedHead; i < current.length; i++) {
+        current[i] = setMessageTextContent(current[i], perMsgBudget, marker)
+      }
+    } else {
+      // Último recurso: el propio mensaje system supera el presupuesto de entrada
+      const perMsgBudget = Math.max(256, Math.floor(targetChars / Math.max(1, current.length)))
+      for (let i = 0; i < current.length; i++) {
+        current[i] = setMessageTextContent(current[i], perMsgBudget, marker)
+      }
+    }
+  }
+
+  const finalEstimatedTokens = estimateMessageTokens(current, '')
+  return {
+    messages: current,
+    trimmed: true,
+    originalEstimatedTokens,
+    finalEstimatedTokens,
+  }
+}
+
 /**
  * Core OpenAI-compatible SSE Streaming client reused from codereview-ai-assisted (`callSlmWithTools`).
  * Supports `<think>...</think>` reasoning blocks, `delta.reasoning_content`, incremental `tool_calls`,
@@ -338,8 +450,6 @@ export async function streamChatCompletion(params: {
   toolChoice?: 'none' | 'auto' | 'required'
   concurrencyGate?: SlmConcurrencyGate
   requestTimeoutMs?: number
-  /** Límite explícito de tokens de salida para esta petición (si se omite usa `config.maxTokens`). */
-  maxTokens?: number
   onThinking?: (thought: string) => void | Promise<void>
   onContentDelta?: (contentSoFar: string, delta: string) => void | Promise<void>
   signal?: AbortSignal
@@ -374,33 +484,10 @@ export async function streamChatCompletion(params: {
 
   try {
     const config = resolveEffectiveLlmConfig(requestedProfile)
-    const effectiveMaxTokens =
-      typeof params.maxTokens === 'number' && Number.isFinite(params.maxTokens) && params.maxTokens >= 256
-        ? Math.floor(params.maxTokens)
-        : config.maxTokens
+    const maxInputTokens = config.maxTokens
     const startedAt = performance.now()
     const hasTools = Boolean(tools && tools.length > 0)
     const toolChoice = hasTools ? (params.toolChoice ?? 'auto') : undefined
-    const promptChars = messages.reduce(
-      (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length),
-      0,
-    )
-
-    trace('llm.stream.start', {
-      scopeId: params.scopeId,
-      modelProfile: config.profile,
-      model: config.model,
-      baseUrl: config.baseUrl,
-      temperature: config.temperature ?? 'runtime-default',
-      maxTokens: effectiveMaxTokens,
-      promptChars,
-      estimatedPromptTokens: Math.ceil(promptChars / 4),
-      maxConcurrency: config.maxConcurrency,
-      enableThinking: config.enableThinking,
-      toolsCount: tools?.length ?? 0,
-    })
-
-    resetInactivityTimer()
 
     const sanitizedMessages = messages.map(({ thought: _t, ...rest }) => {
       if (config.usesDedicatedCodingModel && Array.isArray(rest.content)) {
@@ -413,20 +500,53 @@ export async function streamChatCompletion(params: {
       return rest
     })
 
+    const boundedInput = enforceInputTokenLimit(sanitizedMessages, maxInputTokens)
+    const finalMessages = boundedInput.messages
+    const promptChars = finalMessages.reduce(
+      (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length),
+      0,
+    )
+
+    if (boundedInput.trimmed) {
+      trace('llm.stream.input_trimmed', {
+        scopeId: params.scopeId,
+        modelProfile: config.profile,
+        maxInputTokens,
+        originalEstimatedTokens: boundedInput.originalEstimatedTokens,
+        finalEstimatedTokens: boundedInput.finalEstimatedTokens,
+      })
+    }
+
+    trace('llm.stream.start', {
+      scopeId: params.scopeId,
+      modelProfile: config.profile,
+      model: config.model,
+      baseUrl: config.baseUrl,
+      temperature: config.temperature ?? 'runtime-default',
+      maxInputTokens,
+      promptChars,
+      estimatedPromptTokens: boundedInput.finalEstimatedTokens,
+      maxConcurrency: config.maxConcurrency,
+      enableThinking: config.enableThinking,
+      toolsCount: tools?.length ?? 0,
+    })
+
+    resetInactivityTimer()
+
+    // No enviar `max_tokens` ni `max_completion_tokens`: los límites de tokens aplican
+    // únicamente a la entrada para evitar truncar código o respuestas válidas del modelo.
     const requestBody: Record<string, unknown> = {
       model: config.model,
       ...(typeof config.temperature === 'number' && Number.isFinite(config.temperature)
         ? { temperature: config.temperature }
         : {}),
-      max_tokens: effectiveMaxTokens,
-      max_completion_tokens: effectiveMaxTokens,
       stream: true,
       cache_prompt: true,
       ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
       chat_template_kwargs: {
         enable_thinking: config.enableThinking,
       },
-      messages: sanitizedMessages,
+      messages: finalMessages,
     }
 
     if (hasTools) {
@@ -906,7 +1026,7 @@ export async function streamChatCompletion(params: {
       .filter((tc) => tc.name.length > 0)
 
     const promptTokens =
-      usagePromptTokens > 0 ? usagePromptTokens : estimateMessageTokens(messages, '')
+      usagePromptTokens > 0 ? usagePromptTokens : estimateMessageTokens(finalMessages, '')
     const completionTokens =
       usageCompletionTokens > 0
         ? usageCompletionTokens

@@ -403,7 +403,7 @@ async function runTests() {
     }
   }
 
-  // 3c-bis. Verificar que el sub-agente respeta `codingModel.maxTokens` > 8192 sin recortarlo a 8192
+  // 3c-bis. Verificar que el sub-agente NO limita tokens de salida y no reintenta ficheros completos válidos
   {
     const originalFetch = globalThis.fetch
     setWorkerLlmConfig({
@@ -432,21 +432,15 @@ async function runTests() {
         { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
       )
 
-    const seenMaxTokens: number[] = []
+    let requestCount = 0
+    const seenBodies: Array<Record<string, unknown>> = []
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number }
-      if (typeof body.max_tokens === 'number') {
-        seenMaxTokens.push(body.max_tokens)
-      }
-      if (seenMaxTokens.length === 1) {
-        // Simular corte por longitud para validar que el reintento amplía el presupuesto en vez de recortar a 10240
-        return makeSse([
-          `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:demo/src/big.ts>>>\nexport const a = 1` }, finish_reason: 'length' }] })}\n\n`,
-          'data: [DONE]\n\n',
-        ])
-      }
+      requestCount++
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      seenBodies.push(body)
+      // Fichero completo, balanceado y cerrado con <<<END_FILE>>>: no debe rechazarse ni reintentarse aunque finish_reason sea 'length'
       return makeSse([
-        `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:demo/src/big.ts>>>\nexport const a = 1;\n<<<END_FILE>>>` }, finish_reason: 'stop' }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: `<<<FILE:demo/src/big.ts>>>\nexport const a = 1;\n<<<END_FILE>>>` }, finish_reason: 'length' }] })}\n\n`,
         'data: [DONE]\n\n',
       ])
     }) as typeof fetch
@@ -459,10 +453,16 @@ async function runTests() {
       bigPool.enqueue({ id_componente: 'Demo.Big', ruta_codigo: 'demo/src/big.ts' })
       const bigRes = await bigPool.drainAndCollectFiles('Demo.Big')
       assert.equal(bigRes.failedJobs.length, 0)
-      assert.equal(seenMaxTokens[0], 16384, 'La llamada inicial del sub-agente debe respetar codingModel.maxTokens (16384) sin caparlo a 8192')
-      assert.ok(
-        seenMaxTokens[1] > 16384,
-        `Ante finish_reason=length el reintento debe ampliar el presupuesto por encima de 16384 (recibido: ${seenMaxTokens[1]})`,
+      assert.equal(requestCount, 1, 'Un fichero completo y válido no debe provocar reintentos innecesarios')
+      assert.equal(
+        'max_tokens' in seenBodies[0],
+        false,
+        'No debe enviarse max_tokens de salida en las llamadas al LLM',
+      )
+      assert.equal(
+        'max_completion_tokens' in seenBodies[0],
+        false,
+        'No debe enviarse max_completion_tokens de salida en las llamadas al LLM',
       )
     } finally {
       globalThis.fetch = originalFetch
