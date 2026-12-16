@@ -49,7 +49,7 @@ async function runToolRationalizationTests(): Promise<void> {
   // 1. Catálogo maestro SDLC purgado y 100% categorizado
   const masterSpecs = getAllMasterToolSpecs()
   const masterNames = Array.from(masterSpecs.keys()).sort()
-  assert.equal(masterNames.length, 15, `Se esperaban 15 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
+  assert.equal(masterNames.length, 18, `Se esperaban 18 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
 
   for (const name of masterNames) {
     assert.ok(
@@ -85,7 +85,7 @@ async function runToolRationalizationTests(): Promise<void> {
   for (const purged of forbiddenLegacyOrDuplicateTools) {
     assert.ok(!masterSpecs.has(purged), `La tool duplicada/no-op/chat-only "${purged}" NO debe existir en getAllMasterToolSpecs()`)
   }
-  console.log('✓ Catálogo maestro SDLC reducido a 15 tools activas y categorizadas sin duplicados ni no-ops.')
+  console.log('✓ Catálogo maestro SDLC con 18 tools activas y categorizadas sin duplicados ni no-ops.')
 
   // 2. Filtrado condicional de tools Web/UI según el stack del proyecto
   const backendGoState = makeBaseState({

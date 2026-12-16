@@ -95,6 +95,8 @@ export const SKILL_TREE: SkillBranch[] = [
           'fs_write_file',
           'search_web_guidance',
           'read_web_guidance_doc',
+          'submit_component_spec',
+          'submit_fix_spec',
           'propose_design_options',
           'sub_agent',
           'sub_agent_working',
@@ -104,7 +106,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO pegues bloques de código fuente ejecutable en la conversación. En modo especificación (Fase 2.1) redactas y persistes la especificación técnica (.spec.md o .fix.spec.md) dejando el componente pendiente de coordinación global; en modo construcción (Fase 2.3) lees la especificación aprobada en disco, generas el encargo exacto [file].partial.spec.md por cada fichero (funcionalidad y prueba unitaria) e invocas obligatoriamente \`sub_agent\` + \`sub_agent_working\` hasta \`pending === 0\` sin mezclar trazas de ejecución en los ficheros de especificaciones.`,
+          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO pegues bloques de código fuente ejecutable ni prosa Markdown extensa. En Fase 2.1 emites OBLIGATORIAMENTE el contrato JSON determinista invocando \`submit_component_spec\` (o \`submit_fix_spec\` en remediaciones de Fase 5), validado con Zod y persistido en \`.spec.json\`/\`.fix.spec.json\`. En Fase 2.3 el compilador determinista genera \`[file].partial.spec.json\` y despacha los sub-agentes por fichero sin contaminar las especificaciones.`,
       },
       {
         id: 'Design_Coordinator',
@@ -113,13 +115,19 @@ export const SKILL_TREE: SkillBranch[] = [
         title: 'Fase 2.2 — Coordinación, Armonización y Aprobación de Especificaciones',
         description:
           'Audita y armoniza todas las especificaciones técnicas (.spec.md / .fix.spec.md) antes de la construcción para garantizar coherencia con la arquitectura de solución, los requisitos de plataforma del scaffolding y el rigor de contratos, integraciones y dependencias.',
-        allowedTools: ['fs_read_file', 'fs_list_dir', 'fs_write_file', 'engram_search'],
+        allowedTools: [
+          'fs_read_file',
+          'fs_list_dir',
+          'fs_write_file',
+          'patch_component_spec',
+          'engram_search',
+        ],
         resolveEngramFilter: () => ({
           scope: 'project_planning',
           tags: ['technical_spec', 'contracts', 'coordination', 'scaffolding'],
         }),
         buildSystemPrompt: () =>
-          `[SKILL: Design_Coordinator] Eres el Coordinador Global de Diseños Técnicos de LocalLoop (Fase 2.2). Tu responsabilidad es analizar de forma holística todas las especificaciones técnicas persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` ANTES de iniciar la construcción por sub-agentes. Verifica estrictamente: (1) cumplimiento con la arquitectura de solución y las directrices fijadas en Fase 0 (\`[S3]\`) y Fase 1 (\`[S4]\`), (2) cumplimiento con los requisitos de plataforma, estructura y reglas de compilación/pruebas generadas en el scaffolding de Fase 1.5, y (3) rigor y coherencia total entre contratos, integraciones, rutas, símbolos exportados/consumidos y dependencias entre todos los componentes. Usa \`fs_read_file\` y \`fs_write_file\` (acotado estrictamente a \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\`) para actualizar únicamente las especificaciones que necesiten ajustes y emite un acta clara de coordinación aprobando los diseños. GUARDRAIL ESTRICTO: 0 líneas de código fuente ejecutable.`,
+          `[SKILL: Design_Coordinator] Eres el Coordinador Global de Diseños Técnicos de LocalLoop (Fase 2.2). Auditas los contratos JSON deterministas (\`.spec.json\` / \`.fix.spec.json\`) y las violaciones reportadas por el validador estático (Nivel 1 y Nivel 2: colisiones de rutas, imports/exports discrepantes, typeOnly incompatible, violaciones del DAG, ciclos de ficheros y completitud de tests). Usa \`patch_component_spec\` para corregir de forma atómica y validada con Zod únicamente los componentes con discrepancias. GUARDRAIL ESTRICTO: 0 líneas de código fuente ejecutable.`,
       },
       {
         id: 'EnterpriseArch_Gatekeeper',

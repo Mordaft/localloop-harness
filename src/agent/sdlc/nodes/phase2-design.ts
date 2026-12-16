@@ -37,12 +37,34 @@ import {
   ComponentSubagentPool,
   getSubAgentToolSpecs,
   hasSubagentRunnerOverride,
-  renderPartialFileSpecMarkdown,
   renderSubagentExecutionLogEntry,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
   type SubagentFileTaskInput,
 } from '../execution/subagent-file-worker'
+import {
+  buildDefaultComponentFixSpec,
+  buildDefaultComponentTechnicalSpec,
+  compilePartialFileSpecJson,
+  deriveFileInventoryFromSpec,
+  getPhase2CoordinatorToolSpecs,
+  getPhase2DesignToolSpecs,
+  PATCH_COMPONENT_SPEC_TOOL_NAME,
+  parseComponentFixSpec,
+  parseComponentTechnicalSpec,
+  renderComponentSpecToMarkdown,
+  renderCoordinationReportToMarkdown,
+  renderFixSpecToMarkdown,
+  SPEC_SCHEMA_VERSION,
+  SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_FIX_SPEC_TOOL_NAME,
+  topologicalSortSpecFiles,
+  validateComponentSpecLevel1,
+  validateGlobalSpecsCoherence,
+  type ComponentFixSpec,
+  type ComponentTechnicalSpec,
+  type DesignCoordinationReportJson,
+} from '../contracts'
 import { resolveLocalloopDocPath } from '../guardrails'
 import { hasExplicitFileExtension, isTestFilePath, resolveComponentProjectContext, scopePathToProjectRoot } from '../project-paths'
 import { readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
@@ -296,7 +318,7 @@ function resolveComponentSpecFilePath(comp: ComponentNode, state: SDLCStateType)
   if (existingArtifactPath) return existingArtifactPath
   const projectCtx = resolveComponentProjectContext(comp, state)
   return resolveLocalloopDocPath(
-    `doc/fase-2-diseno-tecnico/${comp.id}.spec.md`,
+    `doc/fase-2-diseno-tecnico/${comp.id}.spec.json`,
     projectCtx.projectRootDir || comp.projectRootDir || projectCtx.ownerProject?.rootDir || comp.projectId,
   )
 }
@@ -305,7 +327,7 @@ function resolveComponentFixSpecFilePath(comp: ComponentNode, state: SDLCStateTy
   if (comp.fixSpecFilePath?.trim()) return comp.fixSpecFilePath.trim()
   const projectCtx = resolveComponentProjectContext(comp, state)
   return resolveLocalloopDocPath(
-    `doc/fase-2-diseno-tecnico/${comp.id}.fix.spec.md`,
+    `doc/fase-2-diseno-tecnico/${comp.id}.fix.spec.json`,
     projectCtx.projectRootDir || comp.projectRootDir || projectCtx.ownerProject?.rootDir || comp.projectId,
   )
 }
@@ -320,32 +342,148 @@ async function readWorkspaceFileSafe(filePath: string): Promise<string> {
   }
 }
 
+async function loadComponentSpecFromDiskOrState(
+  comp: ComponentNode,
+  state: SDLCStateType,
+): Promise<{
+  specPath: string
+  specJson: ComponentTechnicalSpec | null
+  legacyMarkdown: string
+  isLegacyMd: boolean
+}> {
+  const specPath = resolveComponentSpecFilePath(comp, state)
+  const artifact = state.technicalSpecArtifacts?.[comp.id]
+
+  // 1. Intentar leer JSON canónico desde disco
+  const jsonCandidatePath = specPath.toLowerCase().endsWith('.json')
+    ? specPath
+    : specPath.replace(/\.spec\.md$/i, '.spec.json')
+
+  const rawJsonText = await readWorkspaceFileSafe(jsonCandidatePath)
+  if (rawJsonText) {
+    const parsed = parseComponentTechnicalSpec(rawJsonText, { componentId: comp.id })
+    if (parsed.ok) {
+      return {
+        specPath: jsonCandidatePath,
+        specJson: parsed.data,
+        legacyMarkdown: renderComponentSpecToMarkdown(parsed.data, jsonCandidatePath),
+        isLegacyMd: false,
+      }
+    }
+  }
+
+  // 2. Fallback a specJson en estado en memoria (IndexedDB)
+  if (artifact?.specJson) {
+    return {
+      specPath: jsonCandidatePath,
+      specJson: artifact.specJson,
+      legacyMarkdown: renderComponentSpecToMarkdown(artifact.specJson, jsonCandidatePath),
+      isLegacyMd: false,
+    }
+  }
+
+  // 3. Retrocompatibilidad con sesiones legacy basadas en `.spec.md`
+  const mdCandidatePath = specPath.toLowerCase().endsWith('.md')
+    ? specPath
+    : specPath.replace(/\.spec\.json$/i, '.spec.md')
+  const diskMd = (await readWorkspaceFileSafe(mdCandidatePath)) || artifact?.specMarkdown || ''
+  return {
+    specPath: diskMd ? mdCandidatePath : specPath,
+    specJson: null,
+    legacyMarkdown: diskMd,
+    isLegacyMd: Boolean(diskMd),
+  }
+}
+
+async function loadComponentFixSpecFromDiskOrState(
+  comp: ComponentNode,
+  state: SDLCStateType,
+): Promise<{
+  fixSpecPath: string
+  fixSpecJson: ComponentFixSpec | null
+  legacyMarkdown: string
+}> {
+  const fixSpecPath = resolveComponentFixSpecFilePath(comp, state)
+  const artifact = state.technicalSpecArtifacts?.[comp.id]
+  const jsonCandidatePath = fixSpecPath.toLowerCase().endsWith('.json')
+    ? fixSpecPath
+    : fixSpecPath.replace(/\.fix\.spec\.md$/i, '.fix.spec.json')
+
+  const rawJsonText = await readWorkspaceFileSafe(jsonCandidatePath)
+  if (rawJsonText) {
+    const parsed = parseComponentFixSpec(rawJsonText, { componentId: comp.id })
+    if (parsed.ok) {
+      return {
+        fixSpecPath: jsonCandidatePath,
+        fixSpecJson: parsed.data,
+        legacyMarkdown: renderFixSpecToMarkdown(parsed.data, jsonCandidatePath),
+      }
+    }
+  }
+
+  if (artifact?.fixSpecJson) {
+    return {
+      fixSpecPath: jsonCandidatePath,
+      fixSpecJson: artifact.fixSpecJson,
+      legacyMarkdown: renderFixSpecToMarkdown(artifact.fixSpecJson, jsonCandidatePath),
+    }
+  }
+
+  const mdCandidatePath = fixSpecPath.toLowerCase().endsWith('.md')
+    ? fixSpecPath
+    : fixSpecPath.replace(/\.fix\.spec\.json$/i, '.fix.spec.md')
+  const diskMd = await readWorkspaceFileSafe(mdCandidatePath)
+  return {
+    fixSpecPath: diskMd ? mdCandidatePath : fixSpecPath,
+    fixSpecJson: null,
+    legacyMarkdown: diskMd,
+  }
+}
+
 async function formatDependencySpecsFromDiskMarkdown(
   state: SDLCStateType,
   dependsOn: string[],
-): Promise<string> {
-  if (!dependsOn || dependsOn.length === 0) return ''
+): Promise<{ contextBlock: string; dependencySpecs: ComponentTechnicalSpec[] }> {
+  if (!dependsOn || dependsOn.length === 0) {
+    return { contextBlock: '', dependencySpecs: [] }
+  }
   const blocks: string[] = []
+  const dependencySpecs: ComponentTechnicalSpec[] = []
   for (const depId of dependsOn) {
     const depComp = state.componentsGraph?.[depId]
-    const depSpecPath = depComp
-      ? resolveComponentSpecFilePath(depComp, state)
-      : state.technicalSpecArtifacts?.[depId]?.specFilePath || ''
-    const diskSpec = depSpecPath ? await readWorkspaceFileSafe(depSpecPath) : ''
-    const fallbackSpec = state.technicalSpecArtifacts?.[depId]?.specMarkdown || ''
-    const specContent = diskSpec || fallbackSpec
-    if (!depComp && !specContent) continue
-
-    const parts: string[] = [
-      `- Dependencia \`${depId}\`${depComp ? ` (${depComp.name}) [${depComp.status}]` : ''}${depSpecPath ? ` — fichero: \`${depSpecPath}\`` : ''}:`,
-    ]
-    if (specContent) {
-      parts.push(specContent.slice(0, 1400))
+    if (!depComp) continue
+    const loaded = await loadComponentSpecFromDiskOrState(depComp, state)
+    if (loaded.specJson) {
+      dependencySpecs.push(loaded.specJson)
+      // Contrato compacto estructurado (rutas y exports exactos) — 0 prosa truncada
+      const compactContract = {
+        componentId: loaded.specJson.componentId,
+        projectRootDir: loaded.specJson.projectRootDir,
+        files: loaded.specJson.files
+          .filter((f) => f.kind !== 'test')
+          .map((f) => ({
+            path: f.path,
+            kind: f.kind,
+            layer: f.layer,
+            exports: f.exports,
+          })),
+      }
+      blocks.push(
+        `### Contrato JSON de Dependencia \`${depId}\` (${loaded.specPath})\n\`\`\`json\n${JSON.stringify(compactContract, null, 2)}\n\`\`\``,
+      )
+    } else if (loaded.legacyMarkdown) {
+      blocks.push(
+        `### Especificación Legacy de Dependencia \`${depId}\` (${loaded.specPath})\n${loaded.legacyMarkdown.slice(0, 1400)}`,
+      )
     }
-    blocks.push(parts.join('\n'))
   }
-  if (blocks.length === 0) return ''
-  return `[ESPECIFICACIONES EN DISCO DE DEPENDENCIAS (FASE 2.1)]\n${blocks.join('\n\n')}`
+  return {
+    contextBlock:
+      blocks.length > 0
+        ? `[CONTRATOS EXACTOS DE DEPENDENCIAS EN DISCO (FASE 2.1)]\n${blocks.join('\n\n')}`
+        : '',
+    dependencySpecs,
+  }
 }
 
 /**
@@ -463,65 +601,6 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   const specFilePath = resolveComponentSpecFilePath(comp, state)
   const fixSpecFilePath = isPhase5Remediation ? resolveComponentFixSpecFilePath(comp, state) : undefined
 
-  const depsSequenceLines =
-    (comp.dependsOn || []).length > 0
-      ? comp.dependsOn
-          .map((d) => `  ${compId}->>${d}: Invocar interfaz interna/externa\n  ${d}-->>${compId}: Resultado tipado`)
-          .join('\n')
-      : `  Actor->>${compId}: Solicitud de caso de uso\n  ${compId}-->>Actor: Respuesta validada`
-
-  const buildFallbackSpecMarkdown = (proposal: TechnicalDesignProposal): string =>
-    `### 📐 Fase 2.1: Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} — \`${compId}\`\n\n` +
-    `- **Componente:** ${comp.name} (\`${compId}\`)\n` +
-    `- **Proyecto:** \`${comp.projectId || 'default'}\`\n` +
-    `- **Estándar Arquitectónico:** \`${state.marketArchStandard}\`\n` +
-    `- **Enfoque de Diseño:** ${proposal.approachName || 'Diseño Modular'}\n` +
-    `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Ninguna (Raíz)'}\n` +
-    `- **Especificación Revisable en Disco:** \`${specFilePath}\`\n\n` +
-    `#### 1. Descripción y Alcance Funcional\n${proposal.description || comp.description}\n\n` +
-    `#### 2. Inventario Cerrado de Carpetas, Ficheros y Símbolos a Implementar\n` +
-    `| Fichero | Carpeta / Módulo | Rol / Capa | Símbolos / Clases | Funcionalidad a Codificar |\n` +
-    `| :--- | :--- | :--- | :--- | :--- |\n` +
-    fileInventory
-      .map(
-        (fi) =>
-          `| \`${fi.path}\` | \`${fi.moduleOrPackage || '-'}\` | \`${fi.dddLayer || 'core'}\` | ${fi.classesOrSymbols.map((s) => `\`${s}\``).join(', ')} | ${fi.responsibility} |`,
-      )
-      .join('\n') +
-    `\n\n#### 3. Contratos e Interfaces Estándar (YAML / JSON — 0 Código Fuente)\n` +
-    `\`\`\`yaml\n${(proposal.contracts || []).map((c) => c.schema).join('\n---\n')}\n\`\`\`\n\n` +
-    `#### 4. Diagrama de Secuencia y Relaciones de Componentes\n` +
-    `\`\`\`mermaid\nsequenceDiagram\n  participant Actor\n  participant ${compId}\n${depsSequenceLines}\n\`\`\`\n` +
-    (externalUiComponents
-      ? `\n#### 5. Diseño Externo (Catálogo de Componentes Visuales UI)\n` +
-        `| Componente Visual | Propósito | Jerarquía | Estados | Eventos / Interacciones |\n` +
-        `| :--- | :--- | :--- | :--- | :--- |\n` +
-        externalUiComponents
-          .map(
-            (ui) =>
-              `| \`${ui.componentName}\` | ${ui.purpose} | ${ui.visualHierarchy} | ${ui.states.join(', ')} | ${ui.eventsAndInteractions.join(', ')} |`,
-          )
-          .join('\n') +
-        `\n`
-      : '')
-
-  const buildFallbackFixSpecMarkdown = (): string => {
-    const targets = phase5RemediationTask?.targetFiles || []
-    return (
-      `### 🛠️ Especificación Adicional de Remediación (Fase 5 → Fase 2.1) — \`${compId}\`\n\n` +
-      `- **Componente:** ${comp.name} (\`${compId}\`)\n` +
-      `- **Ciclo RCA Fase 5:** #${phase5Plan?.cycleNumber ?? 1}\n` +
-      `- **Especificación Base Preservada:** \`${specFilePath}\`\n` +
-      `- **Especificación de Remediación:** \`${fixSpecFilePath}\`\n` +
-      `- **Ficheros Objetivo a Corregir:** ${targets.length > 0 ? targets.map((f) => `\`${f}\``).join(', ') : `\`${primaryPath}\``}\n\n` +
-      `#### 1. Defectos Detectados y Causa Raíz\n${phase5RemediationTask?.defectsSummary || phase5Plan?.reason || 'Defectos reportados en Fase 5.'}\n\n` +
-      `#### 2. Plan de Corrección Quirúrgica por Fichero\n${phase5RemediationTask?.remediationInstructions || 'Aplicar corrección preservando contratos.'}\n\n` +
-      `#### 3. Contratos e Interfaces a Preservar\n` +
-      `- Conservar íntegros todos los símbolos públicos y firmas consumidas por otros componentes del DAG.\n` +
-      `- No modificar ni eliminar ficheros sanos del componente fuera del listado objetivo.\n`
-    )
-  }
-
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
@@ -560,12 +639,18 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     }
   }
 
-  const depDiskSpecsMd = await formatDependencySpecsFromDiskMarkdown(state, comp.dependsOn || [])
+  const { contextBlock: depDiskSpecsMd, dependencySpecs } = await formatDependencySpecsFromDiskMarkdown(
+    state,
+    comp.dependsOn || [],
+  )
   const platformScaffoldingMd = formatPlatformScaffoldingRequirementsMarkdown(
     state,
     ownerProject?.projectId || comp.projectId,
   )
-  const existingOriginalSpecMd = isPhase5Remediation ? await readWorkspaceFileSafe(specFilePath) : ''
+  const existingLoadedSpec = isPhase5Remediation
+    ? await loadComponentSpecFromDiskOrState(comp, state)
+    : null
+  const existingOriginalSpecMd = existingLoadedSpec?.legacyMarkdown || ''
   const fullSystemAtlasMd = isCrossComponentRemediation
     ? formatE2eInterfaceAtlasMarkdown({
         digests: state.componentInterfaceDigests || {},
@@ -584,165 +669,278 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
     platformScaffoldingMd,
     depDiskSpecsMd,
-    existingOriginalSpecMd
-      ? `[ESPECIFICACIÓN ORIGINAL EN DISCO (${specFilePath}) — NO SOBRESCRIBIR]\n${existingOriginalSpecMd.slice(0, 3200)}`
-      : '',
+    existingLoadedSpec?.specJson
+      ? `[CONTRATO JSON ORIGINAL EN DISCO (${existingLoadedSpec.specPath}) — NO SOBRESCRIBIR]\n\`\`\`json\n${JSON.stringify(existingLoadedSpec.specJson, null, 2).slice(0, 3200)}\n\`\`\``
+      : existingOriginalSpecMd
+        ? `[ESPECIFICACIÓN ORIGINAL EN DISCO (${specFilePath}) — NO SOBRESCRIBIR]\n${existingOriginalSpecMd.slice(0, 3200)}`
+        : '',
   ].filter(Boolean)
 
-  // En Fase 2.1 (solo especificación) NO se exponen herramientas de codificación ni sub-agentes
+  // En Fase 2.1 (solo especificación JSON determinista) NO se exponen herramientas de codificación ni sub-agentes.
+  // Se expone OBLIGATORIAMENTE la tool estructurada `submit_component_spec` (o `submit_fix_spec` en remediación Fase 5).
+  const specSubmissionTools = getPhase2DesignToolSpecs(isPhase5Remediation)
   const designOnlyTools = resolvedSkill.tools.filter(
     (t) =>
       t.function.name !== SUB_AGENT_TOOL_NAME &&
       t.function.name !== SUB_AGENT_WORKING_TOOL_NAME &&
-      t.function.name !== 'fs_write_file',
+      t.function.name !== 'fs_write_file' &&
+      t.function.name !== SUBMIT_COMPONENT_SPEC_TOOL_NAME &&
+      t.function.name !== SUBMIT_FIX_SPEC_TOOL_NAME,
   )
+  for (const st of specSubmissionTools) {
+    designOnlyTools.push(st)
+  }
 
-  const phase2DesignAssembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'ComponentTechnical_Designer',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: isPhase5Remediation
-      ? `MODO FASE 2.1 — ESPECIFICACIÓN ADICIONAL DE REMEDIACIÓN (SIN SUB-AGENTES TODAVÍA):
-1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). Tu ÚNICA tarea en este paso es redactar la especificación adicional de corrección (\`.fix.spec.md\`), que será auditada junto al resto de componentes afectados por el Nodo de Coordinación antes de lanzar sub-agentes en modo \`fix\`.
-2. NO invoques sub-agentes ni escribas código fuente ejecutable.
-3. Detalla con rigor por CADA fichero objetivo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`): (a) funcionalidad y comportamiento corregido, (b) interfaces/datos/métodos públicos a definir o preservar, (c) interfaces consumidas e integraciones con otros componentes, y (d) criterios de verificación unitaria.${projectScopeInstruction}`
-      : `IMPORTANTE — FASE 2.1: DISEÑO TÉCNICO DEL COMPONENTE (SOLO ESPECIFICACIÓN — SIN SUB-AGENTES):
-1. El usuario YA aprobó el alcance y el DAG en Fase 1. Esta fase es autónoma: redacta la especificación técnica completa del componente SIN hacer preguntas al usuario, SIN pegar código fuente en la conversación y SIN invocar sub-agentes de codificación todavía.
-2. El fichero \`${specFilePath}\` se persistirá inmediatamente en disco y el componente quedará a la espera de aprobación por el Nodo de Coordinación Global de Diseños (Fase 2.2), que armonizará todos los componentes antes de iniciar la construcción.
-3. Incluye obligatoriamente y con rigor: (a) alcance funcional, (b) inventario cerrado de carpetas y ficheros (funcionalidad + pruebas unitarias) con rutas exactas, símbolos exportados, métodos públicos e interfaces consumidas por cada fichero, (c) contratos e interfaces en YAML/JSON respetando los requisitos de plataforma del scaffolding de Fase 1.5, (d) diagrama Mermaid de secuencia/relaciones${isUiComp ? ', y (e) catálogo de Diseño Externo UI' : ''}.${projectScopeInstruction}`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: designOnlyTools.map((t) => t.function.name),
-    componentId: compId,
-    engramSliceMarkdown: engramSliceParts.join('\n\n'),
-    ephemeralTaskPrompt: isPhase5Remediation
-      ? `Remediación planificada desde Fase 5 (Fase 2.1 — Especificación Adicional) para componente: ${comp.name} (\`${compId}\`)
+  const requiredToolName = isPhase5Remediation
+    ? SUBMIT_FIX_SPEC_TOOL_NAME
+    : SUBMIT_COMPONENT_SPEC_TOOL_NAME
+
+  const codingRulesMap = state.projectCodingRules || {}
+  const ownerCodingRules =
+    (ownerProject?.projectId ? codingRulesMap[ownerProject.projectId] : undefined) ||
+    (comp.projectId ? codingRulesMap[comp.projectId] : undefined) ||
+    ownerProject?.codingRules
+
+  const designPhaseLabel = isPhase5Remediation
+    ? `Fase 2.1: Contrato JSON de Remediación (${compId})`
+    : `Fase 2.1: Contrato Técnico JSON (${compId})`
+
+  const defaultSpecJson = buildDefaultComponentTechnicalSpec({
+    comp,
+    projectId: ownerProject?.projectId || comp.projectId || 'default',
+    projectRootDir: scopedProjectRoot || '.',
+    sourceDir: baseDir,
+    testDir,
+    fileExtension: ext,
+    archStandard: state.marketArchStandard,
+    approachName: proposals[0]?.approachName,
+    isUiComp,
+    dependencySpecs,
+  })
+
+  const defaultFixSpecJson = isPhase5Remediation
+    ? buildDefaultComponentFixSpec({
+        comp,
+        projectId: ownerProject?.projectId || comp.projectId || 'default',
+        projectRootDir: scopedProjectRoot || '.',
+        cycleNumber: phase5Plan?.cycleNumber ?? 1,
+        baseSpecPath: specFilePath,
+        reason: phase5Plan?.reason || 'Defectos detectados en Fase 5',
+        targetFiles: phase5RemediationTask?.targetFiles || [primaryPath],
+        defectsByPath: phase5Plan?.fileDefectsByPath,
+        defaultDefectsSummary: phase5RemediationTask?.defectsSummary,
+        remediationInstructions: phase5RemediationTask?.remediationInstructions,
+        baseSpec: existingLoadedSpec?.specJson || null,
+      })
+    : null
+
+  const MAX_SPEC_REPAIR_ATTEMPTS = 2
+  let validatedSpecJson: ComponentTechnicalSpec | null = null
+  let validatedFixSpecJson: ComponentFixSpec | null = null
+  let lastValidationErrors: string[] = []
+  let lastLlmDesignResult: Awaited<ReturnType<typeof streamLlmPhase>> | null = null
+
+  for (let attempt = 0; attempt <= MAX_SPEC_REPAIR_ATTEMPTS; attempt++) {
+    const repairDirective =
+      attempt > 0 && lastValidationErrors.length > 0
+        ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${MAX_SPEC_REPAIR_ATTEMPTS}): tu llamada anterior a \`${requiredToolName}\` falló la validación determinista (Zod / Nivel 1). Corrige TODOS estos errores y vuelve a invocar \`${requiredToolName}\`:\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
+        : ''
+
+    const phase2DesignAssembled = assemblePhaseContext({
+      state,
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
+      rolePrologue: resolvedSkill.rolePrologue,
+      roleAddendum: isPhase5Remediation
+        ? `MODO FASE 2.1 — CONTRATO JSON DETERMINISTA DE REMEDIACIÓN (TOOL CALLING OBLIGATORIO):
+1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). NO redactes prosa Markdown extensa ni código fuente.
+2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` entregando el contrato estructurado JSON (\`ComponentFixSpec\`) para los ficheros objetivo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`), preservando todos los contratos y símbolos consumidos.${projectScopeInstruction}`
+        : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
+1. El usuario YA aprobó el alcance y el DAG en Fase 1. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
+2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y cerrado del componente:
+   - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`.
+   - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` y \`testCases[]\` apuntando a \`targetSymbol\` reales de \`exports[]\`.
+   - \`imports[]\`: usa rutas exactas de los contratos JSON de dependencias (\`sourceType: "internal_file"\`) con nombres exactos de símbolos y \`typeOnly: true\` cuando importes \`interface\` o \`type\`.
+   - \`exports[]\`: firma exacta (\`signature\`), \`kind\`, \`fields\` y \`methods\` de cada símbolo público.${projectScopeInstruction}`,
+      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+      allowedToolNames: designOnlyTools.map((t) => t.function.name),
+      componentId: compId,
+      engramSliceMarkdown: engramSliceParts.join('\n\n'),
+      ephemeralTaskPrompt:
+        (isPhase5Remediation
+          ? `Remediación Fase 5 (Fase 2.1 — Contrato JSON) para componente: ${comp.name} (\`${compId}\`)
 Motivo global del plan: ${phase5Plan?.reason || 'Múltiples defectos detectados en Fase 5'}
 Ficheros objetivo a corregir: ${phase5RemediationTask!.targetFiles.length > 0 ? phase5RemediationTask!.targetFiles.join(', ') : primaryPath}
-Ruta canónica de la especificación adicional: \`${fixSpecFilePath}\`
+Ruta canónica de persistencia: \`${fixSpecFilePath}\`
 
 ${phase5RemediationTask!.remediationInstructions}
 
-Redacta la especificación adicional de corrección en Markdown (sin código fuente ni invocación de sub-agentes).`
-      : `Componente objetivo (Fase 2.1 — Especificación): ${comp.name} (\`${compId}\`)
+Invoca \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` con el contrato JSON completo de remediación.`
+          : `Componente objetivo (Fase 2.1 — Contrato JSON Determinista): ${comp.name} (\`${compId}\`)
 Descripción: ${comp.description}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
 Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
 Ruta canónica de persistencia en disco: \`${specFilePath}\`
 
-Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} completo y riguroso del componente (sin código fuente ejecutable y sin lanzar sub-agentes todavía).`,
-  })
+Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JSON completo y verificable (sin código fuente ni prosa Markdown).`) +
+        repairDirective,
+    })
 
-  const designPhaseLabel = isPhase5Remediation
-    ? `Fase 2.1: Especificación de Remediación (${compId})`
-    : `Fase 2.1: Especificación Técnica (${compId})`
+    const llmDesign = await streamLlmPhase({
+      sessionId: state.sessionId,
+      phaseName: attempt === 0 ? designPhaseLabel : `${designPhaseLabel} (Ajuste #${attempt})`,
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
+      modelProfile: 'primary',
+      projectRootDir: scopedProjectRoot || undefined,
+      projectId: ownerProject?.projectId || comp.projectId,
+      images:
+        isUiComp && designDoc?.dataUrl
+          ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
+          : undefined,
+      assembledContext: phase2DesignAssembled,
+      systemPrompt: phase2DesignAssembled.systemPrompt,
+      userPrompt: phase2DesignAssembled.userPrompt,
+      tools: designOnlyTools,
+      maxToolIterations: 6,
+      unlimitedSubagentIterations: false,
+      requireSubagentExecution: false,
+      defaultFallback: () => ({
+        content: isPhase5Remediation
+          ? renderFixSpecToMarkdown(defaultFixSpecJson!, fixSpecFilePath!)
+          : renderComponentSpecToMarkdown(defaultSpecJson, specFilePath),
+        thought: `Generando contrato JSON determinista de ${comp.name} en Fase 2.1...`,
+      }),
+    })
 
-  const llmDesign = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: designPhaseLabel,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'ComponentTechnical_Designer',
-    modelProfile: 'primary',
-    projectRootDir: scopedProjectRoot || undefined,
-    projectId: ownerProject?.projectId || comp.projectId,
-    images:
-      isUiComp && designDoc?.dataUrl
-        ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
-        : undefined,
-    assembledContext: phase2DesignAssembled,
-    systemPrompt: phase2DesignAssembled.systemPrompt,
-    userPrompt: phase2DesignAssembled.userPrompt,
-    tools: designOnlyTools,
-    maxToolIterations: 6,
-    unlimitedSubagentIterations: false,
-    requireSubagentExecution: false,
-    defaultFallback: () => ({
-      content: isPhase5Remediation
-        ? buildFallbackFixSpecMarkdown()
-        : buildFallbackSpecMarkdown(proposals[0]),
-      thought: `Generando especificación técnica de ${comp.name} en Fase 2.1...`,
-    }),
-  })
+    lastLlmDesignResult = llmDesign
+    if (llmDesign.usedFallback) {
+      break
+    }
 
-  const proposeCall = llmDesign.toolCalls.find((tc) => tc.name === 'propose_design_options')
-  if (proposeCall && Array.isArray(proposeCall.args.approaches) && proposeCall.args.approaches.length > 0) {
-    const firstApproach = proposeCall.args.approaches[0] as Record<string, unknown>
-    proposals = [
-      {
+    if (isPhase5Remediation) {
+      const fixCalls = llmDesign.toolCalls.filter((tc) => tc.name === SUBMIT_FIX_SPEC_TOOL_NAME)
+      const rawCandidate = fixCalls.length > 0 ? fixCalls[fixCalls.length - 1].args : llmDesign.content
+      const parsedFix = parseComponentFixSpec(rawCandidate, {
         componentId: compId,
-        approachName: String(firstApproach.approachName || proposals[0].approachName),
-        isChosen: true,
-        description: String(firstApproach.description || proposals[0].description),
-        contracts: design.contracts,
-        dependencies: comp.dependsOn || [],
-        tradeOffAnalysis: String(firstApproach.tradeOffs || proposals[0].tradeOffAnalysis),
-      },
-    ]
-  } else if (!llmDesign.usedFallback && llmDesign.content.trim().length > 20) {
-    proposals = [
-      {
-        ...proposals[0],
-        description: llmDesign.content.trim().slice(0, 2600),
-      },
-    ]
+        projectId: ownerProject?.projectId || comp.projectId || 'default',
+        projectRootDir: scopedProjectRoot || '.',
+        cycleNumber: phase5Plan?.cycleNumber ?? 1,
+        baseSpecPath: specFilePath,
+      })
+      if (parsedFix.ok) {
+        validatedFixSpecJson = parsedFix.data
+        lastValidationErrors = []
+        break
+      }
+      lastValidationErrors = parsedFix.errors
+    } else {
+      const specCalls = llmDesign.toolCalls.filter((tc) => tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME)
+      const rawCandidate = specCalls.length > 0 ? specCalls[specCalls.length - 1].args : llmDesign.content
+      const parsedSpec = parseComponentTechnicalSpec(rawCandidate, {
+        componentId: compId,
+        projectId: ownerProject?.projectId || comp.projectId || 'default',
+        projectRootDir: scopedProjectRoot || '.',
+        archStandard: state.marketArchStandard,
+        dependsOnComponents: comp.dependsOn || [],
+      })
+      if (!parsedSpec.ok) {
+        lastValidationErrors = parsedSpec.errors
+        continue
+      }
+      const l1Issues = validateComponentSpecLevel1(parsedSpec.data, {
+        projectRootDir: scopedProjectRoot || '.',
+        sourceDir: baseDir,
+        testDir,
+        codingRules: ownerCodingRules,
+      })
+      const l1Errors = l1Issues.filter((i) => i.severity === 'ERROR')
+      if (l1Errors.length === 0) {
+        validatedSpecJson = parsedSpec.data
+        lastValidationErrors = []
+        break
+      }
+      lastValidationErrors = l1Errors.map((e) => `[${e.code}] ${e.filePath ? `(${e.filePath}) ` : ''}${e.message}`)
+    }
   }
 
-  const generatedSpecMarkdown =
-    !llmDesign.usedFallback && llmDesign.content.trim().length > 40
-      ? llmDesign.content.trim()
-      : isPhase5Remediation
-        ? buildFallbackFixSpecMarkdown()
-        : buildFallbackSpecMarkdown(proposals[0])
+  const llmDesign = lastLlmDesignResult!
+  const effectiveSpecJson: ComponentTechnicalSpec =
+    validatedSpecJson || existingLoadedSpec?.specJson || defaultSpecJson
+  const effectiveFixSpecJson: ComponentFixSpec | undefined = isPhase5Remediation
+    ? validatedFixSpecJson || defaultFixSpecJson || undefined
+    : undefined
+
+  proposals = [
+    {
+      ...proposals[0],
+      approachName: effectiveSpecJson.summary.approachName || proposals[0].approachName,
+      description: effectiveSpecJson.summary.purpose || proposals[0].description,
+    },
+  ]
+
+  const derivedFileInventory = deriveFileInventoryFromSpec(effectiveSpecJson)
+  const derivedUiComponents: ExternalUiComponentSpec[] | undefined =
+    effectiveSpecJson.uiComponents && effectiveSpecJson.uiComponents.length > 0
+      ? effectiveSpecJson.uiComponents.map((ui) => ({
+          componentName: ui.componentName,
+          purpose: ui.purpose,
+          visualHierarchy: ui.visualHierarchy || 'Contenedor -> Contenido',
+          propsOrInputs: ui.props.map((p) => `${p.name}: ${p.type}`),
+          states: ui.states,
+          eventsAndInteractions: ui.events.map((e) => `${e.name}(${e.payloadType})`),
+        }))
+      : externalUiComponents
+
+  const projectedMarkdown =
+    isPhase5Remediation && effectiveFixSpecJson && fixSpecFilePath
+      ? renderFixSpecToMarkdown(effectiveFixSpecJson, fixSpecFilePath)
+      : renderComponentSpecToMarkdown(effectiveSpecJson, specFilePath)
 
   const fixSpecFilePaths: string[] = []
-  if (isPhase5Remediation && fixSpecFilePath) {
-    // Persistir especificación adicional del componente (`<compId>.fix.spec.md`) SIN sobrescribir `<compId>.spec.md`
+  if (isPhase5Remediation && fixSpecFilePath && effectiveFixSpecJson) {
+    // Persistir contrato JSON adicional del componente (`<compId>.fix.spec.json`) SIN sobrescribir `<compId>.spec.json`
     try {
-      await writeWorkspaceFileDirect(fixSpecFilePath, generatedSpecMarkdown)
+      await writeWorkspaceFileDirect(fixSpecFilePath, JSON.stringify(effectiveFixSpecJson, null, 2))
     } catch (fixWriteErr) {
-      trace(`[SDLCGraph] Aviso guardando especificación fix (${fixSpecFilePath}): ${fixWriteErr}`)
+      trace(`[SDLCGraph] Aviso guardando contrato fix JSON (${fixSpecFilePath}): ${fixWriteErr}`)
     }
-    // Persistir además ficheros separados `[file].fix.spec.md` por cada fichero objetivo afectado
-    const targets = phase5RemediationTask?.targetFiles || []
-    for (const targetFile of targets) {
-      const perFileFixPath = buildPhase2FileSpecDocPath(targetFile, 'fix.spec.md', scopedProjectRoot)
-      const fileDefects = phase5Plan?.fileDefectsByPath?.[targetFile] || []
-      const existingTaskSpec = state.fileTaskSpecsByPath?.[targetFile]
-      const perFileFixMd =
-        `# Especificación Adicional de Corrección — \`${targetFile}\`\n\n` +
-        `- **Componente:** \`${compId}\`\n` +
-        `- **Ciclo RCA Fase 5:** #${phase5Plan?.cycleNumber ?? 1}\n` +
-        `- **Especificación de componente base:** \`${specFilePath}\`\n` +
-        `- **Especificación fix de componente:** \`${fixSpecFilePath}\`\n\n` +
-        `## 1. Funcionalidad y Comportamiento a Corregir\n` +
-        `${fileDefects.length > 0 ? fileDefects.map((d) => `- ${d}`).join('\n') : phase5RemediationTask?.defectsSummary || 'Corregir defectos detectados en Fase 5.'}\n\n` +
-        `## 2. Interfaz a Preservar / Definir (Datos y Métodos Públicos)\n` +
-        `${existingTaskSpec?.interfaces_exportadas ? `- Interfaces exportadas: ${Array.isArray(existingTaskSpec.interfaces_exportadas) ? existingTaskSpec.interfaces_exportadas.join(', ') : existingTaskSpec.interfaces_exportadas}\n` : ''}` +
-        `${existingTaskSpec?.metodos_publicos ? `- Métodos públicos: ${Array.isArray(existingTaskSpec.metodos_publicos) ? existingTaskSpec.metodos_publicos.join(', ') : existingTaskSpec.metodos_publicos}\n` : ''}` +
-        `- Preservar todos los contratos y símbolos consumidos por el resto de componentes.\n\n` +
-        `## 3. Interfaces Consumidas y Directrices de Remediación\n` +
-        `${existingTaskSpec?.depends_on_files?.length ? `- Dependencias de ficheros: ${existingTaskSpec.depends_on_files.map((d) => `\`${d}\``).join(', ')}\n` : ''}` +
-        `${phase5RemediationTask?.remediationInstructions || ''}\n\n` +
-        `## 4. Contexto del Diseño de Remediación\n${generatedSpecMarkdown.slice(0, 3000)}\n`
+    // Persistir además ficheros separados `[file].fix.spec.json` por cada fichero objetivo afectado
+    for (const patch of effectiveFixSpecJson.filePatches) {
+      const perFileFixPath = buildPhase2FileSpecDocPath(patch.filePath, 'fix.spec.json', scopedProjectRoot)
+      const perFileFixPayload = {
+        schemaVersion: SPEC_SCHEMA_VERSION,
+        componentId: compId,
+        cycleNumber: effectiveFixSpecJson.cycleNumber,
+        baseSpecPath: specFilePath,
+        componentFixSpecPath: fixSpecFilePath,
+        filePath: patch.filePath,
+        defects: patch.defects,
+        changesRequired: patch.changesRequired,
+        preservedContracts: effectiveFixSpecJson.preservedContracts.filter(
+          (pc) => pc.filePath.toLowerCase() === patch.filePath.toLowerCase(),
+        ),
+        ...(patch.updatedExports ? { updatedExports: patch.updatedExports } : {}),
+        ...(patch.updatedImports ? { updatedImports: patch.updatedImports } : {}),
+        ...(patch.addedTestCases ? { addedTestCases: patch.addedTestCases } : {}),
+      }
       try {
-        await writeWorkspaceFileDirect(perFileFixPath, perFileFixMd)
+        await writeWorkspaceFileDirect(perFileFixPath, JSON.stringify(perFileFixPayload, null, 2))
         fixSpecFilePaths.push(perFileFixPath)
       } catch (pfErr) {
         trace(`[SDLCGraph] Aviso guardando ${perFileFixPath}: ${pfErr}`)
       }
     }
-    // Asegurar que `<compId>.spec.md` existe en disco como referencia base si nunca se había escrito
-    if (!existingOriginalSpecMd) {
-      const baseFallback =
-        state.technicalSpecArtifacts?.[compId]?.specMarkdown || buildFallbackSpecMarkdown(proposals[0])
-      await writeWorkspaceFileDirect(specFilePath, baseFallback).catch(() => {})
+    // Asegurar que `<compId>.spec.json` existe en disco como referencia base si nunca se había escrito
+    if (!existingLoadedSpec?.specJson && !existingOriginalSpecMd) {
+      await writeWorkspaceFileDirect(specFilePath, JSON.stringify(effectiveSpecJson, null, 2)).catch(() => {})
     }
   } else {
-    // Persistir inmediatamente `<compId>.spec.md` en disco ANTES de coordinación y sub-agentes
+    // Persistir inmediatamente `<compId>.spec.json` en disco ANTES de coordinación y sub-agentes
     try {
-      await writeWorkspaceFileDirect(specFilePath, generatedSpecMarkdown)
+      await writeWorkspaceFileDirect(specFilePath, JSON.stringify(effectiveSpecJson, null, 2))
     } catch (specWriteErr) {
-      trace(`[SDLCGraph] Aviso guardando especificación técnica revisable (${specFilePath}): ${specWriteErr}`)
+      trace(`[SDLCGraph] Aviso guardando contrato técnico JSON (${specFilePath}): ${specWriteErr}`)
     }
   }
 
@@ -752,13 +950,15 @@ Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} completo
     componentId: compId,
     projectId: comp.projectId,
     specFilePath,
+    specJson: effectiveSpecJson,
     ...(fixSpecFilePath ? { fixSpecFilePath } : {}),
+    ...(effectiveFixSpecJson ? { fixSpecJson: effectiveFixSpecJson } : {}),
     ...(fixSpecFilePaths.length > 0 ? { fixSpecFilePaths } : {}),
     specMarkdown: isPhase5Remediation
-      ? existingOriginalSpecMd || prevArtifact?.specMarkdown || generatedSpecMarkdown
-      : generatedSpecMarkdown,
-    fileInventory: prevArtifact?.fileInventory?.length ? prevArtifact.fileInventory : fileInventory,
-    externalUiComponents: externalUiComponents || prevArtifact?.externalUiComponents,
+      ? existingOriginalSpecMd || prevArtifact?.specMarkdown || renderComponentSpecToMarkdown(effectiveSpecJson, specFilePath)
+      : projectedMarkdown,
+    fileInventory: derivedFileInventory.length > 0 ? derivedFileInventory : fileInventory,
+    externalUiComponents: derivedUiComponents || prevArtifact?.externalUiComponents,
     updatedAt: new Date().toISOString(),
   }
 
@@ -778,19 +978,19 @@ Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} completo
   }
 
   const statusNotice = isPhase5Remediation
-    ? `\n\n> ⏳ **Estado:** Especificación adicional de remediación persistida en \`${fixSpecFilePath}\`${fixSpecFilePaths.length > 0 ? ` (+ ${fixSpecFilePaths.length} fichero(s) \`[file].fix.spec.md\`)` : ''}. Componente en espera de coordinación y aprobación antes de lanzar sub-agentes en modo \`fix\`.`
-    : `\n\n> ⏳ **Estado:** Especificación persistida en \`${specFilePath}\`. Componente en espera de aprobación por el **Nodo de Coordinación de Diseños (Fase 2.2)** antes de iniciar la construcción.`
+    ? `\n\n> ⏳ **Estado:** Contrato JSON de remediación persistido en \`${fixSpecFilePath}\`${fixSpecFilePaths.length > 0 ? ` (+ ${fixSpecFilePaths.length} fichero(s) \`[file].fix.spec.json\`)` : ''}. Componente en espera de coordinación y aprobación antes de lanzar sub-agentes en modo \`fix\`.`
+    : `\n\n> ⏳ **Estado:** Contrato JSON determinista persistido en \`${specFilePath}\` (${effectiveSpecJson.files.length} fichero(s) validados). Componente en espera de verificación global por el **Nodo de Coordinación de Diseños (Fase 2.2)**.`
 
   const designMsg = {
     role: 'assistant' as const,
-    content: `${generatedSpecMarkdown}${statusNotice}`,
+    content: `${projectedMarkdown}${statusNotice}`,
     thought: llmDesign.thought,
   }
 
   await emitSDLCProgress(
     state.sessionId,
     designMsg,
-    `Especificación de ${compId} persistida en Fase 2.1 (esperando coordinación)`,
+    `Contrato JSON de ${compId} persistido en Fase 2.1 (esperando coordinación)`,
     '2_TECHNICAL_DESIGN_GATE',
     llmDesign.tokenUsage,
     designPhaseLabel,
@@ -801,17 +1001,18 @@ Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} completo
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
         phaseName: isPhase5Remediation ? '2_1_REMEDIATION_SPEC' : '2_1_TECHNICAL_SPEC',
-        artifactTitle: `${isPhase5Remediation ? 'Especificación de Remediación' : 'Especificación Técnica'}: ${comp.name} (${compId})`,
+        artifactTitle: `${isPhase5Remediation ? 'Contrato JSON de Remediación' : 'Contrato Técnico JSON'}: ${comp.name} (${compId})`,
         artifactType: 'technical_design',
         payload: {
           componentId: compId,
           specFilePath,
-          ...(fixSpecFilePath ? { fixSpecFilePath, fixSpecFilePaths } : {}),
+          specJson: effectiveSpecJson,
+          ...(fixSpecFilePath ? { fixSpecFilePath, fixSpecFilePaths, fixSpecJson: effectiveFixSpecJson } : {}),
           fileInventory: specArtifactRef.fileInventory,
-          externalUiComponents,
+          externalUiComponents: derivedUiComponents,
           proposals,
         },
-        tags: [`comp:${compId}`, 'architecture_design', 'spec_pending_approval'],
+        tags: [`comp:${compId}`, 'architecture_design', 'spec_json', 'spec_pending_approval'],
       })
     } catch {
       // ignore
@@ -839,16 +1040,17 @@ Redacta el Diseño Técnico${isUiComp ? ' y Diseño Externo (UI)' : ''} completo
 }
 
 /**
- * NODO FASE 2.2: Coordinación Global (o Acotada en Remediación Fase 5) de Diseños Técnicos
+ * NODO FASE 2.2: Coordinación Global (o Acotada en Remediación Fase 5) de Contratos JSON
  * - Se ejecuta automáticamente una vez que TODOS los componentes de la oleada han persistido
- *   su `.spec.md` (o `.fix.spec.md`) en disco y se encuentran en `DESIGN_PENDING_APPROVAL`.
- * - Contrasta todas las especificaciones frente a:
- *   1) Requisitos de arquitectura de solución (Fase 0 `[S3]` y Fase 1 `[S4]`, DAG, multi-proyecto),
- *   2) Requisitos de plataforma generados en el scaffolding (Fase 1.5 `projectCodingRules`, rutas, runner),
- *   3) Rigor de contratos, integraciones, símbolos exportados/consumidos y dependencias entre componentes.
- * - Utiliza herramientas de fichero acotadas a `.localloop/[proyecto/]doc/fase-2-diseno-tecnico/`
- *   para actualizar selectivamente solo las especificaciones que requieran cambios, emite el acta de
- *   coordinación y aprueba automáticamente (`DESIGN_APPROVED`) todos los componentes coordinados.
+ *   su `.spec.json` (o `.fix.spec.json`; retrocompatible con `.spec.md` legacy) y están en `DESIGN_PENDING_APPROVAL`.
+ * - Paso A (0 LLM): ejecuta `validateGlobalSpecsCoherence` (Nivel 1 + Nivel 2: completitud, rutas,
+ *   colisiones, resolución exacta de imports/exports, compatibilidad `typeOnly`, alineación DAG y ciclos).
+ * - Paso B (Tool Calling `Design_Coordinator`): si hay errores deterministas (o instrucciones HITL humanas,
+ *   o revisión semántica inicial), invoca `Design_Coordinator` con `patch_component_spec` (validado con Zod)
+ *   entregándole los errores exactos sin truncar prosa.
+ * - Paso C (Gate duro 0 LLM): re-ejecuta `validateGlobalSpecsCoherence`. Si `errorCount === 0`, persiste
+ *   `coordinacion-disenos.json` y aprueba (`DESIGN_APPROVED`). Si persisten errores tras los reintentos,
+ *   activa **pausa HITL** (`pendingPhase2GatekeeperHitl`) listando todas las violaciones exactas.
  */
 export async function node_phase2_coordinate_designs(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const graph = { ...(state.componentsGraph || {}) }
@@ -861,11 +1063,21 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     return {
       phase2CoordinationPending: false,
       phase2DesignApproved: true,
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
       activeComponentId: null,
       activeSkill: 'ComponentTechnical_Designer',
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
     }
   }
+
+  const ephemeral = (state.phaseEphemeralContext as Record<string, any> | undefined) || {}
+  const humanHitlInstructions = ephemeral.phase2CoordinationHitlInstructions as
+    | {
+        instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
+        generalNotes?: string
+      }
+    | undefined
 
   const phase5Plan = state.phase5RemediationPlan
   const isRemediationCoordination = Boolean(
@@ -874,10 +1086,9 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
   )
 
   trace(
-    `[SDLCGraph] Fase 2.2 (Coordinación de Diseños): Auditando y armonizando ${pendingComps.length} componente(s)${isRemediationCoordination ? ' (remediación acotada Fase 5)' : ' (coordinación global)'}...`,
+    `[SDLCGraph] Fase 2.2 (Coordinación Determinista de Contratos JSON): Validando ${pendingComps.length} componente(s)${isRemediationCoordination ? ' (remediación acotada Fase 5)' : ' (coordinación global)'}...`,
   )
 
-  // Determinar ruta del acta de coordinación
   const distinctRoots = Array.from(
     new Set(
       pendingComps
@@ -887,208 +1098,273 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
   )
   const reportProjectRoot = distinctRoots.length === 1 ? distinctRoots[0] : undefined
   const reportFileName = isRemediationCoordination
-    ? `coordinacion-disenos-fix-ciclo-${phase5Plan?.cycleNumber ?? 1}.md`
-    : 'coordinacion-disenos.md'
+    ? `coordinacion-disenos-fix-ciclo-${phase5Plan?.cycleNumber ?? 1}.json`
+    : 'coordinacion-disenos.json'
   const coordinationReportPath = resolveLocalloopDocPath(
     `doc/fase-2-diseno-tecnico/${reportFileName}`,
     reportProjectRoot,
   )
 
-  // Leer TODAS las especificaciones desde disco
-  const pendingSpecBlocks: string[] = []
-  const specInventoryRows: Array<{
-    compId: string
-    name: string
-    dependsOn: string[]
-    specPath: string
-    fixSpecPath?: string
-    perFileFixPaths: string[]
-    diskLength: number
-  }> = []
-
-  const perCompMaxInlineChars = pendingComps.length <= 4 ? 3200 : pendingComps.length <= 8 ? 1800 : 1100
+  // 1. Cargar todos los contratos JSON (o legacy .spec.md) desde disco / estado
+  const specsByComponent: Record<string, ComponentTechnicalSpec> = {}
+  const fixSpecsByComponent: Record<string, ComponentFixSpec> = {}
+  const specPathByComponent: Record<string, string> = {}
+  const legacyMdByComponent: Record<string, string> = {}
 
   for (const comp of pendingComps) {
-    const specPath = resolveComponentSpecFilePath(comp, state)
-    const specContent =
-      (await readWorkspaceFileSafe(specPath)) ||
-      state.technicalSpecArtifacts?.[comp.id]?.specMarkdown ||
-      ''
-    const fixSpecPath = isRemediationCoordination ? resolveComponentFixSpecFilePath(comp, state) : undefined
-    const fixSpecContent = fixSpecPath ? await readWorkspaceFileSafe(fixSpecPath) : ''
-    const perFileFixPaths = comp.fixSpecFilePaths || state.technicalSpecArtifacts?.[comp.id]?.fixSpecFilePaths || []
+    const loaded = await loadComponentSpecFromDiskOrState(comp, state)
+    specPathByComponent[comp.id] = loaded.specPath
+    if (loaded.specJson) {
+      specsByComponent[comp.id] = loaded.specJson
+    } else if (loaded.legacyMarkdown) {
+      legacyMdByComponent[comp.id] = loaded.legacyMarkdown
+    }
+    if (isRemediationCoordination) {
+      const loadedFix = await loadComponentFixSpecFromDiskOrState(comp, state)
+      if (loadedFix.fixSpecJson) {
+        fixSpecsByComponent[comp.id] = loadedFix.fixSpecJson
+      }
+    }
+  }
 
-    specInventoryRows.push({
-      compId: comp.id,
-      name: comp.name,
-      dependsOn: comp.dependsOn || [],
-      specPath,
-      fixSpecPath,
-      perFileFixPaths,
-      diskLength: (fixSpecContent || specContent).length,
+  // Cargar también contratos/digests de componentes sanos (VERIFIED) para validación cross-component
+  const verifiedDigestsByComponent: Record<string, ComponentInterfaceDigest> = {}
+  for (const id of dagOrder) {
+    const c = graph[id]
+    if (!c || c.status !== 'VERIFIED' || specsByComponent[id]) continue
+    const loadedVerified = await loadComponentSpecFromDiskOrState(c, state)
+    if (loadedVerified.specJson) {
+      specsByComponent[id] = loadedVerified.specJson
+    } else if (state.componentInterfaceDigests?.[id]) {
+      verifiedDigestsByComponent[id] = state.componentInterfaceDigests[id]
+    }
+  }
+
+  const runDeterministicValidation = () =>
+    validateGlobalSpecsCoherence({
+      specsByComponent,
+      fixSpecsByComponent,
+      verifiedDigestsByComponent,
+      componentsGraph: graph,
+      declaredDependencies: state.declaredDependencies,
+      declaredDevDependencies: state.declaredDevDependencies,
+      projects: state.projects,
+      projectCodingRules: state.projectCodingRules,
     })
 
-    const blockLines: string[] = [
-      `### Componente \`${comp.id}\` (${comp.name})`,
-      `- **Dependencias Fin-Inicio:** ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna'}`,
-      `- **Ruta \`.spec.md\` en disco:** \`${specPath}\``,
-    ]
-    if (fixSpecPath) {
-      blockLines.push(`- **Ruta \`.fix.spec.md\` en disco:** \`${fixSpecPath}\``)
-    }
-    if (perFileFixPaths.length > 0) {
-      blockLines.push(
-        `- **Especificaciones fix por fichero:** ${perFileFixPaths.map((p) => `\`${p}\``).join(', ')}`,
-      )
-    }
-    if (isRemediationCoordination && fixSpecContent) {
-      blockLines.push(
-        `**Contenido de \`${fixSpecPath}\`:**\n${fixSpecContent.slice(0, perCompMaxInlineChars)}${fixSpecContent.length > perCompMaxInlineChars ? '\n...(truncado; usa `fs_read_file` si necesitas leerlo completo)' : ''}`,
-      )
-      if (specContent) {
-        blockLines.push(`**Extracto de \`${specPath}\` (base):**\n${specContent.slice(0, 700)}`)
-      }
-    } else if (specContent) {
-      blockLines.push(
-        `**Contenido de \`${specPath}\`:**\n${specContent.slice(0, perCompMaxInlineChars)}${specContent.length > perCompMaxInlineChars ? '\n...(truncado; usa `fs_read_file` si necesitas leerlo completo)' : ''}`,
-      )
-    }
-    pendingSpecBlocks.push(blockLines.join('\n'))
-  }
-
-  // En remediación acotada, incluir referencia de solo lectura de los componentes sanos (VERIFIED) para no romper consumidores
-  const verifiedReferenceBlocks: string[] = []
-  if (isRemediationCoordination) {
-    const healthyComps = dagOrder
-      .map((id) => graph[id])
-      .filter((c): c is ComponentNode => Boolean(c) && c.status === 'VERIFIED')
-    for (const hc of healthyComps) {
-      const hcSpecPath = resolveComponentSpecFilePath(hc, state)
-      const digest = state.componentInterfaceDigests?.[hc.id]
-      const exportedSummary = digest?.files?.length
-        ? digest.files
-            .map((f) => `\`${f.path}\` (${(f.exports || []).slice(0, 8).join(', ')})`)
-            .join('; ')
-        : (hc.files || []).map((f) => `\`${f.path}\``).join(', ')
-      verifiedReferenceBlocks.push(
-        `- \`${hc.id}\` (${hc.name}) [VERIFIED — NO MODIFICAR]: spec=\`${hcSpecPath}\` | ficheros/exports: ${exportedSummary || 'N/A'}`,
-      )
-    }
-  }
+  // Paso A (0 LLM): Validación estática inicial
+  const validationBefore = runDeterministicValidation()
+  let currentValidation = validationBefore
 
   const platformRequirementsMd = formatPlatformScaffoldingRequirementsMarkdown(state)
   const resolvedSkill = RuntimeSkillLoader.resolveContext({
     ...state,
     activeSkill: 'Design_Coordinator',
   })
-
-  const coordinatorAssembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'Design_Coordinator',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: `FASE 2.2 — NODO DE COORDINACIÓN DE DISEÑOS (${isRemediationCoordination ? 'REMEDIACIÓN ACOTADA FASE 5' : 'COORDINACIÓN GLOBAL PRE-CONSTRUCCIÓN'}):
-1. Analiza TODAS las especificaciones listadas abajo frente a:
-   - **Arquitectura de Solución (Fase 0 \`[S3]\` y Fase 1 \`[S4]\`):** separación de responsabilidades, estándar arquitectónico, límites entre proyectos y orden DAG Fin-Inicio.
-   - **Requisitos de Plataforma del Scaffolding (Fase 1.5):** reglas de compilador/lenguaje, patrones prohibidos, convenciones de módulos/imports, estructura real de carpetas y requisitos del runner de pruebas unitarias.
-   - **Rigor de Contratos, Integraciones y Dependencias:** verifica que cada interfaz, tipo, estructura de datos, método público, evento, endpoint y ruta relativa consumida por un componente coincida EXACTAMENTE con la definida en su componente proveedor, sin nombres discrepantes ni colisiones de ficheros.
-2. **Herramientas de fichero acotadas a \`fase-2-diseno-tecnico/\`:**
-   - Usa \`fs_read_file\` si necesitas consultar completo algún \`.spec.md\`, \`.fix.spec.md\` o archivo de configuración del scaffolding (\`tsconfig.json\`, \`package.json\`, etc.).
-   - Usa \`fs_write_file\` **ÚNICAMENTE** sobre los ficheros \`.spec.md\`${isRemediationCoordination ? ' o `.fix.spec.md`' : ''} dentro de \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` que requieran correcciones o armonización. NO sobrescribas innecesariamente especificaciones que ya sean coherentes y completas.
-   - TERMINANTEMENTE PROHIBIDO escribir código fuente ejecutable.
-3. Al finalizar tus actualizaciones selectivas, redacta el **Acta de Coordinación de Diseños** en Markdown detallando: (a) matriz de contratos e integraciones verificados, (b) cumplimiento de requisitos de plataforma del scaffolding, (c) lista exacta de especificaciones actualizadas y motivos, y (d) veredicto formal de aprobación para iniciar la construcción en orden DAG.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-    engramSliceMarkdown: [
-      platformRequirementsMd,
-      `[INVENTARIO DE ESPECIFICACIONES EN DISCO A COORDINAR (${pendingComps.length} COMPONENTE(S))]\n${pendingSpecBlocks.join('\n\n---\n\n')}`,
-      verifiedReferenceBlocks.length > 0
-        ? `[COMPONENTES SANOS VERIFIED — SOLO REFERENCIA DE CONTRATOS A PRESERVAR]\n${verifiedReferenceBlocks.join('\n')}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n'),
-    ephemeralTaskPrompt: `Ejecuta la coordinación ${isRemediationCoordination ? 'acotada de remediación' : 'global'} para los siguientes ${pendingComps.length} componente(s) en orden DAG: ${pendingComps.map((c) => `\`${c.id}\``).join(' → ')}.
-Ruta canónica del acta de coordinación: \`${coordinationReportPath}\`.
-
-Pasos obligatorios:
-1. Revisa la coherencia global de contratos, integraciones, dependencias, arquitectura de solución y requisitos de plataforma de Fase 1.5.
-2. Si detectas discrepancias en algún componente, actualiza directamente su fichero en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` con \`fs_write_file\`.
-3. Emite el Acta de Coordinación de Diseños aprobando el conjunto para pasar a la construcción desde fichero mediante sub-agentes.`,
-  })
-
-  const buildFallbackCoordinationReport = (): string =>
-    `### 🧭 Fase 2.2: Acta de Coordinación de Diseños${isRemediationCoordination ? ` (Remediación Ciclo #${phase5Plan?.cycleNumber ?? 1})` : ''}\n\n` +
-    `- **Componentes coordinados (${pendingComps.length}):** ${pendingComps.map((c) => `\`${c.id}\``).join(' → ')}\n` +
-    `- **Estándar Arquitectónico:** \`${state.marketArchStandard}\`\n` +
-    `- **Veredicto:** ✅ **DISEÑOS COORDINADOS Y APROBADOS**\n` +
-    `- **Acta persistida en disco:** \`${coordinationReportPath}\`\n\n` +
-    `#### 1. Especificaciones Verificadas\n` +
-    `| Componente | Dependencias Fin-Inicio | Especificación en Disco | Estado |\n` +
-    `| :--- | :--- | :--- | :--- |\n` +
-    specInventoryRows
-      .map(
-        (r) =>
-          `| \`${r.compId}\` (${r.name}) | ${r.dependsOn.length > 0 ? r.dependsOn.map((d) => `\`${d}\``).join(', ') : 'Raíz'} | \`${r.fixSpecPath || r.specPath}\` | ✅ Aprobada |`,
-      )
-      .join('\n') +
-    `\n\n#### 2. Cumplimiento de Arquitectura de Solución y Requisitos de Plataforma (Fase 1.5)\n` +
-    `- Contratos, integraciones y dependencias del DAG contrastados entre componentes antes de planificar la construcción.\n` +
-    `- Requisitos de plataforma y reglas de scaffolding de Fase 1.5 validados para los proyectos activos.\n\n` +
-    `> 🚀 **Continuación planificada:** Se reanuda la Fase 2.3 en el mismo orden DAG (${pendingComps.map((c) => `\`${c.id}\``).join(' → ')}), generando \`[file].partial.spec.md\` desde cada especificación en disco para su ejecución por N sub-agentes.`
-
-  const coordLabel = isRemediationCoordination
-    ? `Fase 2.2: Coordinación de Diseños de Remediación (${pendingComps.length} comp.)`
-    : `Fase 2.2: Coordinación Global de Diseños (${pendingComps.length} comp.)`
-
-  const llmCoord = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: coordLabel,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'Design_Coordinator',
-    modelProfile: 'primary',
-    projectRootDir: reportProjectRoot,
-    assembledContext: coordinatorAssembled,
-    systemPrompt: coordinatorAssembled.systemPrompt,
-    userPrompt: coordinatorAssembled.userPrompt,
-    tools: resolvedSkill.tools,
-    maxToolIterations: 14,
-    unlimitedSubagentIterations: false,
-    requireSubagentExecution: false,
-    defaultFallback: () => ({
-      content: buildFallbackCoordinationReport(),
-      thought: `Coordinando coherencia de contratos, dependencias y requisitos de plataforma para ${pendingComps.length} componente(s)...`,
-    }),
-  })
-
-  const updatedSpecPathsByTool = llmCoord.toolCalls
-    .filter((tc) => tc.name === 'fs_write_file')
-    .map((tc) => String(tc.args.path ?? tc.args.filePath ?? tc.args.file ?? '').trim())
-    .filter(Boolean)
-
-  const coordinationReportMarkdown =
-    !llmCoord.usedFallback && llmCoord.content.trim().length > 40
-      ? llmCoord.content.trim()
-      : buildFallbackCoordinationReport()
-
-  // Persistir acta de coordinación en disco
-  try {
-    await writeWorkspaceFileDirect(coordinationReportPath, coordinationReportMarkdown)
-  } catch (repErr) {
-    trace(`[SDLCGraph] Aviso guardando acta de coordinación (${coordinationReportPath}): ${repErr}`)
+  const coordTools = [...resolvedSkill.tools]
+  for (const ct of getPhase2CoordinatorToolSpecs()) {
+    if (!coordTools.some((t) => t.function.name === ct.function.name)) {
+      coordTools.push(ct)
+    }
   }
 
-  // Re-leer desde disco cada especificación (capturando las actualizaciones aplicadas por el coordinador)
-  // y aprobar automáticamente todos los componentes coordinados -> DESIGN_APPROVED
+  const coordLabel = isRemediationCoordination
+    ? `Fase 2.2: Coordinación Determinista de Remediación (${pendingComps.length} comp.)`
+    : `Fase 2.2: Coordinación Determinista de Contratos (${pendingComps.length} comp.)`
+
+  const updatedSpecPaths = new Set<string>()
+  let attemptsUsed = 0
+  let lastCoordThought: string | undefined = undefined
+  let lastCoordTokenUsage: Awaited<ReturnType<typeof streamLlmPhase>>['tokenUsage'] | undefined = undefined
+  let semanticNotes = ''
+
+  const MAX_COORDINATION_ROUNDS = 2
+  const needsLlmPass =
+    currentValidation.errorCount > 0 ||
+    Boolean(humanHitlInstructions) ||
+    Object.keys(legacyMdByComponent).length > 0 ||
+    Object.keys(specsByComponent).length > 0
+
+  if (needsLlmPass) {
+    for (let round = 1; round <= MAX_COORDINATION_ROUNDS; round++) {
+      attemptsUsed = round
+      const contractBlocks = pendingComps.map((comp) => {
+        const sp = specsByComponent[comp.id]
+        const path = specPathByComponent[comp.id]
+        if (sp) {
+          return `### Contrato JSON \`${comp.id}\` (${path})\n\`\`\`json\n${JSON.stringify(sp, null, 2)}\n\`\`\``
+        }
+        const leg = legacyMdByComponent[comp.id] || ''
+        return `### Especificación Legacy \`${comp.id}\` (${path})\n${leg.slice(0, 2400)}`
+      })
+
+      const issuesBlock =
+        currentValidation.issues.length > 0
+          ? `[VIOLACIONES DETERMINISTAS DETECTADAS (${currentValidation.errorCount} ERRORES, ${currentValidation.warningCount} AVISOS)]\n\`\`\`json\n${JSON.stringify(currentValidation.issues, null, 2)}\n\`\`\``
+          : `[VALIDACIÓN DETERMINISTA INICIAL: 0 ERRORES — ${currentValidation.contractMatrix.length} contrato(s) inter-componentes válidos]`
+
+      const hitlDirectiveBlock = humanHitlInstructions
+        ? `[INSTRUCCIONES HUMANAS HITL A APLICAR]\n` +
+          (humanHitlInstructions.instructionsByConflict?.length
+            ? humanHitlInstructions.instructionsByConflict
+                .map((h) => `- [${h.conflictId}] (${h.point}): ${h.instruction}`)
+                .join('\n')
+            : '') +
+          (humanHitlInstructions.generalNotes ? `\nNotas generales: ${humanHitlInstructions.generalNotes}` : '')
+        : ''
+
+      const coordinatorAssembled = assemblePhaseContext({
+        state,
+        sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+        roleId: 'Design_Coordinator',
+        rolePrologue: resolvedSkill.rolePrologue,
+        roleAddendum: `FASE 2.2 — COORDINACIÓN DETERMINISTA DE CONTRATOS JSON (${isRemediationCoordination ? 'REMEDIACIÓN ACOTADA FASE 5' : 'COORDINACIÓN GLOBAL'}):
+1. El validador determinista ya ha auditado completitud, rutas, colisiones, imports/exports exactos, \`typeOnly\`, DAG y ciclos.
+2. Si existen errores en \`VIOLACIONES DETERMINISTAS DETECTADAS\` (o instrucciones humanas HITL), corrige OBLIGATORIAMENTE los contratos afectados invocando \`${PATCH_COMPONENT_SPEC_TOOL_NAME}({ componentId, rationale, spec })\` con el contrato JSON completo y corregido.
+3. Si \`errorCount === 0\` y todos los contratos están alineados con Fase 0/1 y Fase 1.5, NO sobrescribas contratos sanos; limita tu respuesta a confirmar brevemente la alineación semántica.
+4. TERMINANTEMENTE PROHIBIDO escribir código fuente ejecutable.`,
+        validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+        allowedToolNames: coordTools.map((t) => t.function.name),
+        engramSliceMarkdown: [
+          platformRequirementsMd,
+          issuesBlock,
+          hitlDirectiveBlock,
+          `[CONTRATOS JSON A COORDINAR (${pendingComps.length} COMPONENTE(S))]\n${contractBlocks.join('\n\n')}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        ephemeralTaskPrompt: `Ronda ${round}/${MAX_COORDINATION_ROUNDS} de coordinación para: ${pendingComps.map((c) => `\`${c.id}\``).join(' → ')}.
+Errores deterministas pendientes: ${currentValidation.errorCount}.
+${currentValidation.errorCount > 0 ? `Corrige TODOS los errores usando \`${PATCH_COMPONENT_SPEC_TOOL_NAME}\` antes de cerrar.` : 'Verifica alineación semántica con Fase 0/1 y confirma aprobación.'}`,
+      })
+
+      const llmCoord = await streamLlmPhase({
+        sessionId: state.sessionId,
+        phaseName: round === 1 ? coordLabel : `${coordLabel} — Ronda ${round}`,
+        sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+        roleId: 'Design_Coordinator',
+        modelProfile: 'primary',
+        projectRootDir: reportProjectRoot,
+        assembledContext: coordinatorAssembled,
+        systemPrompt: coordinatorAssembled.systemPrompt,
+        userPrompt: coordinatorAssembled.userPrompt,
+        tools: coordTools,
+        maxToolIterations: 12,
+        unlimitedSubagentIterations: false,
+        requireSubagentExecution: false,
+        defaultFallback: () => ({
+          content:
+            currentValidation.errorCount === 0
+              ? 'Validación determinista de contratos JSON superada (0 errores).'
+              : `Persisten ${currentValidation.errorCount} error(es) deterministas sin resolver en modo offline.`,
+          thought: `Coordinando contratos JSON para ${pendingComps.length} componente(s)...`,
+        }),
+      })
+
+      lastCoordThought = llmCoord.thought
+      lastCoordTokenUsage = llmCoord.tokenUsage
+      if (!llmCoord.usedFallback && llmCoord.content.trim().length > 10) {
+        semanticNotes = llmCoord.content.trim().slice(0, 1200)
+      }
+
+      // Aplicar parches estructurados recibidos vía `patch_component_spec`
+      let appliedAnyPatch = false
+      for (const tc of llmCoord.toolCalls) {
+        if (tc.name === PATCH_COMPONENT_SPEC_TOOL_NAME) {
+          const targetId = String(tc.args.componentId || '').trim()
+          const targetComp = graph[targetId]
+          if (!targetComp) continue
+          const parsedPatch = parseComponentTechnicalSpec(tc.args.spec ?? tc.args, {
+            componentId: targetId,
+            projectId: targetComp.projectId || 'default',
+            projectRootDir: targetComp.projectRootDir || '.',
+            archStandard: state.marketArchStandard,
+            dependsOnComponents: targetComp.dependsOn || [],
+          })
+          if (parsedPatch.ok) {
+            const targetPath = specPathByComponent[targetId] || resolveComponentSpecFilePath(targetComp, state)
+            const jsonPath = targetPath.toLowerCase().endsWith('.json')
+              ? targetPath
+              : targetPath.replace(/\.spec\.md$/i, '.spec.json')
+            specsByComponent[targetId] = parsedPatch.data
+            specPathByComponent[targetId] = jsonPath
+            await writeWorkspaceFileDirect(jsonPath, JSON.stringify(parsedPatch.data, null, 2)).catch(() => {})
+            updatedSpecPaths.add(jsonPath)
+            appliedAnyPatch = true
+          }
+        } else if (tc.name === 'fs_write_file') {
+          const writtenPath = String(tc.args.path ?? tc.args.filePath ?? tc.args.file ?? '').trim()
+          if (writtenPath) {
+            updatedSpecPaths.add(writtenPath)
+            appliedAnyPatch = true
+          }
+        }
+      }
+
+      // Re-leer cualquier spec que haya sido actualizado vía fs_write_file
+      if (appliedAnyPatch) {
+        for (const comp of pendingComps) {
+          const refreshed = await loadComponentSpecFromDiskOrState(comp, state)
+          if (refreshed.specJson) {
+            specsByComponent[comp.id] = refreshed.specJson
+            specPathByComponent[comp.id] = refreshed.specPath
+          }
+        }
+      }
+
+      // Re-ejecutar validador determinista tras los parches
+      currentValidation = runDeterministicValidation()
+
+      if (currentValidation.errorCount === 0 || llmCoord.usedFallback) {
+        break
+      }
+    }
+  }
+
+  const passedDeterministicGate = currentValidation.errorCount === 0
+
+  const reportJson: DesignCoordinationReportJson = {
+    schemaVersion: SPEC_SCHEMA_VERSION,
+    coordinatedAt: new Date().toISOString(),
+    isRemediation: isRemediationCoordination,
+    ...(isRemediationCoordination ? { cycleNumber: phase5Plan?.cycleNumber ?? 1 } : {}),
+    coordinatedComponentIds: pendingComps.map((c) => c.id),
+    verdict: passedDeterministicGate ? 'APPROVED' : 'HITL_REQUIRED',
+    attemptsUsed,
+    staticValidationBefore: {
+      errorCount: validationBefore.errorCount,
+      warningCount: validationBefore.warningCount,
+      issues: validationBefore.issues,
+    },
+    staticValidationAfter: {
+      errorCount: currentValidation.errorCount,
+      warningCount: currentValidation.warningCount,
+      issues: currentValidation.issues,
+    },
+    updatedSpecPaths: Array.from(updatedSpecPaths),
+    contractMatrix: currentValidation.contractMatrix,
+    ...(semanticNotes ? { semanticNotes } : {}),
+  }
+
+  try {
+    await writeWorkspaceFileDirect(coordinationReportPath, JSON.stringify(reportJson, null, 2))
+  } catch (repErr) {
+    trace(`[SDLCGraph] Aviso guardando acta de coordinación JSON (${coordinationReportPath}): ${repErr}`)
+  }
+
   const nextArtifacts: Record<string, TechnicalSpecArtifactRef> = {
     ...(state.technicalSpecArtifacts || {}),
   }
   const updatedGraph: Record<string, ComponentNode> = { ...graph }
 
   for (const comp of pendingComps) {
-    const specPath = resolveComponentSpecFilePath(comp, state)
-    const refreshedDiskSpec = await readWorkspaceFileSafe(specPath)
+    const specPath = specPathByComponent[comp.id] || resolveComponentSpecFilePath(comp, state)
+    const specJson = specsByComponent[comp.id]
     const prevArt = nextArtifacts[comp.id]
+    const projectedMd = specJson
+      ? renderComponentSpecToMarkdown(specJson, specPath)
+      : (await readWorkspaceFileSafe(specPath)) || prevArt?.specMarkdown || ''
+
     nextArtifacts[comp.id] = {
       ...(prevArt || {
         componentId: comp.id,
@@ -1097,33 +1373,89 @@ Pasos obligatorios:
         fileInventory: comp.fileInventory || [],
       }),
       specFilePath: specPath,
-      specMarkdown: refreshedDiskSpec || prevArt?.specMarkdown || '',
+      ...(specJson ? { specJson, fileInventory: deriveFileInventoryFromSpec(specJson) } : {}),
+      specMarkdown: projectedMd,
       updatedAt: new Date().toISOString(),
     }
     updatedGraph[comp.id] = {
       ...comp,
       specFilePath: specPath,
-      status: 'DESIGN_APPROVED',
+      ...(specJson ? { fileInventory: deriveFileInventoryFromSpec(specJson) } : {}),
+      status: passedDeterministicGate ? 'DESIGN_APPROVED' : 'DESIGN_PENDING_APPROVAL',
     }
   }
 
-  const updatedFilesNotice =
-    updatedSpecPathsByTool.length > 0
-      ? `\n\n- **Especificaciones actualizadas en disco por el coordinador:** ${Array.from(new Set(updatedSpecPathsByTool)).map((p) => `\`${p}\``).join(', ')}`
-      : ''
+  const coordinationReportMarkdown = renderCoordinationReportToMarkdown(reportJson, coordinationReportPath)
 
+  // GATE DURO FALLIDO -> PAUSA HITL
+  if (!passedDeterministicGate) {
+    const blockingErrors = currentValidation.issues.filter((i) => i.severity === 'ERROR')
+    const primaryCompId = blockingErrors[0]?.componentId || pendingComps[0].id
+    const primaryComp = graph[primaryCompId] || pendingComps[0]
+    const conflicts: Phase2GatekeeperConflictItem[] = blockingErrors.map((err) => ({
+      id: err.id,
+      point: `[${err.code}] (${err.componentId}${err.filePath ? ` :: ${err.filePath}` : ''}) ${err.message}`,
+      expectedImpact: err.expectedImpact,
+    }))
+
+    const pendingHitl: PendingPhase2GatekeeperHitl = {
+      componentId: primaryComp.id,
+      componentName: primaryComp.name,
+      attemptsUsed: Math.max(1, attemptsUsed),
+      conflicts,
+      summary: `La validación determinista de Fase 2.2 detectó ${blockingErrors.length} error(es) sin resolver entre contratos JSON.`,
+      createdAt: new Date().toISOString(),
+    }
+
+    const hitlPromptNotice =
+      `\n\n> 🛑 **Pausa HITL (Fase 2.2):** El validador determinista bloqueó el paso a construcción al persistir **${blockingErrors.length} error(es)** tras ${attemptsUsed} ronda(s). Selecciona en el panel inferior:\n` +
+      `> 1. **Anotar como Deuda Técnica y Aceptar:** registra la deuda y avanza a Fase 2.3.\n` +
+      `> 2. **Indicar Instrucciones por Conflicto:** aporta directrices exactas para que Fase 2.2 parchee los contratos JSON y revalide.`
+
+    const hitlMsg = {
+      role: 'assistant' as const,
+      content: `${coordinationReportMarkdown}${hitlPromptNotice}`,
+      thought: lastCoordThought,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      hitlMsg,
+      `Fase 2.2 en pausa HITL: ${blockingErrors.length} error(es) deterministas sin resolver`,
+      '2_TECHNICAL_DESIGN_GATE',
+      lastCoordTokenUsage,
+      `${coordLabel} — HITL`,
+    )
+
+    return {
+      componentsGraph: updatedGraph,
+      technicalSpecArtifacts: nextArtifacts,
+      phase2CoordinationPending: true,
+      phase2DesignApproved: false,
+      phase2CoordinationReportPath: coordinationReportPath,
+      pendingPhase2GatekeeperHitl: pendingHitl,
+      phase2GatekeeperHitlResponse: null,
+      activeComponentId: null,
+      activeSkill: 'Design_Coordinator',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {},
+      messages: [...state.messages, hitlMsg],
+    }
+  }
+
+  // GATE DETERMINISTA SUPERADO -> APROBADO
   const coordMsg = {
     role: 'assistant' as const,
-    content: `${coordinationReportMarkdown}${updatedFilesNotice}`,
-    thought: llmCoord.thought,
+    content: coordinationReportMarkdown,
+    thought: lastCoordThought,
   }
 
   await emitSDLCProgress(
     state.sessionId,
     coordMsg,
-    `Coordinación de ${pendingComps.length} diseño(s) completada y aprobada (Fase 2.2)`,
+    `Coordinación determinista de ${pendingComps.length} contrato(s) JSON aprobada (Fase 2.2)`,
     '2_TECHNICAL_DESIGN_GATE',
-    llmCoord.tokenUsage,
+    lastCoordTokenUsage,
     coordLabel,
   )
 
@@ -1132,15 +1464,10 @@ Pasos obligatorios:
       await saveSdlcPhaseArtifact({
         sessionId: state.sessionId,
         phaseName: '2_2_DESIGN_COORDINATION',
-        artifactTitle: `Coordinación de Diseños (${pendingComps.length} componentes)`,
+        artifactTitle: `Coordinación Determinista de Contratos (${pendingComps.length} componentes)`,
         artifactType: 'design_coordination',
-        payload: {
-          coordinationReportPath,
-          coordinatedComponentIds: pendingComps.map((c) => c.id),
-          updatedSpecPaths: Array.from(new Set(updatedSpecPathsByTool)),
-          isRemediationCoordination,
-        },
-        tags: ['design_coordination', 'contracts', 'phase2'],
+        payload: reportJson as unknown as Record<string, unknown>,
+        tags: ['design_coordination', 'contracts', 'spec_json', 'phase2'],
       })
     } catch {
       // ignore
@@ -1153,10 +1480,137 @@ Pasos obligatorios:
     phase2CoordinationPending: false,
     phase2DesignApproved: true,
     phase2CoordinationReportPath: coordinationReportPath,
+    pendingPhase2GatekeeperHitl: null,
+    phase2GatekeeperHitlResponse: null,
     activeComponentId: null,
     activeSkill: 'ComponentTechnical_Designer',
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phaseEphemeralContext: {},
     messages: [...state.messages, coordMsg],
+  }
+}
+
+/**
+ * NODO FASE 2.2-HITL: Resolución Humana de Violaciones Deterministas de Coordinación
+ * Permite al usuario:
+ *  1) Aceptar con deuda técnica formal -> aprueba los diseños (`DESIGN_APPROVED`) y avanza a Fase 2.3.
+ *  2) Proveer instrucciones por conflicto -> realimenta `node_phase2_coordinate_designs` para parchear los `.spec.json` y revalidar.
+ */
+export async function node_phase2_coordination_hitl(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
+  const pendingHitl = state.pendingPhase2GatekeeperHitl
+  if (!pendingHitl) {
+    return {
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+    }
+  }
+
+  let response = state.phase2GatekeeperHitlResponse
+  if (!response) {
+    const lastUserMsg = [...(state.messages || [])].reverse().find((m) => m.role === 'user')
+    const rawContent = typeof lastUserMsg?.content === 'string' ? lastUserMsg.content : ''
+    response = parsePhase2GatekeeperHitlUserResponse(rawContent, pendingHitl)
+  }
+
+  if (!response) {
+    return {
+      pendingPhase2GatekeeperHitl: pendingHitl,
+      phase2GatekeeperHitlResponse: null,
+      phase2CoordinationPending: true,
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
+  const graph = { ...(state.componentsGraph || {}) }
+  const pendingComps = Object.values(graph).filter((c) => c.status === 'DESIGN_PENDING_APPROVAL')
+
+  if (response.decision === 'accept_with_debt') {
+    const conflictsSummary = pendingHitl.conflicts
+      .map((c) => `[${c.id}] ${c.point} (Impacto: ${c.expectedImpact})`)
+      .join('; ')
+    const debtRecord: TechnicalDebtRecord = {
+      id: `DEBT-COORD-${Date.now().toString(36).slice(-5).toUpperCase()}`,
+      componentId: pendingHitl.componentId,
+      title: `Deuda Técnica Aceptada en Coordinación de Contratos (Fase 2.2 HITL)`,
+      description: conflictsSummary || pendingHitl.summary,
+      riskLevel: 'ALTO',
+      mitigationPlan:
+        response.generalNotes?.trim() ||
+        'Mitigar las discrepancias de contrato registradas durante Fase 3 o en remediación Fase 5.',
+      syncedToMcp: Boolean(state.mcpServerConfig?.connected),
+      createdAt: new Date().toISOString(),
+    }
+
+    for (const c of pendingComps) {
+      graph[c.id] = { ...c, status: 'DESIGN_APPROVED' }
+    }
+
+    const confirmMsg = {
+      role: 'assistant' as const,
+      content:
+        `### ✅ Fase 2.2 (HITL): Contratos Aceptados con Deuda Técnica\n\n` +
+        `- **ID Deuda Técnica:** \`${debtRecord.id}\` (Riesgo: \`${debtRecord.riskLevel}\`)\n` +
+        `- **Componentes aprobados para Fase 2.3:** ${pendingComps.map((c) => `\`${c.id}\``).join(', ')}\n` +
+        `- **Conflictos registrados:** ${pendingHitl.conflicts.length}`,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      confirmMsg,
+      `Deuda técnica registrada y contratos aprobados para Fase 2.3 (HITL)`,
+      '2_TECHNICAL_DESIGN_GATE',
+      undefined,
+      `Fase 2.2: Contratos Aceptados con Deuda (HITL)`,
+    )
+
+    return {
+      componentsGraph: graph,
+      technicalDebtList: [...state.technicalDebtList, debtRecord],
+      phase2CoordinationPending: false,
+      phase2DesignApproved: true,
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {},
+      messages: [...state.messages, confirmMsg],
+    }
+  }
+
+  // Camino 2: instrucciones humanas -> volver a `phase2_coordinate_designs`
+  const instrMsg = {
+    role: 'assistant' as const,
+    content:
+      `### 🔁 Fase 2.2 (HITL): Re-ejecutando Coordinación Determinista con Instrucciones Humanas\n\n` +
+      (response.instructionsByConflict?.length
+        ? response.instructionsByConflict
+            .map((h) => `- **${h.conflictId}:** ${h.instruction}`)
+            .join('\n')
+        : `- **Directriz:** ${response.generalNotes || 'Resolver los conflictos de contrato reportados.'}`),
+  }
+
+  await emitSDLCProgress(
+    state.sessionId,
+    instrMsg,
+    `Relanzando Fase 2.2 con instrucciones humanas HITL`,
+    '2_TECHNICAL_DESIGN_GATE',
+    undefined,
+    `Fase 2.2: Instrucciones HITL → Coordinación`,
+  )
+
+  return {
+    phase2CoordinationPending: true,
+    pendingPhase2GatekeeperHitl: null,
+    phase2GatekeeperHitlResponse: null,
+    activeSkill: 'Design_Coordinator',
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phaseEphemeralContext: {
+      phase2CoordinationHitlInstructions: {
+        instructionsByConflict: response.instructionsByConflict,
+        generalNotes: response.generalNotes,
+      },
+    },
+    messages: [...state.messages, instrMsg],
   }
 }
 
@@ -1211,60 +1665,17 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       ? comp.targetPath
       : `${baseDir}/${compId}${ext}`
 
-  const specFilePath = resolveComponentSpecFilePath(comp, state)
-  const fixSpecFilePath = isPhase5Remediation ? resolveComponentFixSpecFilePath(comp, state) : undefined
+  const loadedSpec = await loadComponentSpecFromDiskOrState(comp, state)
+  const specFilePath = loadedSpec.specPath
+  const loadedFixSpec = isPhase5Remediation
+    ? await loadComponentFixSpecFromDiskOrState(comp, state)
+    : null
+  const fixSpecFilePath = loadedFixSpec?.fixSpecPath
 
-  // FUENTE DE VERDAD EN DISCO: leer `.spec.md` (y `.fix.spec.md` si es remediación) directamente desde disco
-  const diskSpecMarkdown = await readWorkspaceFileSafe(specFilePath)
   const effectiveSpecMarkdown =
-    diskSpecMarkdown ||
+    loadedSpec.legacyMarkdown ||
     state.technicalSpecArtifacts?.[compId]?.specMarkdown ||
     `Componente ${comp.name} (\`${compId}\`): ${comp.description}`
-
-  const diskFixSpecMarkdown = fixSpecFilePath ? await readWorkspaceFileSafe(fixSpecFilePath) : ''
-  const perFileFixBlocks: string[] = []
-  const perFileFixPaths =
-    comp.fixSpecFilePaths || state.technicalSpecArtifacts?.[compId]?.fixSpecFilePaths || []
-  if (isPhase5Remediation) {
-    for (const pfp of perFileFixPaths) {
-      const content = await readWorkspaceFileSafe(pfp)
-      if (content) {
-        perFileFixBlocks.push(`### Especificación Fix de Fichero (\`${pfp}\`)\n${content}`)
-      }
-    }
-  }
-
-  const coordinationReportExcerpt = state.phase2CoordinationReportPath
-    ? (await readWorkspaceFileSafe(state.phase2CoordinationReportPath)).slice(0, 1400)
-    : ''
-
-  const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
-  const resolvedSkill = RuntimeSkillLoader.resolveContext({
-    ...state,
-    activeSkill: 'ComponentTechnical_Designer',
-  })
-
-  const projectScopeInstruction = scopedProjectRoot
-    ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` con extensión explícita.`
-    : ''
-
-  const partialSpecDirHint = resolveLocalloopDocPath(
-    'doc/fase-2-diseno-tecnico',
-    scopedProjectRoot || comp.projectRootDir || ownerProject?.rootDir || comp.projectId,
-  )
-
-  const diskSpecSliceParts = [
-    `[ESPECIFICACIÓN TÉCNICA APROBADA EN DISCO — FUENTE DE VERDAD (${specFilePath})]\n${effectiveSpecMarkdown}`,
-    diskFixSpecMarkdown
-      ? `[ESPECIFICACIÓN ADICIONAL DE REMEDIACIÓN EN DISCO (${fixSpecFilePath})]\n${diskFixSpecMarkdown}`
-      : '',
-    perFileFixBlocks.length > 0
-      ? `[ESPECIFICACIONES FIX POR FICHERO EN DISCO]\n${perFileFixBlocks.join('\n\n')}`
-      : '',
-    coordinationReportExcerpt
-      ? `[EXTRACTO DEL ACTA DE COORDINACIÓN (${state.phase2CoordinationReportPath})]\n${coordinationReportExcerpt}`
-      : '',
-  ].filter(Boolean)
 
   const codingRulesMap = state.projectCodingRules || {}
   const ownerCodingRules =
@@ -1273,92 +1684,72 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     ownerProject?.codingRules ||
     Object.values(codingRulesMap)[0]
 
-  const subagentToolSpecs = getSubAgentToolSpecs()
-  const phase2BuildTools = [...resolvedSkill.tools]
-  for (const spec of subagentToolSpecs) {
-    if (!phase2BuildTools.some((t) => t.function.name === spec.function.name)) {
-      phase2BuildTools.push(spec)
-    }
-  }
-
-  const phase2BuildAssembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'ComponentTechnical_Designer',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum: isCrossComponentRemediation
-      ? `MODO REMEDIACIÓN TRANSVERSAL (FASE 2.3): Lee la especificación en disco, genera el encargo exacto (\`[file].partial.spec.md\`) y despacha \`sub_agent\` (\`mode: "fix"\`) sobre cada archivo implicado, esperando con \`sub_agent_working\` hasta \`pending === 0\`. NO pegues código fuente en la conversación ni modifiques el \`.spec.md\` original.`
-      : isPhase5Remediation
-        ? `MODO CONSTRUCCIÓN DE REMEDIACIÓN DESDE DISCO (FASE 2.3 — QUIRÚRGICO):
-1. Usa las especificaciones en disco (\`${specFilePath}\` y \`${fixSpecFilePath || '[file].fix.spec.md'}\`) ya coordinadas en Fase 2.2 para corregir los defectos preservando todos los contratos existentes y símbolos consumidos.
-2. Por CADA fichero objetivo (funcionalidad y prueba unitaria) listado en \`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`, genera el encargo exacto con (1) funcionalidad a corregir, (2) interfaz a definir/preservar (datos y métodos públicos) y (3) interfaces consumidas — el harness persiste automáticamente \`[file].partial.spec.md\` bajo \`${partialSpecDirHint}/\` ANTES de invocar el sub-agente — e invoca \`sub_agent\` (\`mode: "${phase5RemediationTask!.preferFixMode ? 'fix' : 'create'}"\`) pasando \`id_componente: "${compId}"\`, \`interfaces_consumidas\`, \`errores_a_corregir\` e \`instrucciones_reparacion\`.
-3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.
-4. NO modifiques los ficheros \`.spec.md\` ni \`.fix.spec.md\` con resultados de sub-agentes (las trazas se guardan en \`[file].execution.logs.md\`) y NO pegues código fuente en la conversación.${projectScopeInstruction}`
-        : `IMPORTANTE — FASE 2.3: CONSTRUCCIÓN DESDE FICHERO DE ESPECIFICACIONES (\`.spec.md\`) VÍA N SUB-AGENTES:
-1. Usa EXCLUSIVAMENTE el fichero de especificaciones aprobado y leído desde disco (\`${specFilePath}\`) como fuente de verdad. NO rediseñes el componente ni hagas preguntas al usuario ni pegues código fuente en la conversación.
-2. ESPECIFICACIÓN PARCIAL POR FICHERO (\`[file].partial.spec.md\`) + INVOCACIÓN OBLIGATORIA DE \`sub_agent\`: por CADA fichero del diseño (tanto los de **funcionalidad** como los de **prueba unitaria**), prepara el encargo exacto especificando:
-   - (1) **Funcionalidad a implementar** (\`responsabilidad_e_invariantes\`),
-   - (2) **Qué interfaz debe definir: datos y métodos públicos** (\`interfaces_exportadas\` y \`metodos_publicos\`),
-   - (3) **Qué interfaces consume para implementar la funcionalidad** (\`interfaces_consumidas\`, \`importaciones\` y \`depends_on_files\`),
-   - y \`casos_prueba_clave\` para las pruebas unitarias.
-   El harness persiste automáticamente \`[file].partial.spec.md\` bajo \`${partialSpecDirHint}/\` ANTES de ejecutar cada sub-agente (o puedes escribirlo explícitamente con \`fs_write_file\` antes de invocar \`sub_agent\`). Puedes lanzar múltiples llamadas a \`sub_agent\` (\`mode: "create"\`) en paralelo en el mismo turno indicando \`id_componente: "${compId}"\`.
-3. SINCRONIZACIÓN OBLIGATORIA CON \`sub_agent_working\`: una vez lanzadas todas las invocaciones de \`sub_agent\`, DEBES llamar a \`sub_agent_working({ id_componente: "${compId}" })\` hasta obtener \`pending === 0\`.
-4. SIN CONTAMINAR ESPECIFICACIONES NI AUDITORÍA MANUAL FICHERO A FICHERO: NO sobrescribas \`${specFilePath}\` ni incluyas logs de interacción con sub-agentes en ficheros de especificaciones (el harness genera automáticamente \`[file].execution.logs.md\`). Cuando \`pending === 0\` y \`failedCount === 0\`, NO leas los ficheros generados con \`fs_read_file\`; cierra inmediatamente con un resumen conciso de la ejecución.${projectScopeInstruction}`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: phase2BuildTools.map((t) => t.function.name),
-    componentId: compId,
-    engramSliceMarkdown: diskSpecSliceParts.join('\n\n'),
-    ephemeralTaskPrompt: isCrossComponentRemediation
-      ? `Iteración transversal de remediación (Fase 2.3): ${comp.name} (\`${compId}\`)
-Especificación en disco: \`${specFilePath}\`
-${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
-Genera el encargo exacto por fichero e invoca \`sub_agent\` (\`mode: "fix"\`), sincronizando con \`sub_agent_working\` hasta \`pending === 0\`.`
-      : isPhase5Remediation
-        ? `Construcción de remediación desde disco (Fase 2.3) para componente: ${comp.name} (\`${compId}\`)
-Especificación base en disco: \`${specFilePath}\`
-Especificación fix en disco: \`${fixSpecFilePath}\`
-Ficheros objetivo a corregir: ${phase5RemediationTask!.targetFiles.length > 0 ? phase5RemediationTask!.targetFiles.join(', ') : primaryPath}
-
-${phase5RemediationTask!.remediationInstructions}
-
-Invoca obligatoriamente \`sub_agent\` (\`mode: "${phase5RemediationTask!.preferFixMode ? 'fix' : 'create'}"\`) sobre cada fichero objetivo (funcionalidad y test) y sincroniza con \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.`
-        : `Componente objetivo (Fase 2.3 — Construcción desde Especificación en Disco): ${comp.name} (\`${compId}\`)
-Especificación aprobada leída desde disco: \`${specFilePath}\`
-Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
-Carpeta de especificaciones parciales y logs: \`${partialSpecDirHint}/\`
-
-Pasos obligatorios:
-1. Descompón la especificación en disco en encargos atómicos por fichero (funcionalidad y pruebas unitarias) indicando (1) funcionalidad, (2) interfaz a definir (datos y métodos públicos) y (3) interfaces consumidas.
-2. Invoca obligatoriamente \`sub_agent\` por CADA fichero del diseño (código + pruebas unitarias) sin límite de llamadas.
-3. Llama a \`sub_agent_working({ id_componente: "${compId}" })\` hasta obtener \`pending === 0\` y verifica que todos los ficheros del diseño están implementados.`,
-  })
-
   const buildPhaseLabel = isCrossComponentRemediation
     ? `Fase 2.3: Remediación Transversal (${compId})`
     : isPhase5Remediation
-      ? `Fase 2.3: Construcción de Remediación (${compId})`
-      : `Fase 2.3: Construcción desde .spec.md (${compId})`
+      ? `Fase 2.3: Construcción Determinista de Remediación (${compId})`
+      : loadedSpec.specJson
+        ? `Fase 2.3: Construcción Determinista desde .spec.json (${compId})`
+        : `Fase 2.3: Construcción desde .spec.md (${compId})`
 
-  const llmBuild = await streamLlmPhase({
-    sessionId: state.sessionId,
-    phaseName: buildPhaseLabel,
-    sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-    roleId: 'ComponentTechnical_Designer',
-    modelProfile: 'primary',
-    projectRootDir: scopedProjectRoot || undefined,
-    projectId: ownerProject?.projectId || comp.projectId,
-    images:
-      isUiComp && designDoc?.dataUrl
-        ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
-        : undefined,
-    assembledContext: phase2BuildAssembled,
-    systemPrompt: phase2BuildAssembled.systemPrompt,
-    userPrompt: phase2BuildAssembled.userPrompt,
-    tools: phase2BuildTools,
-    maxToolIterations: 8,
-    unlimitedSubagentIterations: true,
-    requireSubagentExecution: true,
-    subagentEnrichment: {
+  let implementedFiles: Array<{ path: string; content: string; description?: string }> = []
+  const summaryLines: string[] = []
+  const partialSpecPaths = new Set<string>()
+  const executionLogPaths = new Set<string>()
+  let collectedTaskSpecsByPath: Record<string, SubagentFileTaskInput> = {}
+  let buildSummaryContent = ''
+  let buildThought: string | undefined = undefined
+  let buildTokenUsage: Awaited<ReturnType<typeof streamLlmPhase>>['tokenUsage'] | undefined = undefined
+  let buildUsedFallback = false
+
+  // =========================================================================
+  // CAMINO CANÓNICO (0 LLM ORQUESTADOR): Despacho 100% determinista desde `.spec.json`
+  // =========================================================================
+  if (loadedSpec.specJson && !isCrossComponentRemediation) {
+    trace(
+      `[SDLCGraph] Fase 2.3 (100% Determinista desde ${specFilePath}): compilando [file].partial.spec.json y despachando sub-agentes para ${compId}...`,
+    )
+    const allSpecsByComponent: Record<string, ComponentTechnicalSpec> = {
+      [compId]: loadedSpec.specJson,
+    }
+    for (const [otherId, otherComp] of Object.entries(state.componentsGraph || {})) {
+      if (otherId === compId) continue
+      const loadedOther = await loadComponentSpecFromDiskOrState(otherComp, state)
+      if (loadedOther.specJson) {
+        allSpecsByComponent[otherId] = loadedOther.specJson
+      }
+    }
+
+    const sortedFiles = topologicalSortSpecFiles(loadedSpec.specJson.files)
+    const targetFilesFilter =
+      isPhase5Remediation && phase5RemediationTask?.targetFiles?.length
+        ? new Set(phase5RemediationTask.targetFiles.map((f) => f.replace(/\\/g, '/').toLowerCase()))
+        : null
+
+    const filesToBuild = targetFilesFilter
+      ? sortedFiles.filter((f) => targetFilesFilter.has(f.path.replace(/\\/g, '/').toLowerCase()))
+      : sortedFiles
+
+    // En remediación Fase 5, añadir cualquier fichero objetivo que no figurara en specJson.files
+    if (isPhase5Remediation && phase5RemediationTask?.targetFiles?.length) {
+      const coveredLower = new Set(filesToBuild.map((f) => f.path.replace(/\\/g, '/').toLowerCase()))
+      for (const tf of phase5RemediationTask.targetFiles) {
+        if (!coveredLower.has(tf.replace(/\\/g, '/').toLowerCase())) {
+          const isTest = isTestFilePath(tf, testDir)
+          filesToBuild.push({
+            path: tf,
+            kind: isTest ? 'test' : 'source',
+            layer: isTest ? 'test' : isUiComp ? 'presentation' : 'domain',
+            responsibility: phase5RemediationTask.defectsSummary || `Corregir defectos en ${tf}`,
+            dependsOnFiles: [],
+            imports: [],
+            exports: [],
+          })
+        }
+      }
+    }
+
+    const deterministicPool = new ComponentSubagentPool({
       sessionId: state.sessionId,
       defaultComponentId: compId,
       projectRootDir: scopedProjectRoot || undefined,
@@ -1371,31 +1762,205 @@ Pasos obligatorios:
       persistedFileTaskSpecs: state.fileTaskSpecsByPath,
       projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
       defaultMode: useSurgicalFixMode ? 'fix' : 'create',
-    },
-    defaultFallback: () => ({
-      content:
-        `### 🏗️ Fase 2.3: Construcción desde Especificación — \`${compId}\`\n\n` +
-        `- **Especificación origen (disco):** \`${specFilePath}\`\n` +
-        (fixSpecFilePath ? `- **Especificación fix (disco):** \`${fixSpecFilePath}\`\n` : '') +
-        `- **Orquestación:** Ejecución de sub-agentes mediante \`[file].partial.spec.md\` y trazas en \`[file].execution.logs.md\`.`,
-      thought: `Orquestando sub-agentes para ${comp.name} desde ${specFilePath}...`,
-    }),
-  })
+    })
 
-  // Recolectar ficheros, parciales y logs generados por los sub-agentes
-  let implementedFiles = [...(llmBuild.subagentFiles || [])]
-  const summaryLines = [...(llmBuild.subagentSummaryLines || [])]
-  const partialSpecPaths = new Set<string>(llmBuild.subagentPartialSpecPaths || [])
-  const executionLogPaths = new Set<string>(llmBuild.subagentExecutionLogPaths || [])
+    for (const fileContract of filesToBuild) {
+      const fileDefects = phase5Plan?.fileDefectsByPath?.[fileContract.path] || []
+      const { partialJson, subagentTask } = compilePartialFileSpecJson({
+        spec: loadedSpec.specJson,
+        file: fileContract,
+        mode: useSurgicalFixMode ? 'fix' : 'create',
+        allSpecsByComponent,
+        verifiedDigestsByComponent: state.componentInterfaceDigests,
+        fixSpec: loadedFixSpec?.fixSpecJson || undefined,
+        extraErrorsToFix:
+          fileDefects.length > 0 ? fileDefects.join('\n') : phase5RemediationTask?.defectsSummary,
+        extraRepairInstructions: phase5RemediationTask?.remediationInstructions,
+      })
+
+      const partialJsonPath = buildPhase2FileSpecDocPath(
+        fileContract.path,
+        'partial.spec.json',
+        scopedProjectRoot,
+      )
+      try {
+        await writeWorkspaceFileDirect(partialJsonPath, JSON.stringify(partialJson, null, 2))
+        partialSpecPaths.add(partialJsonPath)
+      } catch (pErr) {
+        trace(`[SDLCGraph] Aviso persistiendo ${partialJsonPath}: ${pErr}`)
+      }
+
+      subagentTask.partial_spec_path = partialJsonPath
+      collectedTaskSpecsByPath[fileContract.path] = subagentTask
+      deterministicPool.enqueue(subagentTask)
+    }
+
+    const drained = await deterministicPool.drainAndCollectFiles(compId)
+    implementedFiles = [...drained.files]
+    summaryLines.push(...drained.summaryLines)
+    for (const p of drained.partialSpecPaths) partialSpecPaths.add(p)
+    for (const l of drained.executionLogPaths) executionLogPaths.add(l)
+
+    if (implementedFiles.length === 0 && !hasSubagentRunnerOverride()) {
+      // Sin LLM en vivo (entorno offline/tests): activar fallback determinista de generación de código
+      buildUsedFallback = true
+    }
+
+    buildSummaryContent =
+      `### 🏗️ Fase 2.3: Construcción Determinista desde Contrato JSON — \`${compId}\`\n\n` +
+      `- **Contrato JSON origen (disco):** \`${specFilePath}\`\n` +
+      (fixSpecFilePath ? `- **Contrato Fix JSON (disco):** \`${fixSpecFilePath}\`\n` : '') +
+      `- **Ficheros compilados en orden topológico:** ${filesToBuild.map((f) => `\`${f.path}\``).join(', ')}\n` +
+      `- **Despacho:** 100% determinista (0 LLM orquestador) con \`[file].partial.spec.json\` y trazas en \`[file].execution.logs.md\`.`
+    buildThought = `Despachando ${filesToBuild.length} sub-agente(s) en orden topológico determinista desde ${specFilePath}...`
+  } else {
+    // =========================================================================
+    // CAMINO RETROCOMPATIBLE (Sesiones legacy basadas en `.spec.md` o remediación transversal)
+    // =========================================================================
+    const diskFixSpecMarkdown = fixSpecFilePath ? await readWorkspaceFileSafe(fixSpecFilePath) : ''
+    const perFileFixBlocks: string[] = []
+    const perFileFixPaths =
+      comp.fixSpecFilePaths || state.technicalSpecArtifacts?.[compId]?.fixSpecFilePaths || []
+    if (isPhase5Remediation) {
+      for (const pfp of perFileFixPaths) {
+        const content = await readWorkspaceFileSafe(pfp)
+        if (content) {
+          perFileFixBlocks.push(`### Especificación Fix de Fichero (\`${pfp}\`)\n${content}`)
+        }
+      }
+    }
+
+    const coordinationReportExcerpt = state.phase2CoordinationReportPath
+      ? (await readWorkspaceFileSafe(state.phase2CoordinationReportPath)).slice(0, 1400)
+      : ''
+
+    const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
+    const resolvedSkill = RuntimeSkillLoader.resolveContext({
+      ...state,
+      activeSkill: 'ComponentTechnical_Designer',
+    })
+
+    const projectScopeInstruction = scopedProjectRoot
+      ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` con extensión explícita.`
+      : ''
+
+    const partialSpecDirHint = resolveLocalloopDocPath(
+      'doc/fase-2-diseno-tecnico',
+      scopedProjectRoot || comp.projectRootDir || ownerProject?.rootDir || comp.projectId,
+    )
+
+    const diskSpecSliceParts = [
+      `[ESPECIFICACIÓN TÉCNICA APROBADA EN DISCO — FUENTE DE VERDAD (${specFilePath})]\n${effectiveSpecMarkdown}`,
+      diskFixSpecMarkdown
+        ? `[ESPECIFICACIÓN ADICIONAL DE REMEDIACIÓN EN DISCO (${fixSpecFilePath})]\n${diskFixSpecMarkdown}`
+        : '',
+      perFileFixBlocks.length > 0
+        ? `[ESPECIFICACIONES FIX POR FICHERO EN DISCO]\n${perFileFixBlocks.join('\n\n')}`
+        : '',
+      coordinationReportExcerpt
+        ? `[EXTRACTO DEL ACTA DE COORDINACIÓN (${state.phase2CoordinationReportPath})]\n${coordinationReportExcerpt}`
+        : '',
+    ].filter(Boolean)
+
+    const subagentToolSpecs = getSubAgentToolSpecs()
+    const phase2BuildTools = [...resolvedSkill.tools]
+    for (const spec of subagentToolSpecs) {
+      if (!phase2BuildTools.some((t) => t.function.name === spec.function.name)) {
+        phase2BuildTools.push(spec)
+      }
+    }
+
+    const phase2BuildAssembled = assemblePhaseContext({
+      state,
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
+      rolePrologue: resolvedSkill.rolePrologue,
+      roleAddendum: isCrossComponentRemediation
+        ? `MODO REMEDIACIÓN TRANSVERSAL (FASE 2.3): Lee la especificación en disco, genera el encargo exacto (\`[file].partial.spec.json\`) y despacha \`sub_agent\` (\`mode: "fix"\`) sobre cada archivo implicado, esperando con \`sub_agent_working\` hasta \`pending === 0\`. NO pegues código fuente en la conversación ni modifiques la especificación original.`
+        : isPhase5Remediation
+          ? `MODO CONSTRUCCIÓN DE REMEDIACIÓN DESDE DISCO (FASE 2.3 — QUIRÚRGICO):
+1. Usa las especificaciones en disco (\`${specFilePath}\` y \`${fixSpecFilePath || '[file].fix.spec.json'}\`) ya coordinadas en Fase 2.2 para corregir los defectos preservando todos los contratos existentes y símbolos consumidos.
+2. Por CADA fichero objetivo listado en \`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`, invoca \`sub_agent\` (\`mode: "${phase5RemediationTask!.preferFixMode ? 'fix' : 'create'}"\`) pasando \`id_componente: "${compId}"\`, \`interfaces_consumidas\`, \`errores_a_corregir\` e \`instrucciones_reparacion\`.
+3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.${projectScopeInstruction}`
+          : `IMPORTANTE — FASE 2.3 (RETROCOMPATIBLE .spec.md): Usa EXCLUSIVAMENTE \`${specFilePath}\` como fuente de verdad, invoca \`sub_agent\` por CADA fichero del diseño (funcionalidad + prueba unitaria) y sincroniza con \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.${projectScopeInstruction}`,
+      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+      allowedToolNames: phase2BuildTools.map((t) => t.function.name),
+      componentId: compId,
+      engramSliceMarkdown: diskSpecSliceParts.join('\n\n'),
+      ephemeralTaskPrompt: isCrossComponentRemediation
+        ? `Iteración transversal de remediación (Fase 2.3): ${comp.name} (\`${compId}\`)
+Especificación en disco: \`${specFilePath}\`
+${phase4GateRemedy?.formattedEvidenceMarkdown ? `\n${phase4GateRemedy.formattedEvidenceMarkdown}\n` : ''}
+Genera el encargo exacto por fichero e invoca \`sub_agent\` (\`mode: "fix"\`), sincronizando con \`sub_agent_working\` hasta \`pending === 0\`.`
+        : `Componente objetivo (Fase 2.3): ${comp.name} (\`${compId}\`)
+Especificación en disco: \`${specFilePath}\`
+Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
+Carpeta de especificaciones parciales y logs: \`${partialSpecDirHint}/\`
+Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ id_componente: "${compId}" })\` hasta \`pending === 0\`.`,
+    })
+
+    const llmBuild = await streamLlmPhase({
+      sessionId: state.sessionId,
+      phaseName: buildPhaseLabel,
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      roleId: 'ComponentTechnical_Designer',
+      modelProfile: 'primary',
+      projectRootDir: scopedProjectRoot || undefined,
+      projectId: ownerProject?.projectId || comp.projectId,
+      images:
+        isUiComp && designDoc?.dataUrl
+          ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }]
+          : undefined,
+      assembledContext: phase2BuildAssembled,
+      systemPrompt: phase2BuildAssembled.systemPrompt,
+      userPrompt: phase2BuildAssembled.userPrompt,
+      tools: phase2BuildTools,
+      maxToolIterations: 8,
+      unlimitedSubagentIterations: true,
+      requireSubagentExecution: true,
+      subagentEnrichment: {
+        sessionId: state.sessionId,
+        defaultComponentId: compId,
+        projectRootDir: scopedProjectRoot || undefined,
+        sourceDir: baseDir || undefined,
+        testDir: testDir || undefined,
+        knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+        projectId: ownerProject?.projectId || comp.projectId,
+        codingRules: ownerCodingRules,
+        learnedGuardrails: state.learnedGuardrails,
+        persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+        projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
+        defaultMode: useSurgicalFixMode ? 'fix' : 'create',
+      },
+      defaultFallback: () => ({
+        content:
+          `### 🏗️ Fase 2.3: Construcción desde Especificación — \`${compId}\`\n\n` +
+          `- **Especificación origen (disco):** \`${specFilePath}\`\n` +
+          (fixSpecFilePath ? `- **Especificación fix (disco):** \`${fixSpecFilePath}\`\n` : '') +
+          `- **Orquestación:** Ejecución de sub-agentes mediante \`[file].partial.spec.json\` y trazas en \`[file].execution.logs.md\`.`,
+        thought: `Orquestando sub-agentes para ${comp.name} desde ${specFilePath}...`,
+      }),
+    })
+
+    implementedFiles = [...(llmBuild.subagentFiles || [])]
+    summaryLines.push(...(llmBuild.subagentSummaryLines || []))
+    for (const p of llmBuild.subagentPartialSpecPaths || []) partialSpecPaths.add(p)
+    for (const l of llmBuild.subagentExecutionLogPaths || []) executionLogPaths.add(l)
+    if (llmBuild.subagentTaskSpecsByPath) {
+      collectedTaskSpecsByPath = { ...llmBuild.subagentTaskSpecsByPath }
+    }
+    buildSummaryContent = llmBuild.content
+    buildThought = llmBuild.thought
+    buildTokenUsage = llmBuild.tokenUsage
+    buildUsedFallback = Boolean(llmBuild.usedFallback)
+  }
 
   // Garantía anti-bucle en Remediación Planificada desde Fase 5:
-  // si el LLM de Fase 2.3 no invocó `sub_agent` sobre alguno de los ficheros objetivo del plan,
-  // los despachamos determinísticamente vía `ComponentSubagentPool` (mode: 'fix') para garantizar la modificación.
   if (
     isPhase5Remediation &&
     phase5RemediationTask &&
     phase5RemediationTask.targetFiles.length > 0 &&
-    (!llmBuild.usedFallback || hasSubagentRunnerOverride())
+    (!buildUsedFallback || hasSubagentRunnerOverride())
   ) {
     const alreadyFixedLower = new Set(
       implementedFiles.map((f) => f.path.replace(/\\/g, '/').toLowerCase()),
@@ -1452,9 +2017,9 @@ Pasos obligatorios:
     }
   }
 
-  // Fallback determinista offline (tests sin LLM en vivo): persistir `[file].partial.spec.md` ANTES
-  // de escribir cada fichero y `[file].execution.logs.md` DESPUÉS, sin contaminar `<compId>.spec.md`.
-  if (implementedFiles.length === 0 && llmBuild.usedFallback) {
+  // Fallback determinista offline (tests sin LLM en vivo): persistir `[file].partial.spec.json` ANTES
+  // de escribir cada fichero y `[file].execution.logs.md` DESPUÉS, sin contaminar `<compId>.spec.json`.
+  if (implementedFiles.length === 0 && buildUsedFallback) {
     const chosenProposal =
       (state.technicalDesigns?.[compId] || [])[0] || generateComponentDesign(comp, state.marketArchStandard)
     const defaultGen = generateComponentCode(comp, {
@@ -1482,26 +2047,21 @@ Pasos obligatorios:
 
     for (const ff of fallbackFiles) {
       const kind: 'source' | 'test' = isTestFilePath(ff.path, testDir) ? 'test' : 'source'
-      const partialPath = buildPhase2FileSpecDocPath(ff.path, 'partial.spec.md', scopedProjectRoot)
+      const partialPath = buildPhase2FileSpecDocPath(ff.path, 'partial.spec.json', scopedProjectRoot)
       const logPath = buildPhase2FileSpecDocPath(ff.path, 'execution.logs.md', scopedProjectRoot)
       const startedAt = Date.now()
-      const partialMd = renderPartialFileSpecMarkdown({
+      const partialPayload = {
+        schemaVersion: SPEC_SCHEMA_VERSION,
+        generatedAt: new Date().toISOString(),
+        componentId: compId,
         filePath: ff.path,
         kind,
         mode: useSurgicalFixMode ? 'fix' : 'create',
-        sourcePath: kind === 'test' ? fallbackFiles.find((x) => !isTestFilePath(x.path, testDir))?.path : ff.path,
-        task: {
-          id_componente: compId,
-          ...(kind === 'test' ? { ruta_test: ff.path } : { ruta_codigo: ff.path }),
-          responsabilidad_e_invariantes: ff.description || comp.description,
-          interfaces_consumidas:
-            (comp.dependsOn || []).length > 0
-              ? `Dependencias del componente: ${comp.dependsOn.join(', ')}`
-              : undefined,
-        },
-      })
+        responsibility: ff.description || comp.description,
+        dependsOnComponents: comp.dependsOn || [],
+      }
       try {
-        await writeWorkspaceFileDirect(partialPath, partialMd)
+        await writeWorkspaceFileDirect(partialPath, JSON.stringify(partialPayload, null, 2))
         partialSpecPaths.add(partialPath)
       } catch {
         // ignore
@@ -1597,7 +2157,7 @@ Pasos obligatorios:
     return merged
   })()
 
-  const componentImplementedOk = llmBuild.usedFallback || implementedFiles.length > 0
+  const componentImplementedOk = buildUsedFallback || implementedFiles.length > 0
   const updatedCompNode: ComponentNode = {
     ...comp,
     status: (componentImplementedOk ? 'VERIFIED' : 'FAILED') as 'VERIFIED' | 'FAILED',
@@ -1676,8 +2236,8 @@ Pasos obligatorios:
 
   const buildMsg = {
     role: 'assistant' as const,
-    content: `${llmBuild.content}${subagentSummarySection}${logsSection}`,
-    thought: llmBuild.thought,
+    content: `${buildSummaryContent}${subagentSummarySection}${logsSection}`,
+    thought: buildThought,
   }
 
   await emitSDLCProgress(
@@ -1685,7 +2245,7 @@ Pasos obligatorios:
     buildMsg,
     `Construcción de ${compId} completada en Fase 2.3 (${implementedFiles.length} fichero(s))`,
     '2_TECHNICAL_DESIGN_GATE',
-    llmBuild.tokenUsage,
+    buildTokenUsage,
     buildPhaseLabel,
   )
 
@@ -1728,8 +2288,8 @@ Pasos obligatorios:
       ...(state.componentInterfaceDigests || {}),
       [compId]: componentDigest,
     },
-    ...(llmBuild.subagentTaskSpecsByPath && Object.keys(llmBuild.subagentTaskSpecsByPath).length > 0
-      ? { fileTaskSpecsByPath: llmBuild.subagentTaskSpecsByPath }
+    ...(Object.keys(collectedTaskSpecsByPath).length > 0
+      ? { fileTaskSpecsByPath: collectedTaskSpecsByPath }
       : {}),
     activeComponentId: null,
     activeSkill: 'ComponentTechnical_Designer',

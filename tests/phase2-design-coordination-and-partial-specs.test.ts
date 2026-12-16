@@ -237,8 +237,8 @@ async function runTests() {
       'DESIGN_PENDING_APPROVAL',
       'Shop.Catalog debe quedar en DESIGN_PENDING_APPROVAL tras Fase 2.1',
     )
-    const catalogSpecPath = '.localloop/shop-app/doc/fase-2-diseno-tecnico/Shop.Catalog.spec.md'
-    assert.ok(getVirtualFile(catalogSpecPath), 'Shop.Catalog.spec.md debe persistirse inmediatamente antes de ningún sub-agente')
+    const catalogSpecPath = '.localloop/shop-app/doc/fase-2-diseno-tecnico/Shop.Catalog.spec.json'
+    assert.ok(getVirtualFile(catalogSpecPath), 'Shop.Catalog.spec.json debe persistirse inmediatamente antes de ningún sub-agente')
     assert.strictEqual(
       getVirtualFile('shop-app/src/catalog.ts'),
       undefined,
@@ -254,8 +254,8 @@ async function runTests() {
 
     const d2 = await node_phase2_design_component(state)
     assert.strictEqual(d2.componentsGraph?.['Shop.Orders']?.status, 'DESIGN_PENDING_APPROVAL')
-    const ordersSpecPath = '.localloop/shop-app/doc/fase-2-diseno-tecnico/Shop.Orders.spec.md'
-    assert.ok(getVirtualFile(ordersSpecPath), 'Shop.Orders.spec.md debe persistirse inmediatamente en disco')
+    const ordersSpecPath = '.localloop/shop-app/doc/fase-2-diseno-tecnico/Shop.Orders.spec.json'
+    assert.ok(getVirtualFile(ordersSpecPath), 'Shop.Orders.spec.json debe persistirse inmediatamente en disco')
     state = { ...state, ...d2 }
 
     // Barrera — Paso 3: Scheduler detecta todos los diseños en espera y activa Fase 2.2 Coordinación
@@ -271,12 +271,35 @@ async function runTests() {
     const originalFetch = globalThis.fetch
     const capturedCoordBodies: string[] = []
     const capturedBuildBodies: string[] = []
-    const harmonizedOrdersSpec =
-      `# Especificación Técnica Armonizada — Shop.Orders\n\n` +
-      `- Contrato armonizado por coordinador: COORDINATED_CONTRACT_SKU_V2\n` +
-      `- Fichero fuente: \`shop-app/src/orders.ts\`\n` +
-      `- Fichero test: \`shop-app/tests/orders.test.ts\`\n` +
-      `- Consume \`ProductDTO\` de \`shop-app/src/catalog.ts\` (import type con extensión .ts).\n`
+    const originalOrdersSpecObj = JSON.parse(getVirtualFile(ordersSpecPath) || '{}')
+    const harmonizedOrdersSpecObj = {
+      ...originalOrdersSpecObj,
+      summary: {
+        ...originalOrdersSpecObj.summary,
+        purpose: 'COORDINATED_CONTRACT_SKU_V2: Crea pedidos validando productos contra Shop.Catalog.',
+      },
+      files: originalOrdersSpecObj.files.map((f: any) =>
+        f.kind === 'source'
+          ? {
+              ...f,
+              responsibility: 'COORDINATED_CONTRACT_SKU_V2: Lógica de pedidos alineada con Shop.Catalog.',
+            }
+          : {
+              ...f,
+              path: 'shop-app/tests/Shop.Orders.test.ts',
+              testCases: [
+                {
+                  id: 'TC-SKU-1',
+                  targetSymbol: 'ShopOrdersService',
+                  scenario: 'Crear pedido válido con SKU',
+                  expectedOutcome: 'Devuelve pedido con total calculado',
+                  category: 'nominal',
+                },
+              ],
+            },
+      ),
+    }
+    const harmonizedOrdersSpec = JSON.stringify(harmonizedOrdersSpecObj, null, 2)
 
     setWorkerLlmConfig({
       ...defaultLlmConfig,
@@ -444,8 +467,8 @@ async function runTests() {
       )
       assert.ok(
         capturedCoordBodies[0]?.includes('erasableSyntaxOnly') &&
-          capturedCoordBodies[0]?.includes('Shop.Catalog.spec.md') &&
-          capturedCoordBodies[0]?.includes('Shop.Orders.spec.md'),
+          capturedCoordBodies[0]?.includes('Shop.Catalog.spec.json') &&
+          capturedCoordBodies[0]?.includes('Shop.Orders.spec.json'),
         'El coordinador debe recibir las reglas de plataforma de Fase 1.5 y todas las especificaciones en disco',
       )
       assert.ok(
@@ -476,6 +499,7 @@ async function runTests() {
         ...state.technicalSpecArtifacts,
         'Shop.Orders': {
           ...state.technicalSpecArtifacts['Shop.Orders'],
+          specJson: undefined,
           specMarkdown: 'STALE_IN_MEMORY_SPEC_DO_NOT_USE',
         },
       }
@@ -486,30 +510,39 @@ async function runTests() {
       assert.strictEqual(s5.componentsGraph?.['Shop.Orders']?.status, 'IN_BUILD')
       state = { ...state, ...s5 }
 
-      // Comprobar que [file].partial.spec.md YA existe en disco ANTES de invocar el sub-agente
-      const srcPartialPath = buildPhase2FileSpecDocPath('shop-app/src/orders.ts', 'partial.spec.md', 'shop-app')
-      const testPartialPath = buildPhase2FileSpecDocPath('shop-app/tests/orders.test.ts', 'partial.spec.md', 'shop-app')
+      // Comprobar que [file].partial.spec.json YA existe en disco ANTES de invocar el sub-agente
+      const srcPartialPath = buildPhase2FileSpecDocPath('shop-app/src/orders.ts', 'partial.spec.json', 'shop-app')
+      const testPartialPath = buildPhase2FileSpecDocPath('shop-app/tests/Shop.Orders.test.ts', 'partial.spec.json', 'shop-app')
       let srcPartialExistedBeforeSubagent = false
       let testPartialExistedBeforeSubagent = false
 
-      setSubagentRunnerOverride(async () => {
+      setSubagentRunnerOverride(async ({ task }) => {
         const srcPartial = getVirtualFile(srcPartialPath) || ''
         const tstPartial = getVirtualFile(testPartialPath) || ''
-        srcPartialExistedBeforeSubagent =
-          srcPartial.includes('## 1. Funcionalidad a Implementar') &&
-          srcPartial.includes('## 2. Interfaz a Definir (Datos y Métodos Públicos)') &&
-          srcPartial.includes('## 3. Interfaces Consumidas') &&
-          srcPartial.includes('COORDINATED_CONTRACT_SKU_V2')
-        testPartialExistedBeforeSubagent =
-          tstPartial.includes('## 1. Funcionalidad a Implementar') &&
-          tstPartial.includes('## 2. Interfaz a Definir (Datos y Métodos Públicos)') &&
-          tstPartial.includes('## 3. Interfaces Consumidas') &&
-          tstPartial.includes('Crear pedido válido con SKU')
+        if (srcPartial) {
+          const parsedSrc = JSON.parse(srcPartial)
+          srcPartialExistedBeforeSubagent =
+            parsedSrc.filePath === 'shop-app/src/orders.ts' &&
+            String(parsedSrc.responsibility || '').includes('COORDINATED_CONTRACT_SKU_V2') &&
+            Array.isArray(parsedSrc.exportsToDefine) &&
+            Array.isArray(parsedSrc.consumedContracts)
+        }
+        if (tstPartial) {
+          const parsedTst = JSON.parse(tstPartial)
+          testPartialExistedBeforeSubagent =
+            parsedTst.filePath === 'shop-app/tests/Shop.Orders.test.ts' &&
+            Array.isArray(parsedTst.testCases) &&
+            parsedTst.testCases.some((tc: any) => String(tc.scenario || '').includes('Crear pedido válido con SKU'))
+        }
+        if (task.ruta_test) {
+          return {
+            testCode:
+              "import { describe, it, expect } from 'vitest'\nimport { createOrder } from '../src/orders.ts'\ndescribe('orders', () => { it('creates order', () => { expect(createOrder({ sku: 'A', price: 10 }, 2).total).toBe(20) }) })\n",
+          }
+        }
         return {
           sourceCode:
             "import type { ProductDTO } from './catalog.ts'\nexport interface OrderRecord { sku: string; total: number }\nexport function createOrder(product: ProductDTO, qty: number): OrderRecord { return { sku: product.sku, total: product.price * qty } }\n",
-          testCode:
-            "import { describe, it, expect } from 'vitest'\nimport { createOrder } from '../src/orders.ts'\ndescribe('orders', () => { it('creates order', () => { expect(createOrder({ sku: 'A', price: 10 }, 2).total).toBe(20) }) })\n",
         }
       })
 
@@ -605,25 +638,25 @@ async function runTests() {
 
       const b2 = await node_phase2_implement_component(state)
       assert.strictEqual(b2.componentsGraph?.['Shop.Orders']?.status, 'VERIFIED')
-      assert.ok(
-        capturedBuildBodies[0]?.includes('COORDINATED_CONTRACT_SKU_V2') &&
-          !capturedBuildBodies[0]?.includes('STALE_IN_MEMORY_SPEC_DO_NOT_USE'),
-        'Fase 2.3 DEBE leer el .spec.md actualizado desde disco y NO la copia en memoria',
+      assert.strictEqual(
+        capturedBuildBodies.length,
+        0,
+        'Fase 2.3 desde .spec.json debe ser 100% determinista (0 llamadas al LLM orquestador)',
       )
       assert.strictEqual(
         srcPartialExistedBeforeSubagent,
         true,
-        '[file].partial.spec.md del fichero de funcionalidad DEBE persistirse con las 3 secciones ANTES de invocar al sub-agente',
+        '[file].partial.spec.json del fichero de funcionalidad DEBE persistirse con el contrato armonizado ANTES de invocar al sub-agente',
       )
       assert.strictEqual(
         testPartialExistedBeforeSubagent,
         true,
-        '[file].partial.spec.md del fichero de pruebas unitarias DEBE persistirse con las 3 secciones ANTES de invocar al sub-agente',
+        '[file].partial.spec.json del fichero de pruebas unitarias DEBE persistirse ANTES de invocar al sub-agente',
       )
 
-      // Verificar [file].execution.logs.md y que Shop.Orders.spec.md permanece limpio (sin logs de sub-agentes)
+      // Verificar [file].execution.logs.md y que Shop.Orders.spec.json permanece limpio (sin logs de sub-agentes)
       const srcLogPath = buildPhase2FileSpecDocPath('shop-app/src/orders.ts', 'execution.logs.md', 'shop-app')
-      const testLogPath = buildPhase2FileSpecDocPath('shop-app/tests/orders.test.ts', 'execution.logs.md', 'shop-app')
+      const testLogPath = buildPhase2FileSpecDocPath('shop-app/tests/Shop.Orders.test.ts', 'execution.logs.md', 'shop-app')
       assert.ok(
         getVirtualFile(srcLogPath)?.includes('COMPLETADO'),
         'Debe generarse [file].execution.logs.md para el fichero de funcionalidad',
@@ -736,14 +769,14 @@ async function runTests() {
       st = { ...st, ...dn }
     }
 
-    const catalogFixFile = buildPhase2FileSpecDocPath('shop-app/src/catalog.ts', 'fix.spec.md', 'shop-app')
-    const ordersFixFile = buildPhase2FileSpecDocPath('shop-app/src/orders.ts', 'fix.spec.md', 'shop-app')
-    assert.ok(getVirtualFile(catalogFixFile), 'Debe generarse [file].fix.spec.md para shop-app/src/catalog.ts')
-    assert.ok(getVirtualFile(ordersFixFile), 'Debe generarse [file].fix.spec.md para shop-app/src/orders.ts')
+    const catalogFixFile = buildPhase2FileSpecDocPath('shop-app/src/catalog.ts', 'fix.spec.json', 'shop-app')
+    const ordersFixFile = buildPhase2FileSpecDocPath('shop-app/src/orders.ts', 'fix.spec.json', 'shop-app')
+    assert.ok(getVirtualFile(catalogFixFile), 'Debe generarse [file].fix.spec.json para shop-app/src/catalog.ts')
+    assert.ok(getVirtualFile(ordersFixFile), 'Debe generarse [file].fix.spec.json para shop-app/src/orders.ts')
     assert.strictEqual(
       getVirtualFile(ordersSpecPath),
       originalSpecContent,
-      'El .spec.md original NO debe sobrescribirse al generar .fix.spec.md',
+      'El .spec.md original NO debe sobrescribirse al generar .fix.spec.json',
     )
 
     // 2.2 Coordinación acotada solo a los componentes afectados
@@ -755,8 +788,8 @@ async function runTests() {
     assert.strictEqual(coordFix.componentsGraph?.['Shop.Catalog']?.status, 'DESIGN_APPROVED')
     assert.strictEqual(coordFix.componentsGraph?.['Shop.Orders']?.status, 'DESIGN_APPROVED')
     assert.ok(
-      coordFix.phase2CoordinationReportPath?.includes('coordinacion-disenos-fix-ciclo-1.md'),
-      'La coordinación acotada de Fase 5 debe generar su acta específica de ciclo fix',
+      coordFix.phase2CoordinationReportPath?.includes('coordinacion-disenos-fix-ciclo-1.json'),
+      'La coordinación acotada de Fase 5 debe generar su acta JSON específica de ciclo fix',
     )
     st = { ...st, ...coordFix }
 

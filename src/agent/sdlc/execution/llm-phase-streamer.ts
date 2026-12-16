@@ -59,6 +59,13 @@ import {
   type SubagentEnrichmentContext,
   type SubagentFileTaskInput,
 } from './subagent-file-worker'
+import {
+  PATCH_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_FIX_SPEC_TOOL_NAME,
+  parseComponentFixSpec,
+  parseComponentTechnicalSpec,
+} from '../contracts/technical-spec-schema'
 
 export const ITERATIVE_QUERY_TOOLS = new Set([
   'search_web_guidance',
@@ -72,18 +79,21 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
   'fs_search',
   'plan_and_delegate_tasks',
   'delegate_subagent_scope',
+  PATCH_COMPONENT_SPEC_TOOL_NAME,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
 ])
 
 /**
- * Herramientas terminales de dictamen (p. ej. Gatekeeper de Fase 2.2) cuya invocación
- * ya entrega el veredicto estructurado completo y NO debe disparar una segunda llamada
+ * Herramientas terminales de dictamen o entrega de contrato JSON estructurado cuya invocación
+ * válida ya entrega el artefacto completo y NO debe disparar una segunda llamada
  * de síntesis extensa (`_final_synth`).
  */
 export const TERMINAL_DECISION_TOOLS = new Set([
   'approve_design',
   'reject_with_redesign',
+  SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_FIX_SPEC_TOOL_NAME,
 ])
 
 let globalRequireLiveLlm = false
@@ -864,6 +874,59 @@ export async function streamLlmPhase(params: {
               results: snapshot.summaryLines,
               message: snapshot.message,
             })
+          } else if (tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
+            const parsed = parseComponentTechnicalSpec(tc.args)
+            toolResultOutput = parsed.ok
+              ? JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  componentId: parsed.data.componentId,
+                  filesCount: parsed.data.files.length,
+                })
+              : JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: parsed.errors,
+                  instruction:
+                    'El contrato JSON incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_component_spec.',
+                })
+          } else if (tc.name === SUBMIT_FIX_SPEC_TOOL_NAME) {
+            const parsed = parseComponentFixSpec(tc.args)
+            toolResultOutput = parsed.ok
+              ? JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  componentId: parsed.data.componentId,
+                  targetFilesCount: parsed.data.targetFiles.length,
+                })
+              : JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: parsed.errors,
+                  instruction:
+                    'El contrato JSON de remediación incumple el esquema Zod. Corrige los errores y vuelve a invocar submit_fix_spec.',
+                })
+          } else if (tc.name === PATCH_COMPONENT_SPEC_TOOL_NAME) {
+            const targetCompId = String(tc.args.componentId || '').trim()
+            const parsed = parseComponentTechnicalSpec(tc.args.spec ?? tc.args, {
+              componentId: targetCompId || undefined,
+            })
+            toolResultOutput = parsed.ok
+              ? JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  componentId: parsed.data.componentId,
+                  rationale: String(tc.args.rationale || ''),
+                  filesCount: parsed.data.files.length,
+                })
+              : JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  componentId: targetCompId,
+                  errors: parsed.errors,
+                  instruction:
+                    'El parche de contrato JSON incumple el esquema Zod. Corrige los errores y vuelve a invocar patch_component_spec.',
+                })
           } else if (tc.name === 'request_assisted_execution') {
             toolResultOutput = JSON.stringify({
               status: 'assisted_execution_queued',

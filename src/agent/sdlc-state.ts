@@ -13,6 +13,10 @@ import {
   DEFAULT_ARCHITECTURE_STANDARD,
   type ArchitectureSourceMode,
 } from './sdlc/architecture-standards'
+import type {
+  ComponentFixSpec,
+  ComponentTechnicalSpec,
+} from './sdlc/contracts/technical-spec-schema'
 
 export type {
   AssembledPhaseContext,
@@ -31,6 +35,13 @@ export type {
   VerificationRoutingContext,
 } from './context/types'
 export type { ArchitectureSourceMode } from './sdlc/architecture-standards'
+export type {
+  ComponentFixSpec,
+  ComponentTechnicalSpec,
+  DesignCoordinationReportJson,
+  DesignValidationIssue,
+  PartialFileSpecJson,
+} from './sdlc/contracts/technical-spec-schema'
 
 export type SdlcPhase =
   | '0_DISCOVERY_RIGOR'
@@ -173,15 +184,20 @@ export interface TechnicalSpecArtifactRef {
   componentId: string
   projectId?: string
   specFilePath: string
-  /** Ruta de especificación adicional de corrección en remediaciones Fase 5 (`<compId>.fix.spec.md`) */
+  /** Contrato determinista JSON del componente (`<compId>.spec.json`) — fuente de verdad canónica. */
+  specJson?: ComponentTechnicalSpec
+  /** Ruta de especificación adicional de corrección en remediaciones Fase 5 (`<compId>.fix.spec.json` o `.fix.spec.md` legacy) */
   fixSpecFilePath?: string
-  /** Rutas de especificaciones adicionales por fichero en remediaciones Fase 5 (`[file].fix.spec.md`) */
+  /** Contrato determinista JSON de remediación (`<compId>.fix.spec.json`). */
+  fixSpecJson?: ComponentFixSpec
+  /** Rutas de especificaciones adicionales por fichero en remediaciones Fase 5 (`[file].fix.spec.json` o `.md` legacy) */
   fixSpecFilePaths?: string[]
-  /** Rutas de especificaciones parciales generadas antes de invocar cada sub-agente (`[file].partial.spec.md`) */
+  /** Rutas de especificaciones parciales generadas antes de invocar cada sub-agente (`[file].partial.spec.json` o `.md` legacy) */
   partialSpecPaths?: string[]
   /** Rutas de logs de ejecución de sub-agentes (`[file].execution.logs.md`) */
   executionLogPaths?: string[]
   externalDesignFilePath?: string
+  /** Proyección Markdown (o contenido legacy `.spec.md` para retrocompatibilidad con sesiones guardadas). */
   specMarkdown?: string
   fileInventory: FileImplementationSpec[]
   externalUiComponents?: ExternalUiComponentSpec[]

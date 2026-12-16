@@ -125,7 +125,10 @@ async function runTests() {
     const res21 = await node_phase2_design_component(baseState)
     assert.ok(res21.messages && res21.messages.length === 1, 'Fase 2.1 debe emitir el diseño técnico en state.messages')
     const msg21 = String(res21.messages[0].content || '')
-    assert.ok(msg21.includes('Fase 2.1: Diseño Técnico'), 'El mensaje de Fase 2.1 debe incluir la especificación técnica')
+    assert.ok(
+      msg21.includes('Fase 2.1: Contrato Técnico Determinista') || msg21.includes('Fase 2.1: Diseño Técnico'),
+      'El mensaje de Fase 2.1 debe incluir la especificación técnica',
+    )
     assert.ok(res21.technicalSpecArtifacts?.comp_orders?.specMarkdown, 'Fase 2.1 debe guardar specMarkdown')
     assert.strictEqual(
       res21.componentsGraph?.comp_orders?.status,

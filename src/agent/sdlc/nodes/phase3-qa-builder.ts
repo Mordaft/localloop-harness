@@ -665,7 +665,15 @@ async function runPerFileSubagentRepairBatch(params: {
     if (fileErrors.length === 0) continue
     const compId = findOwnerComponentIdForFile(filePath, componentsGraph, state.fileTaskSpecsByPath)
     const isTest = isTestFilePath(filePath, testDir)
-    const compSpecMd = state.technicalSpecArtifacts?.[compId]?.specMarkdown
+    const compSpecArt = state.technicalSpecArtifacts?.[compId]
+    const exactFileSpecJson = compSpecArt?.specJson?.files?.find(
+      (f) => f.path.replace(/\\/g, '/').toLowerCase() === filePath.replace(/\\/g, '/').toLowerCase(),
+    )
+    const compSpecContext = exactFileSpecJson
+      ? `\n\n[CONTRATO JSON EXACTO FASE 2 — ${filePath}]\n${JSON.stringify(exactFileSpecJson, null, 2)}`
+      : compSpecArt?.specMarkdown
+        ? `\n\n[EXTRACTO ESPECIFICACIÓN FASE 2 — ${compId}]\n${compSpecArt.specMarkdown.slice(0, 1400)}`
+        : ''
 
     const stageLabel =
       stage === 'phase5_replan'
@@ -681,7 +689,7 @@ async function runPerFileSubagentRepairBatch(params: {
         `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
         `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.` +
         (extraInstructions ? `\n\n[PLAN DE REMEDIACIÓN FASE 5]\n${extraInstructions}` : '') +
-        (compSpecMd ? `\n\n[EXTRACTO ESPECIFICACIÓN FASE 2 — ${compId}]\n${compSpecMd.slice(0, 1400)}` : ''),
+        compSpecContext,
     }
     pool.enqueue(taskInput)
   }

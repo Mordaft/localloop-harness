@@ -15,6 +15,7 @@ import {
   node_component_scheduler,
   node_phase2_design_component,
   node_phase2_coordinate_designs,
+  node_phase2_coordination_hitl,
   node_phase2_implement_component,
   node_phase3_qa_builder,
   node_phase3_assisted_execution,
@@ -48,10 +49,11 @@ const workflow = new StateGraph(SDLCState)
   .addNode('phase1_5_scaffolding', withActivityTimeline('phase1_5_scaffolding', node_phase1_5_scaffolding))
 
   // Despachador de Componentes (Fin-Inicio) y Fase 2 en 3 etapas:
-  // 2.1 Especificación por componente (.spec.md / .fix.spec.md) -> 2.2 Coordinación Global de Diseños -> 2.3 Construcción desde disco vía N Sub-Agentes
+  // 2.1 Contrato JSON (.spec.json / .fix.spec.json) -> 2.2 Coordinación Determinista (+ pausa HITL si persisten errores) -> 2.3 Construcción determinista desde disco vía N Sub-Agentes
   .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
   .addNode('phase2_design_component', withActivityTimeline('phase2_design_component', node_phase2_design_component))
   .addNode('phase2_coordinate_designs', withActivityTimeline('phase2_coordinate_designs', node_phase2_coordinate_designs))
+  .addNode('phase2_coordination_hitl', withActivityTimeline('phase2_coordination_hitl', node_phase2_coordination_hitl))
   .addNode('phase2_implement_component', withActivityTimeline('phase2_implement_component', node_phase2_implement_component))
 
   // Fase 3: QA Tester & Builder (global, post-Fase 2) y Ejecución Asistida HITL (Fase 1.5 / Fase 3)
@@ -132,9 +134,23 @@ const workflow = new StateGraph(SDLCState)
     return END
   })
 
-  // Fase 2.1 Especificación, 2.2 Coordinación Global y 2.3 Construcción vuelven siempre al scheduler
+  // Fase 2.1 Especificación, 2.2 Coordinación Determinista (+ HITL si hay violaciones sin resolver) y 2.3 Construcción
   .addEdge('phase2_design_component', 'component_scheduler')
-  .addEdge('phase2_coordinate_designs', 'component_scheduler')
+  .addConditionalEdges('phase2_coordinate_designs', (state) => {
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_coordination_hitl'
+    }
+    return 'component_scheduler'
+  })
+  .addConditionalEdges('phase2_coordination_hitl', (state) => {
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_coordination_hitl'
+    }
+    if (state.phase2CoordinationPending) {
+      return 'phase2_coordinate_designs'
+    }
+    return 'component_scheduler'
+  })
   .addEdge('phase2_implement_component', 'component_scheduler')
 
   // Fase 3 QA Tester & Builder -> Fase 4 (o HITL resolución manual si se estancó / retorno a scheduler si faltan componentes / pausa HITL asistida)
@@ -226,6 +242,7 @@ export const compiledSDLCGraph = workflow.compile({
   interruptBefore: [
     'phase0_process_discovery',
     'phase1_confirm_framework',
+    'phase2_coordination_hitl',
     'phase3_assisted_execution',
     'phase4_business_decision',
     'phase4_manual_resolution_hitl',

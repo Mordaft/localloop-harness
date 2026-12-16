@@ -1,0 +1,1012 @@
+import { z } from 'zod'
+import type { OpenAiToolSpec } from '../../../llm/llm-client'
+import type { ComponentNode, FileImplementationSpec } from '../../sdlc-state'
+import { hasExplicitFileExtension, normalizePosixDir } from '../project-paths'
+
+export const SUBMIT_COMPONENT_SPEC_TOOL_NAME = 'submit_component_spec'
+export const SUBMIT_FIX_SPEC_TOOL_NAME = 'submit_fix_spec'
+export const PATCH_COMPONENT_SPEC_TOOL_NAME = 'patch_component_spec'
+
+export const SPEC_SCHEMA_VERSION = '1.0' as const
+
+export const SpecExportKindSchema = z.enum([
+  'interface',
+  'type',
+  'class',
+  'function',
+  'const',
+  'enum',
+])
+
+export const SpecFileKindSchema = z.enum(['source', 'test', 'types', 'barrel'])
+
+export const SpecLayerSchema = z.enum([
+  'domain',
+  'application',
+  'infrastructure',
+  'presentation',
+  'test',
+])
+
+export const SpecImportSourceTypeSchema = z.enum([
+  'internal_file',
+  'external_package',
+  'builtin',
+])
+
+export const SpecImportSymbolSchema = z.object({
+  name: z.string().trim().min(1, 'El nombre del símbolo importado es obligatorio'),
+  alias: z.string().trim().min(1).optional(),
+  typeOnly: z.boolean().default(false),
+})
+
+export const SpecFileImportSchema = z.object({
+  from: z.string().trim().min(1, 'La ruta o paquete origen del import es obligatorio'),
+  sourceType: SpecImportSourceTypeSchema.default('internal_file'),
+  ownerComponentId: z.string().trim().min(1).optional(),
+  symbols: z.array(SpecImportSymbolSchema).min(1, 'Debe declarar al menos un símbolo importado'),
+})
+
+export const SpecFieldSchema = z.object({
+  name: z.string().trim().min(1),
+  type: z.string().trim().min(1),
+  required: z.boolean().default(true),
+  description: z.string().trim().optional(),
+})
+
+export const SpecMethodParamSchema = z.object({
+  name: z.string().trim().min(1),
+  type: z.string().trim().min(1),
+  optional: z.boolean().default(false),
+})
+
+export const SpecMethodSchema = z.object({
+  name: z.string().trim().min(1),
+  params: z.array(SpecMethodParamSchema).default([]),
+  returnType: z.string().trim().min(1),
+  async: z.boolean().default(false),
+  description: z.string().trim().optional(),
+})
+
+export const SpecExportSchema = z.object({
+  name: z.string().trim().min(1, 'El nombre del símbolo exportado es obligatorio'),
+  kind: SpecExportKindSchema,
+  signature: z.string().trim().min(1, 'La firma exacta del símbolo exportado es obligatoria'),
+  fields: z.array(SpecFieldSchema).optional(),
+  methods: z.array(SpecMethodSchema).optional(),
+  description: z.string().trim().optional(),
+})
+
+export const SpecTestCaseSchema = z.object({
+  id: z.string().trim().min(1),
+  targetSymbol: z.string().trim().min(1),
+  scenario: z.string().trim().min(3),
+  expectedOutcome: z.string().trim().min(3),
+  category: z.enum(['nominal', 'edge', 'error']).default('nominal'),
+})
+
+export const SpecFileContractSchema = z.object({
+  path: z.string().trim().min(1, 'La ruta del fichero es obligatoria'),
+  kind: SpecFileKindSchema,
+  layer: SpecLayerSchema,
+  responsibility: z.string().trim().min(5, 'La responsabilidad del fichero es obligatoria'),
+  dependsOnFiles: z.array(z.string().trim().min(1)).default([]),
+  imports: z.array(SpecFileImportSchema).default([]),
+  exports: z.array(SpecExportSchema).default([]),
+  pairedTestPath: z.string().trim().min(1).optional(),
+  sutPath: z.string().trim().min(1).optional(),
+  testCases: z.array(SpecTestCaseSchema).optional(),
+  constraints: z.array(z.string().trim().min(1)).optional(),
+})
+
+export const SpecUiPropSchema = z.object({
+  name: z.string().trim().min(1),
+  type: z.string().trim().min(1),
+  required: z.boolean().default(true),
+})
+
+export const SpecUiEventSchema = z.object({
+  name: z.string().trim().min(1),
+  payloadType: z.string().trim().min(1),
+})
+
+export const SpecUiComponentSchema = z.object({
+  componentName: z.string().trim().min(1),
+  filePath: z.string().trim().min(1),
+  purpose: z.string().trim().min(3),
+  visualHierarchy: z.string().trim().optional(),
+  props: z.array(SpecUiPropSchema).default([]),
+  states: z.array(z.string().trim().min(1)).default([]),
+  events: z.array(SpecUiEventSchema).default([]),
+})
+
+export const SpecExternalDependencySchema = z.object({
+  packageName: z.string().trim().min(1),
+  importedSymbols: z.array(z.string().trim().min(1)).default([]),
+  purpose: z.string().trim().min(1),
+})
+
+export const ComponentTechnicalSpecSchema = z.object({
+  schemaVersion: z.literal(SPEC_SCHEMA_VERSION).default(SPEC_SCHEMA_VERSION),
+  componentId: z.string().trim().min(1),
+  projectId: z.string().trim().min(1).default('default'),
+  projectRootDir: z.string().trim().default('.'),
+  archStandard: z.string().trim().min(1).default('MODULAR_MONOLITH'),
+  dependsOnComponents: z.array(z.string().trim().min(1)).default([]),
+  summary: z.object({
+    purpose: z.string().trim().min(5, 'El propósito del componente es obligatorio'),
+    approachName: z.string().trim().min(2).default('Diseño Modular'),
+    invariants: z.array(z.string().trim().min(3)).default([]),
+  }),
+  externalDependencies: z.array(SpecExternalDependencySchema).default([]),
+  files: z.array(SpecFileContractSchema).min(1, 'El componente debe declarar al menos un fichero'),
+  uiComponents: z.array(SpecUiComponentSchema).optional(),
+})
+
+export type SpecExportKind = z.infer<typeof SpecExportKindSchema>
+export type SpecFileKind = z.infer<typeof SpecFileKindSchema>
+export type SpecLayer = z.infer<typeof SpecLayerSchema>
+export type SpecImportSymbol = z.infer<typeof SpecImportSymbolSchema>
+export type SpecFileImport = z.infer<typeof SpecFileImportSchema>
+export type SpecExport = z.infer<typeof SpecExportSchema>
+export type SpecTestCase = z.infer<typeof SpecTestCaseSchema>
+export type SpecFileContract = z.infer<typeof SpecFileContractSchema>
+export type SpecUiComponent = z.infer<typeof SpecUiComponentSchema>
+export type ComponentTechnicalSpec = z.infer<typeof ComponentTechnicalSpecSchema>
+
+export const PreservedContractRefSchema = z.object({
+  filePath: z.string().trim().min(1),
+  symbolName: z.string().trim().min(1),
+  kind: SpecExportKindSchema.optional(),
+  consumerComponentIds: z.array(z.string().trim().min(1)).default([]),
+})
+
+export const FixFilePatchSchema = z.object({
+  filePath: z.string().trim().min(1),
+  defects: z.array(z.string().trim().min(1)).min(1),
+  changesRequired: z.array(z.string().trim().min(1)).min(1),
+  updatedExports: z.array(SpecExportSchema).optional(),
+  updatedImports: z.array(SpecFileImportSchema).optional(),
+  addedTestCases: z.array(SpecTestCaseSchema).optional(),
+})
+
+export const ComponentFixSpecSchema = z.object({
+  schemaVersion: z.literal(SPEC_SCHEMA_VERSION).default(SPEC_SCHEMA_VERSION),
+  componentId: z.string().trim().min(1),
+  projectId: z.string().trim().min(1).default('default'),
+  projectRootDir: z.string().trim().default('.'),
+  cycleNumber: z.number().int().min(1).default(1),
+  baseSpecPath: z.string().trim().min(1),
+  reason: z.string().trim().min(3),
+  targetFiles: z.array(z.string().trim().min(1)).min(1),
+  preservedContracts: z.array(PreservedContractRefSchema).default([]),
+  filePatches: z.array(FixFilePatchSchema).min(1),
+})
+
+export type PreservedContractRef = z.infer<typeof PreservedContractRefSchema>
+export type FixFilePatch = z.infer<typeof FixFilePatchSchema>
+export type ComponentFixSpec = z.infer<typeof ComponentFixSpecSchema>
+
+export const ResolvedConsumedContractSchema = z.object({
+  fromPath: z.string().trim().min(1),
+  relativeImportPath: z.string().trim().min(1),
+  ownerComponentId: z.string().trim().min(1).optional(),
+  symbols: z.array(
+    z.object({
+      name: z.string().trim().min(1),
+      alias: z.string().trim().optional(),
+      typeOnly: z.boolean().default(false),
+      kind: SpecExportKindSchema.optional(),
+      signature: z.string().trim().optional(),
+    }),
+  ),
+})
+
+export const PartialFileSpecJsonSchema = z.object({
+  schemaVersion: z.literal(SPEC_SCHEMA_VERSION).default(SPEC_SCHEMA_VERSION),
+  generatedAt: z.string().trim().min(1),
+  componentId: z.string().trim().min(1),
+  projectId: z.string().trim().default('default'),
+  filePath: z.string().trim().min(1),
+  kind: SpecFileKindSchema,
+  layer: SpecLayerSchema,
+  mode: z.enum(['create', 'fix']),
+  responsibility: z.string().trim().min(1),
+  dependsOnFiles: z.array(z.string()).default([]),
+  exportsToDefine: z.array(SpecExportSchema).default([]),
+  consumedContracts: z.array(ResolvedConsumedContractSchema).default([]),
+  externalImports: z.array(SpecFileImportSchema).default([]),
+  sutPath: z.string().optional(),
+  pairedTestPath: z.string().optional(),
+  testCases: z.array(SpecTestCaseSchema).default([]),
+  constraints: z.array(z.string()).default([]),
+  fixContext: z
+    .object({
+      defects: z.array(z.string()),
+      changesRequired: z.array(z.string()),
+      preservedSymbols: z.array(z.string()),
+    })
+    .optional(),
+})
+
+export type ResolvedConsumedContract = z.infer<typeof ResolvedConsumedContractSchema>
+export type PartialFileSpecJson = z.infer<typeof PartialFileSpecJsonSchema>
+
+export interface DesignValidationIssue {
+  id: string
+  code:
+    | 'SCHEMA_INVALID'
+    | 'MISSING_FILE_EXTENSION'
+    | 'PATH_OUTSIDE_PROJECT_ROOT'
+    | 'DUPLICATE_FILE_PATH'
+    | 'DUPLICATE_EXPORT_SYMBOL'
+    | 'FORBIDDEN_SOURCE_CODE_IN_SPEC'
+    | 'MISSING_PAIRED_TEST'
+    | 'MISSING_TEST_SUT'
+    | 'MISSING_TEST_CASES'
+    | 'TEST_TARGET_SYMBOL_NOT_EXPORTED'
+    | 'UI_COMPONENT_FILE_NOT_FOUND'
+    | 'INTRA_COMPONENT_CYCLE'
+    | 'MISSING_DEPENDENCY_FILE'
+    | 'DUPLICATE_FILE_PATH_ACROSS_COMPONENTS'
+    | 'MISSING_INTERNAL_IMPORT_FILE'
+    | 'MISSING_EXPORTED_SYMBOL'
+    | 'INCOMPATIBLE_TYPE_ONLY_IMPORT'
+    | 'DAG_DEPENDENCY_VIOLATION'
+    | 'GLOBAL_FILE_DEPENDENCY_CYCLE'
+    | 'UNDECLARED_EXTERNAL_DEPENDENCY'
+    | 'FIX_BROKEN_PRESERVED_CONTRACT'
+  severity: 'ERROR' | 'WARNING'
+  componentId: string
+  targetComponentId?: string
+  filePath?: string
+  symbolName?: string
+  message: string
+  expected?: string
+  actual?: string
+  expectedImpact: string
+}
+
+export interface ContractMatrixRow {
+  consumerComponentId: string
+  consumerFilePath: string
+  providerComponentId: string
+  providerFilePath: string
+  symbols: string[]
+  status: 'VALID' | 'BROKEN'
+}
+
+export interface DesignCoordinationReportJson {
+  schemaVersion: typeof SPEC_SCHEMA_VERSION
+  coordinatedAt: string
+  isRemediation: boolean
+  cycleNumber?: number
+  coordinatedComponentIds: string[]
+  verdict: 'APPROVED' | 'HITL_REQUIRED'
+  attemptsUsed: number
+  staticValidationBefore: {
+    errorCount: number
+    warningCount: number
+    issues: DesignValidationIssue[]
+  }
+  staticValidationAfter: {
+    errorCount: number
+    warningCount: number
+    issues: DesignValidationIssue[]
+  }
+  updatedSpecPaths: string[]
+  contractMatrix: ContractMatrixRow[]
+  semanticNotes?: string
+}
+
+function normalizePathField(p: unknown): string {
+  if (typeof p !== 'string') return ''
+  return normalizePosixDir(p.trim())
+}
+
+function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...raw }
+  if (typeof copy.projectRootDir === 'string') {
+    copy.projectRootDir = normalizePosixDir(copy.projectRootDir.trim()) || '.'
+  }
+  if (Array.isArray(copy.files)) {
+    copy.files = copy.files.map((item) => {
+      if (!item || typeof item !== 'object') return item
+      const f = { ...(item as Record<string, unknown>) }
+      if (typeof f.path === 'string') f.path = normalizePathField(f.path)
+      if (typeof f.pairedTestPath === 'string') f.pairedTestPath = normalizePathField(f.pairedTestPath)
+      if (typeof f.sutPath === 'string') f.sutPath = normalizePathField(f.sutPath)
+      if (Array.isArray(f.dependsOnFiles)) {
+        f.dependsOnFiles = f.dependsOnFiles
+          .map((d) => normalizePathField(d))
+          .filter(Boolean)
+      }
+      if (Array.isArray(f.imports)) {
+        f.imports = f.imports.map((imp) => {
+          if (!imp || typeof imp !== 'object') return imp
+          const impObj = { ...(imp as Record<string, unknown>) }
+          if (impObj.sourceType === 'internal_file' && typeof impObj.from === 'string') {
+            impObj.from = normalizePathField(impObj.from)
+          }
+          if (Array.isArray(impObj.symbols)) {
+            impObj.symbols = impObj.symbols.map((s) =>
+              typeof s === 'string' ? { name: s.trim(), typeOnly: false } : s,
+            )
+          }
+          return impObj
+        })
+      }
+      return f
+    })
+  }
+  if (Array.isArray(copy.uiComponents)) {
+    copy.uiComponents = copy.uiComponents.map((ui) => {
+      if (!ui || typeof ui !== 'object') return ui
+      const uiObj = { ...(ui as Record<string, unknown>) }
+      if (typeof uiObj.filePath === 'string') uiObj.filePath = normalizePathField(uiObj.filePath)
+      return uiObj
+    })
+  }
+  return copy
+}
+
+export function extractJsonObjectFromText(rawText: string): unknown | null {
+  const cleaned = String(rawText || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim()
+  if (!cleaned) return null
+
+  const tryParse = (candidate: string): unknown | null => {
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      return null
+    }
+  }
+
+  const direct = tryParse(cleaned)
+  if (direct && typeof direct === 'object') return direct
+
+  const fenceMatch = cleaned.match(/```(?:json|jsonc|json5)?\s*\n([\s\S]*?)```/i)
+  if (fenceMatch?.[1]) {
+    const fenced = tryParse(fenceMatch[1].trim())
+    if (fenced && typeof fenced === 'object') return fenced
+  }
+
+  const firstBrace = cleaned.indexOf('{')
+  const lastBrace = cleaned.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const sliced = tryParse(cleaned.slice(firstBrace, lastBrace + 1))
+    if (sliced && typeof sliced === 'object') return sliced
+  }
+
+  return null
+}
+
+function formatZodIssues(issues: z.ZodIssue[]): string[] {
+  return issues.map((issue) => {
+    const pathStr = issue.path.length > 0 ? issue.path.join('.') : '<root>'
+    return `${pathStr}: ${issue.message}`
+  })
+}
+
+export function parseComponentTechnicalSpec(
+  rawInput: unknown,
+  defaults?: {
+    componentId?: string
+    projectId?: string
+    projectRootDir?: string
+    archStandard?: string
+    dependsOnComponents?: string[]
+  },
+): { ok: true; data: ComponentTechnicalSpec } | { ok: false; errors: string[] } {
+  let obj: unknown = rawInput
+  if (typeof obj === 'string') {
+    obj = extractJsonObjectFromText(obj)
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, errors: ['La entrada no es un objeto JSON válido de ComponentTechnicalSpec.'] }
+  }
+
+  const rawObj = obj as Record<string, unknown>
+  const unwrapped =
+    rawObj.spec && typeof rawObj.spec === 'object' && !Array.isArray(rawObj.spec)
+      ? (rawObj.spec as Record<string, unknown>)
+      : rawObj
+
+  const merged: Record<string, unknown> = {
+    schemaVersion: SPEC_SCHEMA_VERSION,
+    ...(defaults?.componentId ? { componentId: defaults.componentId } : {}),
+    ...(defaults?.projectId ? { projectId: defaults.projectId } : {}),
+    ...(defaults?.projectRootDir ? { projectRootDir: defaults.projectRootDir } : {}),
+    ...(defaults?.archStandard ? { archStandard: defaults.archStandard } : {}),
+    ...(defaults?.dependsOnComponents ? { dependsOnComponents: defaults.dependsOnComponents } : {}),
+    ...unwrapped,
+  }
+
+  const normalized = normalizeSpecPaths(merged)
+  const parsed = ComponentTechnicalSpecSchema.safeParse(normalized)
+  if (!parsed.success) {
+    return { ok: false, errors: formatZodIssues(parsed.error.issues) }
+  }
+  return { ok: true, data: parsed.data }
+}
+
+export function parseComponentFixSpec(
+  rawInput: unknown,
+  defaults?: {
+    componentId?: string
+    projectId?: string
+    projectRootDir?: string
+    cycleNumber?: number
+    baseSpecPath?: string
+  },
+): { ok: true; data: ComponentFixSpec } | { ok: false; errors: string[] } {
+  let obj: unknown = rawInput
+  if (typeof obj === 'string') {
+    obj = extractJsonObjectFromText(obj)
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, errors: ['La entrada no es un objeto JSON válido de ComponentFixSpec.'] }
+  }
+
+  const rawObj = obj as Record<string, unknown>
+  const unwrapped =
+    rawObj.fixSpec && typeof rawObj.fixSpec === 'object' && !Array.isArray(rawObj.fixSpec)
+      ? (rawObj.fixSpec as Record<string, unknown>)
+      : rawObj
+
+  const merged: Record<string, unknown> = {
+    schemaVersion: SPEC_SCHEMA_VERSION,
+    ...(defaults?.componentId ? { componentId: defaults.componentId } : {}),
+    ...(defaults?.projectId ? { projectId: defaults.projectId } : {}),
+    ...(defaults?.projectRootDir ? { projectRootDir: defaults.projectRootDir } : {}),
+    ...(defaults?.cycleNumber ? { cycleNumber: defaults.cycleNumber } : {}),
+    ...(defaults?.baseSpecPath ? { baseSpecPath: defaults.baseSpecPath } : {}),
+    ...unwrapped,
+  }
+
+  if (Array.isArray(merged.targetFiles)) {
+    merged.targetFiles = merged.targetFiles.map((f) => normalizePathField(f)).filter(Boolean)
+  }
+  if (Array.isArray(merged.filePatches)) {
+    merged.filePatches = merged.filePatches.map((fp) => {
+      if (!fp || typeof fp !== 'object') return fp
+      const p = { ...(fp as Record<string, unknown>) }
+      if (typeof p.filePath === 'string') p.filePath = normalizePathField(p.filePath)
+      return p
+    })
+  }
+  if (Array.isArray(merged.preservedContracts)) {
+    merged.preservedContracts = merged.preservedContracts.map((pc) => {
+      if (!pc || typeof pc !== 'object') return pc
+      const c = { ...(pc as Record<string, unknown>) }
+      if (typeof c.filePath === 'string') c.filePath = normalizePathField(c.filePath)
+      return c
+    })
+  }
+
+  const parsed = ComponentFixSpecSchema.safeParse(merged)
+  if (!parsed.success) {
+    return { ok: false, errors: formatZodIssues(parsed.error.issues) }
+  }
+  return { ok: true, data: parsed.data }
+}
+
+export function deriveFileInventoryFromSpec(spec: ComponentTechnicalSpec): FileImplementationSpec[] {
+  return spec.files.map((f) => ({
+    path: f.path,
+    projectId: spec.projectId,
+    moduleOrPackage: f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : spec.projectRootDir,
+    classesOrSymbols: f.exports.map((e) => e.name),
+    responsibility: f.responsibility,
+    dddLayer: f.layer,
+    internalDependencies: Array.from(
+      new Set([
+        ...f.dependsOnFiles,
+        ...f.imports.filter((i) => i.sourceType === 'internal_file').map((i) => i.from),
+      ]),
+    ),
+    externalApiDependencies: f.imports
+      .filter((i) => i.sourceType === 'external_package')
+      .map((i) => i.from),
+  }))
+}
+
+export function buildDefaultComponentTechnicalSpec(params: {
+  comp: ComponentNode
+  projectId: string
+  projectRootDir: string
+  sourceDir: string
+  testDir: string
+  fileExtension: string
+  archStandard: string
+  approachName?: string
+  isUiComp?: boolean
+  dependencySpecs?: ComponentTechnicalSpec[]
+}): ComponentTechnicalSpec {
+  const {
+    comp,
+    projectId,
+    projectRootDir,
+    sourceDir,
+    testDir,
+    fileExtension,
+    archStandard,
+    approachName = 'Diseño Modular Determinista',
+    isUiComp = false,
+    dependencySpecs = [],
+  } = params
+
+  const ext = fileExtension.startsWith('.') ? fileExtension : `.${fileExtension}`
+  const pascalClass =
+    comp.id
+      .split(/[^a-zA-Z0-9]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join('') || 'Component'
+
+  const primaryPath = normalizePosixDir(
+    comp.targetPath && hasExplicitFileExtension(comp.targetPath)
+      ? comp.targetPath
+      : `${sourceDir}/${comp.id}${ext}`,
+  )
+  const testPath = normalizePosixDir(`${testDir}/${comp.id}.test${ext}`)
+
+  const serviceName = `${pascalClass}Service`
+  const dtoName = `${pascalClass}Result`
+
+  // Wire valid imports from dependency specs when available so cross-component validation passes cleanly
+  const depImports: SpecFileImport[] = []
+  const depFiles: string[] = []
+  for (const depSpec of dependencySpecs) {
+    const depPrimary = depSpec.files.find((f) => f.kind === 'source' && f.exports.length > 0)
+    if (!depPrimary) continue
+    const firstExport = depPrimary.exports[0]
+    depFiles.push(depPrimary.path)
+    depImports.push({
+      from: depPrimary.path,
+      sourceType: 'internal_file',
+      ownerComponentId: depSpec.componentId,
+      symbols: [
+        {
+          name: firstExport.name,
+          typeOnly: firstExport.kind === 'interface' || firstExport.kind === 'type',
+        },
+      ],
+    })
+  }
+
+  return {
+    schemaVersion: SPEC_SCHEMA_VERSION,
+    componentId: comp.id,
+    projectId: projectId || 'default',
+    projectRootDir: normalizePosixDir(projectRootDir || '.') || '.',
+    archStandard: archStandard || 'MODULAR_MONOLITH',
+    dependsOnComponents: [...(comp.dependsOn || [])],
+    summary: {
+      purpose: comp.description || `Implementación del componente ${comp.name}`,
+      approachName,
+      invariants: [
+        `Mantener contratos públicos estables y tipados para ${comp.name}.`,
+        'Validar entradas y manejar errores de forma determinista.',
+      ],
+    },
+    externalDependencies: [],
+    files: [
+      {
+        path: primaryPath,
+        kind: 'source',
+        layer: isUiComp ? 'presentation' : 'domain',
+        responsibility: comp.description || `Lógica principal de ${comp.name}`,
+        dependsOnFiles: depFiles,
+        imports: depImports,
+        exports: [
+          {
+            name: dtoName,
+            kind: 'interface',
+            signature: `interface ${dtoName} { ok: boolean; data: string }`,
+            fields: [
+              { name: 'ok', type: 'boolean', required: true },
+              { name: 'data', type: 'string', required: true },
+            ],
+          },
+          {
+            name: serviceName,
+            kind: 'class',
+            signature: `class ${serviceName} { execute(input: string): ${dtoName} }`,
+            methods: [
+              {
+                name: 'execute',
+                params: [{ name: 'input', type: 'string', optional: false }],
+                returnType: dtoName,
+                async: false,
+              },
+            ],
+          },
+        ],
+        pairedTestPath: testPath,
+      },
+      {
+        path: testPath,
+        kind: 'test',
+        layer: 'test',
+        responsibility: `Suite de pruebas unitarias para ${primaryPath} (cobertura >85%).`,
+        dependsOnFiles: [primaryPath],
+        imports: [
+          {
+            from: primaryPath,
+            sourceType: 'internal_file',
+            ownerComponentId: comp.id,
+            symbols: [{ name: serviceName, typeOnly: false }],
+          },
+        ],
+        exports: [],
+        sutPath: primaryPath,
+        testCases: [
+          {
+            id: 'TC-1',
+            targetSymbol: serviceName,
+            scenario: `Ejecución nominal de ${serviceName}.execute con entrada válida`,
+            expectedOutcome: 'Devuelve resultado con ok=true y datos consistentes',
+            category: 'nominal',
+          },
+          {
+            id: 'TC-2',
+            targetSymbol: serviceName,
+            scenario: `Manejo de entrada vacía o inválida en ${serviceName}.execute`,
+            expectedOutcome: 'Gestiona el caso borde de forma segura sin excepciones no controladas',
+            category: 'error',
+          },
+        ],
+      },
+    ],
+    ...(isUiComp
+      ? {
+          uiComponents: [
+            {
+              componentName: `${pascalClass}View`,
+              filePath: primaryPath,
+              purpose: `Componente visual principal de ${comp.name}`,
+              visualHierarchy: 'Contenedor -> Cabecera -> Contenido -> Estado',
+              props: [{ name: 'initialState', type: 'string', required: false }],
+              states: ['idle', 'loading', 'ready', 'error'],
+              events: [{ name: 'onAction', payloadType: 'string' }],
+            },
+          ],
+        }
+      : {}),
+  }
+}
+
+export function buildDefaultComponentFixSpec(params: {
+  comp: ComponentNode
+  projectId: string
+  projectRootDir: string
+  cycleNumber: number
+  baseSpecPath: string
+  reason: string
+  targetFiles: string[]
+  defectsByPath?: Record<string, string[]>
+  defaultDefectsSummary?: string
+  remediationInstructions?: string
+  baseSpec?: ComponentTechnicalSpec | null
+}): ComponentFixSpec {
+  const targets = params.targetFiles.map((f) => normalizePosixDir(f)).filter(Boolean)
+  const effectiveTargets = targets.length > 0 ? targets : [normalizePosixDir(params.comp.targetPath || `${params.comp.id}.ts`)]
+  const preservedContracts: PreservedContractRef[] = []
+
+  if (params.baseSpec) {
+    for (const file of params.baseSpec.files) {
+      if (!effectiveTargets.some((t) => t.toLowerCase() === file.path.toLowerCase())) continue
+      for (const exp of file.exports) {
+        preservedContracts.push({
+          filePath: file.path,
+          symbolName: exp.name,
+          kind: exp.kind,
+          consumerComponentIds: [],
+        })
+      }
+    }
+  }
+
+  return {
+    schemaVersion: SPEC_SCHEMA_VERSION,
+    componentId: params.comp.id,
+    projectId: params.projectId || 'default',
+    projectRootDir: normalizePosixDir(params.projectRootDir || '.') || '.',
+    cycleNumber: params.cycleNumber,
+    baseSpecPath: params.baseSpecPath,
+    reason: params.reason || 'Remediación planificada desde Fase 5.',
+    targetFiles: effectiveTargets,
+    preservedContracts,
+    filePatches: effectiveTargets.map((fp) => {
+      const defects = params.defectsByPath?.[fp] || []
+      return {
+        filePath: fp,
+        defects: defects.length > 0 ? defects : [params.defaultDefectsSummary || params.reason || 'Corregir defectos reportados en Fase 5.'],
+        changesRequired: [
+          params.remediationInstructions?.trim() ||
+            `Aplicar corrección quirúrgica en ${fp} preservando contratos públicos y símbolos consumidos.`,
+        ],
+      }
+    }),
+  }
+}
+
+const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    componentId: { type: 'string', description: 'Identificador exacto del componente.' },
+    projectId: { type: 'string', description: 'Identificador del proyecto propietario.' },
+    projectRootDir: { type: 'string', description: 'Carpeta raíz del proyecto (ej. "shop-app" o ".").' },
+    archStandard: { type: 'string', description: 'Estándar arquitectónico fijado en Fase 0.' },
+    dependsOnComponents: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'IDs exactos de componentes de los que depende (debe coincidir con el DAG).',
+    },
+    summary: {
+      type: 'object',
+      properties: {
+        purpose: { type: 'string', description: 'Propósito conciso del componente (1-2 frases, sin prosa larga).' },
+        approachName: { type: 'string', description: 'Nombre breve del enfoque de diseño.' },
+        invariants: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Invariantes verificables de negocio y dominio.',
+        },
+      },
+      required: ['purpose', 'approachName', 'invariants'],
+    },
+    externalDependencies: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          packageName: { type: 'string' },
+          importedSymbols: { type: 'array', items: { type: 'string' } },
+          purpose: { type: 'string' },
+        },
+        required: ['packageName', 'purpose'],
+      },
+    },
+    files: {
+      type: 'array',
+      description: 'Inventario cerrado de ficheros (código fuente + pruebas unitarias) con contratos exactos.',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Ruta relativa con extensión explícita acotada a projectRootDir.' },
+          kind: { type: 'string', enum: ['source', 'test', 'types', 'barrel'] },
+          layer: { type: 'string', enum: ['domain', 'application', 'infrastructure', 'presentation', 'test'] },
+          responsibility: { type: 'string', description: 'Responsabilidad técnica concisa del fichero (sin código fuente).' },
+          dependsOnFiles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Rutas exactas de ficheros internos de los que depende este fichero.',
+          },
+          imports: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                from: { type: 'string', description: 'Ruta exacta de fichero interno o nombre de paquete externo.' },
+                sourceType: { type: 'string', enum: ['internal_file', 'external_package', 'builtin'] },
+                ownerComponentId: { type: 'string', description: 'ID del componente propietario si sourceType es internal_file.' },
+                symbols: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      alias: { type: 'string' },
+                      typeOnly: { type: 'boolean' },
+                    },
+                    required: ['name', 'typeOnly'],
+                  },
+                },
+              },
+              required: ['from', 'sourceType', 'symbols'],
+            },
+          },
+          exports: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                kind: { type: 'string', enum: ['interface', 'type', 'class', 'function', 'const', 'enum'] },
+                signature: { type: 'string', description: 'Firma exacta del tipo/función/clase exportada.' },
+                fields: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      type: { type: 'string' },
+                      required: { type: 'boolean' },
+                    },
+                    required: ['name', 'type', 'required'],
+                  },
+                },
+                methods: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      params: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            name: { type: 'string' },
+                            type: { type: 'string' },
+                            optional: { type: 'boolean' },
+                          },
+                          required: ['name', 'type'],
+                        },
+                      },
+                      returnType: { type: 'string' },
+                      async: { type: 'boolean' },
+                    },
+                    required: ['name', 'params', 'returnType'],
+                  },
+                },
+              },
+              required: ['name', 'kind', 'signature'],
+            },
+          },
+          pairedTestPath: { type: 'string', description: 'Ruta del fichero de test emparejado (obligatorio si kind es source).' },
+          sutPath: { type: 'string', description: 'Ruta del fichero bajo prueba (obligatorio si kind es test).' },
+          testCases: {
+            type: 'array',
+            description: 'Casos de prueba obligatorios si kind es test.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                targetSymbol: { type: 'string', description: 'Nombre exacto del símbolo exportado en sutPath.' },
+                scenario: { type: 'string' },
+                expectedOutcome: { type: 'string' },
+                category: { type: 'string', enum: ['nominal', 'edge', 'error'] },
+              },
+              required: ['id', 'targetSymbol', 'scenario', 'expectedOutcome', 'category'],
+            },
+          },
+          constraints: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['path', 'kind', 'layer', 'responsibility', 'dependsOnFiles', 'imports', 'exports'],
+      },
+    },
+    uiComponents: {
+      type: 'array',
+      description: 'Solo si el componente expone interfaz visual UI.',
+      items: {
+        type: 'object',
+        properties: {
+          componentName: { type: 'string' },
+          filePath: { type: 'string' },
+          purpose: { type: 'string' },
+          visualHierarchy: { type: 'string' },
+          props: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                type: { type: 'string' },
+                required: { type: 'boolean' },
+              },
+              required: ['name', 'type', 'required'],
+            },
+          },
+          states: { type: 'array', items: { type: 'string' } },
+          events: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                payloadType: { type: 'string' },
+              },
+              required: ['name', 'payloadType'],
+            },
+          },
+        },
+        required: ['componentName', 'filePath', 'purpose', 'props', 'states', 'events'],
+      },
+    },
+  },
+  required: ['componentId', 'summary', 'files'],
+}
+
+export function getPhase2DesignToolSpecs(isRemediation = false): OpenAiToolSpec[] {
+  if (isRemediation) {
+    return [
+      {
+        type: 'function',
+        function: {
+          name: SUBMIT_FIX_SPEC_TOOL_NAME,
+          description:
+            'Entrega la especificación determinista de remediación en JSON (`ComponentFixSpec`) para un componente replanificado desde Fase 5. Debe preservar los contratos públicos consumidos y detallar cada parche por fichero objetivo sin incluir código fuente.',
+          parameters: {
+            type: 'object',
+            properties: {
+              componentId: { type: 'string' },
+              reason: { type: 'string' },
+              targetFiles: { type: 'array', items: { type: 'string' } },
+              preservedContracts: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    filePath: { type: 'string' },
+                    symbolName: { type: 'string' },
+                    kind: { type: 'string', enum: ['interface', 'type', 'class', 'function', 'const', 'enum'] },
+                    consumerComponentIds: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['filePath', 'symbolName'],
+                },
+              },
+              filePatches: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    filePath: { type: 'string' },
+                    defects: { type: 'array', items: { type: 'string' } },
+                    changesRequired: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['filePath', 'defects', 'changesRequired'],
+                },
+              },
+            },
+            required: ['componentId', 'reason', 'targetFiles', 'filePatches'],
+          },
+        },
+      },
+    ]
+  }
+
+  return [
+    {
+      type: 'function',
+      function: {
+        name: SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+        description:
+          'Entrega la especificación técnica determinista en JSON (`ComponentTechnicalSpec`) del componente. Sustituye por completo la prosa Markdown: define inventario cerrado de ficheros (código + pruebas), imports/exports exactos con firmas, dependencias de ficheros y casos de prueba. Se valida inmediatamente con Zod y reglas estáticas.',
+        parameters: FLAT_SPEC_PARAMETERS_SCHEMA,
+      },
+    },
+  ]
+}
+
+export function getPhase2CoordinatorToolSpecs(): OpenAiToolSpec[] {
+  return [
+    {
+      type: 'function',
+      function: {
+        name: PATCH_COMPONENT_SPEC_TOOL_NAME,
+        description:
+          'Actualiza de forma atómica y validada el contrato JSON (`<compId>.spec.json`) de un componente específico para corregir errores deterministas de alineación, imports, exports, rutas o completitud detectados en Fase 2.2. Se valida con Zod antes de persistirse en disco.',
+        parameters: {
+          type: 'object',
+          properties: {
+            componentId: {
+              type: 'string',
+              description: 'Identificador exacto del componente cuyo contrato JSON se actualiza.',
+            },
+            rationale: {
+              type: 'string',
+              description: 'Motivo breve de la corrección aplicada.',
+            },
+            spec: FLAT_SPEC_PARAMETERS_SCHEMA,
+          },
+          required: ['componentId', 'rationale', 'spec'],
+        },
+      },
+    },
+  ]
+}

@@ -316,7 +316,7 @@ export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
  */
 export function buildPhase2FileSpecDocPath(
   filePath: string,
-  suffix: 'partial.spec.md' | 'fix.spec.md' | 'execution.logs.md',
+  suffix: 'partial.spec.json' | 'fix.spec.json' | 'partial.spec.md' | 'fix.spec.md' | 'execution.logs.md',
   projectRootDir?: string,
 ): string {
   const cleanFile = normalizePosixDir(filePath)
@@ -2455,34 +2455,73 @@ export class ComponentSubagentPool {
     resolvedDependencies: ResolvedDependencyContext[]
   }): Promise<{ path: string; markdown: string }> {
     const partialSpecPath =
-      (params.kind === 'source' && params.task.partial_spec_path?.trim()) ||
-      buildPhase2FileSpecDocPath(params.filePath, 'partial.spec.md', this.enrichment.projectRootDir)
+      ((params.kind === 'source' || params.kind === 'test') && params.task.partial_spec_path?.trim()) ||
+      buildPhase2FileSpecDocPath(params.filePath, 'partial.spec.json', this.enrichment.projectRootDir)
 
     let markdown = ''
     try {
       const existing = await readWorkspaceFile(partialSpecPath)
       const content = existing?.content?.trim() || ''
-      const hasRequiredSections =
-        content.length > 40 &&
-        /funcionalidad/i.test(content) &&
-        /interfaz/i.test(content) &&
-        /consume/i.test(content)
-      if (hasRequiredSections) {
-        markdown = content
+      if (partialSpecPath.toLowerCase().endsWith('.json')) {
+        if (content.startsWith('{')) {
+          JSON.parse(content)
+          markdown = content
+        }
+      } else {
+        const hasRequiredSections =
+          content.length > 40 &&
+          /funcionalidad/i.test(content) &&
+          /interfaz/i.test(content) &&
+          /consume/i.test(content)
+        if (hasRequiredSections) {
+          markdown = content
+        }
       }
     } catch {
       // No existe todavía en disco: se genera y persiste antes de invocar el sub-agente
     }
 
     if (!markdown) {
-      markdown = renderPartialFileSpecMarkdown({
-        filePath: params.filePath,
-        kind: params.kind,
-        task: params.task,
-        mode: params.record.mode,
-        sourcePath: params.record.sourcePath,
-        resolvedDependencies: params.resolvedDependencies,
-      })
+      if (partialSpecPath.toLowerCase().endsWith('.json')) {
+        markdown = JSON.stringify(
+          {
+            schemaVersion: '1.0',
+            generatedAt: new Date().toISOString(),
+            componentId: params.task.id_componente,
+            filePath: params.filePath,
+            kind: params.kind,
+            mode: params.record.mode,
+            responsibility: params.task.responsabilidad_e_invariantes || `Implementar ${params.filePath}`,
+            dependsOnFiles: params.task.depends_on_files || [],
+            imports: params.task.importaciones || [],
+            exportsToDefine: params.task.interfaces_exportadas || [],
+            publicMethods: params.task.metodos_publicos || [],
+            consumedInterfaces: params.task.interfaces_consumidas || [],
+            testCases: params.task.casos_prueba_clave || [],
+            resolvedDependencies: params.resolvedDependencies.map((d) => ({
+              path: d.path,
+              exports: d.exports,
+            })),
+            ...(params.record.mode === 'fix'
+              ? {
+                  errores_a_corregir: params.task.errores_a_corregir,
+                  instrucciones_reparacion: params.task.instrucciones_reparacion,
+                }
+              : {}),
+          },
+          null,
+          2,
+        )
+      } else {
+        markdown = renderPartialFileSpecMarkdown({
+          filePath: params.filePath,
+          kind: params.kind,
+          task: params.task,
+          mode: params.record.mode,
+          sourcePath: params.record.sourcePath,
+          resolvedDependencies: params.resolvedDependencies,
+        })
+      }
       try {
         await writeWorkspaceFileDirect(partialSpecPath, markdown)
       } catch (specErr) {

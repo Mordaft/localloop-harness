@@ -16,6 +16,13 @@ import {
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
 } from '../sdlc/execution/subagent-file-worker'
+import {
+  getPhase2CoordinatorToolSpecs,
+  getPhase2DesignToolSpecs,
+  PATCH_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  SUBMIT_FIX_SPEC_TOOL_NAME,
+} from '../sdlc/contracts/technical-spec-schema'
 import type { SDLCStateType } from '../sdlc-state'
 import { getSkillDefinition } from './skills-tree'
 import type { EngramContextFilter, SkillDefinition } from './types'
@@ -38,9 +45,12 @@ export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
   declare_solution_projects: 'PLANNING',
   create_components_dag: 'PLANNING',
 
-  // Diseño (Fase 1.5 auto-reparación y Fase 2 Implementación)
+  // Diseño (Fase 1.5 auto-reparación y Fase 2 Contratos JSON Deterministas)
   propose_design_options: 'DESIGN',
   propose_project_scaffold: 'DESIGN',
+  [SUBMIT_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
+  [SUBMIT_FIX_SPEC_TOOL_NAME]: 'DESIGN',
+  [PATCH_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
 
   // Desarrollo (Fase 2 Implementación y Fase 5 RCA mediante Sub-Agentes Asíncronos)
   fs_write_file: 'DEVELOPMENT',
@@ -157,6 +167,15 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
   // Herramientas de Sub-Agentes Asíncronos por fichero (Fase 2 Implementación y Fase 5 RCA)
   for (const subSpec of getSubAgentToolSpecs()) {
     map.set(subSpec.function.name, subSpec)
+  }
+
+  // Herramientas de Contratos JSON Deterministas (Fase 2.1 Diseño Técnico y Fase 2.2 Coordinación)
+  for (const specTool of [
+    ...getPhase2DesignToolSpecs(false),
+    ...getPhase2DesignToolSpecs(true),
+    ...getPhase2CoordinatorToolSpecs(),
+  ]) {
+    map.set(specTool.function.name, specTool)
   }
 
   // Herramientas de Modern Web Guidance (engram-ts + Lunr) — condicionadas a stack Web/UI en resolveContext
