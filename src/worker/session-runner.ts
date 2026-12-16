@@ -209,9 +209,18 @@ export function resolveStalledSdlcRecovery(
 
   for (const [id, comp] of Object.entries(rawGraph)) {
     const copy = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
-    if (
+    if (copy.status === 'DESIGN_PENDING_APPROVAL' || copy.status === 'DESIGN_APPROVED') {
+      // Conservar especificaciones ya persistidas o aprobadas por el nodo de coordinación
+      repairCounts[id] = 0
+    } else if (
+      (copy.status === 'IN_BUILD' || copy.status === 'IN_DEVELOPMENT' || copy.status === 'UNIT_TESTING') &&
+      Boolean(copy.specFilePath) &&
+      Boolean(storedValues.phase2DesignApproved)
+    ) {
+      copy.status = 'DESIGN_APPROVED'
+      repairCounts[id] = 0
+    } else if (
       copy.status === 'IN_DESIGN' ||
-      copy.status === 'DESIGN_APPROVED' ||
       copy.status === 'IN_BUILD' ||
       copy.status === 'IN_DEVELOPMENT' ||
       copy.status === 'UNIT_TESTING' ||

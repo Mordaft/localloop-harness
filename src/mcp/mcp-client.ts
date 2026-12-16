@@ -402,11 +402,19 @@ export const ROLE_CAPABILITY_MATRIX: RoleCapabilityProfile[] = [
   },
   {
     roleId: 'ComponentTechnical_Designer',
-    description: 'Fase 2.1 - Diseñador Técnico de Componentes y Contratos',
+    description: 'Fase 2.1 / 2.3 - Diseñador Técnico de Componentes y Orquestador desde Especificación',
     primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'DOCUMENTATION_AND_KNOWLEDGE'],
     secondaryCategories: [],
     usageDirective:
       'Apóyate en las herramientas MCP de arquitectura y documentación (p. ej. Context7 si está validado) para contrastar contratos de librerías oficiales y esquemas antes de fijar el diseño técnico del componente.',
+  },
+  {
+    roleId: 'Design_Coordinator',
+    description: 'Fase 2.2 - Coordinador Global de Diseños Técnicos, Contratos y Requisitos de Plataforma',
+    primaryCategories: ['ARCHITECTURE_AND_LANDSCAPE', 'DOCUMENTATION_AND_KNOWLEDGE'],
+    secondaryCategories: [],
+    usageDirective:
+      'Contrasta todas las especificaciones técnicas generadas en Fase 2.1 frente a la arquitectura de solución y los requisitos de plataforma del scaffolding de Fase 1.5, actualizando selectivamente las especificaciones que requieran armonización en .localloop/[proyecto/]doc/fase-2-diseno-tecnico/.',
   },
   {
     roleId: 'EnterpriseArch_Gatekeeper',

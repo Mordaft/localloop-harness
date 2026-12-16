@@ -173,6 +173,14 @@ export interface TechnicalSpecArtifactRef {
   componentId: string
   projectId?: string
   specFilePath: string
+  /** Ruta de especificación adicional de corrección en remediaciones Fase 5 (`<compId>.fix.spec.md`) */
+  fixSpecFilePath?: string
+  /** Rutas de especificaciones adicionales por fichero en remediaciones Fase 5 (`[file].fix.spec.md`) */
+  fixSpecFilePaths?: string[]
+  /** Rutas de especificaciones parciales generadas antes de invocar cada sub-agente (`[file].partial.spec.md`) */
+  partialSpecPaths?: string[]
+  /** Rutas de logs de ejecución de sub-agentes (`[file].execution.logs.md`) */
+  executionLogPaths?: string[]
   externalDesignFilePath?: string
   specMarkdown?: string
   fileInventory: FileImplementationSpec[]
@@ -271,6 +279,10 @@ export interface ComponentNode {
   projectRootDir?: string
   /** Ruta del fichero revisable de especificación técnica en .localloop/[proyecto/]doc/fase-2-diseno-tecnico/ */
   specFilePath?: string
+  /** Ruta de especificación adicional de corrección (Fase 5 -> Fase 2) */
+  fixSpecFilePath?: string
+  /** Rutas de especificaciones adicionales por fichero (`[file].fix.spec.md`) en remediación Fase 5 */
+  fixSpecFilePaths?: string[]
   /** Inventario cerrado de ficheros y funcionalidades derivadas del Diseño Técnico */
   fileInventory?: FileImplementationSpec[]
   targetPath?: string
@@ -287,6 +299,7 @@ export interface ComponentNode {
     | 'BLOCKED'
     | 'READY'
     | 'IN_DESIGN'
+    | 'DESIGN_PENDING_APPROVAL'
     | 'DESIGN_APPROVED'
     | 'IN_BUILD'
     | 'UNIT_TESTING'
@@ -360,6 +373,7 @@ export interface PersistedFileBuildSpec {
   importaciones?: string | Array<{ from: string; symbols: string[]; type_only?: boolean }>
   interfaces_exportadas?: string | string[]
   metodos_publicos?: string | string[]
+  interfaces_consumidas?: string | string[]
   responsabilidad_e_invariantes?: string
   casos_prueba_clave?: string[]
   limitaciones_lenguaje?: string
@@ -729,6 +743,16 @@ export const SDLCState = Annotation.Root({
   phase2DesignApproved: Annotation<boolean>({
     reducer: (_, next) => next,
     default: () => false,
+  }),
+  /** True cuando todos los componentes activos de la oleada ya tienen su .spec.md (o .fix.spec.md) y esperan al nodo de coordinación global */
+  phase2CoordinationPending: Annotation<boolean>({
+    reducer: (_, next) => next,
+    default: () => false,
+  }),
+  /** Ruta en disco del último acta de coordinación de diseños de Fase 2 */
+  phase2CoordinationReportPath: Annotation<string | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
   }),
   phase1_5ScaffoldingCompleted: Annotation<boolean>({
     reducer: (_, next) => next,

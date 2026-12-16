@@ -138,8 +138,19 @@ const NODE_METADATA: Record<
     phase: '3_COMPONENT_CONSTRUCTION',
     defaultKind: 'planned',
   },
+  phase2_design_component: {
+    label: 'Fase 2.1: Especificación Técnica',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'planned',
+    isComponentScoped: true,
+  },
+  phase2_coordinate_designs: {
+    label: 'Fase 2.2: Coordinación Global de Diseños',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'planned',
+  },
   phase2_implement_component: {
-    label: 'Fase 2: Implementación (Sub-Agentes)',
+    label: 'Fase 2.3: Construcción (Sub-Agentes)',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
     isComponentScoped: true,
@@ -410,6 +421,18 @@ export function withActivityTimeline<TState extends SDLCStateType>(
         summary = result.pendingPhase2GatekeeperHitl
           ? `Esperando decisión humana sobre deuda técnica o instrucciones para ${effectiveCompId}.`
           : `Decisión HITL de Gatekeeper procesada para ${effectiveCompId}.`
+      } else if (nodeName === 'phase2_design_component' && effectiveCompId) {
+        summary = `Especificación técnica persistida en disco para ${effectiveCompId} (en espera de coordinación global).`
+      } else if (nodeName === 'phase2_coordinate_designs') {
+        summary = result.phase2CoordinationReportPath
+          ? `Diseños coordinados y aprobados (${result.phase2CoordinationReportPath}).`
+          : 'Coordinación global de diseños completada y aprobada.'
+      } else if (nodeName === 'phase2_implement_component' && effectiveCompId) {
+        const implComp = result.componentsGraph?.[effectiveCompId]
+        summary =
+          implComp?.status === 'FAILED'
+            ? `Construcción desde .spec.md fallida para ${effectiveCompId}.`
+            : `Construcción desde .spec.md completada vía sub-agentes para ${effectiveCompId}.`
       } else if (nodeName === 'phase2_technical_design' && effectiveCompId) {
         if (attempt > 1) {
           kind = 'remediation'
@@ -546,6 +569,8 @@ function mapComponentStatusToActivityStatus(status: ComponentNode['status']): Sd
     case 'IN_BUILD':
     case 'UNIT_TESTING':
       return 'running'
+    case 'DESIGN_PENDING_APPROVAL':
+      return 'waiting'
     default:
       return 'planned'
   }
@@ -1080,7 +1105,7 @@ export function buildLiveSdlcTimeline(
             e.nodeName === 'phase3_unit_tests',
         )
 
-        // Proyectar la actividad estándar unificada de Fase 2 (Diseño + Sub-Agentes) por componente
+        // Proyectar las 2 actividades coordinadas de Fase 2 por componente (2.1 Especificación + 2.3 Construcción desde .spec.md)
         // (preservando las 4 sub-etapas únicamente para sesiones históricas con trazas legacy).
         const standardSteps: Array<{ nodeName: string; label: string; phase: SdlcPhase }> = hasLegacyCompTraces
           ? [
@@ -1091,8 +1116,13 @@ export function buildLiveSdlcTimeline(
             ]
           : [
               {
+                nodeName: 'phase2_design_component',
+                label: 'F2.1 · Especificación (.spec.md)',
+                phase: '2_TECHNICAL_DESIGN_GATE',
+              },
+              {
                 nodeName: 'phase2_implement_component',
-                label: 'F2 · Implementación (Diseño + Sub-Agentes)',
+                label: 'F2.3 · Construcción (Sub-Agentes)',
                 phase: '2_TECHNICAL_DESIGN_GATE',
               },
             ]
@@ -1101,24 +1131,34 @@ export function buildLiveSdlcTimeline(
           const alreadyRecorded = compEntries.some(
             (e) =>
               e.nodeName === step.nodeName ||
-              (step.nodeName === 'phase2_implement_component' && e.nodeName === 'phase2_technical_design'),
+              (step.nodeName === 'phase2_design_component' && e.nodeName === 'phase2_technical_design'),
           )
           if (!alreadyRecorded) {
             const isVerifiedFallback = comp.status === 'VERIFIED'
+            const isSpecCompleted =
+              step.nodeName === 'phase2_design_component' &&
+              (comp.status === 'DESIGN_PENDING_APPROVAL' ||
+                comp.status === 'DESIGN_APPROVED' ||
+                comp.status === 'IN_BUILD' ||
+                comp.status === 'UNIT_TESTING' ||
+                comp.status === 'VERIFIED')
             const isNextActive =
               !isVerifiedFallback &&
               activeComponentId === comp.id &&
-              (step.nodeName === 'phase2_implement_component'
-                ? comp.status === 'IN_BUILD' || comp.status === 'IN_DESIGN' || comp.status === 'READY'
-                : (step.nodeName === 'phase2_technical_design' && comp.status === 'IN_DESIGN') ||
-                  (step.nodeName === 'phase2_gatekeeper' && comp.status === 'DESIGN_APPROVED') ||
-                  (step.nodeName === 'phase3_implement_component' && comp.status === 'IN_BUILD') ||
-                  (step.nodeName === 'phase3_unit_tests' && comp.status === 'UNIT_TESTING'))
-            const stepStatus: SdlcActivityStatus = isVerifiedFallback
-              ? 'completed'
-              : isNextActive
-                ? 'running'
-                : 'planned'
+              (step.nodeName === 'phase2_design_component'
+                ? comp.status === 'IN_DESIGN' || comp.status === 'READY'
+                : step.nodeName === 'phase2_implement_component'
+                  ? comp.status === 'IN_BUILD' || comp.status === 'DESIGN_APPROVED'
+                  : (step.nodeName === 'phase2_technical_design' && comp.status === 'IN_DESIGN') ||
+                    (step.nodeName === 'phase2_gatekeeper' && comp.status === 'DESIGN_APPROVED') ||
+                    (step.nodeName === 'phase3_implement_component' && comp.status === 'IN_BUILD') ||
+                    (step.nodeName === 'phase3_unit_tests' && comp.status === 'UNIT_TESTING'))
+            const stepStatus: SdlcActivityStatus =
+              isVerifiedFallback || isSpecCompleted
+                ? 'completed'
+                : isNextActive
+                  ? 'running'
+                  : 'planned'
             const geom = computeBarGeometry(
               undefined,
               undefined,
@@ -1210,6 +1250,37 @@ export function buildLiveSdlcTimeline(
           children,
         })
       })
+
+      // Carril del Nodo de Coordinación Global de Diseños (Fase 2.2)
+      const coordEntries = iterEntries.filter((e) => e.nodeName === 'phase2_coordinate_designs')
+      const anyPendingApproval = compsForIteration.some((c) => c.status === 'DESIGN_PENDING_APPROVAL')
+      if (
+        coordEntries.length > 0 ||
+        safeState.phase2CoordinationPending ||
+        anyPendingApproval ||
+        (iter === 1 && effectiveComponents.length > 0)
+      ) {
+        const coordStatus: SdlcActivityStatus =
+          coordEntries.length > 0
+            ? coordEntries[coordEntries.length - 1].status
+            : safeState.phase2CoordinationPending
+              ? 'running'
+              : safeState.phase2DesignApproved && !anyPendingApproval
+                ? 'completed'
+                : 'planned'
+        addPhaseLane(
+          `iter${iter}:phase2_coordination`,
+          'Fase 2.2 · Coordinación Global de Diseños',
+          safeState.phase2CoordinationReportPath
+            ? `Acta: ${safeState.phase2CoordinationReportPath}`
+            : 'Revisión y armonización de contratos, integraciones, arquitectura y requisitos de plataforma',
+          '2_TECHNICAL_DESIGN_GATE',
+          coordEntries,
+          coordStatus,
+          Math.max(2, compsForIteration.length + 2),
+          compsForIteration.length + 6,
+        )
+      }
     }
 
     // Fase 3: QA Tester & Builder (global, posterior a todas las implementaciones de Fase 2)

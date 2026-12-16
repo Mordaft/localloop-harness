@@ -1095,6 +1095,7 @@ ${
     phaseEphemeralContext: {},
     messages: [...state.messages, resilienceMsg],
     currentPhase: nextTechnicalPhase,
+    ...(hasUnimplementedComponents ? { phase2CoordinationPending: false, phase2DesignApproved: false } : {}),
     activeComponentId: null,
     activeSkill: nextTechnicalSkill,
   }

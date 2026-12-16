@@ -3,8 +3,11 @@ import type { SDLCStateType } from '../src/agent/sdlc-state'
 import {
   formatPhase2GatekeeperHitlSubmission,
   MAX_PHASE2_GATEKEEPER_AUTO_RETRIES,
+  node_phase2_coordinate_designs,
+  node_phase2_design_component,
   node_phase2_gatekeeper,
   node_phase2_gatekeeper_hitl,
+  node_phase2_implement_component,
   node_phase2_technical_design,
   parsePhase2GatekeeperHitlUserResponse,
 } from '../src/agent/sdlc/nodes/phase2-design'
@@ -116,18 +119,46 @@ function createPhase2BaseState(overrides?: Partial<SDLCStateType>): SDLCStateTyp
 async function runTests() {
   console.log('=== Tests Fase 2: Diseño Técnico (2.1), Gatekeeper Breve (2.2) y HITL de Conflictos ===')
 
-  // 1) Fase 2 unificada (Implementación) emite su diseño + resumen de sub-agentes, guarda specMarkdown y extrae Digest
+  // 1) Fase 2 en 3 etapas: 2.1 Especificación (.spec.md -> DESIGN_PENDING_APPROVAL) -> 2.2 Coordinación (DESIGN_APPROVED) -> 2.3 Construcción (VERIFIED + Digest)
   {
     const baseState = createPhase2BaseState()
-    const res21 = await node_phase2_technical_design(baseState)
-    assert.ok(res21.messages && res21.messages.length === 1, 'Fase 2 debe emitir el diseño técnico y resumen de implementación en state.messages')
+    const res21 = await node_phase2_design_component(baseState)
+    assert.ok(res21.messages && res21.messages.length === 1, 'Fase 2.1 debe emitir el diseño técnico en state.messages')
     const msg21 = String(res21.messages[0].content || '')
-    assert.ok(msg21.includes('Fase 2.1: Diseño Técnico'), 'El mensaje de Fase 2 debe incluir la especificación técnica')
-    assert.ok(res21.technicalSpecArtifacts?.comp_orders?.specMarkdown, 'Fase 2 debe guardar specMarkdown')
-    assert.strictEqual(res21.componentsGraph?.comp_orders?.status, 'VERIFIED', 'Fase 2 unificada completa la implementación del componente')
-    assert.ok(res21.componentInterfaceDigests?.comp_orders, 'Fase 2 debe extraer ComponentInterfaceDigest al cierre')
-    assert.strictEqual(res21.activeSkill, 'ComponentTechnical_Designer', 'Fase 2 unificada no activa Gatekeeper')
-    console.log('✓ 1. Fase 2 unificada publica especificación, genera ficheros y extrae ComponentInterfaceDigest')
+    assert.ok(msg21.includes('Fase 2.1: Diseño Técnico'), 'El mensaje de Fase 2.1 debe incluir la especificación técnica')
+    assert.ok(res21.technicalSpecArtifacts?.comp_orders?.specMarkdown, 'Fase 2.1 debe guardar specMarkdown')
+    assert.strictEqual(
+      res21.componentsGraph?.comp_orders?.status,
+      'DESIGN_PENDING_APPROVAL',
+      'Fase 2.1 debe dejar el componente en DESIGN_PENDING_APPROVAL a la espera del nodo de coordinación',
+    )
+    assert.strictEqual(res21.activeSkill, 'ComponentTechnical_Designer')
+
+    const stateAfter21: SDLCStateType = {
+      ...baseState,
+      ...res21,
+      messages: res21.messages || [],
+    }
+    const resCoord = await node_phase2_coordinate_designs(stateAfter21)
+    assert.strictEqual(
+      resCoord.componentsGraph?.comp_orders?.status,
+      'DESIGN_APPROVED',
+      'El nodo de coordinación debe aprobar automáticamente el componente a DESIGN_APPROVED',
+    )
+
+    const stateAfterCoord: SDLCStateType = {
+      ...stateAfter21,
+      ...resCoord,
+      activeComponentId: 'comp_orders',
+    }
+    const res23 = await node_phase2_implement_component(stateAfterCoord)
+    assert.strictEqual(
+      res23.componentsGraph?.comp_orders?.status,
+      'VERIFIED',
+      'Fase 2.3 debe completar la construcción del componente desde el .spec.md',
+    )
+    assert.ok(res23.componentInterfaceDigests?.comp_orders, 'Fase 2.3 debe extraer ComponentInterfaceDigest al cierre')
+    console.log('✓ 1. Fase 2 (2.1 Especificación -> 2.2 Coordinación -> 2.3 Construcción) persiste spec, coordina, construye y extrae Digest')
   }
 
   // 2) Fase 2.2 (fallback) emite un dictamen BREVE de validación sin volcar especificación/YAML/diagramas

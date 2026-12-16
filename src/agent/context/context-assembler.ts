@@ -40,7 +40,7 @@ export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOO
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
    - Fase 1 (Planificación de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente, definir contratos/interfaces, definir estructuras de datos o crear/definir carpetas de proyectos. Su alcance se limita exclusivamente a planificar las fases posteriores: proyectos (añadiendo su tecnología específica si aplica), módulos y componentes justificando para qué se define cada elemento, sus relaciones y el orden lógico de implementación (DAG Fin-Inicio en Mermaid \`graph TD\`). Su aprobación HITL es únicamente formal (coherencia y completitud), sin solicitar ejecuciones.
    - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), (C) build básico inicial mediante HITL obligatorio analizando la salida completa, y (D) análisis automático de los ficheros de configuración generados para congelar las reglas de codificación y pruebas del proyecto en \`[S5]\` (exclusivo para Fase 3). Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
-   - Fase 2 (Implementación por Componente): Diseña la especificación técnica (persistida en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\`) e invoca obligatoriamente la herramienta asíncrona \`sub_agent\` por CADA fichero necesario (código + pruebas unitarias) sin límite de llamadas, sincronizando al final con \`sub_agent_working\` (timeout 30s) hasta confirmar \`pending === 0\` y completitud total del diseño. TERMINANTEMENTE PROHIBIDO pegar código fuente en la conversación.
+   - Fase 2 (Diseño, Coordinación Global e Implementación por Componente): Se ejecuta en 3 etapas estrictas respetando el orden DAG Fin-Inicio: (2.1) por cada componente se genera y persiste inmediatamente su especificación técnica (\`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/<compId>.spec.md\`, o \`[file].fix.spec.md\` en remediaciones de Fase 5) dejando el componente en espera de aprobación; (2.2) un nodo de coordinación global analiza y actualiza todas las especificaciones frente a la arquitectura de solución, los requisitos de plataforma del scaffolding (Fase 1.5) y el rigor de contratos/integraciones/dependencias; (2.3) en el mismo orden DAG cada componente lee su \`.spec.md\` aprobado desde disco, genera y persiste \`[file].partial.spec.md\` por cada fichero (funcionalidad y prueba unitaria) antes de invocar \`sub_agent\` y sincronizar con \`sub_agent_working\`, registrando trazas de ejecución exclusivamente en \`[file].execution.logs.md\` sin contaminar los ficheros de especificaciones. TERMINANTEMENTE PROHIBIDO pegar código fuente en la conversación.
    - Fase 3 (QA Tester & Builder — Global tras toda la Fase 2): Resuelve e instala dependencias estándar modificando únicamente archivos de compilación/manifiestos vía Tether (ej. \`package.json\`, \`requirements.txt\`, \`pyproject.toml\`, \`go.mod\`), consigue un build limpio global y ejecuta todas las pruebas unitarias generando un Informe QA & Build para Fase 4. TERMINANTEMENTE PROHIBIDO modificar ficheros fuente de la aplicación o ficheros de pruebas unitarias para solucionar errores.
    - Fase 4 (Evaluación, E2E y Decisión HITL): Evalúa el informe de Fase 3 (+ E2E): si todo pasa, entra en HITL de cierre formal; si hay errores recuperables (hasta 2 ciclos), reconduce a Fase 5; si tras 2 ciclos persisten errores, entra en HITL de resolución manual. Solo lectura sobre el código fuente.
    - Fase 5 (RCA & Resolución de Errores — Simétrica a Fase 2): Analiza el informe de errores de Fase 3/4, diseña la resolución indicando qué arreglar en cada fichero con error e invoca \`sub_agent\` (\`mode: "fix"\`) + \`sub_agent_working\` hasta completar las correcciones, retornando después a Fase 3 para revalidar.
@@ -496,6 +496,113 @@ export function resolveProjectCodingRulesMap(
     }
   }
   return merged
+}
+
+/**
+ * Formatea los requisitos de plataforma, estructura de scaffolding y reglas de codificación/pruebas
+ * generados en Fase 1.5 para su inyección en [U3] de Fase 2.1 (Diseño) y Fase 2.2 (Coordinación)
+ * sin alterar el prefijo fijo cacheado `[S1]+[S2]+[S3]+[S4]` de Fase 2.
+ */
+export function formatPlatformScaffoldingRequirementsMarkdown(
+  state: Partial<SDLCStateType>,
+  projectIdFilter?: string,
+): string {
+  const projects = state.projects || []
+  const rulesMap = resolveProjectCodingRulesMap(state)
+  const targetProjects = projectIdFilter
+    ? projects.filter(
+        (p) =>
+          p.projectId === projectIdFilter ||
+          p.rootDir === projectIdFilter ||
+          p.name === projectIdFilter,
+      )
+    : projects
+
+  const blocks: string[] = []
+  const renderedRuleIds = new Set<string>()
+
+  for (const proj of targetProjects) {
+    const lines: string[] = [
+      `### Proyecto \`${proj.projectId}\` (${proj.name})`,
+      `- **Raíz:** \`${proj.rootDir}\` | **Fuente:** \`${proj.sourceDirectory || 'src'}\` | **Tests:** \`${proj.testDirectory || 'tests'}\``,
+      `- **Stack / Runtime:** ${proj.frameworkTitle} (\`${proj.runtime}\`, arquetipo \`${proj.archetype}\`${proj.packageManager ? `, PM: \`${proj.packageManager}\`` : ''})`,
+    ]
+    if (proj.buildCmd || proj.testCmd) {
+      lines.push(
+        `- **Comandos verificados:** build=\`${proj.buildCmd || 'N/A'}\` | test=\`${proj.testCmd || 'N/A'}\`${proj.coverageCmd ? ` | coverage=\`${proj.coverageCmd}\`` : ''}`,
+      )
+    }
+    if (proj.wbsDirectories && proj.wbsDirectories.length > 0) {
+      lines.push(`- **Carpetas scaffolding WBS:** ${proj.wbsDirectories.map((d) => `\`${d}\``).join(', ')}`)
+    }
+    if (proj.externalInterfaces && proj.externalInterfaces.length > 0) {
+      lines.push(
+        `- **Interfaces externas declaradas:** ${proj.externalInterfaces.map((e) => `${e.name} (${e.standard}${e.specPath ? `: ${e.specPath}` : ''})`).join('; ')}`,
+      )
+    }
+    const rules = rulesMap[proj.projectId] || proj.codingRules
+    if (rules) {
+      renderedRuleIds.add(rules.projectId)
+      if (rules.applicable) {
+        if (rules.sourceConfigFiles.length > 0) {
+          lines.push(`- **Configs de plataforma analizadas:** ${rules.sourceConfigFiles.map((f) => `\`${f}\``).join(', ')}`)
+        }
+        if (rules.compilerAndLanguageRules.length > 0) {
+          lines.push(`- **Reglas de compilador y lenguaje:** ${rules.compilerAndLanguageRules.join(' | ')}`)
+        }
+        if (rules.forbiddenPatterns.length > 0) {
+          lines.push(`- **Patrones prohibidos:** ${rules.forbiddenPatterns.join(' | ')}`)
+        }
+        if (rules.moduleAndImportConventions.length > 0) {
+          lines.push(`- **Convenciones de módulos e imports:** ${rules.moduleAndImportConventions.join(' | ')}`)
+        }
+        if (rules.lintAndQualityRules.length > 0) {
+          lines.push(`- **Reglas de linting y calidad:** ${rules.lintAndQualityRules.join(' | ')}`)
+        }
+        if (rules.testingRules.length > 0) {
+          lines.push(`- **Requisitos de pruebas unitarias:** ${rules.testingRules.join(' | ')}`)
+        }
+      } else if (rules.summary) {
+        lines.push(`- **Reglas de plataforma:** ${rules.summary}`)
+      }
+    }
+    blocks.push(lines.join('\n'))
+  }
+
+  for (const [pid, rules] of Object.entries(rulesMap)) {
+    if (renderedRuleIds.has(pid)) continue
+    if (projectIdFilter && pid !== projectIdFilter && rules.projectRootDir !== projectIdFilter) continue
+    if (!rules.applicable) continue
+    const lines: string[] = [
+      `### Reglas de Plataforma \`${pid}\` (${rules.stackTitle})`,
+      ...(rules.compilerAndLanguageRules.length > 0
+        ? [`- **Compilador y lenguaje:** ${rules.compilerAndLanguageRules.join(' | ')}`]
+        : []),
+      ...(rules.forbiddenPatterns.length > 0
+        ? [`- **Patrones prohibidos:** ${rules.forbiddenPatterns.join(' | ')}`]
+        : []),
+      ...(rules.moduleAndImportConventions.length > 0
+        ? [`- **Módulos e imports:** ${rules.moduleAndImportConventions.join(' | ')}`]
+        : []),
+      ...(rules.testingRules.length > 0
+        ? [`- **Pruebas unitarias:** ${rules.testingRules.join(' | ')}`]
+        : []),
+    ]
+    blocks.push(lines.join('\n'))
+  }
+
+  if (blocks.length === 0 && state.projectScaffold) {
+    const sc = state.projectScaffold
+    blocks.push(
+      `### Plataforma Scaffolding Base (${sc.frameworkTitle})\n` +
+        `- **Runtime:** \`${sc.runtime}\` | **Arquetipo:** \`${sc.archetype}\` | **Extensión:** \`${sc.fileExtension || 'ts'}\`\n` +
+        `- **Directorios:** componentes=\`${sc.componentDirectory}\`, servicios=\`${sc.serviceDirectory}\`, tests=\`${sc.testDirectory}\`\n` +
+        `- **Runner unitario:** \`${sc.testing?.unitTestRunner || 'N/A'}\` | **Build:** \`${sc.lifecycle?.buildCmd || 'N/A'}\` | **Test:** \`${sc.lifecycle?.testCmd || 'N/A'}\``,
+    )
+  }
+
+  if (blocks.length === 0) return ''
+  return `[REQUISITOS DE PLATAFORMA Y SCAFFOLDING GENERADOS EN FASE 1.5]\n${blocks.join('\n\n')}`
 }
 
 /**

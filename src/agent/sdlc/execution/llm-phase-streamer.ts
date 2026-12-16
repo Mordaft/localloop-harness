@@ -285,6 +285,8 @@ export async function streamLlmPhase(params: {
   subagentFiles?: GeneratedComponentFile[]
   subagentTaskSpecsByPath?: Record<string, SubagentFileTaskInput>
   subagentSummaryLines?: string[]
+  subagentPartialSpecPaths?: string[]
+  subagentExecutionLogPaths?: string[]
   usedFallback?: boolean
   tokenUsage: {
     promptTokens: number
@@ -297,7 +299,7 @@ export async function streamLlmPhase(params: {
   let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
-  const maxToolIterations = Math.min(10, Math.max(1, params.maxToolIterations ?? 4))
+  const maxToolIterations = Math.min(16, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
@@ -809,7 +811,11 @@ export async function streamLlmPhase(params: {
             if (blockedByGuardrail) {
               hasIterativeQueryTool = true
             }
-            if (!blockedByGuardrail && targetToolName === 'fs_write_file' && sdlcPhase === '3_COMPONENT_CONSTRUCTION') {
+            if (
+              !blockedByGuardrail &&
+              targetToolName === 'fs_write_file' &&
+              (sdlcPhase === '3_COMPONENT_CONSTRUCTION' || sdlcPhase === '2_TECHNICAL_DESIGN_GATE')
+            ) {
               const rawP = tc.args.path ?? tc.args.filePath ?? tc.args.file
               const cleanP = sanitizeWorkspacePath(rawP)
               const rawC = typeof tc.args.content === 'string' ? tc.args.content : JSON.stringify(tc.args.content ?? '')
@@ -1154,7 +1160,7 @@ export async function streamLlmPhase(params: {
               conversationMessages.push({
                 role: 'user',
                 content:
-                  'Todos los sub-agentes ya completaron sus ficheros sin fallos (`pending === 0`, `failed === 0`). NO leas más ficheros con `fs_read_file` ni relances auditorías manuales aquí: la compilación real (`tsc`) y las pruebas (`vitest`) se ejecutan automáticamente en la Fase 3 siguiente. Emite AHORA la especificación técnica final en Markdown para cerrar la Fase 2.',
+                  'Todos los sub-agentes ya completaron sus ficheros sin fallos (`pending === 0`, `failed === 0`). NO leas más ficheros con `fs_read_file` ni relances auditorías manuales aquí: la compilación real (`tsc`) y las pruebas (`vitest`) se ejecutan automáticamente en la Fase 3 siguiente. Emite AHORA un breve resumen de ejecución en Markdown para cerrar la construcción de este componente (sin alterar los ficheros `.spec.md`).',
               })
               trace('subagent.orchestrator.nudge_close_after_completion', {
                 phaseName,
@@ -1213,9 +1219,11 @@ export async function streamLlmPhase(params: {
         }
         const isPhase3CodeStep =
           sdlcPhase === '3_COMPONENT_CONSTRUCTION' && effectiveRoleId === 'Component_Implementer'
+        const isPhase2Step = sdlcPhase === '2_TECHNICAL_DESIGN_GATE'
         const cliTool = findCliExecutionTool(mcpReport)
         if (
           !isPhase3CodeStep &&
+          !isPhase2Step &&
           cliTool &&
           iteration === 0 &&
           allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file')
@@ -1240,10 +1248,14 @@ export async function streamLlmPhase(params: {
 
     // Si hubo sub-agentes lanzados en este turno, asegurar drenaje completo y recolectar ficheros escritos
     let subagentFiles: GeneratedComponentFile[] = []
+    let subagentPartialSpecPaths: string[] = []
+    let subagentExecutionLogPaths: string[] = []
     const activePool = subagentPool as ComponentSubagentPool | null
     if (activePool) {
       const drained = await activePool.drainAndCollectFiles()
       subagentFiles = drained.files
+      subagentPartialSpecPaths = drained.partialSpecPaths
+      subagentExecutionLogPaths = drained.executionLogPaths
       for (const sf of drained.files) {
         subagentDeliverables.push({
           taskId: `subagent_${sf.path}`,
@@ -1285,7 +1297,7 @@ export async function streamLlmPhase(params: {
     if (
       (accumulatedContent.trim().length === 0 || exhaustedOnToolsWithoutReport) &&
       allExecutedToolCalls.length > 0 &&
-      !hasWrittenFile &&
+      (!hasWrittenFile || effectiveRoleId === 'Design_Coordinator') &&
       !hasTerminalDecisionTool
     ) {
       conversationMessages.push({
@@ -1433,6 +1445,8 @@ export async function streamLlmPhase(params: {
         subagentFiles,
         subagentTaskSpecsByPath: getActiveSubagentPool()?.getTaskSpecsByPath() || {},
         subagentSummaryLines: collectedSubagentSummaryLines,
+        subagentPartialSpecPaths,
+        subagentExecutionLogPaths,
         usedFallback: false,
         tokenUsage: {
           promptTokens: totalPhasePromptTokens,
@@ -1524,6 +1538,8 @@ export async function streamLlmPhase(params: {
     subagentFiles: [],
     subagentTaskSpecsByPath: {},
     subagentSummaryLines: [],
+    subagentPartialSpecPaths: [],
+    subagentExecutionLogPaths: [],
     usedFallback: true,
     tokenUsage: {
       promptTokens: fallbackPromptTokens,

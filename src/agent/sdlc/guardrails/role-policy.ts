@@ -5,6 +5,7 @@ export type WriteScopeKind =
   | 'NONE'
   | 'LOCALLOOP_ARCH_DOCS'
   | 'LOCALLOOP_TECH_SPECS'
+  | 'LOCALLOOP_PHASE2_SPECS_ONLY'
   | 'SCAFFOLD_PROJECT_BASE'
   | 'QA_BUILD_MANIFESTS_ONLY'
   | 'DEVELOPER_CODE_AND_TESTS'
@@ -205,7 +206,16 @@ export const ROLE_GUARDRAIL_POLICIES: Record<string, RoleGuardrailPolicy> = {
     allowAutomatedTestCodeInLlmOutput: false,
     allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
     description:
-      'Fase 2 Implementación: diseña la especificación técnica del componente bajo .localloop/ y despacha obligatoriamente la tool asíncrona sub_agent por cada fichero necesario (código + test) sin volcar código en la conversación.',
+      'Fase 2 Diseño y Orquestación: genera y persiste la especificación técnica (.spec.md / .fix.spec.md) bajo .localloop/[proyecto/]doc/fase-2-diseno-tecnico/ y, tras la coordinación global, orquesta desde el .spec.md en disco generando [file].partial.spec.md e invocando sub_agent por fichero sin volcar código en la conversación.',
+  },
+  Design_Coordinator: {
+    roleId: 'Design_Coordinator',
+    writeScope: 'LOCALLOOP_PHASE2_SPECS_ONLY',
+    allowSourceCodeInLlmOutput: false,
+    allowAutomatedTestCodeInLlmOutput: false,
+    allowedFenceLanguages: SPEC_ALLOWED_FENCE_LANGUAGES,
+    description:
+      'Fase 2 Coordinación de Diseños: audita todas las especificaciones en .localloop/[proyecto/]doc/fase-2-diseno-tecnico/ frente a la arquitectura de solución y los requisitos de plataforma del scaffolding, actualiza selectivamente solo los .spec.md/.fix.spec.md que necesiten armonización y emite el acta de coordinación. 0 líneas de código fuente.',
   },
   EnterpriseArch_Gatekeeper: {
     roleId: 'EnterpriseArch_Gatekeeper',
@@ -425,6 +435,20 @@ export function evaluateFileWritePolicy(params: FileWritePolicyCheckParams): Fil
         normalizedPath,
         policyApplied: scope,
         reason: `Guardrail Fase 1 (Arquitectura de Solución): prohibido escribir código fuente o fuera de ".localloop/[proyecto/]doc/fase-1-arquitectura/" o ".localloop/[proyecto/]doc/specs/" (ruta rechazada: "${normalizedPath}").`,
+      }
+    }
+    return { allowed: true, normalizedPath, policyApplied: scope }
+  }
+
+  if (scope === 'LOCALLOOP_PHASE2_SPECS_ONLY') {
+    const inPhase2Specs =
+      lower.startsWith('.localloop/') && lower.includes('/fase-2-diseno-tecnico/')
+    if (!inPhase2Specs || !SPEC_DOC_EXT_RE.test(lower) || isSourceCodeFilePath(lower)) {
+      return {
+        allowed: false,
+        normalizedPath,
+        policyApplied: scope,
+        reason: `Guardrail Fase 2 (Coordinador de Diseños): solo se permite escribir/actualizar especificaciones (.md/.yaml/.json) estrictamente dentro de ".localloop/[proyecto/]doc/fase-2-diseno-tecnico/" (ruta rechazada: "${normalizedPath}").`,
       }
     }
     return { allowed: true, normalizedPath, policyApplied: scope }

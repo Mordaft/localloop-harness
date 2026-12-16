@@ -92,6 +92,7 @@ export const SKILL_TREE: SkillBranch[] = [
           'engram_search',
           'fs_read_file',
           'fs_list_dir',
+          'fs_write_file',
           'search_web_guidance',
           'read_web_guidance_doc',
           'propose_design_options',
@@ -103,7 +104,22 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 (Implementación) del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO pegues bloques de código fuente ejecutable en la conversación. Tu flujo obligatorio en esta fase es: (1) definir el diseño técnico detallado del componente (inventario cerrado de ficheros de código y pruebas, contratos, firmas e invariantes), (2) invocar obligatoriamente la herramienta asíncrona \`sub_agent\` por CADA fichero identificado como necesario (puedes lanzar múltiples llamadas en paralelo sin límite), proporcionando rutas relativas de código/test, importaciones, interfaces a exportar, métodos públicos, invariantes y casos de prueba clave, (3) al terminar todas las invocaciones, llamar a \`sub_agent_working\` con \`id_componente\` (si devuelve pending > 0 por timeout de 30s, volver a invocarla hasta que pending === 0), y (4) cuando pending === 0, verificar que TODOS los ficheros del diseño se han implementado correctamente o volver a invocar \`sub_agent\` para completar lo que falte antes de dar por finalizada la tarea.`,
+          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`). GUARDRAIL ESTRICTO: NO pegues bloques de código fuente ejecutable en la conversación. En modo especificación (Fase 2.1) redactas y persistes la especificación técnica (.spec.md o .fix.spec.md) dejando el componente pendiente de coordinación global; en modo construcción (Fase 2.3) lees la especificación aprobada en disco, generas el encargo exacto [file].partial.spec.md por cada fichero (funcionalidad y prueba unitaria) e invocas obligatoriamente \`sub_agent\` + \`sub_agent_working\` hasta \`pending === 0\` sin mezclar trazas de ejecución en los ficheros de especificaciones.`,
+      },
+      {
+        id: 'Design_Coordinator',
+        branch: 'branch_2_design',
+        name: 'Coordinador Global de Diseños Técnicos',
+        title: 'Fase 2.2 — Coordinación, Armonización y Aprobación de Especificaciones',
+        description:
+          'Audita y armoniza todas las especificaciones técnicas (.spec.md / .fix.spec.md) antes de la construcción para garantizar coherencia con la arquitectura de solución, los requisitos de plataforma del scaffolding y el rigor de contratos, integraciones y dependencias.',
+        allowedTools: ['fs_read_file', 'fs_list_dir', 'fs_write_file', 'engram_search'],
+        resolveEngramFilter: () => ({
+          scope: 'project_planning',
+          tags: ['technical_spec', 'contracts', 'coordination', 'scaffolding'],
+        }),
+        buildSystemPrompt: () =>
+          `[SKILL: Design_Coordinator] Eres el Coordinador Global de Diseños Técnicos de LocalLoop (Fase 2.2). Tu responsabilidad es analizar de forma holística todas las especificaciones técnicas persistidas en \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\` ANTES de iniciar la construcción por sub-agentes. Verifica estrictamente: (1) cumplimiento con la arquitectura de solución y las directrices fijadas en Fase 0 (\`[S3]\`) y Fase 1 (\`[S4]\`), (2) cumplimiento con los requisitos de plataforma, estructura y reglas de compilación/pruebas generadas en el scaffolding de Fase 1.5, y (3) rigor y coherencia total entre contratos, integraciones, rutas, símbolos exportados/consumidos y dependencias entre todos los componentes. Usa \`fs_read_file\` y \`fs_write_file\` (acotado estrictamente a \`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/\`) para actualizar únicamente las especificaciones que necesiten ajustes y emite un acta clara de coordinación aprobando los diseños. GUARDRAIL ESTRICTO: 0 líneas de código fuente ejecutable.`,
       },
       {
         id: 'EnterpriseArch_Gatekeeper',

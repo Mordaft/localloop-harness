@@ -13,6 +13,8 @@ import {
   node_phase1_confirm_framework,
   node_phase1_5_scaffolding,
   node_component_scheduler,
+  node_phase2_design_component,
+  node_phase2_coordinate_designs,
   node_phase2_implement_component,
   node_phase3_qa_builder,
   node_phase3_assisted_execution,
@@ -45,8 +47,11 @@ const workflow = new StateGraph(SDLCState)
   // Nodo Fase 1.5: Scaffolding por Proyecto (Generador Automático, Estructura WBS y Build Base)
   .addNode('phase1_5_scaffolding', withActivityTimeline('phase1_5_scaffolding', node_phase1_5_scaffolding))
 
-  // Despachador de Componentes (Fin-Inicio) y Fase 2 Implementación (Diseño + Sub-Agentes Asíncronos)
+  // Despachador de Componentes (Fin-Inicio) y Fase 2 en 3 etapas:
+  // 2.1 Especificación por componente (.spec.md / .fix.spec.md) -> 2.2 Coordinación Global de Diseños -> 2.3 Construcción desde disco vía N Sub-Agentes
   .addNode('component_scheduler', withActivityTimeline('component_scheduler', node_component_scheduler))
+  .addNode('phase2_design_component', withActivityTimeline('phase2_design_component', node_phase2_design_component))
+  .addNode('phase2_coordinate_designs', withActivityTimeline('phase2_coordinate_designs', node_phase2_coordinate_designs))
   .addNode('phase2_implement_component', withActivityTimeline('phase2_implement_component', node_phase2_implement_component))
 
   // Fase 3: QA Tester & Builder (global, post-Fase 2) y Ejecución Asistida HITL (Fase 1.5 / Fase 3)
@@ -97,7 +102,7 @@ const workflow = new StateGraph(SDLCState)
     return 'component_scheduler'
   })
 
-  // Scheduler de Componentes: Fase 1.5 -> Fase 2 Implementación (todos los componentes) -> Fase 3 QA Tester & Builder -> Fase 4
+  // Scheduler de Componentes: Fase 1.5 -> Fase 2.1 Diseño (.spec.md) -> Fase 2.2 Coordinación Global -> Fase 2.3 Construcción (sub-agentes) -> Fase 3 QA -> Fase 4
   .addConditionalEdges('component_scheduler', (state) => {
     if (state.currentPhase === '1_5_PROJECT_SCAFFOLDING') {
       return 'phase1_5_scaffolding'
@@ -110,7 +115,14 @@ const workflow = new StateGraph(SDLCState)
     if (state.currentPhase === '3_COMPONENT_CONSTRUCTION' && !state.activeComponentId && !hasUnimplemented) {
       return 'phase3_qa_builder'
     }
+    if (state.phase2CoordinationPending) {
+      return 'phase2_coordinate_designs'
+    }
     if (state.activeComponentId) {
+      const activeComp = state.componentsGraph?.[state.activeComponentId]
+      if (activeComp?.status === 'IN_DESIGN') {
+        return 'phase2_design_component'
+      }
       return 'phase2_implement_component'
     }
     const unresolvedFailed = comps.find((c) => c.status === 'FAILED')
@@ -120,7 +132,9 @@ const workflow = new StateGraph(SDLCState)
     return END
   })
 
-  // Fase 2 Implementación vuelve siempre al scheduler hasta completar todos los componentes del DAG
+  // Fase 2.1 Especificación, 2.2 Coordinación Global y 2.3 Construcción vuelven siempre al scheduler
+  .addEdge('phase2_design_component', 'component_scheduler')
+  .addEdge('phase2_coordinate_designs', 'component_scheduler')
   .addEdge('phase2_implement_component', 'component_scheduler')
 
   // Fase 3 QA Tester & Builder -> Fase 4 (o HITL resolución manual si se estancó / retorno a scheduler si faltan componentes / pausa HITL asistida)

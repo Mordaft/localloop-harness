@@ -9,6 +9,9 @@ export {
 export { emitSDLCProgress } from './execution/progress-emitter'
 export {
   ComponentSubagentPool,
+  buildPhase2FileSpecDocPath,
+  renderPartialFileSpecMarkdown,
+  renderSubagentExecutionLogEntry,
   findConsumerImportedSymbols,
   hasSubagentRunnerOverride,
   SUB_AGENT_TOOL_NAME,
@@ -177,6 +180,8 @@ export {
 } from './nodes/phase1-plan'
 
 export {
+  node_phase2_design_component,
+  node_phase2_coordinate_designs,
   node_phase2_implement_component,
   node_phase2_technical_design,
   node_phase2_gatekeeper,

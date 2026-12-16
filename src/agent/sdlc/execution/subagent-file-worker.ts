@@ -25,7 +25,7 @@ import {
   isValidSourceCodeForPath,
   stripLeakedModelControlTokens,
 } from '../../../sandbox/code-runner'
-import { evaluateFileWritePolicy } from '../guardrails/role-policy'
+import { evaluateFileWritePolicy, resolveLocalloopDocPath } from '../guardrails/role-policy'
 import {
   hasExplicitFileExtension,
   isTestFilePath,
@@ -57,8 +57,10 @@ export interface SubagentFileTaskInput {
   importaciones?: string | SubagentImportSpec[]
   interfaces_exportadas?: string | string[]
   metodos_publicos?: string | string[]
+  interfaces_consumidas?: string | string[]
   responsabilidad_e_invariantes?: string
   casos_prueba_clave?: string[]
+  partial_spec_path?: string
   errores_a_corregir?: string
   instrucciones_reparacion?: string
   limitaciones_lenguaje?: string
@@ -101,6 +103,8 @@ export interface SubagentJobRecord {
   status: 'queued' | 'running' | 'completed' | 'failed'
   writtenFiles: GeneratedComponentFile[]
   exportedSymbols: string[]
+  partialSpecPaths: string[]
+  executionLogPaths: string[]
   summaryLine: string
   error?: string
   startedAt: number
@@ -239,6 +243,11 @@ export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
               type: 'string',
               description: 'Funciones, clases o métodos públicos que debe implementar (con firmas exactas).',
             },
+            interfaces_consumidas: {
+              type: 'string',
+              description:
+                'Interfaces, tipos, contratos y métodos públicos de otros ficheros/componentes/servicios que este fichero consume para implementar su funcionalidad.',
+            },
             responsabilidad_e_invariantes: {
               type: 'string',
               description:
@@ -298,6 +307,177 @@ export function getSubAgentToolSpecs(): OpenAiToolSpec[] {
       },
     },
   ]
+}
+
+/**
+ * Construye la ruta canónica bajo `.localloop/[proyecto/]doc/fase-2-diseno-tecnico/` para
+ * especificaciones parciales (`[file].partial.spec.md`), especificaciones de corrección (`[file].fix.spec.md`)
+ * y logs de ejecución de sub-agentes (`[file].execution.logs.md`).
+ */
+export function buildPhase2FileSpecDocPath(
+  filePath: string,
+  suffix: 'partial.spec.md' | 'fix.spec.md' | 'execution.logs.md',
+  projectRootDir?: string,
+): string {
+  const cleanFile = normalizePosixDir(filePath)
+  const rel = projectRootDir ? toProjectRelativePath(cleanFile, projectRootDir) : cleanFile
+  const safeRel = normalizePosixDir(rel || cleanFile || 'unknown-file').replace(/^\/+/, '')
+  return resolveLocalloopDocPath(`doc/fase-2-diseno-tecnico/${safeRel}.${suffix}`, projectRootDir)
+}
+
+/**
+ * Renderiza el fichero `[file].partial.spec.md` con el encargo exacto para el sub-agente
+ * (funcionalidad a implementar, interfaz a definir con datos y métodos públicos, e interfaces que consume).
+ * Nunca incluye trazas ni interacción de ejecución con sub-agentes.
+ */
+export function renderPartialFileSpecMarkdown(params: {
+  filePath: string
+  kind: 'source' | 'test'
+  task: SubagentFileTaskInput
+  mode: SubagentWorkMode
+  sourcePath?: string
+  resolvedDependencies?: ResolvedDependencyContext[]
+}): string {
+  const { filePath, kind, task, mode, sourcePath, resolvedDependencies = [] } = params
+  const exportedText = formatStringOrList(task.interfaces_exportadas)
+  const methodsText = formatStringOrList(task.metodos_publicos)
+  const consumedText = formatStringOrList(task.interfaces_consumidas)
+  const importsText = formatImportsField(task.importaciones)
+  const testCases: string[] = Array.isArray(task.casos_prueba_clave)
+    ? task.casos_prueba_clave.map((c) => String(c || '').trim()).filter(Boolean)
+    : typeof (task.casos_prueba_clave as unknown) === 'string'
+      ? String(task.casos_prueba_clave)
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
+          .filter(Boolean)
+      : []
+
+  const functionalityBlock =
+    kind === 'test'
+      ? [
+          `Suite de pruebas unitarias para verificar la funcionalidad implementada${sourcePath ? ` en \`${sourcePath}\`` : ''}.`,
+          task.responsabilidad_e_invariantes?.trim()
+            ? `Comportamiento e invariantes bajo prueba:\n${task.responsabilidad_e_invariantes.trim()}`
+            : '',
+          testCases.length > 0
+            ? `Escenarios y casos de prueba clave obligatorios:\n${testCases.map((c) => `- ${c}`).join('\n')}`
+            : '- Cobertura de flujos principales, casos borde y manejo de errores (>85%).',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : [
+          task.responsabilidad_e_invariantes?.trim() ||
+            `Implementar la funcionalidad asignada al fichero \`${filePath}\` del componente \`${task.id_componente}\`.`,
+          task.restricciones_especificas?.trim()
+            ? `Restricciones específicas:\n${task.restricciones_especificas.trim()}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+
+  const interfaceToDefineBlock =
+    kind === 'test'
+      ? [
+          `- **Fichero de pruebas:** \`${filePath}\``,
+          `- **Estructura de suite:** pruebas unitarias automatizadas independientes y deterministas cubriendo los contratos públicos${sourcePath ? ` de \`${sourcePath}\`` : ''}.`,
+          testCases.length > 0
+            ? `- **Casos públicos a definir:**\n${testCases.map((c) => `  - ${c}`).join('\n')}`
+            : '- **Casos públicos a definir:** flujos nominales, invariantes y validación de errores.',
+        ].join('\n')
+      : [
+          `### Datos, Tipos e Interfaces Exportadas\n${exportedText || '- (Definir los tipos, estructuras de datos y constantes públicas requeridas por el contrato del componente)'}`,
+          `### Métodos y Funciones Públicas\n${methodsText || '- (Implementar los métodos/funciones públicas acordes a la especificación técnica del componente)'}`,
+        ].join('\n\n')
+
+  const consumedLines: string[] = []
+  if (consumedText) {
+    consumedLines.push(`### Interfaces y Contratos Consumidos\n${consumedText}`)
+  }
+  if (kind === 'source' && importsText) {
+    consumedLines.push(`### Importaciones Declaradas\n${importsText}`)
+  }
+  if (kind === 'test' && sourcePath) {
+    const relSut = computeRelativeImportPath(filePath, sourcePath)
+    consumedLines.push(
+      `### Sistema Bajo Prueba (SUT)\n- Fichero objetivo: \`${sourcePath}\` (import relativo: \`${relSut}\`)` +
+        (exportedText ? `\n- Tipos/interfaces del SUT: ${exportedText}` : '') +
+        (methodsText ? `\n- Métodos públicos del SUT: ${methodsText}` : ''),
+    )
+  }
+  if (resolvedDependencies.length > 0) {
+    const depItems = resolvedDependencies.map((d) => {
+      const rel = computeRelativeImportPath(filePath, d.path)
+      const exps = d.exports.length > 0 ? ` — exports: ${d.exports.join(', ')}` : ''
+      return `- \`${d.path}\` (import relativo: \`${rel}\`)${exps}`
+    })
+    consumedLines.push(`### Dependencias de Ficheros Resueltas\n${depItems.join('\n')}`)
+  } else if (task.depends_on_files && task.depends_on_files.length > 0) {
+    consumedLines.push(
+      `### Dependencias de Ficheros Declaradas\n${task.depends_on_files.map((d) => `- \`${d}\``).join('\n')}`,
+    )
+  }
+  const interfacesConsumedBlock =
+    consumedLines.length > 0
+      ? consumedLines.join('\n\n')
+      : '- Ninguna dependencia interna adicional (módulo autosuficiente / solo librerías estándar del stack).'
+
+  const fixSection =
+    mode === 'fix' && (task.errores_a_corregir?.trim() || task.instrucciones_reparacion?.trim())
+      ? `\n\n## 4. Correcciones Requeridas (Modo Fix)\n` +
+        (task.errores_a_corregir?.trim() ? `### Errores Reportados\n${task.errores_a_corregir.trim()}\n\n` : '') +
+        (task.instrucciones_reparacion?.trim()
+          ? `### Instrucciones de Reparación\n${task.instrucciones_reparacion.trim()}\n`
+          : '')
+      : ''
+
+  return (
+    `# Especificación Parcial de Fichero — \`${filePath}\`\n\n` +
+    `- **Componente:** \`${task.id_componente}\`\n` +
+    `- **Tipo de fichero:** \`${kind === 'test' ? 'prueba_unitaria' : 'funcionalidad'}\`\n` +
+    `- **Modo de trabajo:** \`${mode}\`\n` +
+    `- **Generado:** ${new Date().toISOString()}\n\n` +
+    `## 1. Funcionalidad a Implementar\n\n${functionalityBlock}\n\n` +
+    `## 2. Interfaz a Definir (Datos y Métodos Públicos)\n\n${interfaceToDefineBlock}\n\n` +
+    `## 3. Interfaces Consumidas\n\n${interfacesConsumedBlock}${fixSection}\n`
+  )
+}
+
+/**
+ * Renderiza una entrada de log de ejecución de sub-agente para `[file].execution.logs.md`.
+ * Mantiene la trazabilidad de la interacción con el sub-agente fuera de los ficheros `.spec.md`.
+ */
+export function renderSubagentExecutionLogEntry(params: {
+  jobId: string
+  componentId: string
+  filePath: string
+  kind: 'source' | 'test'
+  mode: SubagentWorkMode
+  partialSpecPath: string
+  status: 'completed' | 'failed'
+  startedAt: number
+  finishedAt: number
+  dependsOnFiles: string[]
+  exportedSymbols?: string[]
+  summaryLine: string
+  error?: string
+}): string {
+  const durationMs = Math.max(0, params.finishedAt - params.startedAt)
+  return (
+    `## Ejecución \`${params.jobId}\` (${new Date(params.finishedAt).toISOString()})\n\n` +
+    `- **Componente:** \`${params.componentId}\`\n` +
+    `- **Fichero objetivo:** \`${params.filePath}\` (\`${params.kind === 'test' ? 'prueba_unitaria' : 'funcionalidad'}\`)\n` +
+    `- **Modo:** \`${params.mode}\`\n` +
+    `- **Estado:** ${params.status === 'completed' ? '✅ COMPLETADO' : '❌ FALLIDO'}\n` +
+    `- **Duración:** ${durationMs} ms\n` +
+    `- **Especificación parcial utilizada:** \`${params.partialSpecPath}\`\n` +
+    `- **Dependencias resueltas:** ${params.dependsOnFiles.length > 0 ? params.dependsOnFiles.map((d) => `\`${d}\``).join(', ') : 'Ninguna'}\n` +
+    (params.exportedSymbols && params.exportedSymbols.length > 0
+      ? `- **Símbolos exportados extraídos:** ${params.exportedSymbols.map((s) => `\`${s}\``).join(', ')}\n`
+      : '') +
+    `- **Resultado:** ${params.summaryLine || (params.status === 'completed' ? 'OK' : 'Error')}\n` +
+    (params.error ? `- **Detalle del error:** ${params.error}\n` : '') +
+    `\n`
+  )
 }
 
 export function formatSubagentCompletionLine(params: {
@@ -615,6 +795,7 @@ function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskI
     ...(task.importaciones ? { importaciones: task.importaciones } : {}),
     ...(task.interfaces_exportadas ? { interfaces_exportadas: task.interfaces_exportadas } : {}),
     ...(task.metodos_publicos ? { metodos_publicos: task.metodos_publicos } : {}),
+    ...(task.interfaces_consumidas ? { interfaces_consumidas: task.interfaces_consumidas } : {}),
     ...(task.responsabilidad_e_invariantes
       ? { responsabilidad_e_invariantes: task.responsabilidad_e_invariantes }
       : {}),
@@ -697,6 +878,8 @@ function buildSubagentPrompts(params: {
   existingTestContent?: string
   resolvedDependencies?: ResolvedDependencyContext[]
   consumerRefs?: Array<{ consumerPath: string; symbols: string[] }>
+  partialSpecMarkdown?: string
+  partialSpecPath?: string
   concurrencyLimit?: number
   compactMode?: boolean
 }): { systemPrompt: string; userPrompt: string; promptCacheKey: string } {
@@ -710,6 +893,8 @@ function buildSubagentPrompts(params: {
     existingTestContent,
     resolvedDependencies,
     consumerRefs,
+    partialSpecMarkdown,
+    partialSpecPath,
     concurrencyLimit = 2,
     compactMode = false,
   } = params
@@ -794,6 +979,17 @@ function buildSubagentPrompts(params: {
   const methodsText = formatStringOrList(task.metodos_publicos)
   if (methodsText) {
     userParts.push(`\n[MÉTODOS / FUNCIONES PÚBLICAS A IMPLEMENTAR]\n${methodsText}`)
+  }
+
+  const consumedText = formatStringOrList(task.interfaces_consumidas)
+  if (consumedText) {
+    userParts.push(`\n[INTERFACES CONSUMIDAS POR ESTE FICHERO]\n${truncateForSubagentBudget(consumedText, maxFieldChars)}`)
+  }
+
+  if (partialSpecMarkdown?.trim()) {
+    userParts.push(
+      `\n[ESPECIFICACIÓN PARCIAL DEL FICHERO (${partialSpecPath || 'partial.spec.md'})]\n${truncateForSubagentBudget(partialSpecMarkdown.trim(), maxFieldChars)}`,
+    )
   }
 
   if (task.responsabilidad_e_invariantes?.trim()) {
@@ -2093,6 +2289,8 @@ export class ComponentSubagentPool {
       status: 'queued',
       writtenFiles: [],
       exportedSymbols: [],
+      partialSpecPaths: [],
+      executionLogPaths: [],
       summaryLine: '',
       startedAt: Date.now(),
       promise: Promise.resolve(),
@@ -2118,6 +2316,12 @@ export class ComponentSubagentPool {
         : {}),
       ...(rawInput.metodos_publicos ?? persistedSpec?.metodos_publicos
         ? { metodos_publicos: rawInput.metodos_publicos ?? persistedSpec?.metodos_publicos }
+        : {}),
+      ...(rawInput.interfaces_consumidas ?? persistedSpec?.interfaces_consumidas
+        ? {
+            interfaces_consumidas:
+              rawInput.interfaces_consumidas ?? persistedSpec?.interfaces_consumidas,
+          }
         : {}),
       ...(rawInput.responsabilidad_e_invariantes ?? persistedSpec?.responsabilidad_e_invariantes
         ? {
@@ -2243,6 +2447,118 @@ export class ComponentSubagentPool {
    *   error transitorio del runtime bajo concurrencia o truncado.
    * - Validación estática determinista + hasta 1 auto-reparación quirúrgica antes de devolver el código.
    */
+  private async ensurePartialSpecPersisted(params: {
+    record: SubagentJobRecord
+    task: SubagentFileTaskInput
+    filePath: string
+    kind: 'source' | 'test'
+    resolvedDependencies: ResolvedDependencyContext[]
+  }): Promise<{ path: string; markdown: string }> {
+    const partialSpecPath =
+      (params.kind === 'source' && params.task.partial_spec_path?.trim()) ||
+      buildPhase2FileSpecDocPath(params.filePath, 'partial.spec.md', this.enrichment.projectRootDir)
+
+    let markdown = ''
+    try {
+      const existing = await readWorkspaceFile(partialSpecPath)
+      const content = existing?.content?.trim() || ''
+      const hasRequiredSections =
+        content.length > 40 &&
+        /funcionalidad/i.test(content) &&
+        /interfaz/i.test(content) &&
+        /consume/i.test(content)
+      if (hasRequiredSections) {
+        markdown = content
+      }
+    } catch {
+      // No existe todavía en disco: se genera y persiste antes de invocar el sub-agente
+    }
+
+    if (!markdown) {
+      markdown = renderPartialFileSpecMarkdown({
+        filePath: params.filePath,
+        kind: params.kind,
+        task: params.task,
+        mode: params.record.mode,
+        sourcePath: params.record.sourcePath,
+        resolvedDependencies: params.resolvedDependencies,
+      })
+      try {
+        await writeWorkspaceFileDirect(partialSpecPath, markdown)
+      } catch (specErr) {
+        trace('subagent.file_worker.partial_spec_write_warning', {
+          jobId: params.record.jobId,
+          partialSpecPath,
+          error: specErr instanceof Error ? specErr.message : String(specErr),
+        })
+      }
+    }
+
+    if (!params.record.partialSpecPaths.includes(partialSpecPath)) {
+      params.record.partialSpecPaths.push(partialSpecPath)
+    }
+    return { path: partialSpecPath, markdown }
+  }
+
+  private async appendExecutionLogForFile(params: {
+    record: SubagentJobRecord
+    filePath: string
+    kind: 'source' | 'test'
+    partialSpecPath: string
+    status: 'completed' | 'failed'
+    exportedSymbols?: string[]
+    error?: string
+  }): Promise<string> {
+    const logPath = buildPhase2FileSpecDocPath(
+      params.filePath,
+      'execution.logs.md',
+      this.enrichment.projectRootDir,
+    )
+    const entry = renderSubagentExecutionLogEntry({
+      jobId: params.record.jobId,
+      componentId: params.record.componentId,
+      filePath: params.filePath,
+      kind: params.kind,
+      mode: params.record.mode,
+      partialSpecPath: params.partialSpecPath,
+      status: params.status,
+      startedAt: params.record.startedAt,
+      finishedAt: params.record.finishedAt || Date.now(),
+      dependsOnFiles: params.record.dependsOnFiles,
+      exportedSymbols: params.exportedSymbols,
+      summaryLine: params.record.summaryLine,
+      error: params.error,
+    })
+
+    let prior = ''
+    try {
+      const existing = await readWorkspaceFile(logPath)
+      if (existing?.content?.trim()) {
+        prior = existing.content.trim()
+      }
+    } catch {
+      prior = ''
+    }
+
+    const header = `# Logs de Ejecución de Sub-Agentes — \`${params.filePath}\`\n\n`
+    const fullLog = prior ? `${prior}\n\n---\n\n${entry}` : `${header}${entry}`
+
+    try {
+      await writeWorkspaceFileDirect(logPath, fullLog)
+    } catch (logErr) {
+      trace('subagent.file_worker.execution_log_write_warning', {
+        jobId: params.record.jobId,
+        logPath,
+        error: logErr instanceof Error ? logErr.message : String(logErr),
+      })
+    }
+
+    if (!params.record.executionLogPaths.includes(logPath)) {
+      params.record.executionLogPaths.push(logPath)
+    }
+    return logPath
+  }
+
   private async generateSingleTargetWithLlm(params: {
     record: SubagentJobRecord
     task: SubagentFileTaskInput
@@ -2250,8 +2566,19 @@ export class ComponentSubagentPool {
     kind: 'source' | 'test'
     existingContent?: string
     resolvedDependencies: ResolvedDependencyContext[]
+    partialSpecMarkdown?: string
+    partialSpecPath?: string
   }): Promise<{ path: string; content: string; kind: 'source' | 'test' }> {
-    const { record, task, targetPath, kind, existingContent, resolvedDependencies } = params
+    const {
+      record,
+      task,
+      targetPath,
+      kind,
+      existingContent,
+      resolvedDependencies,
+      partialSpecMarkdown,
+      partialSpecPath,
+    } = params
     const gate = getConcurrencyGateForProfile('coding')
     const concurrencyLimit = gate.getLimit()
     const codingResolved = resolveEffectiveLlmConfig('coding')
@@ -2278,6 +2605,8 @@ export class ComponentSubagentPool {
         existingTestContent: kind === 'test' ? existingContent : undefined,
         resolvedDependencies,
         consumerRefs,
+        partialSpecMarkdown,
+        partialSpecPath,
         concurrencyLimit,
         compactMode,
       })
@@ -2635,8 +2964,29 @@ export class ComponentSubagentPool {
 
       const written: GeneratedComponentFile[] = []
       const stepErrors: string[] = []
+      let sourcePartialSpec: { path: string; markdown: string } | undefined
+      let testPartialSpec: { path: string; markdown: string } | undefined
 
       if (customSubagentRunner) {
+        // Persistir [file].partial.spec.md ANTES de invocar al sub-agente (tanto funcionalidad como prueba unitaria)
+        if (record.sourcePath) {
+          sourcePartialSpec = await this.ensurePartialSpecPersisted({
+            record,
+            task,
+            filePath: record.sourcePath,
+            kind: 'source',
+            resolvedDependencies,
+          })
+        }
+        if (record.testPath) {
+          testPartialSpec = await this.ensurePartialSpecPersisted({
+            record,
+            task,
+            filePath: record.testPath,
+            kind: 'test',
+            resolvedDependencies,
+          })
+        }
         // Ruta determinista de pruebas unitarias con runner inyectado
         const customConsumerRefs =
           record.mode === 'fix' && record.sourcePath
@@ -2652,6 +3002,8 @@ export class ComponentSubagentPool {
           existingTestContent,
           resolvedDependencies,
           consumerRefs: customConsumerRefs,
+          partialSpecMarkdown: sourcePartialSpec?.markdown || testPartialSpec?.markdown,
+          partialSpecPath: sourcePartialSpec?.path || testPartialSpec?.path,
         })
         const customRes = await customSubagentRunner({
           jobId: record.jobId,
@@ -2694,6 +3046,13 @@ export class ComponentSubagentPool {
         // Ruta LLM real: ejecución atómica 1-fichero-por-llamada (primero código fuente, luego test con el código real)
         let persistedSourceFile: GeneratedComponentFile | undefined
         if (record.sourcePath) {
+          sourcePartialSpec = await this.ensurePartialSpecPersisted({
+            record,
+            task,
+            filePath: record.sourcePath,
+            kind: 'source',
+            resolvedDependencies,
+          })
           const generatedSource = await this.generateSingleTargetWithLlm({
             record,
             task,
@@ -2701,6 +3060,8 @@ export class ComponentSubagentPool {
             kind: 'source',
             existingContent: existingSourceContent,
             resolvedDependencies,
+            partialSpecMarkdown: sourcePartialSpec.markdown,
+            partialSpecPath: sourcePartialSpec.path,
           })
           persistedSourceFile = await this.persistSingleFile(record, generatedSource)
           written.push(persistedSourceFile)
@@ -2725,6 +3086,13 @@ export class ComponentSubagentPool {
               content: persistedSourceFile.content,
             })
           }
+          testPartialSpec = await this.ensurePartialSpecPersisted({
+            record,
+            task,
+            filePath: record.testPath,
+            kind: 'test',
+            resolvedDependencies: testDeps,
+          })
           try {
             const generatedTest = await this.generateSingleTargetWithLlm({
               record,
@@ -2733,6 +3101,8 @@ export class ComponentSubagentPool {
               kind: 'test',
               existingContent: existingTestContent,
               resolvedDependencies: testDeps,
+              partialSpecMarkdown: testPartialSpec.markdown,
+              partialSpecPath: testPartialSpec.path,
             })
             const persistedTest = await this.persistSingleFile(record, generatedTest)
             written.push(persistedTest)
@@ -2779,11 +3149,37 @@ export class ComponentSubagentPool {
         writtenPaths: written.map((w) => w.path),
       })
 
+      if (record.sourcePath) {
+        await this.appendExecutionLogForFile({
+          record,
+          filePath: record.sourcePath,
+          kind: 'source',
+          partialSpecPath:
+            sourcePartialSpec?.path ||
+            buildPhase2FileSpecDocPath(record.sourcePath, 'partial.spec.md', this.enrichment.projectRootDir),
+          status: 'completed',
+          exportedSymbols: record.exportedSymbols,
+        })
+      }
+      if (record.testPath) {
+        await this.appendExecutionLogForFile({
+          record,
+          filePath: record.testPath,
+          kind: 'test',
+          partialSpecPath:
+            testPartialSpec?.path ||
+            buildPhase2FileSpecDocPath(record.testPath, 'partial.spec.md', this.enrichment.projectRootDir),
+          status: 'completed',
+        })
+      }
+
       trace('subagent.file_worker.completed', {
         jobId: record.jobId,
         componentId: record.componentId,
         mode: record.mode,
         files: written.map((w) => w.path),
+        partialSpecPaths: record.partialSpecPaths,
+        executionLogPaths: record.executionLogPaths,
         durationMs: record.finishedAt - record.startedAt,
       })
       this.enrichment.onStatusLine?.(record.summaryLine, record)
@@ -2797,6 +3193,39 @@ export class ComponentSubagentPool {
         error: record.error,
         requestedPaths,
       })
+
+      if (record.sourcePath) {
+        const srcWritten = record.writtenFiles.some((wf) => wf.path === record.sourcePath)
+        await this.appendExecutionLogForFile({
+          record,
+          filePath: record.sourcePath,
+          kind: 'source',
+          partialSpecPath: buildPhase2FileSpecDocPath(
+            record.sourcePath,
+            'partial.spec.md',
+            this.enrichment.projectRootDir,
+          ),
+          status: srcWritten ? 'completed' : 'failed',
+          exportedSymbols: record.exportedSymbols,
+          error: srcWritten ? undefined : record.error,
+        })
+      }
+      if (record.testPath) {
+        const tstWritten = record.writtenFiles.some((wf) => wf.path === record.testPath)
+        await this.appendExecutionLogForFile({
+          record,
+          filePath: record.testPath,
+          kind: 'test',
+          partialSpecPath: buildPhase2FileSpecDocPath(
+            record.testPath,
+            'partial.spec.md',
+            this.enrichment.projectRootDir,
+          ),
+          status: tstWritten ? 'completed' : 'failed',
+          error: tstWritten ? undefined : record.error,
+        })
+      }
+
       trace('subagent.file_worker.failed', {
         jobId: record.jobId,
         componentId: record.componentId,
@@ -2917,6 +3346,8 @@ export class ComponentSubagentPool {
   async drainAndCollectFiles(componentId?: string): Promise<{
     files: GeneratedComponentFile[]
     summaryLines: string[]
+    partialSpecPaths: string[]
+    executionLogPaths: string[]
     failedJobs: Array<{ jobId: string; sourcePath?: string; testPath?: string; error: string }>
     totalJobs: number
   }> {
@@ -2926,8 +3357,12 @@ export class ComponentSubagentPool {
     }
     const byPath = new Map<string, GeneratedComponentFile>()
     const summaryLines: string[] = []
+    const partialSpecPathSet = new Set<string>()
+    const executionLogPathSet = new Set<string>()
     for (const job of jobs) {
       if (job.summaryLine) summaryLines.push(job.summaryLine)
+      for (const p of job.partialSpecPaths || []) partialSpecPathSet.add(p)
+      for (const l of job.executionLogPaths || []) executionLogPathSet.add(l)
       for (const wf of job.writtenFiles) {
         byPath.set(wf.path, wf)
       }
@@ -2951,6 +3386,8 @@ export class ComponentSubagentPool {
     return {
       files: Array.from(byPath.values()),
       summaryLines,
+      partialSpecPaths: Array.from(partialSpecPathSet),
+      executionLogPaths: Array.from(executionLogPathSet),
       failedJobs,
       totalJobs: jobs.length,
     }
