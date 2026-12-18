@@ -456,24 +456,22 @@ async function runTests() {
     }) as typeof fetch
 
     try {
+      // Persistimos la versión armonizada en disco (como haría Fase 2.1 tras una corrección) para verificar
+      // que Fase 2.2 es 100% determinista (0 llamadas LLM) y Fase 2.3 lee siempre desde disco (no desde memoria).
+      await writeWorkspaceFileDirect(ordersSpecPath, harmonizedOrdersSpec)
       const coordRes = await node_phase2_coordinate_designs(state)
       assert.strictEqual(coordRes.phase2CoordinationPending, false)
       assert.strictEqual(coordRes.phase2DesignApproved, true)
       assert.strictEqual(coordRes.componentsGraph?.['Shop.Catalog']?.status, 'DESIGN_APPROVED')
       assert.strictEqual(coordRes.componentsGraph?.['Shop.Orders']?.status, 'DESIGN_APPROVED')
+      assert.strictEqual(capturedCoordBodies.length, 0, 'Fase 2.2 no debe invocar al LLM cuando no hay errores')
       assert.ok(
         coordRes.phase2CoordinationReportPath && getVirtualFile(coordRes.phase2CoordinationReportPath),
         'El acta de coordinación debe persistirse en disco',
       )
       assert.ok(
-        capturedCoordBodies[0]?.includes('erasableSyntaxOnly') &&
-          capturedCoordBodies[0]?.includes('Shop.Catalog.spec.json') &&
-          capturedCoordBodies[0]?.includes('Shop.Orders.spec.json'),
-        'El coordinador debe recibir las reglas de plataforma de Fase 1.5 y todas las especificaciones en disco',
-      )
-      assert.ok(
         (await readWorkspaceFile(ordersSpecPath)).content.includes('COORDINATED_CONTRACT_SKU_V2'),
-        'El coordinador debe haber actualizado Shop.Orders.spec.md directamente en disco',
+        'El contrato actualizado en disco debe conservarse tras la validación determinista',
       )
       state = { ...state, ...coordRes }
 

@@ -6,7 +6,6 @@ import {
   node_phase2_coordination_hitl,
   node_phase2_design_component,
   node_phase2_implement_component,
-  PATCH_COMPONENT_SPEC_TOOL_NAME,
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   setSubagentRunnerOverride,
@@ -352,10 +351,58 @@ async function runTests(): Promise<void> {
     state.componentsGraph['Billing.Api'].status = 'DESIGN_PENDING_APPROVAL'
     state.componentsGraph['Billing.Api'].specFilePath = apiPath
 
-    const coordRes = await node_phase2_coordinate_designs(state)
+    // Ronda 1 y 2: con errores deterministas, Fase 2.2 (0 LLM) devuelve SOLO Billing.Api a READY (Fase 2.1)
+    let fetchCallsInTest3 = 0
+    const origFetchTest3 = globalThis.fetch
+    globalThis.fetch = (async () => {
+      fetchCallsInTest3++
+      throw new Error('Fase 2.2 NO debe invocar al LLM')
+    }) as typeof fetch
+
+    let coordRes: Awaited<ReturnType<typeof node_phase2_coordinate_designs>>
+    try {
+      const r1 = await node_phase2_coordinate_designs(state)
+      assert.equal(fetchCallsInTest3, 0, 'Fase 2.2 debe ser 100% determinista (0 LLM)')
+      assert.equal(r1.phase2DesignApproved, false)
+      assert.equal(r1.phase2CoordinationPending, false, 'Debe ceder al scheduler para relanzar Fase 2.1')
+      assert.equal(r1.pendingPhase2GatekeeperHitl, null, 'No debe pausar HITL hasta agotar rondas de corrección')
+      assert.equal(r1.componentsGraph?.['Billing.Api']?.status, 'READY', 'Solo el componente con error vuelve a READY')
+      assert.equal(
+        r1.componentsGraph?.['Billing.Core']?.status,
+        'DESIGN_PENDING_APPROVAL',
+        'El componente sano no debe rediseñarse',
+      )
+      const fb = (r1.phaseEphemeralContext as any)?.phase2CoordinationFeedbackByComponent?.['Billing.Api']
+      assert.ok(fb, 'Debe adjuntar feedback exacto de Fase 2.2 para Billing.Api')
+      assert.ok(
+        fb.issues.some((i: any) => i.code === 'MISSING_EXPORTED_SYMBOL'),
+        'El feedback debe incluir el error determinista exacto',
+      )
+      assert.ok(
+        fb.providerExports.some((p: any) => p.componentId === 'Billing.Core'),
+        'El feedback debe incluir los exports exactos del proveedor Billing.Core',
+      )
+
+      // Simular que Billing.Api vuelve sin haberse corregido en ronda 1 y ronda 2 -> HITL
+      const r2 = await node_phase2_coordinate_designs({
+        ...state,
+        phaseEphemeralContext: { ...(r1.phaseEphemeralContext || {}) },
+      })
+      assert.equal(r2.componentsGraph?.['Billing.Api']?.status, 'READY')
+      assert.equal(r2.pendingPhase2GatekeeperHitl, null)
+
+      coordRes = await node_phase2_coordinate_designs({
+        ...state,
+        phaseEphemeralContext: { ...(r2.phaseEphemeralContext || {}) },
+      })
+      assert.equal(fetchCallsInTest3, 0, 'Fase 2.2 no debe invocar al LLM en ninguna ronda')
+    } finally {
+      globalThis.fetch = origFetchTest3
+    }
+
     assert.equal(coordRes.phase2DesignApproved, false, 'No debe aprobar con errores deterministas')
     assert.equal(coordRes.phase2CoordinationPending, true, 'Debe mantener coordinación pendiente')
-    assert.ok(coordRes.pendingPhase2GatekeeperHitl, 'Debe activar pausa HITL')
+    assert.ok(coordRes.pendingPhase2GatekeeperHitl, 'Debe activar pausa HITL tras agotar rondas de Fase 2.1')
     assert.ok(
       coordRes.pendingPhase2GatekeeperHitl!.conflicts.some((c) => c.point.includes('MISSING_EXPORTED_SYMBOL')),
       'El HITL debe listar el error determinista exacto',
@@ -396,12 +443,12 @@ async function runTests(): Promise<void> {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Fase 2.1 (tool calling) -> Fase 2.2 (patch_component_spec) -> Fase 2.3 (100% determinista)
+  // 4. Fase 2.1 (tool calling) -> Fase 2.2 (0 LLM -> relanza 2.1) -> Fase 2.3 (100% determinista)
   // ---------------------------------------------------------------------------
   {
     clearVirtualFiles()
     const origFetch = globalThis.fetch
-    let coordCalls = 0
+    let submitCalls = 0
     try {
       setWorkerLlmConfig({
         ...defaultLlmConfig,
@@ -432,65 +479,30 @@ async function runTests(): Promise<void> {
         dependencySpecs: [coreSpec],
       })
 
+      let sawFeedbackInRedesignPrompt = false
       globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body || '{}'))
         const tools: Array<{ function?: { name?: string } }> = body.tools || []
         const toolNames = tools.map((t) => t.function?.name)
         if (toolNames.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME)) {
-          return makeMockSseToolResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, coreSpec as unknown as Record<string, unknown>)
-        }
-        if (toolNames.includes(PATCH_COMPONENT_SPEC_TOOL_NAME)) {
-          if (coordCalls === 0) {
-            coordCalls++
-            return makeMockSseToolResponse(PATCH_COMPONENT_SPEC_TOOL_NAME, {
-              componentId: 'Billing.Api',
-              rationale: 'Alineado import con BillingCoreResult (typeOnly: true)',
-              spec: apiSpecFixed,
-            })
+          submitCalls++
+          const fullPrompt = JSON.stringify(body.messages || [])
+          if (fullPrompt.includes('Billing.Api') && fullPrompt.includes('MISSING_EXPORTED_SYMBOL')) {
+            sawFeedbackInRedesignPrompt = true
+            return makeMockSseToolResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, apiSpecFixed as unknown as Record<string, unknown>)
           }
-          const encoder = new TextEncoder()
-          const stream = new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                encoder.encode(
-                  `data: ${JSON.stringify({
-                    choices: [
-                      {
-                        index: 0,
-                        delta: { role: 'assistant', content: 'Contratos alineados y corregidos.' },
-                        finish_reason: null,
-                      },
-                    ],
-                  })}\n\n`,
-                ),
-              )
-              controller.enqueue(
-                encoder.encode(
-                  `data: ${JSON.stringify({
-                    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-                    usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
-                  })}\n\n`,
-                ),
-              )
-              controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-              controller.close()
-            },
-          })
-          return new Response(stream, {
-            status: 200,
-            headers: { 'Content-Type': 'text/event-stream' },
-          })
+          return makeMockSseToolResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, coreSpec as unknown as Record<string, unknown>)
         }
         throw new Error(`Unexpected LLM call in deterministic flow (tools=${toolNames.join(',')})`)
       }) as typeof fetch
 
-      // Fase 2.1 vía tool calling `submit_component_spec`
+      // Fase 2.1 vía tool calling `submit_component_spec` para Billing.Core
       const d1 = await node_phase2_design_component(state)
       const coreSpecDisk = getVirtualFile('.localloop/billing-app/doc/fase-2-diseno-tecnico/Billing.Core.spec.json')
       assert.ok(coreSpecDisk, 'Fase 2.1 debe persistir Billing.Core.spec.json')
       assert.equal(d1.technicalSpecArtifacts?.['Billing.Core']?.specJson?.componentId, 'Billing.Core')
 
-      // Crear Billing.Api con un error para que Fase 2.2 lo corrija vía `patch_component_spec`
+      // Crear Billing.Api con un error para que Fase 2.2 lo devuelva directamente a Fase 2.1 (0 LLM en 2.2)
       const apiSpecBroken = structuredClone(apiSpecFixed)
       apiSpecBroken.files[0].imports = [
         {
@@ -515,9 +527,29 @@ async function runTests(): Promise<void> {
           },
         },
       }
-      const cRes = await node_phase2_coordinate_designs(coordState)
-      assert.equal(coordCalls, 1, 'Design_Coordinator debe corregir el contrato vía patch_component_spec')
-      assert.equal(cRes.phase2DesignApproved, true, 'Tras parche válido, Fase 2.2 debe aprobar')
+      const cReject = await node_phase2_coordinate_designs(coordState)
+      assert.equal(submitCalls, 1, 'Fase 2.2 no debe llamar al LLM')
+      assert.equal(cReject.phase2DesignApproved, false)
+      assert.equal(cReject.componentsGraph?.['Billing.Api']?.status, 'READY', 'Billing.Api vuelve a Fase 2.1')
+      assert.equal(cReject.componentsGraph?.['Billing.Core']?.status, 'DESIGN_PENDING_APPROVAL')
+
+      // Relanzar Fase 2.1 solo para Billing.Api con el feedback exacto de Fase 2.2
+      const dApiFixed = await node_phase2_design_component({
+        ...coordState,
+        ...cReject,
+        activeComponentId: 'Billing.Api',
+      })
+      assert.equal(sawFeedbackInRedesignPrompt, true, 'Fase 2.1 debe recibir los errores exactos de Fase 2.2')
+      assert.equal(dApiFixed.componentsGraph?.['Billing.Api']?.status, 'DESIGN_PENDING_APPROVAL')
+
+      // Re-ejecutar Fase 2.2 (0 LLM) -> ahora debe aprobar
+      const cRes = await node_phase2_coordinate_designs({
+        ...coordState,
+        ...cReject,
+        ...dApiFixed,
+      })
+      assert.equal(submitCalls, 2, 'La re-validación de Fase 2.2 no debe llamar al LLM')
+      assert.equal(cRes.phase2DesignApproved, true, 'Tras corrección válida en Fase 2.1, Fase 2.2 debe aprobar')
       assert.equal(cRes.componentsGraph?.['Billing.Api']?.status, 'DESIGN_APPROVED')
 
       // Fase 2.3: 100% determinista (NO debe llamar a globalThis.fetch del orquestador!)
@@ -556,7 +588,7 @@ async function runTests(): Promise<void> {
         String(parsedPartial.consumedContracts[0].symbols[0].signature || '').includes('interface BillingCoreResult'),
         'El partial.spec.json debe inyectar la firma exacta del contrato proveedor',
       )
-      console.log('✓ 4. Flujo E2E 2.1 (tool calling) -> 2.2 (patch_component_spec) -> 2.3 (100% determinista) verificado.')
+      console.log('✓ 4. Flujo E2E 2.1 (tool calling) -> 2.2 (0 LLM -> relanza 2.1) -> 2.3 (100% determinista) verificado.')
     } finally {
       globalThis.fetch = origFetch
       setSubagentRunnerOverride(null)
@@ -619,6 +651,71 @@ async function runTests(): Promise<void> {
     })
     assert.equal(partialJson.filePath, 'app/src/b.ts')
     console.log('✓ 5. Orden topológico determinista (types -> source -> test) verificado.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Regresión: Fase 2.2 con 13 componentes acota el tamaño del prompt
+  //    para evitar desbordamiento de contexto (HTTP 400 en LLM local)
+  // ---------------------------------------------------------------------------
+  {
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://coord-13-mock.local:1234/v1',
+      model: 'mock-primary',
+      maxConcurrency: 1,
+      maxTokens: 32768,
+    })
+
+    const baseState = makeState()
+    const bigGraph: SDLCStateType['componentsGraph'] = {}
+    for (let i = 1; i <= 13; i++) {
+      const compId = `Billing.Comp${i}`
+      const specPath = `.localloop/billing-app/doc/fase-2-diseno-tecnico/${compId}.spec.json`
+      bigGraph[compId] = {
+        id: compId,
+        name: `Componente de Negocio ${i}`,
+        description: `Gestiona la capacidad ${i} del dominio de facturación.`,
+        projectId: 'billing-app',
+        projectRootDir: 'billing-app',
+        dependsOn: [],
+        status: 'DESIGN_PENDING_APPROVAL',
+        targetPath: `billing-app/src/comp${i}.ts`,
+        specFilePath: specPath,
+        fileInventory: [],
+        files: [],
+      }
+      const spec = buildDefaultComponentTechnicalSpec({
+        comp: bigGraph[compId],
+        projectId: 'billing-app',
+        projectRootDir: 'billing-app',
+        sourceDir: 'billing-app/src',
+        testDir: 'billing-app/tests',
+        fileExtension: '.ts',
+        archStandard: 'MODULAR_MONOLITH',
+      })
+      await writeWorkspaceFileDirect(specPath, JSON.stringify(spec, null, 2))
+    }
+
+    let llmCalls13 = 0
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async () => {
+      llmCalls13++
+      throw new Error('Fase 2.2 con 13 componentes válidos debe ejecutarse con 0 llamadas LLM')
+    }) as typeof fetch
+
+    try {
+      const res13 = await node_phase2_coordinate_designs({
+        ...baseState,
+        componentsGraph: bigGraph,
+      })
+      assert.equal(llmCalls13, 0, 'Fase 2.2 con 13 componentes válidos debe realizar 0 llamadas al LLM')
+      assert.equal(res13.phase2DesignApproved, true, 'Fase 2.2 con 13 componentes válidos debe aprobar')
+      console.log('✓ 6. Regresión 13 componentes en Fase 2.2 verificada (0 llamadas LLM, 100% determinista).')
+    } finally {
+      globalThis.fetch = origFetch
+      setWorkerLlmConfig({ ...defaultLlmConfig })
+    }
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

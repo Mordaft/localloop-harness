@@ -305,23 +305,95 @@ export function safeParseJsonObject(raw: string): Record<string, unknown> {
   return {}
 }
 
+/**
+ * Estima tokens teniendo en cuenta la mayor densidad de tokens en JSON/código
+ * (llaves, comillas, dos puntos, comas y saltos de línea). Para prosa o texto plano
+ * sin puntuación estructural se mantiene ~4 chars/token.
+ */
+function estimateTextTokensRealistic(text: string): number {
+  if (!text) return 0
+  let structuralCount = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i)
+    // { } [ ] " : , ; \n
+    if (
+      ch === 123 || ch === 125 || ch === 91 || ch === 93 ||
+      ch === 34 || ch === 58 || ch === 44 || ch === 59 || ch === 10
+    ) {
+      structuralCount++
+    }
+  }
+  return Math.max(1, Math.ceil(text.length / 4 + structuralCount * 0.45))
+}
+
+export function estimateToolsTokens(tools?: OpenAiToolSpec[]): number {
+  if (!tools || tools.length === 0) return 0
+  return estimateTextTokensRealistic(JSON.stringify(tools))
+}
+
+function getMessageRawChars(m: ChatMessage): number {
+  let contentLen = 0
+  if (typeof m.content === 'string') {
+    contentLen = m.content.length
+  } else if (Array.isArray(m.content)) {
+    for (const part of m.content) {
+      if (part.type === 'text') {
+        contentLen += part.text.length
+      } else if (part.type === 'image_url') {
+        contentLen += 1200
+      }
+    }
+  }
+  return contentLen + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0)
+}
+
 export function estimateMessageTokens(messages: ChatMessage[], completionText = ''): number {
-  const inputChars = messages.reduce((acc, m) => {
-    let contentLen = 0
+  let total = 0
+  for (const m of messages) {
     if (typeof m.content === 'string') {
-      contentLen = m.content.length
+      total += estimateTextTokensRealistic(m.content)
     } else if (Array.isArray(m.content)) {
       for (const part of m.content) {
         if (part.type === 'text') {
-          contentLen += part.text.length
+          total += estimateTextTokensRealistic(part.text)
         } else if (part.type === 'image_url') {
-          contentLen += 1200
+          total += 300
         }
       }
     }
-    return acc + contentLen + JSON.stringify(m.tool_calls ?? '').length
-  }, 0)
-  return Math.max(1, Math.ceil((inputChars + completionText.length) / 4))
+    if (m.tool_calls && m.tool_calls.length > 0) {
+      total += estimateTextTokensRealistic(JSON.stringify(m.tool_calls))
+    }
+  }
+  if (completionText) {
+    total += estimateTextTokensRealistic(completionText)
+  }
+  return Math.max(1, total)
+}
+
+function isContextOverflowHttpError(errorDetail: string): boolean {
+  if (!errorDetail) return false
+  return /exceed_context_size|context\s*(?:size|length|window)|n_ctx|maximum\s+context|too\s+many\s+tokens|prompt\s+(?:is\s+)?too\s+long|input\s+.*too\s+long|token\s+limit/i.test(
+    errorDetail,
+  )
+}
+
+function extractReportedContextSize(errorDetail: string): number | null {
+  if (!errorDetail) return null
+  const patterns = [
+    /"n_ctx"\s*:\s*(\d{3,7})/i,
+    /available\s+context\s+size\s*\((\d{3,7})\s*tokens?\)/i,
+    /maximum\s+context\s+length\s*(?:is|of)?\s*(\d{3,7})/i,
+    /context\s+(?:size|length|window)\s*(?:is|of|:)?\s*(\d{3,7})/i,
+  ]
+  for (const re of patterns) {
+    const m = errorDetail.match(re)
+    if (m?.[1]) {
+      const parsed = Number(m[1])
+      if (Number.isFinite(parsed) && parsed >= 512) return parsed
+    }
+  }
+  return null
 }
 
 function trimTextPreservingEnds(text: string, maxChars: number, marker: string): string {
@@ -356,20 +428,24 @@ function setMessageTextContent(msg: ChatMessage, maxChars: number, marker: strin
 }
 
 /**
- * Aplica el límite de tokens ÚNICAMENTE a los mensajes de entrada (prompt/contexto).
+ * Aplica el límite de tokens ÚNICAMENTE a los mensajes de entrada (prompt/contexto),
+ * descontando además el coste de los esquemas de `tools` publicados cuando se facilitan.
  * Si el prompt cabe en `maxInputTokens`, devuelve los mensajes intactos para preservar el KV cache.
  * Nunca limita los tokens de salida del modelo.
  */
 export function enforceInputTokenLimit(
   messages: ChatMessage[],
   maxInputTokens?: number,
+  options?: { tools?: OpenAiToolSpec[] },
 ): {
   messages: ChatMessage[]
   trimmed: boolean
   originalEstimatedTokens: number
   finalEstimatedTokens: number
 } {
-  const originalEstimatedTokens = estimateMessageTokens(messages, '')
+  const toolsTokens = estimateToolsTokens(options?.tools)
+  const originalMessagesTokens = estimateMessageTokens(messages, '')
+  const originalEstimatedTokens = originalMessagesTokens + toolsTokens
   if (
     typeof maxInputTokens !== 'number' ||
     !Number.isFinite(maxInputTokens) ||
@@ -384,50 +460,98 @@ export function enforceInputTokenLimit(
     }
   }
 
+  const effectiveMessageBudget = Math.max(256, maxInputTokens - toolsTokens)
   let current: ChatMessage[] = messages.map((m) => ({ ...m }))
   const marker = `\n...[entrada recortada para respetar el límite de ${Math.floor(maxInputTokens)} tokens de entrada]...\n`
 
   // 1) Compactar resultados de herramientas extensos (más antiguos primero)
-  for (let i = 0; i < current.length && estimateMessageTokens(current, '') > maxInputTokens; i++) {
+  for (let i = 0; i < current.length && estimateMessageTokens(current, '') > effectiveMessageBudget; i++) {
     if (current[i].role === 'tool' && typeof current[i].content === 'string' && current[i].content.length > 1600) {
       current[i] = setMessageTextContent(current[i], 1600, marker)
     }
   }
 
-  // 2) Descartar turnos intermedios más antiguos conservando el mensaje system (índice 0) y los últimos mensajes
+  // 2) Descartar turnos intermedios más antiguos como unidades atómicas (assistant + sus tool replies),
+  //    conservando SIEMPRE el mensaje system (índice 0), el primer mensaje user (para no romper plantillas
+  //    de chat como Qwen/Llama que exigen una user query) y al menos el último turno atómico.
   const hasLeadingSystem = current[0]?.role === 'system'
-  const protectedHead = hasLeadingSystem ? 1 : 0
-  while (
-    estimateMessageTokens(current, '') > maxInputTokens &&
-    current.length > protectedHead + 2
-  ) {
-    current.splice(protectedHead, 1)
+  const systemCount = hasLeadingSystem ? 1 : 0
+  let protectedHead = systemCount
+  if (current[protectedHead]?.role === 'user') {
+    protectedHead += 1
+  } else {
+    const firstUserIdx = current.findIndex((m, idx) => idx >= systemCount && m.role === 'user')
+    if (firstUserIdx !== -1) {
+      protectedHead = firstUserIdx + 1
+    }
   }
 
-  // 3) Si aún supera el límite (p.ej. un único prompt user muy largo), recortar mensajes no-system preservando inicio y fin
-  if (estimateMessageTokens(current, '') > maxInputTokens) {
-    const targetChars = Math.max(1024, Math.floor(maxInputTokens * 4))
-    const systemChars = hasLeadingSystem
-      ? estimateMessageTokens([current[0]], '') * 4
-      : 0
-    const nonSystemCount = Math.max(1, current.length - protectedHead)
+  const getAtomicTurnEnd = (msgs: ChatMessage[], startIdx: number): number => {
+    let end = startIdx + 1
+    if (msgs[startIdx]?.role === 'assistant') {
+      while (end < msgs.length && msgs[end]?.role === 'tool') {
+        end++
+      }
+    }
+    return end
+  }
 
-    if (systemChars < targetChars * 0.85) {
+  while (estimateMessageTokens(current, '') > effectiveMessageBudget && protectedHead < current.length) {
+    const firstTurnEnd = getAtomicTurnEnd(current, protectedHead)
+    // Conservar siempre al menos el último turno completo tras `protectedHead`
+    if (firstTurnEnd >= current.length) break
+    // No eliminar nunca el único mensaje `user` restante en toda la conversación
+    const removingUserCount = current
+      .slice(protectedHead, firstTurnEnd)
+      .filter((m) => m.role === 'user').length
+    const totalUserCount = current.filter((m) => m.role === 'user').length
+    if (removingUserCount > 0 && totalUserCount - removingUserCount < 1) break
+    current.splice(protectedHead, firstTurnEnd - protectedHead)
+  }
+
+  // 3) Si aún supera el límite (p.ej. un único prompt user muy largo o turno único con tool calls),
+  //    recortar únicamente el contenido textual preservando roles, `user` y pares `assistant`/`tool`.
+  const tokensBeforeStep3 = estimateMessageTokens(current, '')
+  if (tokensBeforeStep3 > effectiveMessageBudget) {
+    const rawCharsTotal = current.reduce((acc, m) => acc + getMessageRawChars(m), 0)
+    const effectiveCharsPerToken = Math.max(1.8, Math.min(4.0, rawCharsTotal / Math.max(1, tokensBeforeStep3)))
+    const targetChars = Math.max(768, Math.floor(effectiveMessageBudget * effectiveCharsPerToken * 0.96))
+    const systemChars = hasLeadingSystem ? getMessageRawChars(current[0]) : 0
+    const getTextLen = (m: ChatMessage): number =>
+      typeof m.content === 'string'
+        ? m.content.length
+        : Array.isArray(m.content)
+          ? m.content.reduce((s, p) => s + (p.type === 'text' ? p.text.length : 0), 0)
+          : 0
+
+    const trimmableNonSystem = current
+      .map((m, idx) => ({ idx, len: getTextLen(m) }))
+      .filter((item) => item.idx >= systemCount && item.len > 256)
+
+    if (systemChars < targetChars * 0.85 && trimmableNonSystem.length > 0) {
       const remainingForNonSystem = Math.max(512, targetChars - systemChars)
-      const perMsgBudget = Math.max(256, Math.floor(remainingForNonSystem / nonSystemCount))
-      for (let i = protectedHead; i < current.length; i++) {
-        current[i] = setMessageTextContent(current[i], perMsgBudget, marker)
+      const totalTrimmableChars = trimmableNonSystem.reduce((acc, item) => acc + item.len, 0)
+      for (const item of trimmableNonSystem) {
+        const share = Math.max(
+          256,
+          Math.floor((remainingForNonSystem * item.len) / Math.max(1, totalTrimmableChars)),
+        )
+        current[item.idx] = setMessageTextContent(current[item.idx], share, marker)
       }
     } else {
       // Último recurso: el propio mensaje system supera el presupuesto de entrada
-      const perMsgBudget = Math.max(256, Math.floor(targetChars / Math.max(1, current.length)))
-      for (let i = 0; i < current.length; i++) {
-        current[i] = setMessageTextContent(current[i], perMsgBudget, marker)
+      const allTrimmable = current
+        .map((m, idx) => ({ idx, len: getTextLen(m) }))
+        .filter((item) => item.len > 256)
+      const totalAllChars = allTrimmable.reduce((acc, item) => acc + item.len, 0)
+      for (const item of allTrimmable) {
+        const share = Math.max(256, Math.floor((targetChars * item.len) / Math.max(1, totalAllChars)))
+        current[item.idx] = setMessageTextContent(current[item.idx], share, marker)
       }
     }
   }
 
-  const finalEstimatedTokens = estimateMessageTokens(current, '')
+  const finalEstimatedTokens = estimateMessageTokens(current, '') + toolsTokens
   return {
     messages: current,
     trimmed: true,
@@ -500,8 +624,8 @@ export async function streamChatCompletion(params: {
       return rest
     })
 
-    const boundedInput = enforceInputTokenLimit(sanitizedMessages, maxInputTokens)
-    const finalMessages = boundedInput.messages
+    const boundedInput = enforceInputTokenLimit(sanitizedMessages, maxInputTokens, { tools })
+    let finalMessages = boundedInput.messages
     const promptChars = finalMessages.reduce(
       (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length),
       0,
@@ -535,44 +659,80 @@ export async function streamChatCompletion(params: {
 
     // No enviar `max_tokens` ni `max_completion_tokens`: los límites de tokens aplican
     // únicamente a la entrada para evitar truncar código o respuestas válidas del modelo.
-    const requestBody: Record<string, unknown> = {
-      model: config.model,
-      ...(typeof config.temperature === 'number' && Number.isFinite(config.temperature)
-        ? { temperature: config.temperature }
-        : {}),
-      stream: true,
-      cache_prompt: true,
-      ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
-      chat_template_kwargs: {
-        enable_thinking: config.enableThinking,
-      },
-      messages: finalMessages,
+    const buildRequestBody = (msgs: ChatMessage[]): Record<string, unknown> => {
+      const body: Record<string, unknown> = {
+        model: config.model,
+        ...(typeof config.temperature === 'number' && Number.isFinite(config.temperature)
+          ? { temperature: config.temperature }
+          : {}),
+        stream: true,
+        cache_prompt: true,
+        ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
+        chat_template_kwargs: {
+          enable_thinking: config.enableThinking,
+        },
+        messages: msgs,
+      }
+      if (hasTools) {
+        body.tools = tools
+        body.tool_choice = toolChoice
+      }
+      return body
     }
 
-    if (hasTools) {
-      requestBody.tools = tools
-      requestBody.tool_choice = toolChoice
-    }
-
-    const response = await fetch(`${config.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+    const endpointUrl = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`
+    let response = await fetch(endpointUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: requestAbortController.signal,
-      body: JSON.stringify(requestBody),
+      body: JSON.stringify(buildRequestBody(finalMessages)),
     })
 
     resetInactivityTimer()
 
     if (!response.ok) {
-      const errorDetail = await response.text().catch(() => '')
-      trace('llm.stream.response_error', {
-        scopeId: params.scopeId,
-        status: response.status,
-        errorDetail: errorDetail.slice(0, 400),
-      })
-      throw new Error(
-        `El runtime LLM respondió ${response.status}${errorDetail ? `: ${errorDetail.slice(0, 200)}` : '.'}`,
-      )
+      let errorDetail = await response.text().catch(() => '')
+
+      // Recuperación automática ante HTTP 400 por exceso de ventana de contexto del servidor local
+      if (response.status === 400 && isContextOverflowHttpError(errorDetail)) {
+        const reportedNCtx = extractReportedContextSize(errorDetail)
+        const retryBudget = reportedNCtx
+          ? Math.max(512, Math.floor(reportedNCtx * 0.8))
+          : Math.max(512, Math.floor(Math.min(maxInputTokens, boundedInput.finalEstimatedTokens) * 0.6))
+        const retried = enforceInputTokenLimit(sanitizedMessages, retryBudget, { tools })
+        if (retried.finalEstimatedTokens < boundedInput.finalEstimatedTokens || retried.trimmed) {
+          trace('llm.stream.context_overflow_retry', {
+            scopeId: params.scopeId,
+            reportedNCtx,
+            previousEstimatedTokens: boundedInput.finalEstimatedTokens,
+            retryBudget,
+            retriedEstimatedTokens: retried.finalEstimatedTokens,
+          })
+          finalMessages = retried.messages
+          resetInactivityTimer()
+          response = await fetch(endpointUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: requestAbortController.signal,
+            body: JSON.stringify(buildRequestBody(finalMessages)),
+          })
+          resetInactivityTimer()
+          if (!response.ok) {
+            errorDetail = await response.text().catch(() => '')
+          }
+        }
+      }
+
+      if (!response.ok) {
+        trace('llm.stream.response_error', {
+          scopeId: params.scopeId,
+          status: response.status,
+          errorDetail: errorDetail.slice(0, 400),
+        })
+        throw new Error(
+          `El runtime LLM respondió ${response.status}${errorDetail ? `: ${errorDetail.slice(0, 200)}` : '.'}`,
+        )
+      }
     }
 
     if (!response.body) {

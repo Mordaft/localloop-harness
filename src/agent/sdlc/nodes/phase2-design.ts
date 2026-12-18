@@ -47,9 +47,7 @@ import {
   buildDefaultComponentTechnicalSpec,
   compilePartialFileSpecJson,
   deriveFileInventoryFromSpec,
-  getPhase2CoordinatorToolSpecs,
   getPhase2DesignToolSpecs,
-  PATCH_COMPONENT_SPEC_TOOL_NAME,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
   renderComponentSpecToMarkdown,
@@ -82,6 +80,36 @@ export {
 }
 
 export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
+export const MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS = 2
+
+export interface Phase2CoordinationComponentFeedback {
+  componentId: string
+  round: number
+  maxRounds: number
+  issues: Array<{
+    id: string
+    code: string
+    severity: string
+    filePath?: string
+    targetComponentId?: string
+    symbolName?: string
+    message: string
+    expected?: string
+    actual?: string
+    expectedImpact?: string
+  }>
+  providerExports: Array<{
+    componentId: string
+    filePath: string
+    exports: Array<{ name: string; kind: string; signature: string }>
+  }>
+  humanInstructions?: Array<{
+    conflictId: string
+    point: string
+    instruction: string
+  }>
+  generalNotes?: string
+}
 
 export interface Phase2GatekeeperFeedbackContext {
   componentId: string
@@ -647,9 +675,16 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     state,
     ownerProject?.projectId || comp.projectId,
   )
-  const existingLoadedSpec = isPhase5Remediation
-    ? await loadComponentSpecFromDiskOrState(comp, state)
-    : null
+  const coordinationFeedbackMap = ephemeral.phase2CoordinationFeedbackByComponent as
+    | Record<string, Phase2CoordinationComponentFeedback>
+    | undefined
+  const coordinationFeedback = coordinationFeedbackMap?.[compId]
+  const isCoordinationRedesign = Boolean(coordinationFeedback)
+
+  const existingLoadedSpec =
+    isPhase5Remediation || isCoordinationRedesign
+      ? await loadComponentSpecFromDiskOrState(comp, state)
+      : null
   const existingOriginalSpecMd = existingLoadedSpec?.legacyMarkdown || ''
   const fullSystemAtlasMd = isCrossComponentRemediation
     ? formatE2eInterfaceAtlasMarkdown({
@@ -657,6 +692,31 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         dagOrder: Object.keys(state.componentsGraph || {}),
         maxTokenBudget: 3200,
       })
+    : ''
+
+  const coordinationFeedbackMd = coordinationFeedback
+    ? [
+        `[CORRECCIÓN OBLIGATORIA DESDE FASE 2.2 — VALIDACIÓN DETERMINISTA GLOBAL (Ronda ${coordinationFeedback.round}/${coordinationFeedback.maxRounds})]`,
+        `El validador estático detectó errores exactos en el contrato \`${compId}\` que impiden aprobarlo para Fase 2.3. Corrige TODOS los errores y vuelve a invocar \`${isPhase5Remediation ? SUBMIT_FIX_SPEC_TOOL_NAME : SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y actualizado (conservando el resto de ficheros y símbolos válidos):`,
+        `\`\`\`json\n${JSON.stringify(coordinationFeedback.issues, null, 2)}\n\`\`\``,
+        ...(coordinationFeedback.providerExports.length > 0
+          ? [
+              `[EXPORTS EXACTOS DE FICHEROS PROVEEDORES IMPLICADOS (FUENTE DE VERDAD — NO INVENTAR SÍMBOLOS NI RUTAS)]`,
+              `\`\`\`json\n${JSON.stringify(coordinationFeedback.providerExports, null, 2)}\n\`\`\``,
+            ]
+          : []),
+        ...(coordinationFeedback.humanInstructions?.length
+          ? [
+              `[INSTRUCCIONES HUMANAS HITL]`,
+              ...coordinationFeedback.humanInstructions.map(
+                (h) => `- [${h.conflictId}] (${h.point}): ${h.instruction}`,
+              ),
+            ]
+          : []),
+        ...(coordinationFeedback.generalNotes
+          ? [`Notas generales HITL: ${coordinationFeedback.generalNotes}`]
+          : []),
+      ].join('\n\n')
     : ''
 
   const projectScopeInstruction = scopedProjectRoot
@@ -669,10 +729,11 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
     platformScaffoldingMd,
     depDiskSpecsMd,
+    coordinationFeedbackMd,
     existingLoadedSpec?.specJson
-      ? `[CONTRATO JSON ORIGINAL EN DISCO (${existingLoadedSpec.specPath}) — NO SOBRESCRIBIR]\n\`\`\`json\n${JSON.stringify(existingLoadedSpec.specJson, null, 2).slice(0, 3200)}\n\`\`\``
+      ? `[CONTRATO JSON ACTUAL EN DISCO (${existingLoadedSpec.specPath}) — ${isPhase5Remediation ? 'BASE, NO SOBRESCRIBIR' : 'ACTUALIZAR CORRIGIENDO LOS ERRORES DE FASE 2.2'}]\n\`\`\`json\n${JSON.stringify(existingLoadedSpec.specJson)}\n\`\`\``
       : existingOriginalSpecMd
-        ? `[ESPECIFICACIÓN ORIGINAL EN DISCO (${specFilePath}) — NO SOBRESCRIBIR]\n${existingOriginalSpecMd.slice(0, 3200)}`
+        ? `[ESPECIFICACIÓN ORIGINAL EN DISCO (${specFilePath}) — NO SOBRESCRIBIR]\n${existingOriginalSpecMd}`
         : '',
   ].filter(Boolean)
 
@@ -703,7 +764,9 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 
   const designPhaseLabel = isPhase5Remediation
     ? `Fase 2.1: Contrato JSON de Remediación (${compId})`
-    : `Fase 2.1: Contrato Técnico JSON (${compId})`
+    : isCoordinationRedesign
+      ? `Fase 2.1: Corrección de Contrato JSON (${compId}) [Ronda ${coordinationFeedback!.round}/${coordinationFeedback!.maxRounds}]`
+      : `Fase 2.1: Contrato Técnico JSON (${compId})`
 
   const defaultSpecJson = buildDefaultComponentTechnicalSpec({
     comp,
@@ -782,7 +845,10 @@ Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ')
 Directorio de código base: \`${baseDir}\` | Directorio de tests base: \`${testDir}\`
 Ruta canónica de persistencia en disco: \`${specFilePath}\`
 
-Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JSON completo y verificable (sin código fuente ni prosa Markdown).`) +
+Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JSON completo y verificable (sin código fuente ni prosa Markdown).` +
+            (isCoordinationRedesign
+              ? `\n\n⚠️ MODO CORRECCIÓN FASE 2.2 (Ronda ${coordinationFeedback!.round}/${coordinationFeedback!.maxRounds}): corrige los ${coordinationFeedback!.issues.length} error(es) deterministas indicados arriba usando exclusivamente las rutas y exports exactos de los proveedores.`
+              : '')) +
         repairDirective,
     })
 
@@ -1023,6 +1089,21 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
   if (ephemeral.phase4GateRemediation) {
     nextEphemeral.phase4GateRemediation = ephemeral.phase4GateRemediation
   }
+  if (typeof ephemeral.phase2CoordinationRetryRound === 'number') {
+    nextEphemeral.phase2CoordinationRetryRound = ephemeral.phase2CoordinationRetryRound
+  }
+  if (ephemeral.phase2CoordinationInitialValidation) {
+    nextEphemeral.phase2CoordinationInitialValidation = ephemeral.phase2CoordinationInitialValidation
+  }
+  if (coordinationFeedbackMap) {
+    const remainingFeedback: Record<string, Phase2CoordinationComponentFeedback> = {
+      ...coordinationFeedbackMap,
+    }
+    delete remainingFeedback[compId]
+    if (Object.keys(remainingFeedback).length > 0) {
+      nextEphemeral.phase2CoordinationFeedbackByComponent = remainingFeedback
+    }
+  }
 
   return {
     componentsGraph: updatedComponentsGraph,
@@ -1040,18 +1121,82 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
 }
 
 /**
- * NODO FASE 2.2: Coordinación Global (o Acotada en Remediación Fase 5) de Contratos JSON
+ * NODO FASE 2.2: Coordinación Global (o Acotada en Remediación Fase 5) — 100% Determinista (0 LLM)
  * - Se ejecuta automáticamente una vez que TODOS los componentes de la oleada han persistido
  *   su `.spec.json` (o `.fix.spec.json`; retrocompatible con `.spec.md` legacy) y están en `DESIGN_PENDING_APPROVAL`.
- * - Paso A (0 LLM): ejecuta `validateGlobalSpecsCoherence` (Nivel 1 + Nivel 2: completitud, rutas,
- *   colisiones, resolución exacta de imports/exports, compatibilidad `typeOnly`, alineación DAG y ciclos).
- * - Paso B (Tool Calling `Design_Coordinator`): si hay errores deterministas (o instrucciones HITL humanas,
- *   o revisión semántica inicial), invoca `Design_Coordinator` con `patch_component_spec` (validado con Zod)
- *   entregándole los errores exactos sin truncar prosa.
- * - Paso C (Gate duro 0 LLM): re-ejecuta `validateGlobalSpecsCoherence`. Si `errorCount === 0`, persiste
- *   `coordinacion-disenos.json` y aprueba (`DESIGN_APPROVED`). Si persisten errores tras los reintentos,
- *   activa **pausa HITL** (`pendingPhase2GatekeeperHitl`) listando todas las violaciones exactas.
+ * - Paso A (0 LLM, 0 truncado): carga los contratos JSON íntegros y ejecuta `validateGlobalSpecsCoherence`
+ *   (Nivel 1 + Nivel 2: completitud, rutas, colisiones, resolución exacta de imports/exports,
+ *   compatibilidad `typeOnly`, alineación DAG y ciclos).
+ * - Paso B (Gate duro 0 LLM):
+ *   1. Si `errorCount === 0` (y no hay instrucciones HITL pendientes), persiste `coordinacion-disenos.json`
+ *      y aprueba todos los diseños (`DESIGN_APPROVED`) sin consumir llamadas LLM.
+ *   2. Si `errorCount > 0` (o hay instrucciones HITL) y quedan rondas automáticas, devuelve ÚNICAMENTE
+ *      los componentes afectados a `READY` con sus errores exactos + las firmas `exports` exactas de sus
+ *      proveedores (sin truncar) para que `component_scheduler` relance Fase 2.1 (`node_phase2_design_component`).
+ *   3. Si persisten errores tras `MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS`, activa **pausa HITL**
+ *      (`pendingPhase2GatekeeperHitl`) listando todas las violaciones exactas.
  */
+function buildProviderExportsSliceForComponent(params: {
+  compId: string
+  comp: ComponentNode
+  specsByComponent: Record<string, ComponentTechnicalSpec>
+  compIssues: Phase2CoordinationComponentFeedback['issues']
+}): Phase2CoordinationComponentFeedback['providerExports'] {
+  const { compId, comp, specsByComponent, compIssues } = params
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim()
+
+  const targetPaths = new Set<string>()
+  const targetCompIds = new Set<string>()
+  for (const iss of compIssues) {
+    if (iss.targetComponentId) targetCompIds.add(iss.targetComponentId)
+  }
+  const ownSpec = specsByComponent[compId]
+  if (ownSpec) {
+    for (const f of ownSpec.files) {
+      for (const imp of f.imports || []) {
+        if (imp.sourceType === 'internal_file' && imp.from) {
+          targetPaths.add(norm(imp.from))
+        }
+      }
+    }
+  }
+
+  const needsFullDepFileList = compIssues.some(
+    (i) =>
+      i.code === 'MISSING_INTERNAL_IMPORT_FILE' ||
+      i.code === 'MISSING_DEPENDENCY_FILE' ||
+      i.code === 'DAG_DEPENDENCY_VIOLATION',
+  )
+  const declaredDeps = new Set(comp.dependsOn || [])
+
+  const seen = new Set<string>()
+  const result: Phase2CoordinationComponentFeedback['providerExports'] = []
+
+  for (const [otherCompId, otherSpec] of Object.entries(specsByComponent)) {
+    if (otherCompId === compId) continue
+    const includeAllFromProvider =
+      targetCompIds.has(otherCompId) || (needsFullDepFileList && declaredDeps.has(otherCompId))
+    for (const f of otherSpec.files) {
+      const fNorm = norm(f.path)
+      if (!includeAllFromProvider && !targetPaths.has(fNorm)) continue
+      const key = `${otherCompId}::${fNorm}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push({
+        componentId: otherCompId,
+        filePath: f.path,
+        exports: (f.exports || []).map((e) => ({
+          name: e.name,
+          kind: e.kind,
+          signature: e.signature,
+        })),
+      })
+    }
+  }
+
+  return result
+}
+
 export async function node_phase2_coordinate_designs(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
   const graph = { ...(state.componentsGraph || {}) }
   const dagOrder = Object.keys(graph)
@@ -1152,176 +1297,151 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
       projectCodingRules: state.projectCodingRules,
     })
 
-  // Paso A (0 LLM): Validación estática inicial
-  const validationBefore = runDeterministicValidation()
-  let currentValidation = validationBefore
-
-  const platformRequirementsMd = formatPlatformScaffoldingRequirementsMarkdown(state)
-  const resolvedSkill = RuntimeSkillLoader.resolveContext({
-    ...state,
-    activeSkill: 'Design_Coordinator',
-  })
-  const coordTools = [...resolvedSkill.tools]
-  for (const ct of getPhase2CoordinatorToolSpecs()) {
-    if (!coordTools.some((t) => t.function.name === ct.function.name)) {
-      coordTools.push(ct)
-    }
+  // Paso A (0 LLM, 0 truncado): Validación estática global sobre todos los contratos íntegros
+  const currentValidation = runDeterministicValidation()
+  const initialValidationSnapshot = (ephemeral.phase2CoordinationInitialValidation as
+    | { errorCount: number; warningCount: number; issues: typeof currentValidation.issues }
+    | undefined) ?? {
+    errorCount: currentValidation.errorCount,
+    warningCount: currentValidation.warningCount,
+    issues: currentValidation.issues,
   }
+  const currentRetryRound =
+    typeof ephemeral.phase2CoordinationRetryRound === 'number' &&
+    Number.isFinite(ephemeral.phase2CoordinationRetryRound)
+      ? Math.max(0, Math.floor(ephemeral.phase2CoordinationRetryRound))
+      : 0
 
   const coordLabel = isRemediationCoordination
     ? `Fase 2.2: Coordinación Determinista de Remediación (${pendingComps.length} comp.)`
     : `Fase 2.2: Coordinación Determinista de Contratos (${pendingComps.length} comp.)`
 
-  const updatedSpecPaths = new Set<string>()
-  let attemptsUsed = 0
-  let lastCoordThought: string | undefined = undefined
-  let lastCoordTokenUsage: Awaited<ReturnType<typeof streamLlmPhase>>['tokenUsage'] | undefined = undefined
-  let semanticNotes = ''
+  const hasBlockingErrors = currentValidation.errorCount > 0
+  const needsRedesign = hasBlockingErrors || Boolean(humanHitlInstructions)
 
-  const MAX_COORDINATION_ROUNDS = 2
-  const needsLlmPass =
-    currentValidation.errorCount > 0 ||
-    Boolean(humanHitlInstructions) ||
-    Object.keys(legacyMdByComponent).length > 0 ||
-    Object.keys(specsByComponent).length > 0
+  // Paso B (0 LLM): Si hay errores deterministas (o instrucciones HITL) y quedan rondas,
+  // devolver ÚNICAMENTE los componentes afectados a Fase 2.1 (`READY`) con sus errores exactos
+  // y los `exports` exactos de sus proveedores (sin truncar ni pasar por un coordinador monolítico).
+  if (needsRedesign && currentRetryRound < MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS) {
+    const blockingErrors = currentValidation.issues.filter((i) => i.severity === 'ERROR')
+    const pendingIds = new Set(pendingComps.map((c) => c.id))
+    const affectedIds = new Set<string>()
 
-  if (needsLlmPass) {
-    for (let round = 1; round <= MAX_COORDINATION_ROUNDS; round++) {
-      attemptsUsed = round
-      const contractBlocks = pendingComps.map((comp) => {
-        const sp = specsByComponent[comp.id]
-        const path = specPathByComponent[comp.id]
-        if (sp) {
-          return `### Contrato JSON \`${comp.id}\` (${path})\n\`\`\`json\n${JSON.stringify(sp, null, 2)}\n\`\`\``
-        }
-        const leg = legacyMdByComponent[comp.id] || ''
-        return `### Especificación Legacy \`${comp.id}\` (${path})\n${leg.slice(0, 2400)}`
-      })
-
-      const issuesBlock =
-        currentValidation.issues.length > 0
-          ? `[VIOLACIONES DETERMINISTAS DETECTADAS (${currentValidation.errorCount} ERRORES, ${currentValidation.warningCount} AVISOS)]\n\`\`\`json\n${JSON.stringify(currentValidation.issues, null, 2)}\n\`\`\``
-          : `[VALIDACIÓN DETERMINISTA INICIAL: 0 ERRORES — ${currentValidation.contractMatrix.length} contrato(s) inter-componentes válidos]`
-
-      const hitlDirectiveBlock = humanHitlInstructions
-        ? `[INSTRUCCIONES HUMANAS HITL A APLICAR]\n` +
-          (humanHitlInstructions.instructionsByConflict?.length
-            ? humanHitlInstructions.instructionsByConflict
-                .map((h) => `- [${h.conflictId}] (${h.point}): ${h.instruction}`)
-                .join('\n')
-            : '') +
-          (humanHitlInstructions.generalNotes ? `\nNotas generales: ${humanHitlInstructions.generalNotes}` : '')
-        : ''
-
-      const coordinatorAssembled = assemblePhaseContext({
-        state,
-        sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-        roleId: 'Design_Coordinator',
-        rolePrologue: resolvedSkill.rolePrologue,
-        roleAddendum: `FASE 2.2 — COORDINACIÓN DETERMINISTA DE CONTRATOS JSON (${isRemediationCoordination ? 'REMEDIACIÓN ACOTADA FASE 5' : 'COORDINACIÓN GLOBAL'}):
-1. El validador determinista ya ha auditado completitud, rutas, colisiones, imports/exports exactos, \`typeOnly\`, DAG y ciclos.
-2. Si existen errores en \`VIOLACIONES DETERMINISTAS DETECTADAS\` (o instrucciones humanas HITL), corrige OBLIGATORIAMENTE los contratos afectados invocando \`${PATCH_COMPONENT_SPEC_TOOL_NAME}({ componentId, rationale, spec })\` con el contrato JSON completo y corregido.
-3. Si \`errorCount === 0\` y todos los contratos están alineados con Fase 0/1 y Fase 1.5, NO sobrescribas contratos sanos; limita tu respuesta a confirmar brevemente la alineación semántica.
-4. TERMINANTEMENTE PROHIBIDO escribir código fuente ejecutable.`,
-        validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-        allowedToolNames: coordTools.map((t) => t.function.name),
-        engramSliceMarkdown: [
-          platformRequirementsMd,
-          issuesBlock,
-          hitlDirectiveBlock,
-          `[CONTRATOS JSON A COORDINAR (${pendingComps.length} COMPONENTE(S))]\n${contractBlocks.join('\n\n')}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        ephemeralTaskPrompt: `Ronda ${round}/${MAX_COORDINATION_ROUNDS} de coordinación para: ${pendingComps.map((c) => `\`${c.id}\``).join(' → ')}.
-Errores deterministas pendientes: ${currentValidation.errorCount}.
-${currentValidation.errorCount > 0 ? `Corrige TODOS los errores usando \`${PATCH_COMPONENT_SPEC_TOOL_NAME}\` antes de cerrar.` : 'Verifica alineación semántica con Fase 0/1 y confirma aprobación.'}`,
-      })
-
-      const llmCoord = await streamLlmPhase({
-        sessionId: state.sessionId,
-        phaseName: round === 1 ? coordLabel : `${coordLabel} — Ronda ${round}`,
-        sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
-        roleId: 'Design_Coordinator',
-        modelProfile: 'primary',
-        projectRootDir: reportProjectRoot,
-        assembledContext: coordinatorAssembled,
-        systemPrompt: coordinatorAssembled.systemPrompt,
-        userPrompt: coordinatorAssembled.userPrompt,
-        tools: coordTools,
-        maxToolIterations: 12,
-        unlimitedSubagentIterations: false,
-        requireSubagentExecution: false,
-        defaultFallback: () => ({
-          content:
-            currentValidation.errorCount === 0
-              ? 'Validación determinista de contratos JSON superada (0 errores).'
-              : `Persisten ${currentValidation.errorCount} error(es) deterministas sin resolver en modo offline.`,
-          thought: `Coordinando contratos JSON para ${pendingComps.length} componente(s)...`,
-        }),
-      })
-
-      lastCoordThought = llmCoord.thought
-      lastCoordTokenUsage = llmCoord.tokenUsage
-      if (!llmCoord.usedFallback && llmCoord.content.trim().length > 10) {
-        semanticNotes = llmCoord.content.trim().slice(0, 1200)
+    for (const err of blockingErrors) {
+      if (pendingIds.has(err.componentId)) {
+        affectedIds.add(err.componentId)
       }
-
-      // Aplicar parches estructurados recibidos vía `patch_component_spec`
-      let appliedAnyPatch = false
-      for (const tc of llmCoord.toolCalls) {
-        if (tc.name === PATCH_COMPONENT_SPEC_TOOL_NAME) {
-          const targetId = String(tc.args.componentId || '').trim()
-          const targetComp = graph[targetId]
-          if (!targetComp) continue
-          const parsedPatch = parseComponentTechnicalSpec(tc.args.spec ?? tc.args, {
-            componentId: targetId,
-            projectId: targetComp.projectId || 'default',
-            projectRootDir: targetComp.projectRootDir || '.',
-            archStandard: state.marketArchStandard,
-            dependsOnComponents: targetComp.dependsOn || [],
-          })
-          if (parsedPatch.ok) {
-            const targetPath = specPathByComponent[targetId] || resolveComponentSpecFilePath(targetComp, state)
-            const jsonPath = targetPath.toLowerCase().endsWith('.json')
-              ? targetPath
-              : targetPath.replace(/\.spec\.md$/i, '.spec.json')
-            specsByComponent[targetId] = parsedPatch.data
-            specPathByComponent[targetId] = jsonPath
-            await writeWorkspaceFileDirect(jsonPath, JSON.stringify(parsedPatch.data, null, 2)).catch(() => {})
-            updatedSpecPaths.add(jsonPath)
-            appliedAnyPatch = true
-          }
-        } else if (tc.name === 'fs_write_file') {
-          const writtenPath = String(tc.args.path ?? tc.args.filePath ?? tc.args.file ?? '').trim()
-          if (writtenPath) {
-            updatedSpecPaths.add(writtenPath)
-            appliedAnyPatch = true
-          }
-        }
-      }
-
-      // Re-leer cualquier spec que haya sido actualizado vía fs_write_file
-      if (appliedAnyPatch) {
+    }
+    if (humanHitlInstructions?.instructionsByConflict?.length) {
+      for (const h of humanHitlInstructions.instructionsByConflict) {
         for (const comp of pendingComps) {
-          const refreshed = await loadComponentSpecFromDiskOrState(comp, state)
-          if (refreshed.specJson) {
-            specsByComponent[comp.id] = refreshed.specJson
-            specPathByComponent[comp.id] = refreshed.specPath
+          if (h.point.includes(comp.id) || h.instruction.includes(comp.id)) {
+            affectedIds.add(comp.id)
           }
         }
       }
+    }
+    if (affectedIds.size === 0 && humanHitlInstructions) {
+      for (const comp of pendingComps) affectedIds.add(comp.id)
+    }
 
-      // Re-ejecutar validador determinista tras los parches
-      currentValidation = runDeterministicValidation()
+    if (affectedIds.size > 0) {
+      const nextRound = currentRetryRound + 1
+      const feedbackByComponent: Record<string, Phase2CoordinationComponentFeedback> = {}
+      const updatedGraph: Record<string, ComponentNode> = { ...graph }
 
-      if (currentValidation.errorCount === 0 || llmCoord.usedFallback) {
-        break
+      for (const comp of pendingComps) {
+        if (!affectedIds.has(comp.id)) continue
+        const compIssues = blockingErrors
+          .filter((i) => i.componentId === comp.id)
+          .map((i) => ({
+            id: i.id,
+            code: i.code,
+            severity: i.severity,
+            filePath: i.filePath,
+            targetComponentId: i.targetComponentId,
+            symbolName: i.symbolName,
+            message: i.message,
+            expected: i.expected,
+            actual: i.actual,
+            expectedImpact: i.expectedImpact,
+          }))
+        const matchingHitl = humanHitlInstructions?.instructionsByConflict?.filter(
+          (h) => h.point.includes(comp.id) || h.instruction.includes(comp.id),
+        )
+        feedbackByComponent[comp.id] = {
+          componentId: comp.id,
+          round: nextRound,
+          maxRounds: MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS,
+          issues: compIssues,
+          providerExports: buildProviderExportsSliceForComponent({
+            compId: comp.id,
+            comp,
+            specsByComponent,
+            compIssues,
+          }),
+          ...(matchingHitl && matchingHitl.length > 0 ? { humanInstructions: matchingHitl } : {}),
+          ...(humanHitlInstructions?.generalNotes ? { generalNotes: humanHitlInstructions.generalNotes } : {}),
+        }
+        updatedGraph[comp.id] = {
+          ...comp,
+          status: 'READY',
+        }
+      }
+
+      const affectedList = Array.from(affectedIds)
+      trace(
+        `[SDLCGraph] Fase 2.2 (0 LLM): Detectados ${blockingErrors.length} error(es) en ${affectedList.length} componente(s) [${affectedList.join(', ')}]. Relanzando Fase 2.1 (Ronda ${nextRound}/${MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS}).`,
+      )
+
+      const redesignMsg = {
+        role: 'assistant' as const,
+        content:
+          `### 🔁 ${coordLabel} — Relanzando Fase 2.1 (Ronda ${nextRound}/${MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS})\n\n` +
+          `La validación determinista (0 llamadas LLM, contratos íntegros) detectó **${blockingErrors.length} error(es)**` +
+          `${humanHitlInstructions ? ' / instrucciones HITL pendientes' : ''}.\n` +
+          `- **Componentes enviados a corrección en Fase 2.1:** ${affectedList.map((id) => `\`${id}\``).join(', ')}\n` +
+          `- **Componentes sanos conservados:** ${pendingComps.length - affectedList.length}/${pendingComps.length}\n\n` +
+          blockingErrors
+            .map((e) => `- \`[${e.code}]\` **${e.componentId}**${e.filePath ? ` (\`${e.filePath}\`)` : ''}: ${e.message}`)
+            .join('\n'),
+      }
+
+      await emitSDLCProgress(
+        state.sessionId,
+        redesignMsg,
+        `Fase 2.2: ${blockingErrors.length} error(es) — relanzando Fase 2.1 para ${affectedList.join(', ')} (Ronda ${nextRound}/${MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS})`,
+        '2_TECHNICAL_DESIGN_GATE',
+        undefined,
+        `${coordLabel} — Corrección`,
+      )
+
+      return {
+        componentsGraph: updatedGraph,
+        phase2CoordinationPending: false,
+        phase2DesignApproved: false,
+        pendingPhase2GatekeeperHitl: null,
+        phase2GatekeeperHitlResponse: null,
+        activeComponentId: null,
+        activeSkill: 'ComponentTechnical_Designer',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        phaseEphemeralContext: {
+          phase2CoordinationRetryRound: nextRound,
+          phase2CoordinationFeedbackByComponent: feedbackByComponent,
+          phase2CoordinationInitialValidation: initialValidationSnapshot,
+        },
+        messages: [...state.messages, redesignMsg],
       }
     }
   }
 
+  const attemptsUsed = Math.max(1, currentRetryRound)
   const passedDeterministicGate = currentValidation.errorCount === 0
+  const lastCoordThought = undefined
+  const lastCoordTokenUsage = undefined
+  const updatedSpecPaths = Array.from(
+    new Set(pendingComps.map((c) => specPathByComponent[c.id]).filter((p): p is string => Boolean(p))),
+  )
 
   const reportJson: DesignCoordinationReportJson = {
     schemaVersion: SPEC_SCHEMA_VERSION,
@@ -1332,18 +1452,20 @@ ${currentValidation.errorCount > 0 ? `Corrige TODOS los errores usando \`${PATCH
     verdict: passedDeterministicGate ? 'APPROVED' : 'HITL_REQUIRED',
     attemptsUsed,
     staticValidationBefore: {
-      errorCount: validationBefore.errorCount,
-      warningCount: validationBefore.warningCount,
-      issues: validationBefore.issues,
+      errorCount: initialValidationSnapshot.errorCount,
+      warningCount: initialValidationSnapshot.warningCount,
+      issues: initialValidationSnapshot.issues,
     },
     staticValidationAfter: {
       errorCount: currentValidation.errorCount,
       warningCount: currentValidation.warningCount,
       issues: currentValidation.issues,
     },
-    updatedSpecPaths: Array.from(updatedSpecPaths),
+    updatedSpecPaths: currentRetryRound > 0 ? updatedSpecPaths : [],
     contractMatrix: currentValidation.contractMatrix,
-    ...(semanticNotes ? { semanticNotes } : {}),
+    semanticNotes: passedDeterministicGate
+      ? 'Validación determinista de contratos JSON completada por código (0 llamadas LLM en Fase 2.2).'
+      : `Persisten ${currentValidation.errorCount} error(es) deterministas tras ${currentRetryRound} ronda(s) de corrección en Fase 2.1.`,
   }
 
   try {
@@ -1410,7 +1532,7 @@ ${currentValidation.errorCount > 0 ? `Corrige TODOS los errores usando \`${PATCH
     const hitlPromptNotice =
       `\n\n> 🛑 **Pausa HITL (Fase 2.2):** El validador determinista bloqueó el paso a construcción al persistir **${blockingErrors.length} error(es)** tras ${attemptsUsed} ronda(s). Selecciona en el panel inferior:\n` +
       `> 1. **Anotar como Deuda Técnica y Aceptar:** registra la deuda y avanza a Fase 2.3.\n` +
-      `> 2. **Indicar Instrucciones por Conflicto:** aporta directrices exactas para que Fase 2.2 parchee los contratos JSON y revalide.`
+      `> 2. **Indicar Instrucciones por Conflicto:** aporta directrices exactas para que Fase 2.1 rediseñe los contratos JSON afectados y Fase 2.2 vuelva a validar.`
 
     const hitlMsg = {
       role: 'assistant' as const,
@@ -1605,6 +1727,7 @@ export async function node_phase2_coordination_hitl(state: SDLCStateType): Promi
     activeSkill: 'Design_Coordinator',
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
     phaseEphemeralContext: {
+      phase2CoordinationRetryRound: 0,
       phase2CoordinationHitlInstructions: {
         instructionsByConflict: response.instructionsByConflict,
         generalNotes: response.generalNotes,
