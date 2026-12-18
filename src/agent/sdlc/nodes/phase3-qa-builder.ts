@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { trace } from '../../../diagnostics'
 import { SessionStatus } from '../../../enums'
 import {
@@ -5,6 +6,11 @@ import {
   readWorkspaceFile,
   writeWorkspaceFileDirect,
 } from '../../../fs/workspace-fs'
+import {
+  safeParseJsonObject,
+  streamChatCompletion,
+  type OpenAiToolSpec,
+} from '../../../llm/llm-client'
 import {
   executeCliViaMcp,
   findCliExecutionTool,
@@ -15,17 +21,18 @@ import { updateSessionMetrics } from '../../../memory/app-db'
 import { saveSdlcPhaseArtifact, type AtomicTestEvidence } from '../../../memory/engram-memory'
 import { extractPublicImportedPackagesFromFiles } from '../../context/context-assembler'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
-import type {
-  ComponentInterfaceDigest,
-  ComponentNode,
-  GeneratedComponentFile,
-  PendingManualResolutionHitl,
-  ProjectWorkspaceSpec,
-  QaBuildReport,
-  QaProjectBuildReport,
-  QaRepairIterationRecord,
-  SDLCStateType,
-  ShellInterpreter,
+import {
+  MAX_PHASE5_RCA_CYCLES,
+  type ComponentInterfaceDigest,
+  type ComponentNode,
+  type GeneratedComponentFile,
+  type PendingManualResolutionHitl,
+  type ProjectWorkspaceSpec,
+  type QaBuildReport,
+  type QaProjectBuildReport,
+  type QaRepairIterationRecord,
+  type SDLCStateType,
+  type ShellInterpreter,
 } from '../../sdlc-state'
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { getRequireLiveLlm } from '../execution/llm-phase-streamer'
@@ -45,6 +52,111 @@ import { detectHostInterpreter, wrapCommandInProjectDir } from '../scaffold/phas
 import { runStaticCrossComponentIntegrationAudit } from '../verification/compilation-verifier'
 
 export const MAX_QA_REPAIR_ITERATIONS = 8
+export const CLASSIFY_BUILD_DIAGNOSTICS_TOOL_NAME = 'classify_build_diagnostics'
+
+export type QaDiagnosticCategory =
+  | 'syntax'
+  | 'local_compile'
+  | 'contract_type'
+  | 'test_failure'
+  | 'global_env'
+
+export interface ClassifiedQaDiagnostic {
+  filePath: string | null
+  line?: number
+  category: QaDiagnosticCategory
+  isRootCause: boolean
+  message: string
+}
+
+export interface ClassifiedQaDiagnosticsResult {
+  usedClassifier: boolean
+  diagnostics: ClassifiedQaDiagnostic[]
+  syntaxByFile: Record<string, string[]>
+  localCompileByFile: Record<string, string[]>
+  contractTypeByFile: Record<string, string[]>
+  testFailureByFile: Record<string, string[]>
+  globalErrors: string[]
+  syntaxCount: number
+  localCompileCount: number
+  contractTypeCount: number
+  testFailureCount: number
+}
+
+export type QaDiagnosticsClassifierOverride = (params: {
+  stage: 'build' | 'tests'
+  output: string
+  knownPaths: string[]
+  projectRootDir?: string
+}) => Promise<ClassifiedQaDiagnostic[] | null> | ClassifiedQaDiagnostic[] | null
+
+let qaDiagnosticsClassifierOverride: QaDiagnosticsClassifierOverride | null = null
+
+export function setQaDiagnosticsClassifierOverride(
+  override: QaDiagnosticsClassifierOverride | null,
+): void {
+  qaDiagnosticsClassifierOverride = override
+}
+
+const ClassifiedBuildDiagnosticsSchema = z.object({
+  diagnostics: z.array(
+    z.object({
+      filePath: z.string().nullable(),
+      line: z.number().finite().positive().optional(),
+      category: z.enum(['syntax', 'local_compile', 'contract_type', 'test_failure', 'global_env']),
+      isRootCause: z.boolean().optional(),
+      message: z.string().min(1),
+    }),
+  ),
+})
+
+const CLASSIFY_BUILD_DIAGNOSTICS_TOOL_SPEC: OpenAiToolSpec = {
+  type: 'function',
+  function: {
+    name: CLASSIFY_BUILD_DIAGNOSTICS_TOOL_NAME,
+    description:
+      'Clasifica los diagnósticos de la salida de compilación o pruebas en categorías agnósticas a la tecnología, normalizando cada ruta contra knownPaths.',
+    parameters: {
+      type: 'object',
+      properties: {
+        diagnostics: {
+          type: 'array',
+          description: 'Lista de errores identificados en la salida del compilador o runner.',
+          items: {
+            type: 'object',
+            properties: {
+              filePath: {
+                type: ['string', 'null'],
+                description:
+                  'Ruta exacta tomada de knownPaths donde está el error, o null si es un error global/de entorno/dependencia externa.',
+              },
+              line: {
+                type: 'number',
+                description: 'Número de línea aproximado si aparece en el error.',
+              },
+              category: {
+                type: 'string',
+                enum: ['syntax', 'local_compile', 'contract_type', 'test_failure', 'global_env'],
+                description:
+                  'syntax: error de sintaxis/parseo/indentación/llaves/tokens. local_compile: import/visibilidad/variable o tipo local reparable dentro del propio fichero. contract_type: incompatibilidad de contrato, firma o tipos entre distintos ficheros/módulos. test_failure: fallo de aserción o comportamiento en test. global_env: configuración global, manifiesto, toolchain o dependencia externa.',
+              },
+              isRootCause: {
+                type: 'boolean',
+                description: 'true si es un error raíz; false si es un error derivado/en cascada de otro anterior.',
+              },
+              message: {
+                type: 'string',
+                description: 'Descripción concisa del error tal como lo reporta el compilador o runner.',
+              },
+            },
+            required: ['filePath', 'category', 'isRootCause', 'message'],
+          },
+        },
+      },
+      required: ['diagnostics'],
+    },
+  },
+}
 
 export interface QaBuilderProjectExecutionResult {
   installedDependencies: string[]
@@ -376,6 +488,389 @@ export function parseBuildAndTestErrorsByFile(params: {
   }
 }
 
+function deduplicateAndBoundCompilerOutput(rawOutput: string, maxChars = 12_000): string {
+  const clean = stripAnsiCodes(rawOutput || '')
+  const lines = clean.split(/\r?\n/)
+  const out: string[] = []
+  let prev = ''
+  let used = 0
+  for (const line of lines) {
+    const trimmedRight = line.trimEnd()
+    if (!trimmedRight && !prev) continue
+    if (trimmedRight === prev) continue
+    if (used + trimmedRight.length + 1 > maxChars) {
+      out.push('...[salida truncada para triaje; se priorizan los primeros errores]...')
+      break
+    }
+    out.push(trimmedRight)
+    used += trimmedRight.length + 1
+    prev = trimmedRight
+  }
+  return out.join('\n').trim()
+}
+
+function buildClassifiedResult(
+  rawDiagnostics: Array<{
+    filePath: string | null
+    line?: number
+    category: QaDiagnosticCategory
+    isRootCause?: boolean
+    message: string
+  }>,
+  knownPaths: string[],
+  projectRootDir?: string,
+): ClassifiedQaDiagnosticsResult {
+  const rootPrefix =
+    projectRootDir && projectRootDir !== '.'
+      ? `${normalizePosixDir(projectRootDir).replace(/\/+$/, '')}/`
+      : ''
+  const resolvePath = buildKnownPathResolver(knownPaths, rootPrefix)
+  const knownNormalizedSet = new Set(
+    knownPaths.map((p) => normalizePosixDir(p).replace(/^\.\//, '').toLowerCase()),
+  )
+
+  const syntaxByFile: Record<string, string[]> = {}
+  const localCompileByFile: Record<string, string[]> = {}
+  const contractTypeByFile: Record<string, string[]> = {}
+  const testFailureByFile: Record<string, string[]> = {}
+  const globalErrors: string[] = []
+  const normalized: ClassifiedQaDiagnostic[] = []
+
+  let syntaxCount = 0
+  let localCompileCount = 0
+  let contractTypeCount = 0
+  let testFailureCount = 0
+
+  const pushUnique = (bucket: Record<string, string[]>, fp: string, msg: string): boolean => {
+    const list = bucket[fp] || []
+    if (list.includes(msg)) return false
+    list.push(msg)
+    bucket[fp] = list
+    return true
+  }
+
+  for (const item of rawDiagnostics) {
+    const cleanMsg = item.message.trim()
+    if (!cleanMsg) continue
+    const lineNum =
+      typeof item.line === 'number' && Number.isFinite(item.line) && item.line > 0
+        ? Math.floor(item.line)
+        : undefined
+    const formattedMsg = lineNum ? `L${lineNum} ${cleanMsg}` : cleanMsg
+    const candidateResolved = item.filePath ? resolvePath(item.filePath) : null
+    const resolvedPath =
+      candidateResolved &&
+      knownNormalizedSet.has(normalizePosixDir(candidateResolved).replace(/^\.\//, '').toLowerCase())
+        ? candidateResolved
+        : null
+    const isRootCause = item.isRootCause ?? true
+
+    // Guardrail determinista: nunca despachar sub-agentes sobre rutas no presentes en `knownPaths`
+    if (!resolvedPath || item.category === 'global_env') {
+      if (!globalErrors.includes(formattedMsg)) globalErrors.push(formattedMsg)
+      normalized.push({
+        filePath: null,
+        line: lineNum,
+        category: 'global_env',
+        isRootCause,
+        message: cleanMsg,
+      })
+      continue
+    }
+
+    normalized.push({
+      filePath: resolvedPath,
+      line: lineNum,
+      category: item.category,
+      isRootCause,
+      message: cleanMsg,
+    })
+
+    if (item.category === 'syntax') {
+      if (pushUnique(syntaxByFile, resolvedPath, formattedMsg)) syntaxCount++
+    } else if (item.category === 'local_compile') {
+      if (pushUnique(localCompileByFile, resolvedPath, formattedMsg)) localCompileCount++
+    } else if (item.category === 'contract_type') {
+      if (pushUnique(contractTypeByFile, resolvedPath, formattedMsg)) contractTypeCount++
+    } else if (item.category === 'test_failure') {
+      if (pushUnique(testFailureByFile, resolvedPath, formattedMsg)) testFailureCount++
+    }
+  }
+
+  return {
+    usedClassifier: true,
+    diagnostics: normalized,
+    syntaxByFile,
+    localCompileByFile,
+    contractTypeByFile,
+    testFailureByFile,
+    globalErrors,
+    syntaxCount,
+    localCompileCount,
+    contractTypeCount,
+    testFailureCount,
+  }
+}
+
+/**
+ * Clasificador agnóstico a la tecnología (single-shot, solo lectura, `modelProfile: 'coding'`).
+ * Devuelve `null` si no hay LLM vivo, si falla la validación Zod o si no produce diagnósticos,
+ * permitiendo hacer fallback limpio al parser genérico `parseBuildAndTestErrorsByFile`.
+ */
+export async function classifyBuildDiagnostics(params: {
+  sessionId?: number
+  stage: 'build' | 'tests'
+  output: string
+  knownPaths: string[]
+  projectRootDir?: string
+  cache?: Map<string, ClassifiedQaDiagnosticsResult | null>
+}): Promise<ClassifiedQaDiagnosticsResult | null> {
+  const { sessionId, stage, output, knownPaths, projectRootDir, cache } = params
+  const boundedOutput = deduplicateAndBoundCompilerOutput(output, 12_000)
+  if (!boundedOutput) return null
+
+  const cacheKey = `${stage}::${boundedOutput}`
+  if (cache?.has(cacheKey)) {
+    return cache.get(cacheKey) ?? null
+  }
+
+  let rawDiagnostics: ClassifiedQaDiagnostic[] | null = null
+
+  try {
+    if (qaDiagnosticsClassifierOverride) {
+      rawDiagnostics = await qaDiagnosticsClassifierOverride({
+        stage,
+        output: boundedOutput,
+        knownPaths,
+        projectRootDir,
+      })
+    } else if (!getRequireLiveLlm()) {
+      cache?.set(cacheKey, null)
+      return null
+    } else {
+      const response = await streamChatCompletion({
+        scopeId: `sdlc_${sessionId ?? 'test'}_phase3_classify_${stage}`,
+        modelProfile: 'coding',
+        tools: [CLASSIFY_BUILD_DIAGNOSTICS_TOOL_SPEC],
+        toolChoice: 'required',
+        requestTimeoutMs: 45_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Eres un clasificador estricto de diagnósticos de compilación y pruebas, agnóstico al lenguaje de programación. ' +
+              'Analiza la salida del comando e invoca OBLIGATORIAMENTE `classify_build_diagnostics`. ' +
+              'Reglas:\n' +
+              '1. Usa exclusivamente rutas exactas de `knownPaths` en `filePath`, o `null` si es un error global/configuración/dependencia externa.\n' +
+              '2. `syntax`: solo errores de sintaxis, parseo, indentación, llaves/paréntesis o tokens inesperados.\n' +
+              '3. `local_compile`: errores locales de compilación reparables dentro del propio fichero (imports faltantes/tipo, visibilidad local, variable/símbolo no usado o typo local).\n' +
+              '4. `contract_type`: incompatibilidad de contrato, firma, interfaz o tipos entre distintos ficheros/módulos.\n' +
+              '5. `test_failure`: fallo de aserción o comportamiento en pruebas unitarias.\n' +
+              '6. `global_env`: fallo de configuración global, manifiesto, toolchain o dependencia externa.\n' +
+              '7. Marca `isRootCause: false` en errores claramente derivados/en cascada de otro error anterior.',
+          },
+          {
+            role: 'user',
+            content:
+              `Etapa: ${stage}\n` +
+              `Rutas conocidas del proyecto (knownPaths):\n${knownPaths.map((p) => `- ${p}`).join('\n')}\n\n` +
+              `Salida del comando:\n\`\`\`\n${boundedOutput}\n\`\`\``,
+          },
+        ],
+      })
+
+      const toolCall = response.toolCalls.find((tc) => tc.name === CLASSIFY_BUILD_DIAGNOSTICS_TOOL_NAME)
+      const candidate = toolCall?.args ?? safeParseJsonObject(response.contentBuffer)
+      const parsed = ClassifiedBuildDiagnosticsSchema.safeParse(candidate)
+      if (parsed.success && parsed.data.diagnostics.length > 0) {
+        rawDiagnostics = parsed.data.diagnostics.map((d) => ({
+          ...d,
+          isRootCause: d.isRootCause ?? true,
+        }))
+      }
+    }
+  } catch (err) {
+    trace('sdlc.phase3.diagnostics_classifier.fallback', {
+      stage,
+      reason: err instanceof Error ? err.message : String(err),
+    })
+    rawDiagnostics = null
+  }
+
+  if (!rawDiagnostics || rawDiagnostics.length === 0) {
+    cache?.set(cacheKey, null)
+    return null
+  }
+
+  const parsedCheck = ClassifiedBuildDiagnosticsSchema.safeParse({ diagnostics: rawDiagnostics })
+  if (!parsedCheck.success || parsedCheck.data.diagnostics.length === 0) {
+    cache?.set(cacheKey, null)
+    return null
+  }
+
+  const result = buildClassifiedResult(parsedCheck.data.diagnostics, knownPaths, projectRootDir)
+  trace('sdlc.phase3.diagnostics_classified', {
+    stage,
+    syntaxCount: result.syntaxCount,
+    localCompileCount: result.localCompileCount,
+    contractTypeCount: result.contractTypeCount,
+    testFailureCount: result.testFailureCount,
+    globalCount: result.globalErrors.length,
+  })
+  cache?.set(cacheKey, result)
+  return result
+}
+
+interface DeterministicRepairWave {
+  waveCategory?: QaDiagnosticCategory
+  errorsByFile: Record<string, string[]>
+  waveErrorCount: number
+  escalateToPhase5: boolean
+  escalatedErrorsByFile?: Record<string, string[]>
+}
+
+function selectRootCauseFilesIfMixed(
+  bucket: Record<string, string[]>,
+  diagnostics: ClassifiedQaDiagnostic[],
+  category: QaDiagnosticCategory,
+): Record<string, string[]> {
+  const allFiles = Object.keys(bucket)
+  if (allFiles.length <= 1) return bucket
+  const rootFiles = new Set(
+    diagnostics
+      .filter((d) => d.category === category && d.isRootCause && d.filePath)
+      .map((d) => d.filePath!),
+  )
+  const cascadeFiles = new Set(
+    diagnostics
+      .filter((d) => d.category === category && !d.isRootCause && d.filePath)
+      .map((d) => d.filePath!),
+  )
+  if (rootFiles.size === 0 || cascadeFiles.size === 0) return bucket
+  const filtered: Record<string, string[]> = {}
+  for (const fp of allFiles) {
+    if (rootFiles.has(fp)) filtered[fp] = bucket[fp]
+  }
+  return Object.keys(filtered).length > 0 ? filtered : bucket
+}
+
+function selectDeterministicRepairWave(params: {
+  stage: 'build' | 'tests'
+  parsed: ParsedQaDiagnostics
+  classified: ClassifiedQaDiagnosticsResult | null
+  beforeCount: number
+}): DeterministicRepairWave {
+  const { stage, parsed, classified, beforeCount } = params
+
+  if (!classified || !classified.usedClassifier) {
+    return {
+      waveCategory: undefined,
+      errorsByFile: parsed.errorsByFile,
+      waveErrorCount: beforeCount,
+      escalateToPhase5: false,
+    }
+  }
+
+  // Oleada 1 (siempre prioritaria): errores de sintaxis/parseo (evita tocar consumidores rotos por cascada)
+  if (classified.syntaxCount > 0) {
+    const targeted = selectRootCauseFilesIfMixed(classified.syntaxByFile, classified.diagnostics, 'syntax')
+    return {
+      waveCategory: 'syntax',
+      errorsByFile: targeted,
+      waveErrorCount: classified.syntaxCount,
+      escalateToPhase5: false,
+    }
+  }
+
+  // Oleada 2 (en build): errores locales de compilación reparables dentro del propio fichero
+  if (stage === 'build' && classified.localCompileCount > 0) {
+    const targeted = selectRootCauseFilesIfMixed(
+      classified.localCompileByFile,
+      classified.diagnostics,
+      'local_compile',
+    )
+    return {
+      waveCategory: 'local_compile',
+      errorsByFile: targeted,
+      waveErrorCount: classified.localCompileCount,
+      escalateToPhase5: false,
+    }
+  }
+
+  // En build: sin sintaxis ni errores locales -> escalar errores de contrato/tipos/lógica a Fase 5 (RCA)
+  if (stage === 'build' && (classified.contractTypeCount > 0 || classified.testFailureCount > 0)) {
+    const escalated: Record<string, string[]> = { ...classified.contractTypeByFile }
+    for (const [fp, errs] of Object.entries(classified.testFailureByFile)) {
+      escalated[fp] = Array.from(new Set([...(escalated[fp] || []), ...errs]))
+    }
+    return {
+      waveCategory: 'contract_type',
+      errorsByFile: {},
+      waveErrorCount: classified.contractTypeCount + classified.testFailureCount,
+      escalateToPhase5: true,
+      escalatedErrorsByFile: escalated,
+    }
+  }
+
+  // En tests: si el build pasó y solo quedan local_compile en ficheros de test, repararlos; si son contract/test_failure, mantener flujo normal
+  if (stage === 'tests') {
+    if (classified.localCompileCount > 0) {
+      return {
+        waveCategory: 'local_compile',
+        errorsByFile: classified.localCompileByFile,
+        waveErrorCount: classified.localCompileCount,
+        escalateToPhase5: false,
+      }
+    }
+    if (classified.contractTypeCount > 0) {
+      return {
+        waveCategory: 'contract_type',
+        errorsByFile: {},
+        waveErrorCount: classified.contractTypeCount,
+        escalateToPhase5: true,
+        escalatedErrorsByFile: classified.contractTypeByFile,
+      }
+    }
+    return {
+      waveCategory: undefined,
+      errorsByFile: parsed.errorsByFile,
+      waveErrorCount: beforeCount,
+      escalateToPhase5: false,
+    }
+  }
+
+  // Solo errores globales / de entorno
+  return {
+    waveCategory: 'global_env',
+    errorsByFile: {},
+    waveErrorCount: classified.globalErrors.length || beforeCount,
+    escalateToPhase5: false,
+  }
+}
+
+function didWaveImprove(params: {
+  wave: DeterministicRepairWave
+  beforeCount: number
+  afterCount: number
+  classifiedAfter: ClassifiedQaDiagnosticsResult | null
+}): boolean {
+  const { wave, beforeCount, afterCount, classifiedAfter } = params
+  if (afterCount < beforeCount) return true
+  if (!classifiedAfter || !classifiedAfter.usedClassifier) return false
+  // Arreglar sintaxis puede destapar errores de tipos antes ocultos: si baja syntaxCount, es progreso real
+  if (wave.waveCategory === 'syntax' && classifiedAfter.syntaxCount < wave.waveErrorCount) {
+    return true
+  }
+  if (
+    wave.waveCategory === 'local_compile' &&
+    classifiedAfter.syntaxCount === 0 &&
+    classifiedAfter.localCompileCount < wave.waveErrorCount
+  ) {
+    return true
+  }
+  return false
+}
+
 function extractImplicatedPathsFromOutput(output: string, knownPaths: string[], rootPrefix = ''): string[] {
   const resolvePath = buildKnownPathResolver(knownPaths, rootPrefix)
   const found = new Set<string>()
@@ -622,6 +1117,7 @@ async function runPerFileSubagentRepairBatch(params: {
   effectiveProjectFiles: GeneratedComponentFile[]
   componentsGraph: Record<string, ComponentNode>
   extraInstructions?: string
+  errorCategory?: QaDiagnosticCategory
 }): Promise<{ repairedFiles: GeneratedComponentFile[]; targetedFiles: string[] }> {
   const {
     state,
@@ -632,6 +1128,7 @@ async function runPerFileSubagentRepairBatch(params: {
     effectiveProjectFiles,
     componentsGraph,
     extraInstructions,
+    errorCategory,
   } = params
   const rootDir = project.rootDir && project.rootDir !== '.' ? normalizePosixDir(project.rootDir) : undefined
   const testDir = project.testDirectory
@@ -678,16 +1175,29 @@ async function runPerFileSubagentRepairBatch(params: {
     const stageLabel =
       stage === 'phase5_replan'
         ? `Replanificación Fase 5 → Fase 3 (oleada dirigida)`
-        : `Iteración de auto-reparación Fase 3 #${iteration} (${stage === 'build' ? 'Compilación / Build' : 'Pruebas Unitarias'})`
+        : `Iteración de auto-reparación Fase 3 #${iteration} (${stage === 'build' ? 'Compilación / Build' : 'Pruebas Unitarias'}${errorCategory ? ` — tipo: ${errorCategory}` : ''})`
+    const categoryHeader =
+      errorCategory === 'syntax'
+        ? '[TIPO DE ERROR IDENTIFICADO EN LA VERSIÓN PREVIA: SINTAXIS / PARSEO (syntax)]\n'
+        : errorCategory === 'local_compile'
+          ? '[TIPO DE ERROR IDENTIFICADO EN LA VERSIÓN PREVIA: COMPILACIÓN LOCAL (local_compile)]\n'
+          : ''
+    const categoryInstruction =
+      errorCategory === 'syntax'
+        ? `Repara ÚNICAMENTE los errores de sintaxis/parseo indicados en la versión previa de "${filePath}". ` +
+          `NO modifiques la lógica de negocio, NO renombres símbolos ni alteres firmas/contratos exportados ni elimines casos de prueba.`
+        : errorCategory === 'local_compile'
+          ? `Repara ÚNICAMENTE los errores locales de compilación indicados en la versión previa de "${filePath}" ` +
+            `(imports, visibilidad, tipos/variables locales). Preserva estrictamente todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
+          : `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
+            `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
     const taskInput: SubagentFileTaskInput = {
       id_componente: compId,
       mode: 'fix',
       ...(isTest ? { ruta_test: filePath } : { ruta_codigo: filePath }),
-      errores_a_corregir: fileErrors.join('\n'),
+      errores_a_corregir: `${categoryHeader}${fileErrors.join('\n')}`,
       instrucciones_reparacion:
-        `${stageLabel}: ` +
-        `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
-        `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.` +
+        `${stageLabel}: ${categoryInstruction}` +
         (extraInstructions ? `\n\n[PLAN DE REMEDIACIÓN FASE 5]\n${extraInstructions}` : '') +
         compSpecContext,
     }
@@ -746,7 +1256,11 @@ function formatQaBuildReportMarkdown(report: QaBuildReport): string {
                   ? '⚠️ error global/entorno (sin ficheros de código)'
                   : '🛑 estancado'
         const stageDisplay =
-          it.stage === 'phase5_replan' ? 'replan-F5→F3' : it.stage
+          it.stage === 'phase5_replan'
+            ? 'replan-F5→F3'
+            : it.errorCategory
+              ? `${it.stage}:${it.errorCategory}`
+              : it.stage
         lines.push(
           `  - Iteración #${it.iteration} [${stageDisplay}]: ${it.errorCountBefore} → ${it.errorCountAfter} error(es) (${badge}) | Ficheros: ${it.targetedFiles.map((f) => `\`${f}\``).join(', ') || 'N/A'}`,
         )
@@ -865,6 +1379,7 @@ export async function node_phase3_qa_builder(
   const projectReports: QaProjectBuildReport[] = []
   let anyUsedTether = false
   let anyStagnated = false
+  let anyNeedsPhase5Rca = false
   let totalRepairIterations = 0
 
   for (const project of projects) {
@@ -888,6 +1403,8 @@ export async function node_phase3_qa_builder(
 
     const repairIterations: QaRepairIterationRecord[] = []
     let projectStagnated = false
+    let projectNeedsPhase5Rca = false
+    const diagnosticsCache = new Map<string, ClassifiedQaDiagnosticsResult | null>()
 
     // =========================================================================
     // OLEADA PREVIA DE REPLANIFICACIÓN DESDE FASE 5 (Fase 5 -> Fase 3):
@@ -982,11 +1499,42 @@ export async function node_phase3_qa_builder(
               ? res.testsFailed
               : Math.max(1, parsedBefore.totalErrorCount)
 
-          const targetFiles = Object.keys(parsedBefore.errorsByFile)
+          const classifiedBefore = await classifyBuildDiagnostics({
+            sessionId: state.sessionId,
+            stage,
+            output: stageOutput,
+            knownPaths,
+            projectRootDir: project.rootDir,
+            cache: diagnosticsCache,
+          })
+          const wave = selectDeterministicRepairWave({
+            stage,
+            parsed: parsedBefore,
+            classified: classifiedBefore,
+            beforeCount,
+          })
+
+          if (wave.escalateToPhase5) {
+            repairIterations.push({
+              iteration: iter,
+              stage,
+              errorCategory: wave.waveCategory,
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: Object.keys(wave.escalatedErrorsByFile || {}),
+              repairedFiles: [],
+              outcome: 'escalated_to_phase5',
+            })
+            projectNeedsPhase5Rca = true
+            break
+          }
+
+          const targetFiles = Object.keys(wave.errorsByFile)
           if (targetFiles.length === 0) {
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: beforeCount,
               targetedFiles: [],
@@ -1002,9 +1550,10 @@ export async function node_phase3_qa_builder(
             project,
             stage,
             iteration: iter,
-            errorsByFile: parsedBefore.errorsByFile,
+            errorsByFile: wave.errorsByFile,
             effectiveProjectFiles,
             componentsGraph: updatedComponentsGraph,
+            errorCategory: wave.waveCategory,
           })
           totalRepairIterations++
 
@@ -1012,6 +1561,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: beforeCount,
               targetedFiles: batch.targetedFiles,
@@ -1051,6 +1601,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: 0,
               targetedFiles: batch.targetedFiles,
@@ -1063,21 +1614,31 @@ export async function node_phase3_qa_builder(
           }
 
           const nextStageOutput = stage === 'build' ? res.buildOutput : res.testOutput
+          const nextKnownPaths = effectiveProjectFiles.map((f) => f.path)
           const parsedAfter = parseBuildAndTestErrorsByFile({
             stage,
             output: nextStageOutput,
-            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            knownPaths: nextKnownPaths,
             projectRootDir: project.rootDir,
+          })
+          const classifiedAfter = await classifyBuildDiagnostics({
+            sessionId: state.sessionId,
+            stage,
+            output: nextStageOutput,
+            knownPaths: nextKnownPaths,
+            projectRootDir: project.rootDir,
+            cache: diagnosticsCache,
           })
           const afterCount =
             stage === 'tests' && typeof res.testsFailed === 'number' && res.testsFailed > 0
               ? res.testsFailed
               : Math.max(1, parsedAfter.totalErrorCount)
 
-          if (afterCount < beforeCount) {
+          if (didWaveImprove({ wave, beforeCount, afterCount, classifiedAfter })) {
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1089,6 +1650,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1100,6 +1662,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iter,
               stage,
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1110,12 +1673,13 @@ export async function node_phase3_qa_builder(
             break
           }
         }
-        if ((!res.buildOk || !res.testsOk) && !projectStagnated) {
+        if ((!res.buildOk || !res.testsOk) && !projectStagnated && !projectNeedsPhase5Rca) {
           projectStagnated = true
         }
       }
 
       if (projectStagnated) anyStagnated = true
+      if (projectNeedsPhase5Rca) anyNeedsPhase5Rca = true
 
       const knownPaths = effectiveProjectFiles.map((f) => f.path)
       const combinedOut = `${res.buildOutput || ''}\n${res.testOutput || ''}`
@@ -1237,19 +1801,51 @@ export async function node_phase3_qa_builder(
         let nonImprovingStreak = 0
         while (!buildExec.ok && iterCounter < MAX_QA_REPAIR_ITERATIONS) {
           iterCounter++
+          const knownPaths = effectiveProjectFiles.map((f) => f.path)
           const parsedBefore = parseBuildAndTestErrorsByFile({
             stage: 'build',
             output: buildExec.output || '',
-            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            knownPaths,
             projectRootDir: project.rootDir,
           })
           const beforeCount = Math.max(1, parsedBefore.totalErrorCount)
-          const targetFiles = Object.keys(parsedBefore.errorsByFile)
+          const classifiedBefore = await classifyBuildDiagnostics({
+            sessionId: state.sessionId,
+            stage: 'build',
+            output: buildExec.output || '',
+            knownPaths,
+            projectRootDir: project.rootDir,
+            cache: diagnosticsCache,
+          })
+          const wave = selectDeterministicRepairWave({
+            stage: 'build',
+            parsed: parsedBefore,
+            classified: classifiedBefore,
+            beforeCount,
+          })
+
+          if (wave.escalateToPhase5) {
+            repairIterations.push({
+              iteration: iterCounter,
+              stage: 'build',
+              errorCategory: wave.waveCategory,
+              errorCountBefore: beforeCount,
+              errorCountAfter: beforeCount,
+              targetedFiles: Object.keys(wave.escalatedErrorsByFile || {}),
+              repairedFiles: [],
+              outcome: 'escalated_to_phase5',
+            })
+            projectNeedsPhase5Rca = true
+            break
+          }
+
+          const targetFiles = Object.keys(wave.errorsByFile)
 
           if (targetFiles.length === 0) {
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: beforeCount,
               targetedFiles: [],
@@ -1263,6 +1859,7 @@ export async function node_phase3_qa_builder(
           trace('sdlc.phase3.repair_iteration.start', {
             projectId: project.projectId,
             stage: 'build',
+            errorCategory: wave.waveCategory,
             iteration: iterCounter,
             errorCountBefore: beforeCount,
             targetedFiles: targetFiles,
@@ -1273,9 +1870,10 @@ export async function node_phase3_qa_builder(
             project,
             stage: 'build',
             iteration: iterCounter,
-            errorsByFile: parsedBefore.errorsByFile,
+            errorsByFile: wave.errorsByFile,
             effectiveProjectFiles,
             componentsGraph: updatedComponentsGraph,
+            errorCategory: wave.waveCategory,
           })
           totalRepairIterations++
 
@@ -1283,6 +1881,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: beforeCount,
               targetedFiles: batch.targetedFiles,
@@ -1306,6 +1905,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: 0,
               targetedFiles: batch.targetedFiles,
@@ -1315,18 +1915,28 @@ export async function node_phase3_qa_builder(
             break
           }
 
+          const nextKnownPaths = effectiveProjectFiles.map((f) => f.path)
           const parsedAfter = parseBuildAndTestErrorsByFile({
             stage: 'build',
             output: buildExec.output || '',
-            knownPaths: effectiveProjectFiles.map((f) => f.path),
+            knownPaths: nextKnownPaths,
             projectRootDir: project.rootDir,
+          })
+          const classifiedAfter = await classifyBuildDiagnostics({
+            sessionId: state.sessionId,
+            stage: 'build',
+            output: buildExec.output || '',
+            knownPaths: nextKnownPaths,
+            projectRootDir: project.rootDir,
+            cache: diagnosticsCache,
           })
           const afterCount = Math.max(1, parsedAfter.totalErrorCount)
 
-          if (afterCount < beforeCount) {
+          if (didWaveImprove({ wave, beforeCount, afterCount, classifiedAfter })) {
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1338,6 +1948,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1349,6 +1960,7 @@ export async function node_phase3_qa_builder(
             repairIterations.push({
               iteration: iterCounter,
               stage: 'build',
+              errorCategory: wave.waveCategory,
               errorCountBefore: beforeCount,
               errorCountAfter: afterCount,
               targetedFiles: batch.targetedFiles,
@@ -1359,7 +1971,7 @@ export async function node_phase3_qa_builder(
             break
           }
         }
-        if (!buildExec.ok && !projectStagnated) {
+        if (!buildExec.ok && !projectStagnated && !projectNeedsPhase5Rca) {
           projectStagnated = true
         }
       }
@@ -1556,6 +2168,7 @@ export async function node_phase3_qa_builder(
       }
 
       if (projectStagnated) anyStagnated = true
+      if (projectNeedsPhase5Rca) anyNeedsPhase5Rca = true
 
       const knownPaths = effectiveProjectFiles.map((f) => f.path)
       const finalParsed = parseBuildAndTestErrorsByFile({
@@ -1688,6 +2301,65 @@ export async function node_phase3_qa_builder(
         ? [`Fase 3 QA & Builder (ciclo #${cycleNumber}): build limpio y pruebas unitarias superadas.`]
         : allErrors.slice(0, 5),
       error: !allPassed && compHasError ? allErrors[0] : undefined,
+    }
+  }
+
+  // Si el clasificador agnóstico descartó errores de sintaxis/compilación local y solo persisten
+  // errores de contrato/tipos entre módulos (o lógica), escalar directamente a Fase 5 (RCA)
+  // sin ejecutar E2E sobre código roto ni bloquear en HITL mientras queden ciclos de Fase 5.
+  const canEscalateDirectlyToPhase5 =
+    !allPassed &&
+    anyNeedsPhase5Rca &&
+    !anyStagnated &&
+    (state.phase5RcaCycles ?? 0) < MAX_PHASE5_RCA_CYCLES
+
+  if (canEscalateDirectlyToPhase5) {
+    const phase5Msg = {
+      role: 'assistant' as const,
+      content:
+        `${report.summaryMarkdown}\n\n---\n` +
+        `### 🧭 Fase 3 → Fase 5 (RCA): Errores de contrato/tipos aislados\n\n` +
+        `Fase 3 completó el triaje de sintaxis y compilación local; los **${allErrors.length} error(es)** restantes ` +
+        `corresponden a incompatibilidades de contrato/tipos entre módulos o lógica y se derivan directamente a **Fase 5 (RCA)** ` +
+        `(ciclo ${(state.phase5RcaCycles ?? 0) + 1}/${MAX_PHASE5_RCA_CYCLES}).`,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      phase5Msg,
+      `Fase 3: derivando ${allErrors.length} error(es) de contrato/tipos a Fase 5 (RCA)`,
+      '3_COMPONENT_CONSTRUCTION',
+      undefined,
+      `Fase 3 → Fase 5 (RCA)`,
+    )
+
+    if (state.sessionId) {
+      try {
+        await saveSdlcPhaseArtifact({
+          sessionId: state.sessionId,
+          phaseName: '3_QA_TESTER_BUILDER',
+          artifactTitle: `Informe QA Tester & Builder (→ Fase 5 RCA) — Ciclo #${cycleNumber}`,
+          artifactType: 'qa_build_report',
+          payload: report as unknown as Record<string, unknown>,
+          tags: ['qa_build', 'escalated_to_phase5', `cycle:${cycleNumber}`],
+        })
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      componentsGraph: updatedComponentsGraph,
+      componentInterfaceDigests: updatedDigests,
+      qaBuildReport: report,
+      unitEvidences: updatedUnitEvidences,
+      phase5RemediationPlan: null,
+      activeComponentId: null,
+      activeSkill: 'RootCause_Analyzer',
+      currentPhase: '5_STRATEGIC_RESILIENCE',
+      pendingManualResolutionHitl: null,
+      manualResolutionHitlResponse: null,
+      messages: [...state.messages, phase5Msg],
     }
   }
 

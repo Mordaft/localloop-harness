@@ -6,6 +6,7 @@ import {
   node_phase4_manual_resolution_hitl,
   parseBuildAndTestErrorsByFile,
   setQaBuilderRunnerOverride,
+  setQaDiagnosticsClassifierOverride,
   setSubagentRunnerOverride,
   validateGeneratedSubagentCode,
 } from '../src/agent/sdlc'
@@ -595,6 +596,179 @@ async function runTests() {
     for (const s of await listMcpServers()) {
       if (s.id) await deleteMcpServer(s.id)
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Clasificador agnóstico por oleadas (syntax -> local_compile -> Fase 5)
+  //    + whitelist de rutas + tipo de error explícito + sin falso estancamiento
+  // ---------------------------------------------------------------------------
+  clearVirtualFiles()
+  await writeWorkspaceFileDirect(
+    'precision-billiards/src/physics.ts',
+    'export function computeVelocity(v: number): number { return v * 0.99 }\n',
+  )
+  await writeWorkspaceFileDirect(
+    'precision-billiards/src/tableScene.ts',
+    'import { computeVelocity } from "./physics"\nexport function stepTable(v: number) { return computeVelocity(v) }\n',
+  )
+
+  let waveBuildCall = 0
+  let classifierCallCount = 0
+  const dispatchedTasks: Array<{ file: string; errors: string; instructions: string }> = []
+
+  setQaDiagnosticsClassifierOverride(async ({ output }) => {
+    classifierCallCount++
+    if (output.includes('SYNTAX_STAGE')) {
+      return [
+        {
+          filePath: 'precision-billiards/src/physics.ts',
+          line: 1,
+          category: 'syntax',
+          isRootCause: true,
+          message: 'Unexpected token: missing closing brace',
+        },
+        {
+          filePath: 'precision-billiards/src/tableScene.ts',
+          line: 1,
+          category: 'contract_type',
+          isRootCause: false,
+          message: 'Cascading import error',
+        },
+        {
+          filePath: 'precision-billiards/src/ghost-hallucinated.ts',
+          line: 4,
+          category: 'syntax',
+          isRootCause: true,
+          message: 'Must be filtered by knownPaths whitelist',
+        },
+      ]
+    }
+    if (output.includes('LOCAL_COMPILE_STAGE')) {
+      return [
+        {
+          filePath: 'precision-billiards/src/tableScene.ts',
+          line: 1,
+          category: 'local_compile',
+          isRootCause: true,
+          message: 'Unused local import',
+        },
+        {
+          filePath: 'precision-billiards/src/tableScene.ts',
+          line: 2,
+          category: 'local_compile',
+          isRootCause: true,
+          message: 'Missing type-only import modifier',
+        },
+      ]
+    }
+    if (output.includes('CONTRACT_STAGE')) {
+      return [
+        {
+          filePath: 'precision-billiards/src/tableScene.ts',
+          line: 2,
+          category: 'contract_type',
+          isRootCause: true,
+          message: 'Cross-module return type mismatch',
+        },
+      ]
+    }
+    return []
+  })
+
+  setSubagentRunnerOverride(async ({ task }) => {
+    const file = task.ruta_codigo || task.ruta_test || ''
+    dispatchedTasks.push({
+      file,
+      errors: task.errores_a_corregir || '',
+      instructions: task.instrucciones_reparacion || '',
+    })
+    return {
+      sourceCode: file.endsWith('physics.ts')
+        ? 'export function computeVelocity(v: number): number { return v * 0.99 }\n'
+        : 'import { computeVelocity } from "./physics"\nexport function stepTable(v: number): number { return computeVelocity(v) }\n',
+    }
+  })
+
+  setQaBuilderRunnerOverride(async () => {
+    waveBuildCall++
+    if (waveBuildCall === 1) {
+      return {
+        installedDependencies: [],
+        modifiedManifests: [],
+        buildCommand: 'pnpm build',
+        buildOk: false,
+        buildOutput: 'SYNTAX_STAGE\nsrc/physics.ts(1,10): error: missing brace',
+        testCommand: 'pnpm test',
+        testsOk: false,
+        testOutput: '',
+        usedTether: true,
+      }
+    }
+    if (waveBuildCall === 2) {
+      // Tras arreglar sintaxis afloran 2 errores local_compile (sube el conteo total 1 -> 2, pero syntax bajó 1 -> 0)
+      return {
+        installedDependencies: [],
+        modifiedManifests: [],
+        buildCommand: 'pnpm build',
+        buildOk: false,
+        buildOutput:
+          'LOCAL_COMPILE_STAGE\nsrc/tableScene.ts(1,1): error: unused import\nsrc/tableScene.ts(2,1): error: type-only import',
+        testCommand: 'pnpm test',
+        testsOk: false,
+        testOutput: '',
+        usedTether: true,
+      }
+    }
+    return {
+      installedDependencies: [],
+      modifiedManifests: [],
+      buildCommand: 'pnpm build',
+      buildOk: false,
+      buildOutput: 'CONTRACT_STAGE\nsrc/tableScene.ts(2,15): error: cross-module return type mismatch',
+      testCommand: 'pnpm test',
+      testsOk: false,
+      testOutput: '',
+      usedTether: true,
+    }
+  })
+
+  try {
+    const waveState = makeState()
+    const waveRes = await node_phase3_qa_builder(waveState)
+
+    assert.equal(dispatchedTasks.length, 2, 'Debe despachar exactamente 2 oleadas (syntax en physics.ts y local_compile en tableScene.ts)')
+    assert.equal(dispatchedTasks[0].file, 'precision-billiards/src/physics.ts', 'Oleada 1 debe tocar solo syntax en physics.ts')
+    assert.ok(
+      dispatchedTasks[0].errors.includes('SINTAXIS / PARSEO (syntax)'),
+      'Oleada 1 debe indicar explícitamente el tipo de error syntax',
+    )
+    assert.ok(
+      dispatchedTasks[0].instructions.includes('NO modifiques la lógica'),
+      'Oleada 1 debe restringir la reparación a sintaxis',
+    )
+
+    assert.equal(dispatchedTasks[1].file, 'precision-billiards/src/tableScene.ts', 'Oleada 2 debe tocar local_compile en tableScene.ts')
+    assert.ok(
+      dispatchedTasks[1].errors.includes('COMPILACIÓN LOCAL (local_compile)'),
+      'Oleada 2 debe indicar explícitamente el tipo de error local_compile',
+    )
+
+    assert.equal(
+      waveRes.currentPhase,
+      '5_STRATEGIC_RESILIENCE',
+      'Al quedar solo contract_type, debe escalar directamente a Fase 5 (RCA) sin gastar sub-agente',
+    )
+    assert.equal(waveRes.activeSkill, 'RootCause_Analyzer')
+    assert.equal(waveRes.pendingManualResolutionHitl, null)
+    assert.equal(
+      classifierCallCount,
+      3,
+      'El clasificador debe invocarse una sola vez por salida distinta gracias a la caché (3 salidas = 3 llamadas)',
+    )
+  } finally {
+    setQaDiagnosticsClassifierOverride(null)
+    setQaBuilderRunnerOverride(null)
+    setSubagentRunnerOverride(null)
   }
 
   console.log('✅ phase3-iterative-subagent-repair-and-hitl.test.ts PASSED')

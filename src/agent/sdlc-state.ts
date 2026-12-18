@@ -400,11 +400,12 @@ export interface PersistedFileBuildSpec {
 export interface QaRepairIterationRecord {
   iteration: number
   stage: 'build' | 'tests' | 'phase5_replan'
+  errorCategory?: 'syntax' | 'local_compile' | 'contract_type' | 'test_failure' | 'global_env'
   errorCountBefore: number
   errorCountAfter: number
   targetedFiles: string[]
   repairedFiles: string[]
-  outcome: 'resolved' | 'improved' | 'grace_retry' | 'stagnated' | 'no_file_errors'
+  outcome: 'resolved' | 'improved' | 'grace_retry' | 'stagnated' | 'no_file_errors' | 'escalated_to_phase5'
 }
 
 export interface QaProjectBuildReport {

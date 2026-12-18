@@ -161,6 +161,9 @@ const workflow = new StateGraph(SDLCState)
     if (state.pendingManualResolutionHitl) {
       return 'phase4_manual_resolution_hitl'
     }
+    if (state.currentPhase === '5_STRATEGIC_RESILIENCE') {
+      return 'phase5_resilience'
+    }
     if (state.currentPhase === '2_TECHNICAL_DESIGN_GATE') {
       return 'component_scheduler'
     }

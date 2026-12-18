@@ -301,13 +301,20 @@ export {
 } from './nodes/phase3-construction'
 
 export {
+  CLASSIFY_BUILD_DIAGNOSTICS_TOOL_NAME,
+  classifyBuildDiagnostics,
   MAX_QA_REPAIR_ITERATIONS,
   node_phase3_qa_builder,
   parseBuildAndTestErrorsByFile,
   setQaBuilderRunnerOverride,
+  setQaDiagnosticsClassifierOverride,
+  type ClassifiedQaDiagnostic,
+  type ClassifiedQaDiagnosticsResult,
   type ParsedQaDiagnostics,
   type QaBuilderProjectExecutionResult,
   type QaBuilderRunnerOverride,
+  type QaDiagnosticCategory,
+  type QaDiagnosticsClassifierOverride,
 } from './nodes/phase3-qa-builder'
 
 export {
