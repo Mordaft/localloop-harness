@@ -743,6 +743,87 @@ interface RawLlmCodingRulesResponse {
 }
 
 /**
+ * Fusiona un perfil de reglas inferido por el LLM con el perfil determinista ya existente
+ * para evitar que una respuesta válida del modelo omita flags reales presentes en los ficheros
+ * de configuración. Si el stack no está contemplado por el extractor determinista, este aporta
+ * listas vacías y no impone ninguna restricción adicional.
+ */
+export function mergeProjectCodingRulesProfiles(
+  llmProfile: ProjectCodingRulesProfile,
+  deterministicProfile: ProjectCodingRulesProfile,
+): ProjectCodingRulesProfile {
+  const compilerAndLanguageRules = dedupeAndCap(
+    [
+      ...(llmProfile.applicable ? llmProfile.compilerAndLanguageRules : []),
+      ...deterministicProfile.compilerAndLanguageRules,
+    ],
+    12,
+  )
+  const forbiddenPatterns = dedupeAndCap(
+    [
+      ...(llmProfile.applicable ? llmProfile.forbiddenPatterns : []),
+      ...deterministicProfile.forbiddenPatterns,
+    ],
+    10,
+  )
+  const moduleAndImportConventions = dedupeAndCap(
+    [
+      ...(llmProfile.applicable ? llmProfile.moduleAndImportConventions : []),
+      ...deterministicProfile.moduleAndImportConventions,
+    ],
+    10,
+  )
+  const lintAndQualityRules = dedupeAndCap(
+    [
+      ...(llmProfile.applicable ? llmProfile.lintAndQualityRules : []),
+      ...deterministicProfile.lintAndQualityRules,
+    ],
+    10,
+  )
+  const testingRules = dedupeAndCap(
+    [
+      ...(llmProfile.applicable ? llmProfile.testingRules : []),
+      ...deterministicProfile.testingRules,
+    ],
+    10,
+  )
+  const observedToolchain = dedupeAndCap(
+    [...(llmProfile.observedToolchain || []), ...(deterministicProfile.observedToolchain || [])],
+    10,
+  )
+
+  const hasAnyRule =
+    compilerAndLanguageRules.length +
+      forbiddenPatterns.length +
+      moduleAndImportConventions.length +
+      lintAndQualityRules.length +
+      testingRules.length >
+    0
+
+  const applicable = (llmProfile.applicable || deterministicProfile.applicable) && hasAnyRule
+  const summary =
+    !llmProfile.applicable && deterministicProfile.applicable
+      ? deterministicProfile.summary
+      : llmProfile.summary?.trim() || deterministicProfile.summary
+
+  return {
+    ...llmProfile,
+    applicable,
+    summary,
+    sourceConfigFiles:
+      llmProfile.sourceConfigFiles.length > 0
+        ? llmProfile.sourceConfigFiles
+        : deterministicProfile.sourceConfigFiles,
+    compilerAndLanguageRules: applicable ? compilerAndLanguageRules : [],
+    forbiddenPatterns: applicable ? forbiddenPatterns : [],
+    moduleAndImportConventions: applicable ? moduleAndImportConventions : [],
+    lintAndQualityRules: applicable ? lintAndQualityRules : [],
+    testingRules: applicable ? testingRules : [],
+    ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
+  }
+}
+
+/**
  * Analiza automáticamente mediante el LLM (`primary`) los ficheros reales generados por el scaffolder
  * en Fase 1.5 para obtener las reglas de codificación, compilación, linting y pruebas unitarias del proyecto.
  *
@@ -755,9 +836,10 @@ export async function extractProjectCodingRulesWithLlm(params: {
   snapshot: CollectedProjectConfigSnapshot
 }): Promise<ProjectCodingRulesProfile> {
   const { project, snapshot } = params
+  const deterministicProfile = extractProjectCodingRulesDeterministic(project, snapshot)
 
   if (!snapshot.files || snapshot.files.length === 0) {
-    return extractProjectCodingRulesDeterministic(project, snapshot)
+    return deterministicProfile
   }
 
   const filesBlock = snapshot.files
@@ -834,7 +916,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
 
       const applicable = parsed.applicable && hasAnyRule
 
-      const profile: ProjectCodingRulesProfile = {
+      const llmProfile: ProjectCodingRulesProfile = {
         projectId: project.projectId,
         projectName: project.name,
         projectRootDir: project.rootDir,
@@ -854,6 +936,8 @@ export async function extractProjectCodingRulesWithLlm(params: {
         testingRules: applicable ? testingRules : [],
         ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
       }
+
+      const profile = mergeProjectCodingRulesProfiles(llmProfile, deterministicProfile)
 
       trace('phase1_5.coding_rules.llm_complete', {
         projectId: project.projectId,
@@ -875,7 +959,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
     })
   }
 
-  return extractProjectCodingRulesDeterministic(project, snapshot)
+  return deterministicProfile
 }
 
 /**

@@ -15,6 +15,7 @@ import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import {
   assemblePhaseContext,
   formatE2eInterfaceAtlasMarkdown,
+  resolveProjectCodingRulesMap,
 } from '../../context/context-assembler'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import { recordAndPersistLearnedGuardrail } from '../../context/error-learning'
@@ -680,7 +681,7 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
       : ''
 
   const nextCycleCount = isTechnicalFixMode ? (state.phase5RcaCycles ?? 0) + 1 : state.phase5RcaCycles ?? 0
-  const codingRulesMap = state.projectCodingRules || {}
+  const codingRulesMap = resolveProjectCodingRulesMap(state)
   const defaultCodingRules =
     (state.projects?.[0]?.projectId ? codingRulesMap[state.projects[0].projectId] : undefined) ||
     Object.values(codingRulesMap)[0]

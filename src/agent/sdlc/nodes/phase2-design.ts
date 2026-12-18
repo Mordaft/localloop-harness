@@ -1972,8 +1972,14 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       scopedProjectRoot || comp.projectRootDir || ownerProject?.rootDir || comp.projectId,
     )
 
+    const platformScaffoldingMd = formatPlatformScaffoldingRequirementsMarkdown(
+      state,
+      ownerProject?.projectId || comp.projectId,
+    )
+
     const diskSpecSliceParts = [
       `[ESPECIFICACIÓN TÉCNICA APROBADA EN DISCO — FUENTE DE VERDAD (${specFilePath})]\n${effectiveSpecMarkdown}`,
+      platformScaffoldingMd,
       diskFixSpecMarkdown
         ? `[ESPECIFICACIÓN ADICIONAL DE REMEDIACIÓN EN DISCO (${fixSpecFilePath})]\n${diskFixSpecMarkdown}`
         : '',

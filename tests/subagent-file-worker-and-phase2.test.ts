@@ -18,6 +18,7 @@ import {
 } from '../src/agent/sdlc'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { setRequireLiveLlm, streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
+import { buildCompactCodingRulesBlock } from '../src/agent/sdlc/execution/subagent-file-worker'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 import { resetProfileConcurrencyGates } from '../src/llm/llm-client'
 import { clearVirtualFiles, readWorkspaceFile } from '../src/fs/workspace-fs'
@@ -805,6 +806,80 @@ async function runTests() {
   assert.equal(strSnap.failedCount, 0, 'casos_prueba_clave como string no debe lanzar TypeError')
   assert.equal(strSnap.completedCount, 1)
   setSubagentRunnerOverride(null)
+
+  // 8. Reglas agnósticas de contexto en sub-agentes:
+  //    - `buildCompactCodingRulesBlock` conserva `lintAndQualityRules` incluso en `compactMode`
+  //    - `buildSubagentPrompts` expone `[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]` (no `[IMPORTACIONES REQUERIDAS]`)
+  //      con directiva de importación condicional y prohibición de reimplementar
+  //    - `mode: 'fix'` aclara que se permite eliminar imports, variables locales o parámetros no usados
+  const compactRulesText = buildCompactCodingRulesBlock(
+    {
+      projectId: 'demo',
+      projectName: 'Demo',
+      projectRootDir: 'demo',
+      stackTitle: 'Generic Stack',
+      analyzedAt: new Date().toISOString(),
+      applicable: true,
+      summary: 'Strict rules',
+      sourceConfigFiles: ['config.json'],
+      compilerAndLanguageRules: ['rule-compiler-1'],
+      forbiddenPatterns: ['rule-forbidden-1', 'rule-forbidden-2', 'rule-forbidden-3', 'rule-forbidden-4', 'rule-forbidden-5', 'rule-forbidden-6'],
+      moduleAndImportConventions: ['rule-mod-1'],
+      lintAndQualityRules: ['noUnusedLocals', 'noUnusedParameters'],
+      testingRules: ['rule-test-1'],
+    },
+    true,
+  )
+  assert.ok(compactRulesText.includes('noUnusedLocals'), 'compactMode debe preservar lintAndQualityRules')
+  assert.ok(compactRulesText.includes('noUnusedParameters'), 'compactMode debe preservar lintAndQualityRules')
+  assert.ok(compactRulesText.includes('rule-forbidden-6'), 'compactMode no debe recortar la 6ª regla prohibida')
+
+  let capturedCreateUserPrompt = ''
+  let capturedFixUserPrompt = ''
+  setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+    if (task.mode === 'fix') {
+      capturedFixUserPrompt = userPrompt
+      return { sourceCode: 'export const ok = true\n' }
+    }
+    capturedCreateUserPrompt = userPrompt
+    return { sourceCode: 'export const ok = true\n' }
+  })
+  const importPromptPool = new ComponentSubagentPool({ projectRootDir: 'demo' })
+  importPromptPool.enqueue({
+    id_componente: 'Demo.Core',
+    mode: 'create',
+    ruta_codigo: 'demo/src/service.ts',
+    importaciones: [{ from: './helper.ts', symbols: ['formatValue', 'UnusedHelper'] }],
+    responsabilidad_e_invariantes: 'Servicio de ejemplo',
+  })
+  importPromptPool.enqueue({
+    id_componente: 'Demo.Core',
+    mode: 'fix',
+    ruta_codigo: 'demo/src/fixme.ts',
+    errores_a_corregir: 'Unused import',
+    instrucciones_reparacion: 'Retirar import no usado',
+  })
+  const importPromptSnap = await importPromptPool.waitForWorking('Demo.Core', 5000)
+  assert.equal(importPromptSnap.failedCount, 0)
+  setSubagentRunnerOverride(null)
+
+  assert.ok(
+    capturedCreateUserPrompt.includes('[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]'),
+    'El prompt de creación debe usar [DEPENDENCIAS E IMPORTACIONES DISPONIBLES]',
+  )
+  assert.ok(
+    !capturedCreateUserPrompt.includes('[IMPORTACIONES REQUERIDAS]'),
+    'El prompt de creación no debe forzar [IMPORTACIONES REQUERIDAS]',
+  )
+  assert.ok(
+    capturedCreateUserPrompt.includes('únicamente si los necesitas') &&
+      capturedCreateUserPrompt.includes('NO está permitido reimplementar'),
+    'El bloque de imports debe permitir omitir los no usados y prohibir reimplementar',
+  )
+  assert.ok(
+    capturedFixUserPrompt.includes('eliminar imports, variables locales o parámetros no usados'),
+    'La regla anti-borrado en modo fix debe aclarar que se pueden eliminar imports/locales/parámetros no usados',
+  )
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }

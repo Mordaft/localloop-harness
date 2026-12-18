@@ -7,12 +7,14 @@ import {
   buildGlobalPhase0Anchor,
   buildGlobalPhase1Anchor,
   buildScopedPhase1ComponentTestContext,
+  formatPlatformScaffoldingRequirementsMarkdown,
 } from '../src/agent/context/context-assembler'
 import {
   classifyProjectConfigPriority,
   collectProjectConfigFiles,
   extractProjectCodingRulesDeterministic,
   extractProjectCodingRulesWithLlm,
+  mergeProjectCodingRulesProfiles,
   parseJsoncObject,
   renderProjectCodingRulesMarkdown,
 } from '../src/agent/sdlc/scaffold/project-coding-rules-extractor'
@@ -446,6 +448,76 @@ async function runTests(): Promise<void> {
     assert.strictEqual(scopedTestCtx.declaredTestCmd, 'pnpm test')
 
     console.log('✓ Test 4: Flujo completo Fase 1.5 (paso automático sin HITL) + [S5] exclusivo Fase 3 + Paso 3.2 verificados.')
+  }
+
+  // 5. Fusión LLM + determinista y preservación de lintAndQualityRules en fallback de formatPlatformScaffoldingRequirementsMarkdown
+  {
+    const baseMeta = {
+      projectId: 'workboard-app',
+      projectName: 'Workboard App',
+      projectRootDir: 'workboard-app',
+      stackTitle: 'Vite + TypeScript',
+      analyzedAt: '2026-12-18T00:00:00.000Z',
+      sourceConfigFiles: ['tsconfig.json'],
+    }
+    const llmPartial = {
+      ...baseMeta,
+      applicable: true,
+      summary: 'Resumen LLM',
+      compilerAndLanguageRules: ['Usa strict: true'],
+      forbiddenPatterns: ['No usar enum'],
+      moduleAndImportConventions: [],
+      lintAndQualityRules: [],
+      testingRules: ['Usa vitest'],
+    }
+    const deterministic = {
+      ...baseMeta,
+      applicable: true,
+      summary: 'Resumen determinista',
+      compilerAndLanguageRules: ['Usa strict: true'],
+      forbiddenPatterns: ['PROHIBIDO declarar imports, variables o parámetros sin usar (tsconfig.json: noUnusedLocals).'],
+      moduleAndImportConventions: ['ESM nativo'],
+      lintAndQualityRules: ['No dejes imports, variables locales ni parámetros sin usar (tsconfig.json: noUnusedLocals).'],
+      testingRules: [],
+    }
+    const merged = mergeProjectCodingRulesProfiles(llmPartial, deterministic)
+    assert.strictEqual(merged.applicable, true)
+    assert.strictEqual(merged.summary, 'Resumen LLM')
+    assert.strictEqual(merged.compilerAndLanguageRules.length, 1, 'Debe deduplicar reglas idénticas')
+    assert.ok(merged.lintAndQualityRules.some((r) => r.includes('noUnusedLocals')))
+    assert.ok(merged.forbiddenPatterns.some((r) => r.includes('noUnusedLocals')))
+    assert.ok(merged.testingRules.includes('Usa vitest'))
+
+    // Si el LLM devuelve erróneamente applicable: false pero el determinista detecta reglas reales, prevalece applicable: true
+    const llmFalse = {
+      ...baseMeta,
+      applicable: false,
+      summary: 'Sin reglas',
+      compilerAndLanguageRules: [],
+      forbiddenPatterns: [],
+      moduleAndImportConventions: [],
+      lintAndQualityRules: [],
+      testingRules: [],
+    }
+    const rescued = mergeProjectCodingRulesProfiles(llmFalse, deterministic)
+    assert.strictEqual(rescued.applicable, true)
+    assert.strictEqual(rescued.summary, 'Resumen determinista')
+    assert.ok(rescued.lintAndQualityRules.some((r) => r.includes('noUnusedLocals')))
+
+    // Stack sin reglas en ninguno de los dos -> applicable: false
+    const emptyBoth = mergeProjectCodingRulesProfiles(llmFalse, { ...llmFalse })
+    assert.strictEqual(emptyBoth.applicable, false)
+
+    // Bucle fallback de formatPlatformScaffoldingRequirementsMarkdown (proyecto en projectCodingRules pero ausente en state.projects)
+    const fallbackMd = formatPlatformScaffoldingRequirementsMarkdown({
+      projects: [],
+      projectCodingRules: { 'workboard-app': merged },
+    })
+    assert.ok(
+      fallbackMd.includes('Reglas de linting y calidad') && fallbackMd.includes('noUnusedLocals'),
+      'El fallback de formatPlatformScaffoldingRequirementsMarkdown debe incluir lintAndQualityRules',
+    )
+    console.log('✓ Test 5: Fusión LLM+determinista y preservación de lintAndQualityRules en fallback verificadas.')
   }
 
   clearVirtualFiles()

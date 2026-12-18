@@ -584,6 +584,9 @@ export function formatPlatformScaffoldingRequirementsMarkdown(
       ...(rules.moduleAndImportConventions.length > 0
         ? [`- **Módulos e imports:** ${rules.moduleAndImportConventions.join(' | ')}`]
         : []),
+      ...(rules.lintAndQualityRules.length > 0
+        ? [`- **Reglas de linting y calidad:** ${rules.lintAndQualityRules.join(' | ')}`]
+        : []),
       ...(rules.testingRules.length > 0
         ? [`- **Pruebas unitarias:** ${rules.testingRules.join(' | ')}`]
         : []),

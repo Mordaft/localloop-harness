@@ -682,19 +682,19 @@ function formatImportsField(val: string | SubagentImportSpec[] | undefined): str
 }
 
 /**
- * Construye el bloque `[S5]` de reglas de compilador/lenguaje/pruebas.
- * Incluso en `compactMode`, preserva las restricciones críticas que rompen `tsc` o `vitest`
- * (`erasableSyntaxOnly`, `verbatimModuleSyntax`, extensiones `.ts`, entorno Node sin jsdom).
+ * Construye el bloque `[S5]` de reglas de compilador/lenguaje/pruebas extraídas en Fase 1.5.
+ * Incluso en `compactMode`, preserva todas las categorías (incluida `lintAndQualityRules`)
+ * para no descartar silenciosamente restricciones que puedan romper el build o el linter.
  */
-function buildCompactCodingRulesBlock(
+export function buildCompactCodingRulesBlock(
   codingRules?: ProjectCodingRulesProfile,
   compactMode = false,
 ): string {
   if (!codingRules || !codingRules.applicable) return ''
   const lines: string[] = []
-  const maxCompiler = compactMode ? 6 : 12
-  const maxForbidden = compactMode ? 5 : 8
-  const maxOther = compactMode ? 3 : 6
+  const maxCompiler = compactMode ? 10 : 12
+  const maxForbidden = compactMode ? 8 : 10
+  const maxOther = compactMode ? 6 : 8
 
   if (codingRules.compilerAndLanguageRules.length > 0) {
     lines.push(...codingRules.compilerAndLanguageRules.slice(0, maxCompiler).map((r) => `- ${r}`))
@@ -705,7 +705,7 @@ function buildCompactCodingRulesBlock(
   if (codingRules.moduleAndImportConventions?.length > 0) {
     lines.push(...codingRules.moduleAndImportConventions.slice(0, maxOther).map((r) => `- ${r}`))
   }
-  if (!compactMode && codingRules.lintAndQualityRules?.length > 0) {
+  if (codingRules.lintAndQualityRules?.length > 0) {
     lines.push(...codingRules.lintAndQualityRules.slice(0, maxOther).map((r) => `- ${r}`))
   }
   if (codingRules.testingRules.length > 0) {
@@ -964,7 +964,12 @@ function buildSubagentPrompts(params: {
   // Inyectarlas en un paso solo-test induce rutas relativas erróneas (ej. `./constants.ts` desde `tests/`).
   const importsText = sourcePath ? formatImportsField(task.importaciones) : ''
   if (importsText) {
-    userParts.push(`\n[IMPORTACIONES REQUERIDAS]\n${importsText}`)
+    userParts.push(
+      `\n[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]\n` +
+        `- Considera importar los módulos/símbolos siguientes únicamente si los necesitas para implementar la funcionalidad; omite cualquier import o símbolo que no llegues a utilizar.\n` +
+        `- NO está permitido reimplementar ni duplicar la funcionalidad, tipos o constantes que ya implementan estos módulos/clases.\n` +
+        `${importsText}`,
+    )
   } else if (testPath && !sourcePath) {
     userParts.push(
       `\n[REGLA DE IMPORTACIONES PARA PRUEBAS]\nUsa EXCLUSIVAMENTE las rutas relativas exactas indicadas en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS] (nunca copies rutas relativas de \`src/\` como \`./constants.ts\` o \`../types.ts\`). Usa \`vi.fn()\`/\`vi.spyOn()\` de \`vitest\`, nunca \`jest.fn()\`.`,
@@ -1087,6 +1092,7 @@ function buildSubagentPrompts(params: {
     userParts.push(
       `\n[REGLA ANTI-BORRADO OBLIGATORIA EN MODO FIX]\n` +
         `- PROHIBIDO eliminar, renombrar, comentar o vaciar clases, funciones, tipos, propiedades, métodos públicos o casos de prueba (\`it.skip\`/\`describe.skip\`) declarados en el contrato original solo para silenciar errores de compilación o pruebas.\n` +
+        `- Esta regla protege el contrato público/exportado y los tests: SÍ está permitido (y debes hacerlo cuando lo exijan las reglas del proyecto o el compilador) eliminar imports, variables locales o parámetros no usados.\n` +
         `- Corrige la causa raíz alineando tipos, imports, llamadas e invariantes con las firmas reales de sus dependencias y los consumidores del proyecto.`,
     )
     if (consumerRefs && consumerRefs.length > 0) {
@@ -1766,6 +1772,7 @@ export function validateGeneratedSubagentCode(params: {
       ...(codingRules?.compilerAndLanguageRules || []),
       ...(codingRules?.forbiddenPatterns || []),
       ...(codingRules?.moduleAndImportConventions || []),
+      ...(codingRules?.lintAndQualityRules || []),
       ...(codingRules?.testingRules || []),
       task?.limitaciones_lenguaje || '',
       task?.restricciones_especificas || '',
