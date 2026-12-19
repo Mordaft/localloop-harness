@@ -64,7 +64,14 @@ import {
   type DesignCoordinationReportJson,
 } from '../contracts'
 import { resolveLocalloopDocPath } from '../guardrails'
-import { hasExplicitFileExtension, isTestFilePath, resolveComponentProjectContext, scopePathToProjectRoot } from '../project-paths'
+import {
+  hasExplicitFileExtension,
+  isTestFilePath,
+  normalizePosixDir,
+  resolveComponentProjectContext,
+  resolveInternalSpecPath,
+  scopePathToProjectRoot,
+} from '../project-paths'
 import { readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
 import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
@@ -823,7 +830,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y cerrado del componente:
    - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`.
    - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` y \`testCases[]\` apuntando a \`targetSymbol\` reales de \`exports[]\`.
-   - \`imports[]\`: usa rutas exactas de los contratos JSON de dependencias (\`sourceType: "internal_file"\`) con nombres exactos de símbolos y \`typeOnly: true\` cuando importes \`interface\` o \`type\`.
+   - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) tanto para ficheros propios como de dependencias (\`sourceType: "internal_file"\`), con nombres exactos de símbolos y \`typeOnly: true\` cuando importes únicamente definiciones de tipo/interfaz.
    - \`exports[]\`: firma exacta (\`signature\`), \`kind\`, \`fields\` y \`methods\` de cada símbolo público.${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: designOnlyTools.map((t) => t.function.name),
@@ -1143,7 +1150,16 @@ function buildProviderExportsSliceForComponent(params: {
   compIssues: Phase2CoordinationComponentFeedback['issues']
 }): Phase2CoordinationComponentFeedback['providerExports'] {
   const { compId, comp, specsByComponent, compIssues } = params
-  const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim()
+  const norm = (p: string) => normalizePosixDir(p).toLowerCase()
+
+  const otherFilesLookup = new Map<string, { componentId: string; path: string; isBarrel: boolean }>()
+  for (const [otherCompId, otherSpec] of Object.entries(specsByComponent)) {
+    if (otherCompId === compId) continue
+    for (const f of otherSpec.files) {
+      const k = norm(f.path)
+      if (k) otherFilesLookup.set(k, { componentId: otherCompId, path: f.path, isBarrel: f.kind === 'barrel' })
+    }
+  }
 
   const targetPaths = new Set<string>()
   const targetCompIds = new Set<string>()
@@ -1155,7 +1171,18 @@ function buildProviderExportsSliceForComponent(params: {
     for (const f of ownSpec.files) {
       for (const imp of f.imports || []) {
         if (imp.sourceType === 'internal_file' && imp.from) {
-          targetPaths.add(norm(imp.from))
+          const resolved = resolveInternalSpecPath({
+            rawTarget: imp.from,
+            fromFilePath: f.path,
+            projectRootDir: ownSpec.projectRootDir || comp.projectRootDir,
+            lookup: otherFilesLookup,
+            isBarrel: (e) => e.isBarrel,
+          })
+          if (resolved) {
+            targetPaths.add(resolved.key)
+          } else {
+            targetPaths.add(norm(imp.from))
+          }
         }
       }
     }

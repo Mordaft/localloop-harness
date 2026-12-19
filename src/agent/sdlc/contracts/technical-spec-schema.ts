@@ -1,7 +1,13 @@
 import { z } from 'zod'
 import type { OpenAiToolSpec } from '../../../llm/llm-client'
 import type { ComponentNode, FileImplementationSpec } from '../../sdlc-state'
-import { hasExplicitFileExtension, normalizePosixDir } from '../project-paths'
+import {
+  hasExplicitFileExtension,
+  isExplicitRelativeImport,
+  normalizePosixDir,
+  resolveInternalSpecPath,
+  resolvePosixRelativePath,
+} from '../project-paths'
 
 export const SUBMIT_COMPONENT_SPEC_TOOL_NAME = 'submit_component_spec'
 export const SUBMIT_FIX_SPEC_TOOL_NAME = 'submit_fix_spec'
@@ -304,29 +310,109 @@ function normalizePathField(p: unknown): string {
   return normalizePosixDir(p.trim())
 }
 
+function canonicalizeInternalRef(params: {
+  rawRef: unknown
+  fromFilePath?: string
+  projectRootDir?: string
+  localFileLookup: Map<string, { path: string; isBarrel: boolean }>
+}): string {
+  const { rawRef, fromFilePath, projectRootDir, localFileLookup } = params
+  if (typeof rawRef !== 'string') return ''
+  const trimmed = rawRef.trim().replace(/\\/g, '/')
+  if (!trimmed) return ''
+
+  const matched = resolveInternalSpecPath({
+    rawTarget: trimmed,
+    fromFilePath,
+    projectRootDir,
+    lookup: localFileLookup,
+    isBarrel: (e) => e.isBarrel,
+  })
+  if (matched) return matched.entry.path
+
+  if (isExplicitRelativeImport(trimmed)) {
+    if (fromFilePath) {
+      const resolved = resolvePosixRelativePath(fromFilePath, trimmed)
+      if (resolved) return resolved
+    }
+    return trimmed
+  }
+
+  return normalizePosixDir(trimmed)
+}
+
 function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...raw }
+  const projectRootDir =
+    typeof copy.projectRootDir === 'string'
+      ? normalizePosixDir(copy.projectRootDir.trim()) || '.'
+      : ''
   if (typeof copy.projectRootDir === 'string') {
-    copy.projectRootDir = normalizePosixDir(copy.projectRootDir.trim()) || '.'
+    copy.projectRootDir = projectRootDir
   }
+
+  const localFileLookup = new Map<string, { path: string; isBarrel: boolean }>()
   if (Array.isArray(copy.files)) {
+    for (const item of copy.files) {
+      if (!item || typeof item !== 'object') continue
+      const f = item as Record<string, unknown>
+      if (typeof f.path === 'string') {
+        const normPath = normalizePathField(f.path)
+        if (normPath) {
+          localFileLookup.set(normPath.toLowerCase(), {
+            path: normPath,
+            isBarrel: f.kind === 'barrel',
+          })
+        }
+      }
+    }
+
     copy.files = copy.files.map((item) => {
       if (!item || typeof item !== 'object') return item
       const f = { ...(item as Record<string, unknown>) }
-      if (typeof f.path === 'string') f.path = normalizePathField(f.path)
-      if (typeof f.pairedTestPath === 'string') f.pairedTestPath = normalizePathField(f.pairedTestPath)
-      if (typeof f.sutPath === 'string') f.sutPath = normalizePathField(f.sutPath)
+      const filePath = typeof f.path === 'string' ? normalizePathField(f.path) : ''
+      if (typeof f.path === 'string') f.path = filePath
+      if (typeof f.pairedTestPath === 'string') {
+        f.pairedTestPath = canonicalizeInternalRef({
+          rawRef: f.pairedTestPath,
+          fromFilePath: filePath,
+          projectRootDir,
+          localFileLookup,
+        })
+      }
+      if (typeof f.sutPath === 'string') {
+        f.sutPath = canonicalizeInternalRef({
+          rawRef: f.sutPath,
+          fromFilePath: filePath,
+          projectRootDir,
+          localFileLookup,
+        })
+      }
       if (Array.isArray(f.dependsOnFiles)) {
         f.dependsOnFiles = f.dependsOnFiles
-          .map((d) => normalizePathField(d))
+          .map((d) =>
+            canonicalizeInternalRef({
+              rawRef: d,
+              fromFilePath: filePath,
+              projectRootDir,
+              localFileLookup,
+            }),
+          )
           .filter(Boolean)
       }
       if (Array.isArray(f.imports)) {
         f.imports = f.imports.map((imp) => {
           if (!imp || typeof imp !== 'object') return imp
           const impObj = { ...(imp as Record<string, unknown>) }
-          if (impObj.sourceType === 'internal_file' && typeof impObj.from === 'string') {
-            impObj.from = normalizePathField(impObj.from)
+          const isInternal =
+            impObj.sourceType === undefined || impObj.sourceType === 'internal_file'
+          if (isInternal && typeof impObj.from === 'string') {
+            impObj.from = canonicalizeInternalRef({
+              rawRef: impObj.from,
+              fromFilePath: filePath,
+              projectRootDir,
+              localFileLookup,
+            })
           }
           if (Array.isArray(impObj.symbols)) {
             impObj.symbols = impObj.symbols.map((s) =>
@@ -343,7 +429,13 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
     copy.uiComponents = copy.uiComponents.map((ui) => {
       if (!ui || typeof ui !== 'object') return ui
       const uiObj = { ...(ui as Record<string, unknown>) }
-      if (typeof uiObj.filePath === 'string') uiObj.filePath = normalizePathField(uiObj.filePath)
+      if (typeof uiObj.filePath === 'string') {
+        uiObj.filePath = canonicalizeInternalRef({
+          rawRef: uiObj.filePath,
+          projectRootDir,
+          localFileLookup,
+        })
+      }
       return uiObj
     })
   }
@@ -466,6 +558,12 @@ export function parseComponentFixSpec(
     ...unwrapped,
   }
 
+  const fixProjectRootDir =
+    typeof merged.projectRootDir === 'string'
+      ? normalizePosixDir(merged.projectRootDir.trim()) || '.'
+      : ''
+  const emptyLookup = new Map<string, { path: string; isBarrel: boolean }>()
+
   if (Array.isArray(merged.targetFiles)) {
     merged.targetFiles = merged.targetFiles.map((f) => normalizePathField(f)).filter(Boolean)
   }
@@ -473,7 +571,25 @@ export function parseComponentFixSpec(
     merged.filePatches = merged.filePatches.map((fp) => {
       if (!fp || typeof fp !== 'object') return fp
       const p = { ...(fp as Record<string, unknown>) }
-      if (typeof p.filePath === 'string') p.filePath = normalizePathField(p.filePath)
+      const patchFilePath = typeof p.filePath === 'string' ? normalizePathField(p.filePath) : ''
+      if (typeof p.filePath === 'string') p.filePath = patchFilePath
+      if (Array.isArray(p.updatedImports)) {
+        p.updatedImports = p.updatedImports.map((imp) => {
+          if (!imp || typeof imp !== 'object') return imp
+          const impObj = { ...(imp as Record<string, unknown>) }
+          const isInternal =
+            impObj.sourceType === undefined || impObj.sourceType === 'internal_file'
+          if (isInternal && typeof impObj.from === 'string') {
+            impObj.from = canonicalizeInternalRef({
+              rawRef: impObj.from,
+              fromFilePath: patchFilePath,
+              projectRootDir: fixProjectRootDir,
+              localFileLookup: emptyLookup,
+            })
+          }
+          return impObj
+        })
+      }
       return p
     })
   }
@@ -784,14 +900,14 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
           dependsOnFiles: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Rutas exactas de ficheros internos de los que depende este fichero.',
+            description: 'Rutas exactas relativas a la raíz del workspace (mismo formato que files[].path) de ficheros internos de los que depende este fichero.',
           },
           imports: {
             type: 'array',
             items: {
               type: 'object',
               properties: {
-                from: { type: 'string', description: 'Ruta exacta de fichero interno o nombre de paquete externo.' },
+                from: { type: 'string', description: 'Ruta exacta de fichero interno relativa a la raíz del workspace (mismo formato que files[].path) o nombre de paquete externo.' },
                 sourceType: { type: 'string', enum: ['internal_file', 'external_package', 'builtin'] },
                 ownerComponentId: { type: 'string', description: 'ID del componente propietario si sourceType es internal_file.' },
                 symbols: {

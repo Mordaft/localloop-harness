@@ -37,6 +37,183 @@ export function normalizePosixDir(raw?: string | null): string {
 }
 
 /**
+ * Colapsa segmentos `.` y `..` de una ruta POSIX. Devuelve `null` si intenta escalar
+ * por encima de la raíz del workspace.
+ */
+export function collapsePosixSegments(rawPath: string): string | null {
+  const parts = rawPath.replace(/\\/g, '/').split('/')
+  const stack: string[] = []
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (stack.length === 0) return null
+      stack.pop()
+      continue
+    }
+    stack.push(seg)
+  }
+  return stack.join('/')
+}
+
+/**
+ * Resuelve una referencia relativa POSIX (`./...`, `../...`, `.`, `..` o ruta relativa al directorio
+ * del fichero origen) tomando como base el directorio padre de `fromFilePath`.
+ * Devuelve `null` si la referencia intenta escalar fuera de la raíz del workspace.
+ */
+export function resolvePosixRelativePath(fromFilePath: string, relativeRef: string): string | null {
+  const cleanFrom = normalizePosixDir(fromFilePath)
+  const rawRef = String(relativeRef || '').trim().replace(/\\/g, '/')
+  if (!rawRef) return null
+
+  const baseParts = cleanFrom ? cleanFrom.split('/').filter(Boolean) : []
+  if (baseParts.length > 0) {
+    baseParts.pop() // eliminar nombre del fichero origen
+  }
+
+  const combined = [...baseParts, ...rawRef.split('/')]
+  const stack: string[] = []
+  for (const seg of combined) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (stack.length === 0) return null
+      stack.pop()
+      continue
+    }
+    stack.push(seg)
+  }
+  return stack.length > 0 ? stack.join('/') : null
+}
+
+export function isExplicitRelativeImport(rawRef: string): boolean {
+  const trimmed = String(rawRef || '').trim().replace(/\\/g, '/')
+  return (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../')
+  )
+}
+
+/**
+ * Resuelve de forma 100% agnóstica de lenguaje una ruta de referencia interna del contrato
+ * estándar (`imports[].from`, `dependsOnFiles[]`, `pairedTestPath`, `sutPath`, `uiComponents[].filePath`)
+ * contra un índice de rutas canónicas normalizadas en minúsculas (`normKey -> entry`).
+ *
+ * Opera exclusivamente mediante geometría de rutas POSIX y el propio contrato declarado en `lookup`:
+ *  - Rutas canónicas relativas al workspace (ej. `proyecto/modulo/archivo.ext`)
+ *  - Rutas relativas explícitas (`./...`, `../...`, `.`, `..`) respecto a `fromFilePath`
+ *  - Rutas relativas a `projectRootDir` (ej. `modulo/archivo.ext` dentro de `projectRootDir`)
+ *  - Rutas hermanas / relativas al directorio padre de `fromFilePath` sin prefijo `./`
+ *  - Coincidencia estructural sin extensión final contra un fichero declarado en `lookup` (`<ruta>.<ext>`)
+ *  - Coincidencia estructural de directorio contra un único fichero marcado como `barrel` en el contrato
+ *    (o único fichero directo en ese directorio), sin asumir nombres ni extensiones de ningún lenguaje.
+ */
+export function resolveInternalSpecPath<T>(params: {
+  rawTarget: string
+  fromFilePath?: string
+  projectRootDir?: string
+  lookup: Map<string, T>
+  isBarrel?: (entry: T) => boolean
+}): { key: string; entry: T } | null {
+  const { rawTarget, fromFilePath, projectRootDir, lookup, isBarrel } = params
+  if (!rawTarget || typeof rawTarget !== 'string' || lookup.size === 0) return null
+  const raw = rawTarget.trim().replace(/\\/g, '/')
+  if (!raw) return null
+
+  const cleanRoot = normalizePosixDir(projectRootDir)
+  const fromClean = normalizePosixDir(fromFilePath)
+  const fromBase = fromClean.split('/').pop() || ''
+  const fromExtMatch = fromBase.match(/(\.[a-zA-Z0-9][a-zA-Z0-9_-]*)$/)
+  const preferredExt = fromExtMatch ? fromExtMatch[1].toLowerCase() : ''
+
+  const tryLookup = (candidatePath: string | null): { key: string; entry: T } | null => {
+    if (!candidatePath) return null
+    const collapsed =
+      candidatePath.includes('..') || candidatePath.includes('/./')
+        ? collapsePosixSegments(candidatePath)
+        : normalizePosixDir(candidatePath)
+    if (!collapsed) return null
+    const clean = normalizePosixDir(collapsed)
+    if (!clean) return null
+
+    // 1. Coincidencia exacta por ruta normalizada
+    const exactKey = clean.toLowerCase()
+    if (lookup.has(exactKey)) {
+      return { key: exactKey, entry: lookup.get(exactKey)! }
+    }
+
+    // 2. Coincidencia estructural sin extensión final (`<clean>.<ext>`) contra el índice del contrato
+    //    (soporta cualquier lenguaje y nombres compuestos como `order.service` -> `order.service.cs`).
+    const stemPrefix = `${exactKey}.`
+    const stemMatches: Array<{ key: string; entry: T }> = []
+    for (const [k, entry] of lookup.entries()) {
+      if (!k.startsWith(stemPrefix)) continue
+      const tail = k.slice(stemPrefix.length)
+      if (!tail || tail.includes('/') || tail.includes('.')) continue
+      stemMatches.push({ key: k, entry })
+    }
+    if (stemMatches.length === 1) {
+      return stemMatches[0]
+    }
+    if (stemMatches.length > 1 && preferredExt) {
+      const sameExt = stemMatches.filter((m) => m.key === `${exactKey}${preferredExt}`)
+      if (sameExt.length === 1) return sameExt[0]
+    }
+
+    // 3. Coincidencia estructural de directorio/paquete contra el contrato (`kind === 'barrel'`
+    //    o único fichero directo dentro del directorio `<clean>/`).
+    const dirPrefix = `${exactKey}/`
+    const directChildren: Array<{ key: string; entry: T }> = []
+    for (const [k, entry] of lookup.entries()) {
+      if (!k.startsWith(dirPrefix)) continue
+      const rest = k.slice(dirPrefix.length)
+      if (!rest || rest.includes('/')) continue
+      directChildren.push({ key: k, entry })
+    }
+    if (isBarrel) {
+      const barrelChildren = directChildren.filter((c) => isBarrel(c.entry))
+      if (barrelChildren.length === 1) return barrelChildren[0]
+    }
+    if (directChildren.length === 1) {
+      return directChildren[0]
+    }
+
+    return null
+  }
+
+  // 1. Rutas relativas explícitas (./, ../, ., ..): resolver estrictamente contra fromFilePath
+  //    para seguir detectando errores reales de profundidad (ej. ../ en lugar de ../../).
+  if (isExplicitRelativeImport(raw)) {
+    if (!fromClean) return null
+    return tryLookup(resolvePosixRelativePath(fromClean, raw))
+  }
+
+  // 2a. Ruta canónica relativa al workspace
+  const direct = tryLookup(raw)
+  if (direct) return direct
+
+  // 2b. Ruta relativa a projectRootDir
+  if (cleanRoot) {
+    const scoped = scopePathToProjectRoot(raw, cleanRoot)
+    if (scoped.toLowerCase() !== normalizePosixDir(raw).toLowerCase()) {
+      const scopedMatch = tryLookup(scoped)
+      if (scopedMatch) return scopedMatch
+    }
+  }
+
+  // 2c. Ruta hermana o relativa al directorio de fromFilePath sin prefijo "./"
+  if (fromClean) {
+    const siblingResolved = resolvePosixRelativePath(fromClean, raw)
+    if (siblingResolved && siblingResolved.toLowerCase() !== normalizePosixDir(raw).toLowerCase()) {
+      const siblingMatch = tryLookup(siblingResolved)
+      if (siblingMatch) return siblingMatch
+    }
+  }
+
+  return null
+}
+
+/**
  * Acota una ruta relativa (carpeta o fichero) dentro de `projectRootDir` sin duplicar prefijos.
  */
 export function scopePathToProjectRoot(rawPath: string, projectRootDir?: string | null): string {

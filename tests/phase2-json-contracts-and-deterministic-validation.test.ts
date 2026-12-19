@@ -6,6 +6,7 @@ import {
   node_phase2_coordination_hitl,
   node_phase2_design_component,
   node_phase2_implement_component,
+  parseComponentTechnicalSpec,
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   setSubagentRunnerOverride,
@@ -716,6 +717,477 @@ async function runTests(): Promise<void> {
       globalThis.fetch = origFetch
       setWorkerLlmConfig({ ...defaultLlmConfig })
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Regresión Fase 2.2 (100% agnóstica de lenguaje): Resolución genérica de
+  //    rutas relativas (./, ../, ../../), hermanas sin ./, relativas a
+  //    projectRootDir, sin extensión (stem), barrels de contrato y wildcard "*"
+  //    probada en múltiples lenguajes (Python, Go, C# y genérico)
+  // ---------------------------------------------------------------------------
+  {
+    // 7a. Proyecto Python (con barrel __init__.py declarado como kind="barrel",
+    //     rutas relativas ../../, ./, hermanas sin ./ y referencia sin extensión)
+    const rawPyUtilsSpec = {
+      schemaVersion: '1.0',
+      componentId: 'Inventory.Utils',
+      projectId: 'inventory',
+      projectRootDir: 'inventory',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Utilidades puras deterministas.',
+        approachName: 'Paquete modular con barrel',
+        invariants: ['Sin efectos secundarios.'],
+      },
+      externalDependencies: [
+        { packageName: 'pytest', importedSymbols: ['mark'], purpose: 'Tests' },
+      ],
+      files: [
+        {
+          path: 'inventory/src/utils/ids.py',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Generación de IDs deterministas.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            { name: 'create_id', kind: 'function', signature: 'def create_id(prefix: str = "id") -> str' },
+          ],
+          pairedTestPath: 'inventory/tests/utils/test_ids.py',
+        },
+        {
+          path: 'inventory/tests/utils/test_ids.py',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de ids.',
+          dependsOnFiles: ['inventory/src/utils/ids.py'],
+          imports: [
+            {
+              from: '../../src/utils/ids.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [{ name: 'create_id', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          sutPath: 'inventory/src/utils/ids.py',
+          testCases: [
+            {
+              id: 'UT-ID-01',
+              targetSymbol: 'create_id',
+              scenario: 'prefijo item',
+              expectedOutcome: 'empieza por item_',
+              category: 'nominal',
+            },
+          ],
+        },
+        {
+          path: 'inventory/src/utils/ordering.py',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Ordenamiento estable.',
+          dependsOnFiles: ['./ids.py'],
+          imports: [
+            {
+              from: './ids.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [{ name: 'create_id', typeOnly: false }],
+            },
+          ],
+          exports: [
+            { name: 'OrderedItem', kind: 'interface', signature: 'class OrderedItem(Protocol): id: str; order: int' },
+            { name: 'sort_by_order', kind: 'function', signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]' },
+          ],
+          pairedTestPath: 'inventory/tests/utils/test_ordering.py',
+        },
+        {
+          path: 'inventory/tests/utils/test_ordering.py',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de ordering.',
+          dependsOnFiles: ['../../src/utils/ordering.py'],
+          imports: [
+            {
+              from: '../../src/utils/ordering',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [
+                { name: 'sort_by_order', typeOnly: false },
+                { name: 'OrderedItem', typeOnly: true },
+              ],
+            },
+          ],
+          exports: [],
+          sutPath: 'inventory/src/utils/ordering.py',
+          testCases: [
+            {
+              id: 'UT-ORD-01',
+              targetSymbol: 'sort_by_order',
+              scenario: 'ordena por order',
+              expectedOutcome: 'orden ascendente',
+              category: 'nominal',
+            },
+          ],
+        },
+        {
+          path: 'inventory/src/utils/__init__.py',
+          kind: 'barrel',
+          layer: 'domain',
+          responsibility: 'Barrel público del paquete utils.',
+          dependsOnFiles: ['ids.py', 'ordering.py'],
+          imports: [
+            {
+              from: 'ids.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [{ name: '*', typeOnly: false }],
+            },
+            {
+              from: './ordering.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [{ name: 'sort_by_order', typeOnly: false }],
+            },
+          ],
+          exports: [
+            { name: 'create_id', kind: 'function', signature: 'def create_id(prefix: str = "id") -> str' },
+            { name: 'sort_by_order', kind: 'function', signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]' },
+          ],
+        },
+      ],
+    }
+
+    const parsedPyUtils = parseComponentTechnicalSpec(rawPyUtilsSpec)
+    assert.equal(parsedPyUtils.ok, true, 'parseComponentTechnicalSpec debe aceptar rutas relativas válidas en Python')
+    if (!parsedPyUtils.ok) throw new Error(parsedPyUtils.errors.join('; '))
+    assert.equal(
+      parsedPyUtils.data.files[1].imports[0].from,
+      'inventory/src/utils/ids.py',
+      '../../src/utils/ids.py debe canonicalizarse a inventory/src/utils/ids.py',
+    )
+    assert.equal(
+      parsedPyUtils.data.files[2].imports[0].from,
+      'inventory/src/utils/ids.py',
+      './ids.py debe canonicalizarse a inventory/src/utils/ids.py (no corromperse a ids.py)',
+    )
+    assert.equal(
+      parsedPyUtils.data.files[3].imports[0].from,
+      'inventory/src/utils/ordering.py',
+      '../../src/utils/ordering sin extensión debe resolverse por coincidencia de stem contra el contrato',
+    )
+    assert.equal(
+      parsedPyUtils.data.files[4].imports[0].from,
+      'inventory/src/utils/ids.py',
+      'ids.py hermano sin ./ debe canonicalizarse a inventory/src/utils/ids.py',
+    )
+
+    // 7b. Validación global en memoria (sin pasar por parseComponentTechnicalSpec) sobre Python, Go y C#
+    //     incluyendo directorios con punto (C# MyApp.Domain), ficheros con nombre compuesto (order.service.cs),
+    //     barrels de contrato arbitrarios (DomainExports.cs) y rutas relativas a projectRootDir.
+    const unparsedPyUtils = structuredClone(rawPyUtilsSpec) as unknown as ComponentTechnicalSpec
+    const unparsedPyService: ComponentTechnicalSpec = {
+      schemaVersion: '1.0',
+      componentId: 'Inventory.Service',
+      projectId: 'inventory',
+      projectRootDir: 'inventory',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: ['Inventory.Utils'],
+      summary: {
+        purpose: 'Servicio principal de inventario.',
+        approachName: 'Servicio desacoplado',
+        invariants: ['Sin estado global mutable.'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'inventory/src/service/contracts.py',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos del servicio.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [{ name: 'ServiceState', kind: 'interface', signature: 'class ServiceState(TypedDict): status: str' }],
+        },
+        {
+          path: 'inventory/src/service/handler.py',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Manejador de comandos.',
+          dependsOnFiles: ['contracts.py', '../utils'],
+          imports: [
+            {
+              from: 'contracts.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Service',
+              symbols: [{ name: 'ServiceState', typeOnly: true }],
+            },
+            {
+              from: '../utils',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Utils',
+              symbols: [{ name: 'create_id', typeOnly: false }],
+            },
+          ],
+          exports: [{ name: 'handle_command', kind: 'function', signature: 'def handle_command(cmd: str) -> str' }],
+          pairedTestPath: 'inventory/tests/service/test_handler.py',
+        },
+        {
+          path: 'inventory/tests/service/test_handler.py',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas del manejador.',
+          dependsOnFiles: ['src/service/handler.py'],
+          imports: [
+            {
+              from: '../../src/service/handler.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Inventory.Service',
+              symbols: [{ name: 'handle_command', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          sutPath: 'inventory/src/service/handler.py',
+          testCases: [
+            {
+              id: 'TC-H1',
+              targetSymbol: 'handle_command',
+              scenario: 'comando válido',
+              expectedOutcome: 'devuelve resultado',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const goAndCsharpSpecs: Record<string, ComponentTechnicalSpec> = {
+      'Ledger.Go': {
+        schemaVersion: '1.0',
+        componentId: 'Ledger.Go',
+        projectId: 'ledger',
+        projectRootDir: 'ledger',
+        archStandard: 'MODULAR_MONOLITH',
+        dependsOnComponents: [],
+        summary: {
+          purpose: 'Módulo de asientos en Go.',
+          approachName: 'Paquetes Go',
+          invariants: ['Balance siempre cuadrado.'],
+        },
+        externalDependencies: [],
+        files: [
+          {
+            path: 'ledger/pkg/entry/model.go',
+            kind: 'source',
+            layer: 'domain',
+            responsibility: 'Modelo de asiento.',
+            dependsOnFiles: [],
+            imports: [],
+            exports: [{ name: 'NewEntry', kind: 'function', signature: 'func NewEntry(id string) Entry' }],
+            pairedTestPath: 'ledger/pkg/entry/model_test.go',
+          },
+          {
+            path: 'ledger/pkg/entry/model_test.go',
+            kind: 'test',
+            layer: 'test',
+            responsibility: 'Pruebas de asiento.',
+            dependsOnFiles: ['./model.go'],
+            imports: [
+              {
+                from: 'model.go',
+                sourceType: 'internal_file',
+                ownerComponentId: 'Ledger.Go',
+                symbols: [{ name: 'NewEntry', typeOnly: false }],
+              },
+            ],
+            exports: [],
+            sutPath: './model.go',
+            testCases: [
+              {
+                id: 'GO-1',
+                targetSymbol: 'NewEntry',
+                scenario: 'crea asiento',
+                expectedOutcome: 'asiento válido',
+                category: 'nominal',
+              },
+            ],
+          },
+        ],
+      },
+      'Orders.CSharp': {
+        schemaVersion: '1.0',
+        componentId: 'Orders.CSharp',
+        projectId: 'orders-cs',
+        projectRootDir: 'orders-cs',
+        archStandard: 'CLEAN_ARCHITECTURE',
+        dependsOnComponents: [],
+        summary: {
+          purpose: 'Dominio de pedidos en C#.',
+          approachName: 'Capas limpias C#',
+          invariants: ['IDs no vacíos.'],
+        },
+        externalDependencies: [],
+        files: [
+          {
+            path: 'orders-cs/MyApp.Domain/order.service.cs',
+            kind: 'source',
+            layer: 'domain',
+            responsibility: 'Servicio de pedidos.',
+            dependsOnFiles: [],
+            imports: [],
+            exports: [{ name: 'OrderService', kind: 'class', signature: 'public class OrderService' }],
+            pairedTestPath: 'orders-cs/MyApp.Tests/OrderServiceTests.cs',
+          },
+          {
+            path: 'orders-cs/MyApp.Domain/DomainExports.cs',
+            kind: 'barrel',
+            layer: 'domain',
+            responsibility: 'Fachada pública del dominio.',
+            dependsOnFiles: ['./order.service'],
+            imports: [
+              {
+                from: './order.service',
+                sourceType: 'internal_file',
+                ownerComponentId: 'Orders.CSharp',
+                symbols: [{ name: 'OrderService', typeOnly: false }],
+              },
+            ],
+            exports: [{ name: 'OrderService', kind: 'class', signature: 'public class OrderService' }],
+          },
+          {
+            path: 'orders-cs/MyApp.Tests/OrderServiceTests.cs',
+            kind: 'test',
+            layer: 'test',
+            responsibility: 'Pruebas unitarias de OrderService.',
+            dependsOnFiles: ['MyApp.Domain/order.service.cs'],
+            imports: [
+              {
+                from: '../MyApp.Domain',
+                sourceType: 'internal_file',
+                ownerComponentId: 'Orders.CSharp',
+                symbols: [{ name: 'OrderService', typeOnly: false }],
+              },
+            ],
+            exports: [],
+            sutPath: '../MyApp.Domain/order.service.cs',
+            testCases: [
+              {
+                id: 'CS-1',
+                targetSymbol: 'OrderService',
+                scenario: 'instanciación nominal',
+                expectedOutcome: 'servicio listo',
+                category: 'nominal',
+              },
+            ],
+          },
+        ],
+      },
+    }
+
+    const multiLangGraph: SDLCStateType['componentsGraph'] = {
+      'Inventory.Utils': {
+        id: 'Inventory.Utils',
+        name: 'Utils',
+        description: 'Utilidades Python',
+        dependsOn: [],
+        status: 'DESIGN_PENDING_APPROVAL',
+        projectId: 'inventory',
+        projectRootDir: 'inventory',
+      },
+      'Inventory.Service': {
+        id: 'Inventory.Service',
+        name: 'Service',
+        description: 'Servicio Python',
+        dependsOn: ['Inventory.Utils'],
+        status: 'DESIGN_PENDING_APPROVAL',
+        projectId: 'inventory',
+        projectRootDir: 'inventory',
+      },
+      'Ledger.Go': {
+        id: 'Ledger.Go',
+        name: 'Ledger',
+        description: 'Módulo Go',
+        dependsOn: [],
+        status: 'DESIGN_PENDING_APPROVAL',
+        projectId: 'ledger',
+        projectRootDir: 'ledger',
+      },
+      'Orders.CSharp': {
+        id: 'Orders.CSharp',
+        name: 'Orders',
+        description: 'Módulo C#',
+        dependsOn: [],
+        status: 'DESIGN_PENDING_APPROVAL',
+        projectId: 'orders-cs',
+        projectRootDir: 'orders-cs',
+      },
+    }
+
+    const resMultiLang = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'Inventory.Utils': unparsedPyUtils,
+        'Inventory.Service': unparsedPyService,
+        ...goAndCsharpSpecs,
+      },
+      componentsGraph: multiLangGraph,
+    })
+    assert.equal(
+      resMultiLang.errorCount,
+      0,
+      `No debe haber falsos positivos en ningún lenguaje (Python/Go/C#). Errores: ${JSON.stringify(resMultiLang.issues.filter((i) => i.severity === 'ERROR'))}`,
+    )
+
+    // 7c. compilePartialFileSpecJson y topologicalSortSpecFiles deben resolver rutas relativas/hermanas
+    //     y emitir relativeImportPath limpio
+    const sortedPyUtils = topologicalSortSpecFiles(unparsedPyUtils.files)
+    const idxIds = sortedPyUtils.findIndex((f) => f.path === 'inventory/src/utils/ids.py')
+    const idxOrdering = sortedPyUtils.findIndex((f) => f.path === 'inventory/src/utils/ordering.py')
+    const idxBarrel = sortedPyUtils.findIndex((f) => f.path === 'inventory/src/utils/__init__.py')
+    assert.ok(idxIds < idxOrdering && idxOrdering < idxBarrel, 'Orden topológico debe respetar rutas ./ y hermanas')
+
+    const { partialJson: handlerTestPartial } = compilePartialFileSpecJson({
+      spec: unparsedPyService,
+      file: unparsedPyService.files[2],
+      mode: 'create',
+      allSpecsByComponent: { 'Inventory.Utils': unparsedPyUtils },
+    })
+    assert.equal(handlerTestPartial.consumedContracts[0].fromPath, 'inventory/src/service/handler.py')
+    assert.equal(handlerTestPartial.consumedContracts[0].relativeImportPath, '../../src/service/handler.py')
+
+    // 7d. Guardrails negativos: profundidad ../ incorrecta, escape de raíz o extensión distinta
+    //     DEBEN seguir reportando MISSING_INTERNAL_IMPORT_FILE
+    const wrongDepthSpec = structuredClone(unparsedPyUtils)
+    wrongDepthSpec.files[1].imports[0].from = '../src/utils/ids.py' // resuelve a inventory/tests/src/utils/ids.py (NO existe)
+    const resWrongDepth = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': wrongDepthSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+    })
+    assert.equal(resWrongDepth.ok, false, 'Profundidad ../ incorrecta debe seguir detectándose como error')
+    assert.ok(
+      resWrongDepth.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'),
+      'Debe reportar MISSING_INTERNAL_IMPORT_FILE cuando ../ apunta a un directorio inexistente',
+    )
+
+    const escapeRootSpec = structuredClone(unparsedPyUtils)
+    escapeRootSpec.files[1].imports[0].from = '../../../../src/utils/ids.py'
+    const resEscape = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': escapeRootSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+    })
+    assert.equal(resEscape.ok, false, 'Ruta que escapa por encima del workspace debe fallar')
+    assert.ok(resEscape.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
+
+    const wrongExtSpec = structuredClone(unparsedPyUtils)
+    wrongExtSpec.files[4].imports[1].from = './ordering.rb'
+    const resWrongExt = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': wrongExtSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+    })
+    assert.equal(resWrongExt.ok, false, 'Extensión explícita incorrecta no debe resolverse silenciosamente')
+    assert.ok(resWrongExt.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
+
+    console.log('✓ 7. Regresión agnóstica de lenguaje (Python, Go, C#): paths relativos, hermanos, stem, barrels de contrato y wildcard verificada.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

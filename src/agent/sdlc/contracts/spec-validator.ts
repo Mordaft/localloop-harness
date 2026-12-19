@@ -5,7 +5,13 @@ import type {
   ProjectWorkspaceSpec,
 } from '../../sdlc-state'
 import type { SubagentFileTaskInput } from '../execution/subagent-file-worker'
-import { hasExplicitFileExtension, normalizePosixDir } from '../project-paths'
+import {
+  hasExplicitFileExtension,
+  isExplicitRelativeImport,
+  normalizePosixDir,
+  resolveInternalSpecPath,
+  resolvePosixRelativePath,
+} from '../project-paths'
 import {
   SPEC_SCHEMA_VERSION,
   type ComponentFixSpec,
@@ -17,6 +23,7 @@ import {
   type SpecExport,
   type SpecExportKind,
   type SpecFileContract,
+  type SpecFileKind,
 } from './technical-spec-schema'
 
 export interface ComponentSpecValidationContext {
@@ -215,7 +222,14 @@ export function validateComponentSpecLevel1(
           expectedImpact: 'El fichero quedaría sin pruebas unitarias incumpliendo el umbral de cobertura (>85%).',
         })
       } else {
-        const paired = fileByKey.get(normKey(file.pairedTestPath))
+        const pairedMatch = resolveInternalSpecPath({
+          rawTarget: file.pairedTestPath,
+          fromFilePath: file.path,
+          projectRootDir: rootDir,
+          lookup: fileByKey,
+          isBarrel: (e) => e.kind === 'barrel',
+        })
+        const paired = pairedMatch?.entry
         if (!paired || paired.kind !== 'test') {
           pushIssue({
             code: 'MISSING_PAIRED_TEST',
@@ -242,7 +256,14 @@ export function validateComponentSpecLevel1(
           expectedImpact: 'El sub-agente de tests no tendrá referencia determinista al fichero bajo prueba.',
         })
       } else {
-        const sut = fileByKey.get(normKey(file.sutPath))
+        const sutMatch = resolveInternalSpecPath({
+          rawTarget: file.sutPath,
+          fromFilePath: file.path,
+          projectRootDir: rootDir,
+          lookup: fileByKey,
+          isBarrel: (e) => e.kind === 'barrel',
+        })
+        const sut = sutMatch?.entry
         if (!sut) {
           pushIssue({
             code: 'MISSING_TEST_SUT',
@@ -288,7 +309,13 @@ export function validateComponentSpecLevel1(
 
   // 3. Validar uiComponents[].filePath
   for (const ui of spec.uiComponents || []) {
-    if (!fileByKey.has(normKey(ui.filePath))) {
+    const uiMatch = resolveInternalSpecPath({
+      rawTarget: ui.filePath,
+      projectRootDir: rootDir,
+      lookup: fileByKey,
+      isBarrel: (e) => e.kind === 'barrel',
+    })
+    if (!uiMatch) {
       pushIssue({
         code: 'UI_COMPONENT_FILE_NOT_FOUND',
         severity: 'ERROR',
@@ -307,13 +334,25 @@ export function validateComponentSpecLevel1(
     const k = normKey(file.path)
     const deps = new Set<string>()
     for (const dep of file.dependsOnFiles) {
-      const dk = normKey(dep)
-      if (fileByKey.has(dk)) deps.add(dk)
+      const resolvedDep = resolveInternalSpecPath({
+        rawTarget: dep,
+        fromFilePath: file.path,
+        projectRootDir: rootDir,
+        lookup: fileByKey,
+        isBarrel: (e) => e.kind === 'barrel',
+      })
+      if (resolvedDep) deps.add(resolvedDep.key)
     }
     for (const imp of file.imports) {
       if (imp.sourceType === 'internal_file') {
-        const ik = normKey(imp.from)
-        if (fileByKey.has(ik)) deps.add(ik)
+        const resolvedImp = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          projectRootDir: rootDir,
+          lookup: fileByKey,
+          isBarrel: (e) => e.kind === 'barrel',
+        })
+        if (resolvedImp) deps.add(resolvedImp.key)
       }
     }
     intraAdj.set(k, Array.from(deps))
@@ -427,6 +466,7 @@ export function validateGlobalSpecsCoherence(params: {
   interface GlobalFileEntry {
     componentId: string
     path: string
+    kind?: SpecFileKind
     exportsByName: Map<string, { name: string; kind?: SpecExportKind; signature?: string }>
     fromVerifiedDigest: boolean
   }
@@ -475,6 +515,7 @@ export function validateGlobalSpecsCoherence(params: {
       globalIndex.set(k, {
         componentId: compId,
         path: normalizePosixDir(file.path),
+        kind: file.kind,
         exportsByName,
         fromVerifiedDigest: false,
       })
@@ -491,6 +532,11 @@ export function validateGlobalSpecsCoherence(params: {
 
   // 3. Validar cada import interno, externo, dependsOnFiles y alineación DAG
   for (const [compId, spec] of Object.entries(specsByComponent)) {
+    const comp = componentsGraph[compId]
+    const ownerProject =
+      projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
+      projects.find((p) => p.componentIds?.includes(compId))
+    const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
     const allowedAncestors = dagAncestors.get(compId) || new Set<string>()
     const specExternalPkgs = new Set(spec.externalDependencies.map((d) => d.packageName.toLowerCase()))
 
@@ -500,9 +546,14 @@ export function validateGlobalSpecsCoherence(params: {
 
       // 3a. dependsOnFiles
       for (const depFile of file.dependsOnFiles) {
-        const depKey = normKey(depFile)
-        const target = globalIndex.get(depKey)
-        if (!target) {
+        const resolvedDep = resolveInternalSpecPath({
+          rawTarget: depFile,
+          fromFilePath: file.path,
+          projectRootDir: specRootDir,
+          lookup: globalIndex,
+          isBarrel: (e) => e.kind === 'barrel',
+        })
+        if (!resolvedDep) {
           pushIssue({
             code: 'MISSING_DEPENDENCY_FILE',
             severity: 'ERROR',
@@ -515,7 +566,8 @@ export function validateGlobalSpecsCoherence(params: {
           })
           continue
         }
-        adjTargets.add(depKey)
+        const target = resolvedDep.entry
+        adjTargets.add(resolvedDep.key)
         if (target.componentId !== compId && !allowedAncestors.has(target.componentId)) {
           pushIssue({
             code: 'DAG_DEPENDENCY_VIOLATION',
@@ -553,9 +605,14 @@ export function validateGlobalSpecsCoherence(params: {
         if (imp.sourceType === 'builtin') continue
 
         // sourceType === 'internal_file'
-        const targetKey = normKey(imp.from)
-        const target = globalIndex.get(targetKey)
-        if (!target) {
+        const resolvedImport = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          projectRootDir: specRootDir,
+          lookup: globalIndex,
+          isBarrel: (e) => e.kind === 'barrel',
+        })
+        if (!resolvedImport) {
           pushIssue({
             code: 'MISSING_INTERNAL_IMPORT_FILE',
             severity: 'ERROR',
@@ -578,6 +635,8 @@ export function validateGlobalSpecsCoherence(params: {
           continue
         }
 
+        const targetKey = resolvedImport.key
+        const target = resolvedImport.entry
         adjTargets.add(targetKey)
 
         let rowBroken = false
@@ -597,6 +656,26 @@ export function validateGlobalSpecsCoherence(params: {
         }
 
         for (const sym of imp.symbols) {
+          // Soporte para imports/re-exports wildcard o namespace (`export * from '...'` / `import * as ns`)
+          if (sym.name === '*') {
+            if (target.exportsByName.size === 0 && !target.fromVerifiedDigest) {
+              rowBroken = true
+              pushIssue({
+                code: 'MISSING_EXPORTED_SYMBOL',
+                severity: 'ERROR',
+                componentId: compId,
+                targetComponentId: target.componentId,
+                filePath: file.path,
+                symbolName: sym.name,
+                message: `"${file.path}" (${compId}) importa "*" desde "${target.path}" (${target.componentId}), pero dicho fichero no declara ningún símbolo exportado.`,
+                expected: 'Al menos un símbolo exportado en el módulo destino',
+                actual: '*',
+                expectedImpact: 'Re-exportación o namespace vacío sin símbolos disponibles.',
+              })
+            }
+            continue
+          }
+
           const exported = target.exportsByName.get(sym.name)
           if (!exported) {
             rowBroken = true
@@ -664,7 +743,13 @@ export function validateGlobalSpecsCoherence(params: {
     const activeSpec = specsByComponent[compId]
     if (!activeSpec) continue
     for (const preserved of fixSpec.preservedContracts || []) {
-      const target = globalIndex.get(normKey(preserved.filePath))
+      const resolvedPreserved = resolveInternalSpecPath({
+        rawTarget: preserved.filePath,
+        projectRootDir: activeSpec.projectRootDir,
+        lookup: globalIndex,
+        isBarrel: (e) => e.kind === 'barrel',
+      })
+      const target = resolvedPreserved?.entry
       const exp = target?.exportsByName.get(preserved.symbolName)
       if (!exp || (preserved.kind && exp.kind && exp.kind !== preserved.kind)) {
         pushIssue({
@@ -717,10 +802,26 @@ export function topologicalSortSpecFiles(files: SpecFileContract[]): SpecFileCon
     if (visited.has(k) || visiting.has(k)) return
     visiting.add(k)
 
-    const depKeys = new Set<string>([
-      ...f.dependsOnFiles.map(normKey),
-      ...f.imports.filter((i) => i.sourceType === 'internal_file').map((i) => normKey(i.from)),
-    ])
+    const depKeys = new Set<string>()
+    for (const dep of f.dependsOnFiles) {
+      const resolved = resolveInternalSpecPath({
+        rawTarget: dep,
+        fromFilePath: f.path,
+        lookup: byKey,
+        isBarrel: (e) => e.kind === 'barrel',
+      })
+      if (resolved) depKeys.add(resolved.key)
+    }
+    for (const imp of f.imports) {
+      if (imp.sourceType !== 'internal_file') continue
+      const resolved = resolveInternalSpecPath({
+        rawTarget: imp.from,
+        fromFilePath: f.path,
+        lookup: byKey,
+        isBarrel: (e) => e.kind === 'barrel',
+      })
+      if (resolved) depKeys.add(resolved.key)
+    }
     for (const dk of depKeys) {
       const depFile = byKey.get(dk)
       if (depFile && depFile.kind !== 'test') {
@@ -768,18 +869,30 @@ export function compilePartialFileSpecJson(params: {
   } = params
 
   // Construir mapa rápido de exports por fichero para enriquecer imports con firmas exactas
-  const fileExportsMap = new Map<string, { componentId: string; exports: Map<string, SpecExport> }>()
+  const fileExportsMap = new Map<
+    string,
+    { componentId: string; path: string; kind: SpecFileKind; exports: Map<string, SpecExport> }
+  >()
   for (const [cid, sp] of Object.entries({ [spec.componentId]: spec, ...allSpecsByComponent })) {
     for (const sf of sp.files) {
       const em = new Map<string, SpecExport>()
       for (const e of sf.exports) em.set(e.name, e)
-      fileExportsMap.set(normKey(sf.path), { componentId: cid, exports: em })
+      fileExportsMap.set(normKey(sf.path), {
+        componentId: cid,
+        path: normalizePosixDir(sf.path),
+        kind: sf.kind,
+        exports: em,
+      })
     }
   }
-  const digestExportsMap = new Map<string, { componentId: string; exports: Set<string> }>()
+  const digestExportsMap = new Map<string, { componentId: string; path: string; exports: Set<string> }>()
   for (const [cid, digest] of Object.entries(verifiedDigestsByComponent)) {
     for (const df of digest.files || []) {
-      digestExportsMap.set(normKey(df.path), { componentId: cid, exports: new Set(df.exports || []) })
+      digestExportsMap.set(normKey(df.path), {
+        componentId: cid,
+        path: normalizePosixDir(df.path),
+        exports: new Set(df.exports || []),
+      })
     }
   }
 
@@ -788,11 +901,31 @@ export function compilePartialFileSpecJson(params: {
 
   for (const imp of file.imports) {
     if (imp.sourceType !== 'internal_file') continue
-    const targetInfo = fileExportsMap.get(normKey(imp.from))
-    const digestInfo = digestExportsMap.get(normKey(imp.from))
-    const relPath = computeRelativeImportFromTo(file.path, imp.from)
+    const resolvedTarget = resolveInternalSpecPath({
+      rawTarget: imp.from,
+      fromFilePath: file.path,
+      projectRootDir: spec.projectRootDir,
+      lookup: fileExportsMap,
+      isBarrel: (e) => e.kind === 'barrel',
+    })
+    const resolvedDigest = !resolvedTarget
+      ? resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          projectRootDir: spec.projectRootDir,
+          lookup: digestExportsMap,
+        })
+      : null
+    const targetInfo = resolvedTarget?.entry
+    const digestInfo = resolvedDigest?.entry
+    const canonicalFromPath =
+      targetInfo?.path ||
+      digestInfo?.path ||
+      (isExplicitRelativeImport(imp.from) ? resolvePosixRelativePath(file.path, imp.from) : null) ||
+      normalizePosixDir(imp.from)
+    const relPath = computeRelativeImportFromTo(file.path, canonicalFromPath)
     consumedContracts.push({
-      fromPath: imp.from,
+      fromPath: canonicalFromPath,
       relativeImportPath: relPath,
       ownerComponentId: imp.ownerComponentId || targetInfo?.componentId || digestInfo?.componentId,
       symbols: imp.symbols.map((s) => {
@@ -806,6 +939,25 @@ export function compilePartialFileSpecJson(params: {
       }),
     })
   }
+
+  const resolvedDependsOnFiles = file.dependsOnFiles.map((dep) => {
+    const resolvedTarget = resolveInternalSpecPath({
+      rawTarget: dep,
+      fromFilePath: file.path,
+      projectRootDir: spec.projectRootDir,
+      lookup: fileExportsMap,
+      isBarrel: (e) => e.kind === 'barrel',
+    })
+    if (resolvedTarget) return resolvedTarget.entry.path
+    const resolvedDigest = resolveInternalSpecPath({
+      rawTarget: dep,
+      fromFilePath: file.path,
+      projectRootDir: spec.projectRootDir,
+      lookup: digestExportsMap,
+    })
+    if (resolvedDigest) return resolvedDigest.entry.path
+    return (isExplicitRelativeImport(dep) ? resolvePosixRelativePath(file.path, dep) : null) || normalizePosixDir(dep)
+  })
 
   const matchingPatch = fixSpec?.filePatches.find((p) => normKey(p.filePath) === normKey(file.path))
   const preservedForFile = (fixSpec?.preservedContracts || [])
@@ -824,7 +976,7 @@ export function compilePartialFileSpecJson(params: {
     responsibility: file.responsibility,
     dependsOnFiles: Array.from(
       new Set([
-        ...file.dependsOnFiles,
+        ...resolvedDependsOnFiles,
         ...consumedContracts.map((c) => c.fromPath),
         ...(file.sutPath ? [file.sutPath] : []),
       ]),
