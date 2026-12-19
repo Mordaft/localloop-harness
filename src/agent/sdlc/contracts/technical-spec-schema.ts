@@ -313,10 +313,13 @@ function normalizePathField(p: unknown): string {
 function canonicalizeInternalRef(params: {
   rawRef: unknown
   fromFilePath?: string
+  fromFileKind?: string
+  sutPath?: string
   projectRootDir?: string
-  localFileLookup: Map<string, { path: string; isBarrel: boolean }>
+  sourceDir?: string
+  localFileLookup: Map<string, { path: string; isBarrel: boolean; isTest: boolean }>
 }): string {
-  const { rawRef, fromFilePath, projectRootDir, localFileLookup } = params
+  const { rawRef, fromFilePath, fromFileKind, sutPath, projectRootDir, sourceDir, localFileLookup } = params
   if (typeof rawRef !== 'string') return ''
   const trimmed = rawRef.trim().replace(/\\/g, '/')
   if (!trimmed) return ''
@@ -324,13 +327,23 @@ function canonicalizeInternalRef(params: {
   const matched = resolveInternalSpecPath({
     rawTarget: trimmed,
     fromFilePath,
+    fromFileKind,
+    sutPath,
     projectRootDir,
+    sourceDir,
     lookup: localFileLookup,
     isBarrel: (e) => e.isBarrel,
+    isTestEntry: (e) => e.isTest,
   })
   if (matched) return matched.entry.path
 
   if (isExplicitRelativeImport(trimmed)) {
+    // Si es un fichero de test con ruta `../` que apunta fuera del componente local,
+    // preservar el `../` sin colapsarlo prematuramente para que Fase 2.2 pueda autocorregirlo
+    // contra el índice global de todos los componentes y `sourceDir`.
+    if (fromFileKind === 'test' && trimmed.startsWith('../')) {
+      return trimmed
+    }
     if (fromFilePath) {
       const resolved = resolvePosixRelativePath(fromFilePath, trimmed)
       if (resolved) return resolved
@@ -341,7 +354,10 @@ function canonicalizeInternalRef(params: {
   return normalizePosixDir(trimmed)
 }
 
-function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknown> {
+function normalizeSpecPaths(
+  raw: Record<string, unknown>,
+  options?: { sourceDir?: string },
+): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...raw }
   const projectRootDir =
     typeof copy.projectRootDir === 'string'
@@ -351,7 +367,7 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
     copy.projectRootDir = projectRootDir
   }
 
-  const localFileLookup = new Map<string, { path: string; isBarrel: boolean }>()
+  const localFileLookup = new Map<string, { path: string; isBarrel: boolean; isTest: boolean }>()
   if (Array.isArray(copy.files)) {
     for (const item of copy.files) {
       if (!item || typeof item !== 'object') continue
@@ -362,6 +378,7 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
           localFileLookup.set(normPath.toLowerCase(), {
             path: normPath,
             isBarrel: f.kind === 'barrel',
+            isTest: f.kind === 'test',
           })
         }
       }
@@ -371,12 +388,15 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
       if (!item || typeof item !== 'object') return item
       const f = { ...(item as Record<string, unknown>) }
       const filePath = typeof f.path === 'string' ? normalizePathField(f.path) : ''
+      const fileKind = typeof f.kind === 'string' ? f.kind : undefined
       if (typeof f.path === 'string') f.path = filePath
       if (typeof f.pairedTestPath === 'string') {
         f.pairedTestPath = canonicalizeInternalRef({
           rawRef: f.pairedTestPath,
           fromFilePath: filePath,
+          fromFileKind: fileKind,
           projectRootDir,
+          sourceDir: options?.sourceDir,
           localFileLookup,
         })
       }
@@ -384,17 +404,23 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
         f.sutPath = canonicalizeInternalRef({
           rawRef: f.sutPath,
           fromFilePath: filePath,
+          fromFileKind: fileKind,
           projectRootDir,
+          sourceDir: options?.sourceDir,
           localFileLookup,
         })
       }
+      const resolvedSutPath = typeof f.sutPath === 'string' ? f.sutPath : undefined
       if (Array.isArray(f.dependsOnFiles)) {
         f.dependsOnFiles = f.dependsOnFiles
           .map((d) =>
             canonicalizeInternalRef({
               rawRef: d,
               fromFilePath: filePath,
+              fromFileKind: fileKind,
+              sutPath: resolvedSutPath,
               projectRootDir,
+              sourceDir: options?.sourceDir,
               localFileLookup,
             }),
           )
@@ -410,7 +436,10 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
             impObj.from = canonicalizeInternalRef({
               rawRef: impObj.from,
               fromFilePath: filePath,
+              fromFileKind: fileKind,
+              sutPath: resolvedSutPath,
               projectRootDir,
+              sourceDir: options?.sourceDir,
               localFileLookup,
             })
           }
@@ -433,6 +462,7 @@ function normalizeSpecPaths(raw: Record<string, unknown>): Record<string, unknow
         uiObj.filePath = canonicalizeInternalRef({
           rawRef: uiObj.filePath,
           projectRootDir,
+          sourceDir: options?.sourceDir,
           localFileLookup,
         })
       }
@@ -488,6 +518,7 @@ export function parseComponentTechnicalSpec(
     componentId?: string
     projectId?: string
     projectRootDir?: string
+    sourceDir?: string
     archStandard?: string
     dependsOnComponents?: string[]
   },
@@ -516,7 +547,7 @@ export function parseComponentTechnicalSpec(
     ...unwrapped,
   }
 
-  const normalized = normalizeSpecPaths(merged)
+  const normalized = normalizeSpecPaths(merged, { sourceDir: defaults?.sourceDir })
   const parsed = ComponentTechnicalSpecSchema.safeParse(normalized)
   if (!parsed.success) {
     return { ok: false, errors: formatZodIssues(parsed.error.issues) }
@@ -562,7 +593,7 @@ export function parseComponentFixSpec(
     typeof merged.projectRootDir === 'string'
       ? normalizePosixDir(merged.projectRootDir.trim()) || '.'
       : ''
-  const emptyLookup = new Map<string, { path: string; isBarrel: boolean }>()
+  const emptyLookup = new Map<string, { path: string; isBarrel: boolean; isTest: boolean }>()
 
   if (Array.isArray(merged.targetFiles)) {
     merged.targetFiles = merged.targetFiles.map((f) => normalizePathField(f)).filter(Boolean)

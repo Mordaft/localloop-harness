@@ -111,16 +111,32 @@ export function isExplicitRelativeImport(rawRef: string): boolean {
 export function resolveInternalSpecPath<T>(params: {
   rawTarget: string
   fromFilePath?: string
+  fromFileKind?: string
+  sutPath?: string
   projectRootDir?: string
+  sourceDir?: string
   lookup: Map<string, T>
   isBarrel?: (entry: T) => boolean
-}): { key: string; entry: T } | null {
-  const { rawTarget, fromFilePath, projectRootDir, lookup, isBarrel } = params
+  isTestEntry?: (entry: T) => boolean
+}): { key: string; entry: T; autoCorrected?: boolean } | null {
+  const {
+    rawTarget,
+    fromFilePath,
+    fromFileKind,
+    sutPath,
+    projectRootDir,
+    sourceDir,
+    lookup,
+    isBarrel,
+    isTestEntry,
+  } = params
   if (!rawTarget || typeof rawTarget !== 'string' || lookup.size === 0) return null
   const raw = rawTarget.trim().replace(/\\/g, '/')
   if (!raw) return null
 
   const cleanRoot = normalizePosixDir(projectRootDir)
+  const cleanSourceDir = sourceDir ? scopePathToProjectRoot(sourceDir, cleanRoot) : ''
+  const relSourceDir = cleanSourceDir ? toProjectRelativePath(cleanSourceDir, cleanRoot) : ''
   const fromClean = normalizePosixDir(fromFilePath)
   const fromBase = fromClean.split('/').pop() || ''
   const fromExtMatch = fromBase.match(/(\.[a-zA-Z0-9][a-zA-Z0-9_-]*)$/)
@@ -181,11 +197,73 @@ export function resolveInternalSpecPath<T>(params: {
     return null
   }
 
-  // 1. Rutas relativas explícitas (./, ../, ., ..): resolver estrictamente contra fromFilePath
-  //    para seguir detectando errores reales de profundidad (ej. ../ en lugar de ../../).
+  // 1. Rutas relativas explícitas (./, ../, ., ..): resolver estrictamente contra fromFilePath.
   if (isExplicitRelativeImport(raw)) {
     if (!fromClean) return null
-    return tryLookup(resolvePosixRelativePath(fromClean, raw))
+    const literal = tryLookup(resolvePosixRelativePath(fromClean, raw))
+    if (literal) return literal
+
+    // Autocorrección agnóstica de lenguaje exclusiva para rutas test -> código con error de
+    // profundidad `../` (ej. `../src/mod/a.ext` cuando se requería `../../src/mod/a.ext`).
+    // Se basa únicamente en el contrato (`fromFileKind === 'test'`, `sutPath`) y las rutas raíz
+    // del proyecto (`projectRootDir`, `sourceDir`), nunca en heurísticas de lenguaje.
+    if (fromFileKind === 'test' && raw.startsWith('../')) {
+      const strippedTail = raw.replace(/^(?:\.\.?\/)+/, '')
+      if (strippedTail) {
+        const acceptCodeTarget = (
+          hit: { key: string; entry: T } | null,
+        ): { key: string; entry: T; autoCorrected: true } | null => {
+          if (!hit) return null
+          if (isTestEntry && isTestEntry(hit.entry)) return null
+          return { ...hit, autoCorrected: true }
+        }
+
+        const tailLower = strippedTail.toLowerCase()
+        // 1a. Cola comienza por `sourceDir` relativo al proyecto (ej. `src/...`, `pkg/...`, `MyApp.Domain/...`)
+        if (relSourceDir && tailLower.startsWith(`${relSourceDir.toLowerCase()}/`)) {
+          const hit = acceptCodeTarget(tryLookup(scopePathToProjectRoot(strippedTail, cleanRoot)))
+          if (hit) return hit
+        }
+        // 1b. Cola relativa directamente dentro de `sourceDir` (ej. `../utils/ids.py` con `sourceDir="inventory/src"`)
+        if (cleanSourceDir) {
+          const hit = acceptCodeTarget(tryLookup(`${cleanSourceDir}/${strippedTail}`))
+          if (hit) return hit
+        }
+        // 1c. Cola acotada a `projectRootDir` o raíz del workspace
+        if (cleanRoot) {
+          const hit = acceptCodeTarget(tryLookup(scopePathToProjectRoot(strippedTail, cleanRoot)))
+          if (hit) return hit
+        }
+        const directTailHit = acceptCodeTarget(tryLookup(strippedTail))
+        if (directTailHit) return directTailHit
+
+        // 1d. Coincidencia directa con el `sutPath` declarado por el propio fichero de test
+        if (sutPath) {
+          const sutRaw = sutPath.trim().replace(/\\/g, '/')
+          const sutCandidate = isExplicitRelativeImport(sutRaw)
+            ? resolvePosixRelativePath(fromClean, sutRaw)
+            : sutRaw
+          const sutHit =
+            tryLookup(sutCandidate) ||
+            (cleanRoot && !isExplicitRelativeImport(sutRaw)
+              ? tryLookup(scopePathToProjectRoot(sutRaw, cleanRoot))
+              : null)
+          if (sutHit && (!isTestEntry || !isTestEntry(sutHit.entry))) {
+            const sutMatchesTail =
+              sutHit.key === tailLower ||
+              sutHit.key.endsWith(`/${tailLower}`) ||
+              (sutHit.key.includes(`/${tailLower}.`) &&
+                !sutHit.key.slice(sutHit.key.lastIndexOf(`/${tailLower}.`) + tailLower.length + 2).includes('/') &&
+                !sutHit.key.slice(sutHit.key.lastIndexOf(`/${tailLower}.`) + tailLower.length + 2).includes('.'))
+            if (sutMatchesTail) {
+              return { ...sutHit, autoCorrected: true }
+            }
+          }
+        }
+      }
+    }
+
+    return null
   }
 
   // 2a. Ruta canónica relativa al workspace

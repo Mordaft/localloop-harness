@@ -259,9 +259,12 @@ export function validateComponentSpecLevel1(
         const sutMatch = resolveInternalSpecPath({
           rawTarget: file.sutPath,
           fromFilePath: file.path,
+          fromFileKind: file.kind,
           projectRootDir: rootDir,
+          sourceDir: ctx.sourceDir,
           lookup: fileByKey,
           isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
         })
         const sut = sutMatch?.entry
         if (!sut) {
@@ -337,9 +340,13 @@ export function validateComponentSpecLevel1(
       const resolvedDep = resolveInternalSpecPath({
         rawTarget: dep,
         fromFilePath: file.path,
+        fromFileKind: file.kind,
+        sutPath: file.sutPath,
         projectRootDir: rootDir,
+        sourceDir: ctx.sourceDir,
         lookup: fileByKey,
         isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
       })
       if (resolvedDep) deps.add(resolvedDep.key)
     }
@@ -348,9 +355,13 @@ export function validateComponentSpecLevel1(
         const resolvedImp = resolveInternalSpecPath({
           rawTarget: imp.from,
           fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
           projectRootDir: rootDir,
+          sourceDir: ctx.sourceDir,
           lookup: fileByKey,
           isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
         })
         if (resolvedImp) deps.add(resolvedImp.key)
       }
@@ -537,6 +548,7 @@ export function validateGlobalSpecsCoherence(params: {
       projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
       projects.find((p) => p.componentIds?.includes(compId))
     const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
+    const specSourceDir = ownerProject?.sourceDirectory
     const allowedAncestors = dagAncestors.get(compId) || new Set<string>()
     const specExternalPkgs = new Set(spec.externalDependencies.map((d) => d.packageName.toLowerCase()))
 
@@ -549,9 +561,13 @@ export function validateGlobalSpecsCoherence(params: {
         const resolvedDep = resolveInternalSpecPath({
           rawTarget: depFile,
           fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
           projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
           lookup: globalIndex,
           isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
         })
         if (!resolvedDep) {
           pushIssue({
@@ -608,9 +624,13 @@ export function validateGlobalSpecsCoherence(params: {
         const resolvedImport = resolveInternalSpecPath({
           rawTarget: imp.from,
           fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
           projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
           lookup: globalIndex,
           isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
         })
         if (!resolvedImport) {
           pushIssue({
@@ -807,8 +827,11 @@ export function topologicalSortSpecFiles(files: SpecFileContract[]): SpecFileCon
       const resolved = resolveInternalSpecPath({
         rawTarget: dep,
         fromFilePath: f.path,
+        fromFileKind: f.kind,
+        sutPath: f.sutPath,
         lookup: byKey,
         isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
       })
       if (resolved) depKeys.add(resolved.key)
     }
@@ -817,8 +840,11 @@ export function topologicalSortSpecFiles(files: SpecFileContract[]): SpecFileCon
       const resolved = resolveInternalSpecPath({
         rawTarget: imp.from,
         fromFilePath: f.path,
+        fromFileKind: f.kind,
+        sutPath: f.sutPath,
         lookup: byKey,
         isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
       })
       if (resolved) depKeys.add(resolved.key)
     }
@@ -904,14 +930,19 @@ export function compilePartialFileSpecJson(params: {
     const resolvedTarget = resolveInternalSpecPath({
       rawTarget: imp.from,
       fromFilePath: file.path,
+      fromFileKind: file.kind,
+      sutPath: file.sutPath,
       projectRootDir: spec.projectRootDir,
       lookup: fileExportsMap,
       isBarrel: (e) => e.kind === 'barrel',
+      isTestEntry: (e) => e.kind === 'test',
     })
     const resolvedDigest = !resolvedTarget
       ? resolveInternalSpecPath({
           rawTarget: imp.from,
           fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
           projectRootDir: spec.projectRootDir,
           lookup: digestExportsMap,
         })
@@ -944,14 +975,19 @@ export function compilePartialFileSpecJson(params: {
     const resolvedTarget = resolveInternalSpecPath({
       rawTarget: dep,
       fromFilePath: file.path,
+      fromFileKind: file.kind,
+      sutPath: file.sutPath,
       projectRootDir: spec.projectRootDir,
       lookup: fileExportsMap,
       isBarrel: (e) => e.kind === 'barrel',
+      isTestEntry: (e) => e.kind === 'test',
     })
     if (resolvedTarget) return resolvedTarget.entry.path
     const resolvedDigest = resolveInternalSpecPath({
       rawTarget: dep,
       fromFilePath: file.path,
+      fromFileKind: file.kind,
+      sutPath: file.sutPath,
       projectRootDir: spec.projectRootDir,
       lookup: digestExportsMap,
     })
@@ -1060,4 +1096,176 @@ export function compilePartialFileSpecJson(params: {
   }
 
   return { partialJson, subagentTask }
+}
+
+export interface TestToCodePathCorrection {
+  componentId: string
+  filePath: string
+  field: 'imports' | 'dependsOnFiles' | 'sutPath'
+  from: string
+  to: string
+}
+
+/**
+ * Autocorrección determinista (0 LLM, 100% agnóstica de lenguaje) para Fase 2.2:
+ * En todos los ficheros marcados como `kind === 'test'`, canonicaliza y corrige automáticamente
+ * rutas internas hacia código fuente (`imports[].from`, `dependsOnFiles[]`, `sutPath`) que
+ * presenten errores de profundidad relativa (`../` en lugar de `../../`) o formatos relativos,
+ * utilizando únicamente el contrato (`kind`, `sutPath`) y las rutas raíz del proyecto
+ * (`projectRootDir`, `sourceDir`).
+ *
+ * Devuelve los specs actualizados (solo clonando los componentes modificados) y el listado
+ * trazable de correcciones aplicadas para persistir en disco.
+ */
+export function autoCorrectTestToCodeSpecPaths(params: {
+  specsByComponent: Record<string, ComponentTechnicalSpec>
+  verifiedDigestsByComponent?: Record<string, ComponentInterfaceDigest>
+  componentsGraph: Record<string, ComponentNode>
+  projects?: ProjectWorkspaceSpec[]
+}): {
+  updatedSpecsByComponent: Record<string, ComponentTechnicalSpec>
+  correctedComponentIds: string[]
+  corrections: TestToCodePathCorrection[]
+} {
+  const {
+    specsByComponent,
+    verifiedDigestsByComponent = {},
+    componentsGraph,
+    projects = [],
+  } = params
+
+  const globalLookup = new Map<string, { path: string; kind?: SpecFileKind }>()
+  for (const [compId, digest] of Object.entries(verifiedDigestsByComponent)) {
+    if (specsByComponent[compId]) continue
+    for (const df of digest.files || []) {
+      const k = normKey(df.path)
+      if (k) globalLookup.set(k, { path: normalizePosixDir(df.path) })
+    }
+  }
+  for (const spec of Object.values(specsByComponent)) {
+    for (const f of spec.files) {
+      const k = normKey(f.path)
+      if (k) globalLookup.set(k, { path: normalizePosixDir(f.path), kind: f.kind })
+    }
+  }
+
+  const updatedSpecsByComponent: Record<string, ComponentTechnicalSpec> = { ...specsByComponent }
+  const correctedComponentIds = new Set<string>()
+  const corrections: TestToCodePathCorrection[] = []
+
+  for (const [compId, spec] of Object.entries(specsByComponent)) {
+    const comp = componentsGraph[compId]
+    const ownerProject =
+      projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
+      projects.find((p) => p.componentIds?.includes(compId))
+    const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
+    const specSourceDir = ownerProject?.sourceDirectory
+
+    let compChanged = false
+    const nextFiles = spec.files.map((file) => {
+      if (file.kind !== 'test') return file
+
+      let fileChanged = false
+      let nextSutPath = file.sutPath
+      if (file.sutPath) {
+        const sutRes = resolveInternalSpecPath({
+          rawTarget: file.sutPath,
+          fromFilePath: file.path,
+          fromFileKind: 'test',
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (sutRes && sutRes.entry.path !== file.sutPath) {
+          corrections.push({
+            componentId: compId,
+            filePath: file.path,
+            field: 'sutPath',
+            from: file.sutPath,
+            to: sutRes.entry.path,
+          })
+          nextSutPath = sutRes.entry.path
+          fileChanged = true
+        }
+      }
+
+      const nextDependsOn = file.dependsOnFiles.map((dep) => {
+        const depRes = resolveInternalSpecPath({
+          rawTarget: dep,
+          fromFilePath: file.path,
+          fromFileKind: 'test',
+          sutPath: nextSutPath,
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (depRes && depRes.entry.path !== dep) {
+          corrections.push({
+            componentId: compId,
+            filePath: file.path,
+            field: 'dependsOnFiles',
+            from: dep,
+            to: depRes.entry.path,
+          })
+          fileChanged = true
+          return depRes.entry.path
+        }
+        return dep
+      })
+
+      const nextImports = file.imports.map((imp) => {
+        if (imp.sourceType !== 'internal_file') return imp
+        const impRes = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          fromFileKind: 'test',
+          sutPath: nextSutPath,
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (impRes && impRes.entry.path !== imp.from) {
+          corrections.push({
+            componentId: compId,
+            filePath: file.path,
+            field: 'imports',
+            from: imp.from,
+            to: impRes.entry.path,
+          })
+          fileChanged = true
+          return { ...imp, from: impRes.entry.path }
+        }
+        return imp
+      })
+
+      if (!fileChanged) return file
+      compChanged = true
+      return {
+        ...file,
+        ...(nextSutPath ? { sutPath: nextSutPath } : {}),
+        dependsOnFiles: nextDependsOn,
+        imports: nextImports,
+      }
+    })
+
+    if (compChanged) {
+      correctedComponentIds.add(compId)
+      updatedSpecsByComponent[compId] = {
+        ...spec,
+        files: nextFiles,
+      }
+    }
+  }
+
+  return {
+    updatedSpecsByComponent,
+    correctedComponentIds: Array.from(correctedComponentIds),
+    corrections,
+  }
 }

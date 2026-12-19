@@ -9,17 +9,27 @@ export const TETHER_CONNECTED_RETRY_MARKER = '[LOCALLOOP_TETHER_CONNECTED_RETRY]
 export const MANUAL_EXECUTION_SUBMIT_MARKER = '[LOCALLOOP_ASSISTED_EXECUTION_RESULT]'
 export const PHASE2_HITL_ACCEPT_DEBT_MARKER = '[FASE2_GATEKEEPER_ACEPTAR_DEUDA]'
 export const PHASE2_HITL_INSTRUCTIONS_MARKER = '[FASE2_GATEKEEPER_INSTRUCCIONES]'
+export const PHASE2_HITL_REVALIDATE_MARKER = '[FASE2_GATEKEEPER_REVALIDAR]'
 
 /**
  * Formatea la respuesta del usuario en el HITL de Fase 2.2 (Gatekeeper) en un mensaje estructurado
  * que `session-runner.ts` puede parsear de forma determinista.
  */
 export function formatPhase2GatekeeperHitlSubmission(params: {
-  decision: 'accept_with_debt' | 'provide_instructions'
+  decision: 'accept_with_debt' | 'provide_instructions' | 'revalidate'
   componentId: string
   instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
   generalNotes?: string
 }): string {
+  if (params.decision === 'revalidate') {
+    const notes = params.generalNotes?.trim()
+    return [
+      `${PHASE2_HITL_REVALIDATE_MARKER} Componente: \`${params.componentId}\``,
+      'Decisión: Re-ejecutar la validación determinista de Fase 2.2 sobre los contratos actuales en disco.',
+      ...(notes ? [`Notas adicionales: ${notes}`] : []),
+    ].join('\n')
+  }
+
   if (params.decision === 'accept_with_debt') {
     const notes = params.generalNotes?.trim()
     return [

@@ -360,7 +360,7 @@ export interface PendingPhase2GatekeeperHitl {
 }
 
 export interface Phase2GatekeeperHitlResponse {
-  decision: 'accept_with_debt' | 'provide_instructions'
+  decision: 'accept_with_debt' | 'provide_instructions' | 'revalidate'
   instructionsByConflict?: Array<{
     conflictId: string
     point: string

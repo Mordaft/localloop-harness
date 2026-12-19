@@ -48,6 +48,7 @@ export {
 } from './technical-spec-schema'
 
 export {
+  autoCorrectTestToCodeSpecPaths,
   computeRelativeImportFromTo,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
@@ -55,6 +56,7 @@ export {
   compilePartialFileSpecJson,
   type ComponentSpecValidationContext,
   type GlobalValidationResult,
+  type TestToCodePathCorrection,
 } from './spec-validator'
 
 export {

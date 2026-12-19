@@ -43,6 +43,7 @@ import {
   type SubagentFileTaskInput,
 } from '../execution/subagent-file-worker'
 import {
+  autoCorrectTestToCodeSpecPaths,
   buildDefaultComponentFixSpec,
   buildDefaultComponentTechnicalSpec,
   compilePartialFileSpecJson,
@@ -78,11 +79,13 @@ import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learn
 import {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
+  PHASE2_HITL_REVALIDATE_MARKER,
   formatPhase2GatekeeperHitlSubmission,
 } from '../hitl-markers'
 export {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
+  PHASE2_HITL_REVALIDATE_MARKER,
   formatPhase2GatekeeperHitlSubmission,
 }
 
@@ -143,6 +146,15 @@ export function parsePhase2GatekeeperHitlUserResponse(
   if (!text) return null
   const nowIso = new Date().toISOString()
 
+  if (text.includes(PHASE2_HITL_REVALIDATE_MARKER)) {
+    const notesMatch = text.match(/Notas adicionales:\s*([\s\S]+)$/i)
+    return {
+      decision: 'revalidate',
+      generalNotes: notesMatch?.[1]?.trim(),
+      submittedAt: nowIso,
+    }
+  }
+
   if (text.includes(PHASE2_HITL_ACCEPT_DEBT_MARKER)) {
     const notesMatch = text.match(/Notas adicionales:\s*([\s\S]+)$/i)
     return {
@@ -176,6 +188,18 @@ export function parsePhase2GatekeeperHitlUserResponse(
 
   // Fallback para respuesta en lenguaje natural desde el chat
   const lower = text.toLowerCase()
+  const isRevalidate =
+    /^\s*(?:\/?re-?validar|re-?ejecutar(?:\s+fase\s*2\.2)?|volver\s+a\s+validar(?:\s+fase\s*2\.2)?|revalidate|re-?run\s+phase\s*2\.2)\s*$/i.test(
+      lower,
+    )
+  if (isRevalidate) {
+    return {
+      decision: 'revalidate',
+      generalNotes: text,
+      submittedAt: nowIso,
+    }
+  }
+
   const isAcceptDebt =
     /\b(deuda\s*t[eé]cnica|aceptar\s+con\s+deuda|aceptar\s+deuda|anotar\s+deuda|accept[_\s]+with[_\s]+debt|apruebo\s+con\s+deuda)\b/i.test(
       lower,
@@ -385,6 +409,7 @@ async function loadComponentSpecFromDiskOrState(
   specJson: ComponentTechnicalSpec | null
   legacyMarkdown: string
   isLegacyMd: boolean
+  normalizedDiffersFromDisk?: boolean
 }> {
   const specPath = resolveComponentSpecFilePath(comp, state)
   const artifact = state.technicalSpecArtifacts?.[comp.id]
@@ -396,13 +421,26 @@ async function loadComponentSpecFromDiskOrState(
 
   const rawJsonText = await readWorkspaceFileSafe(jsonCandidatePath)
   if (rawJsonText) {
-    const parsed = parseComponentTechnicalSpec(rawJsonText, { componentId: comp.id })
+    const projectCtx = resolveComponentProjectContext(comp, state)
+    const parsed = parseComponentTechnicalSpec(rawJsonText, {
+      componentId: comp.id,
+      projectRootDir: projectCtx.projectRootDir || comp.projectRootDir,
+      sourceDir: projectCtx.sourceDir,
+    })
     if (parsed.ok) {
+      let normalizedDiffersFromDisk = false
+      try {
+        normalizedDiffersFromDisk =
+          JSON.stringify(JSON.parse(rawJsonText)) !== JSON.stringify(parsed.data)
+      } catch {
+        normalizedDiffersFromDisk = true
+      }
       return {
         specPath: jsonCandidatePath,
         specJson: parsed.data,
         legacyMarkdown: renderComponentSpecToMarkdown(parsed.data, jsonCandidatePath),
         isLegacyMd: false,
+        normalizedDiffersFromDisk,
       }
     }
   }
@@ -914,6 +952,7 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
         componentId: compId,
         projectId: ownerProject?.projectId || comp.projectId || 'default',
         projectRootDir: scopedProjectRoot || '.',
+        sourceDir: baseDir,
         archStandard: state.marketArchStandard,
         dependsOnComponents: comp.dependsOn || [],
       })
@@ -1282,12 +1321,16 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
   const fixSpecsByComponent: Record<string, ComponentFixSpec> = {}
   const specPathByComponent: Record<string, string> = {}
   const legacyMdByComponent: Record<string, string> = {}
+  const canonicalizedOnLoadIds = new Set<string>()
 
   for (const comp of pendingComps) {
     const loaded = await loadComponentSpecFromDiskOrState(comp, state)
     specPathByComponent[comp.id] = loaded.specPath
     if (loaded.specJson) {
       specsByComponent[comp.id] = loaded.specJson
+      if (loaded.normalizedDiffersFromDisk) {
+        canonicalizedOnLoadIds.add(comp.id)
+      }
     } else if (loaded.legacyMarkdown) {
       legacyMdByComponent[comp.id] = loaded.legacyMarkdown
     }
@@ -1310,6 +1353,39 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     } else if (state.componentInterfaceDigests?.[id]) {
       verifiedDigestsByComponent[id] = state.componentInterfaceDigests[id]
     }
+  }
+
+  // Paso A0 (0 LLM): Autocorrección determinista y agnóstica de lenguaje de rutas test -> código
+  // con error de profundidad relativa (`../` vs `../../`) apoyándose en el contrato y `sourceDir`.
+  const autoFixRes = autoCorrectTestToCodeSpecPaths({
+    specsByComponent,
+    verifiedDigestsByComponent,
+    componentsGraph: graph,
+    projects: state.projects,
+  })
+  const specsToPersistIds = new Set<string>([
+    ...canonicalizedOnLoadIds,
+    ...autoFixRes.correctedComponentIds,
+  ])
+  for (const cid of autoFixRes.correctedComponentIds) {
+    specsByComponent[cid] = autoFixRes.updatedSpecsByComponent[cid]
+  }
+  for (const cid of specsToPersistIds) {
+    const targetSpecPath = specPathByComponent[cid]
+    if (targetSpecPath && specsByComponent[cid] && pendingComps.some((c) => c.id === cid)) {
+      try {
+        await writeWorkspaceFileDirect(targetSpecPath, JSON.stringify(specsByComponent[cid], null, 2))
+      } catch (autoWriteErr) {
+        trace(
+          `[SDLCGraph] Aviso guardando autocorrección de rutas test->código (${targetSpecPath}): ${autoWriteErr}`,
+        )
+      }
+    }
+  }
+  if (autoFixRes.corrections.length > 0 || canonicalizedOnLoadIds.size > 0) {
+    trace(
+      `[SDLCGraph] Fase 2.2 (0 LLM): Rutas canonicalizadas/autocorregidas en [${Array.from(specsToPersistIds).join(', ')}].`,
+    )
   }
 
   const runDeterministicValidation = () =>
@@ -1672,6 +1748,36 @@ export async function node_phase2_coordination_hitl(state: SDLCStateType): Promi
 
   const graph = { ...(state.componentsGraph || {}) }
   const pendingComps = Object.values(graph).filter((c) => c.status === 'DESIGN_PENDING_APPROVAL')
+
+  if (response.decision === 'revalidate') {
+    const revalMsg = {
+      role: 'assistant' as const,
+      content:
+        `### 🔄 Fase 2.2 (HITL): Re-ejecutando Validación Determinista de Contratos\n\n` +
+        `Se vuelve a ejecutar Fase 2.2 sobre los contratos JSON actuales en disco (${pendingComps.length} componente(s)) sin forzar rediseño en componentes válidos.`,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      revalMsg,
+      `Re-ejecutando validación determinista de Fase 2.2 (HITL)`,
+      '2_TECHNICAL_DESIGN_GATE',
+      undefined,
+      `Fase 2.2: Re-validación Determinista (HITL)`,
+    )
+
+    return {
+      phase2CoordinationPending: true,
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: 'Design_Coordinator',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {
+        phase2CoordinationRetryRound: 0,
+      },
+      messages: [...state.messages, revalMsg],
+    }
+  }
 
   if (response.decision === 'accept_with_debt') {
     const conflictsSummary = pendingHitl.conflicts
@@ -2852,6 +2958,16 @@ export async function node_phase2_gatekeeper_hitl(state: SDLCStateType): Promise
     (state.technicalDesigns?.[compId] || [])[0] || generateComponentDesign(comp, state.marketArchStandard)
 
   // CAMINO 1: Anotar deuda técnica y aceptar el diseño
+  if (response.decision === 'revalidate') {
+    return {
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+      activeComponentId: compId,
+      activeSkill: 'EnterpriseArch_Gatekeeper',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
   if (response.decision === 'accept_with_debt') {
     const conflictsSummary = pendingHitl.conflicts
       .map((c) => `[${c.id}] ${c.point} (Impacto: ${c.expectedImpact})`)

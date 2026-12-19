@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  autoCorrectTestToCodeSpecPaths,
   buildDefaultComponentTechnicalSpec,
   compilePartialFileSpecJson,
   node_phase2_coordinate_designs,
@@ -9,6 +10,7 @@ import {
   parseComponentTechnicalSpec,
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
+  PHASE2_HITL_REVALIDATE_MARKER,
   setSubagentRunnerOverride,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
@@ -1155,28 +1157,94 @@ async function runTests(): Promise<void> {
     assert.equal(handlerTestPartial.consumedContracts[0].fromPath, 'inventory/src/service/handler.py')
     assert.equal(handlerTestPartial.consumedContracts[0].relativeImportPath, '../../src/service/handler.py')
 
-    // 7d. Guardrails negativos: profundidad ../ incorrecta, escape de raíz o extensión distinta
-    //     DEBEN seguir reportando MISSING_INTERNAL_IMPORT_FILE
-    const wrongDepthSpec = structuredClone(unparsedPyUtils)
-    wrongDepthSpec.files[1].imports[0].from = '../src/utils/ids.py' // resuelve a inventory/tests/src/utils/ids.py (NO existe)
-    const resWrongDepth = validateGlobalSpecsCoherence({
-      specsByComponent: { 'Inventory.Utils': wrongDepthSpec },
+    // 7d. Autocorrección automática de rutas test -> código con error de profundidad `../`
+    //     (ej. `../src/utils/ids.py` o `../../../../src/utils/ids.py` desde `inventory/tests/utils/test_ids.py`)
+    const wrongTestDepthSpec = structuredClone(unparsedPyUtils)
+    wrongTestDepthSpec.files[1].imports[0].from = '../src/utils/ids.py' // falta un `../`
+    const autoFix = autoCorrectTestToCodeSpecPaths({
+      specsByComponent: { 'Inventory.Utils': wrongTestDepthSpec },
       componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+      projects: [
+        {
+          projectId: 'inventory',
+          name: 'Inventory',
+          rootDir: 'inventory',
+          sourceDirectory: 'src',
+          testDirectory: 'tests',
+          runtime: 'python',
+          archetype: 'API_SERVICE',
+          frameworkTitle: 'Python + Pytest',
+          hasUI: false,
+          packageManager: 'pip',
+          componentIds: ['Inventory.Utils'],
+          buildCmd: 'pytest',
+          testCmd: 'pytest',
+        },
+      ],
     })
-    assert.equal(resWrongDepth.ok, false, 'Profundidad ../ incorrecta debe seguir detectándose como error')
-    assert.ok(
-      resWrongDepth.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'),
-      'Debe reportar MISSING_INTERNAL_IMPORT_FILE cuando ../ apunta a un directorio inexistente',
+    assert.deepEqual(autoFix.correctedComponentIds, ['Inventory.Utils'])
+    assert.equal(
+      autoFix.updatedSpecsByComponent['Inventory.Utils'].files[1].imports[0].from,
+      'inventory/src/utils/ids.py',
+      'La autocorrección test->código debe normalizar ../src/utils/ids.py a inventory/src/utils/ids.py',
     )
 
-    const escapeRootSpec = structuredClone(unparsedPyUtils)
-    escapeRootSpec.files[1].imports[0].from = '../../../../src/utils/ids.py'
-    const resEscape = validateGlobalSpecsCoherence({
-      specsByComponent: { 'Inventory.Utils': escapeRootSpec },
+    const resAutoCorrected = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': wrongTestDepthSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+      projects: [
+        {
+          projectId: 'inventory',
+          name: 'Inventory',
+          rootDir: 'inventory',
+          sourceDirectory: 'src',
+          testDirectory: 'tests',
+          runtime: 'python',
+          archetype: 'API_SERVICE',
+          frameworkTitle: 'Python + Pytest',
+          hasUI: false,
+          packageManager: 'pip',
+          componentIds: ['Inventory.Utils'],
+          buildCmd: 'pytest',
+          testCmd: 'pytest',
+        },
+      ],
+    })
+    assert.equal(
+      resAutoCorrected.errorCount,
+      0,
+      `Error de profundidad ../ en fichero test->código debe autocorregirse en Fase 2.2: ${JSON.stringify(resAutoCorrected.issues)}`,
+    )
+
+    // 7e. Guardrails negativos:
+    //     - Un fichero NO-test (kind="source") con profundidad ../ errónea o escape de raíz DEBE fallar
+    //     - Un fichero test apuntando a un fichero inexistente o extensión distinta DEBE fallar
+    const wrongSourceDepthSpec = structuredClone(unparsedPyUtils)
+    wrongSourceDepthSpec.files[2].imports[0].from = '../ids.py' // ordering.py (source) -> inventory/src/ids.py (NO existe)
+    const resWrongSourceDepth = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': wrongSourceDepthSpec },
       componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
     })
-    assert.equal(resEscape.ok, false, 'Ruta que escapa por encima del workspace debe fallar')
+    assert.equal(resWrongSourceDepth.ok, false, 'Profundidad ../ incorrecta en fichero source debe seguir fallando')
+    assert.ok(resWrongSourceDepth.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
+
+    const escapeSourceSpec = structuredClone(unparsedPyUtils)
+    escapeSourceSpec.files[2].imports[0].from = '../../../../src/utils/ids.py'
+    const resEscape = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': escapeSourceSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+    })
+    assert.equal(resEscape.ok, false, 'Ruta de código que escapa por encima del workspace debe fallar')
     assert.ok(resEscape.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
+
+    const ghostTestImportSpec = structuredClone(unparsedPyUtils)
+    ghostTestImportSpec.files[1].imports[0].from = '../src/utils/ghost.py'
+    const resGhostTest = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Inventory.Utils': ghostTestImportSpec },
+      componentsGraph: { 'Inventory.Utils': multiLangGraph['Inventory.Utils'] },
+    })
+    assert.equal(resGhostTest.ok, false, 'Un test que importa un fichero inexistente debe seguir fallando')
+    assert.ok(resGhostTest.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
 
     const wrongExtSpec = structuredClone(unparsedPyUtils)
     wrongExtSpec.files[4].imports[1].from = './ordering.rb'
@@ -1187,7 +1255,76 @@ async function runTests(): Promise<void> {
     assert.equal(resWrongExt.ok, false, 'Extensión explícita incorrecta no debe resolverse silenciosamente')
     assert.ok(resWrongExt.issues.some((i) => i.code === 'MISSING_INTERNAL_IMPORT_FILE'))
 
-    console.log('✓ 7. Regresión agnóstica de lenguaje (Python, Go, C#): paths relativos, hermanos, stem, barrels de contrato y wildcard verificada.')
+    // 7f. HITL Fase 2.2 -> Opción "Re-validar Fase 2.2": relanza Fase 2.2 desde disco,
+    //     autocorrige rutas test->código y aprueba directamente sin forzar rediseño ni llamadas LLM
+    {
+      clearVirtualFiles()
+      const pySpecPath = '.localloop/inventory/doc/fase-2-diseno-tecnico/Inventory.Utils.spec.json'
+      await writeWorkspaceFileDirect(pySpecPath, JSON.stringify(wrongTestDepthSpec, null, 2))
+
+      const hitlState = makeState({
+        componentsGraph: {
+          'Inventory.Utils': {
+            ...multiLangGraph['Inventory.Utils'],
+            specFilePath: pySpecPath,
+          },
+        },
+        projects: [
+          {
+            projectId: 'inventory',
+            name: 'Inventory',
+            rootDir: 'inventory',
+            sourceDirectory: 'src',
+            testDirectory: 'tests',
+            runtime: 'python',
+            archetype: 'API_SERVICE',
+            frameworkTitle: 'Python + Pytest',
+            hasUI: false,
+            packageManager: 'pip',
+            componentIds: ['Inventory.Utils'],
+            buildCmd: 'pytest',
+            testCmd: 'pytest',
+          },
+        ],
+        phase2CoordinationPending: true,
+        pendingPhase2GatekeeperHitl: {
+          componentId: 'Inventory.Utils',
+          componentName: 'Utils',
+          attemptsUsed: 2,
+          conflicts: [
+            {
+              id: 'L2-1',
+              point: '[MISSING_INTERNAL_IMPORT_FILE] ../src/utils/ids.py',
+              expectedImpact: 'Módulo no encontrado',
+            },
+          ],
+          summary: 'Error previo antes de corrección',
+          createdAt: new Date().toISOString(),
+        },
+        messages: [{ role: 'user', content: `${PHASE2_HITL_REVALIDATE_MARKER} Componente: \`Inventory.Utils\`` }],
+      })
+
+      const revalHitlRes = await node_phase2_coordination_hitl(hitlState)
+      assert.equal(revalHitlRes.pendingPhase2GatekeeperHitl, null)
+      assert.equal(revalHitlRes.phase2CoordinationPending, true)
+      assert.equal((revalHitlRes.phaseEphemeralContext as any)?.phase2CoordinationHitlInstructions, undefined)
+
+      const revalCoordRes = await node_phase2_coordinate_designs({
+        ...hitlState,
+        ...revalHitlRes,
+      })
+      assert.equal(revalCoordRes.phase2DesignApproved, true, 'Re-validar desde HITL debe aprobar tras autocorrección')
+      assert.equal(revalCoordRes.componentsGraph?.['Inventory.Utils']?.status, 'DESIGN_APPROVED')
+
+      const updatedSpecDisk = JSON.parse(getVirtualFile(pySpecPath) || '{}')
+      assert.equal(
+        updatedSpecDisk.files[1].imports[0].from,
+        'inventory/src/utils/ids.py',
+        'Fase 2.2 debe persistir la ruta test->código autocorregida en disco',
+      )
+    }
+
+    console.log('✓ 7. Regresión agnóstica de lenguaje (Python, Go, C#), autocorrección test->código y Re-validar HITL Fase 2.2 verificada.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
