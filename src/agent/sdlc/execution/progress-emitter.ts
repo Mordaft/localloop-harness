@@ -44,6 +44,7 @@ export async function emitSDLCProgress(
         phase: phaseName || thinkingText || 'Fase SDLC',
         sdlcPhase,
         tokenUsage,
+        isFinal: true,
       })
     }
     if (thinkingText) {

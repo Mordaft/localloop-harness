@@ -26,6 +26,7 @@ export interface AgentStreamChunkEvent {
     completionTokens: number
     totalTokens: number
   }
+  isFinal?: boolean
 }
 
 type StreamChunkListener = (event: AgentStreamChunkEvent) => void
@@ -89,6 +90,8 @@ function getOrCreateWorker(): Worker | null {
               thought: msg.thought,
               phase: msg.phase,
               sdlcPhase: msg.sdlcPhase,
+              tokenUsage: msg.tokenUsage,
+              isFinal: msg.isFinal,
             })
           }
           break
@@ -243,7 +246,7 @@ export async function runAgentSessionTurn(
       {
         onThinking: (state) => updateThinkingState(state),
         onStepUpdate: (id) => notifyProgress(id),
-        onStreamChunk: (id, contentSoFar, delta, thought, phase, sdlcPhase) => {
+        onStreamChunk: (id, contentSoFar, delta, thought, phase, sdlcPhase, tokenUsage, isFinal) => {
           for (const listener of streamChunkListeners) {
             listener({
               sessionId: id,
@@ -252,6 +255,8 @@ export async function runAgentSessionTurn(
               thought,
               phase,
               sdlcPhase,
+              tokenUsage,
+              isFinal,
             })
           }
         },

@@ -69,6 +69,7 @@ export interface AgentLoopCallbacks {
       completionTokens: number
       totalTokens: number
     }
+    isFinal?: boolean
   }) => void
   onStepUpdate?: (sessionId: number) => void
   onProposalCreated?: (proposalId: number, path: string) => void
@@ -373,32 +374,6 @@ async function llmRouterNode(state: AgentGraphState): Promise<Partial<AgentGraph
     messages: conversationMessages,
     tools: activeTools,
     toolChoice: activeToolChoice,
-    onThinking: (thought) => {
-      callbacks?.onThinking?.({
-        sessionId: state.sessionId,
-        thought,
-        phase: 'thinking',
-        turnsUsed: state.turnsUsed + 1,
-        maxTurns: state.maxTurns,
-        tokensUsed: state.tokensUsed,
-      })
-      callbacks?.onStreamChunk?.({
-        sessionId: state.sessionId,
-        contentSoFar: '',
-        delta: '',
-        thought,
-        phase: 'Pensando',
-      })
-    },
-    onContentDelta: (contentSoFar, delta) => {
-      callbacks?.onStreamChunk?.({
-        sessionId: state.sessionId,
-        contentSoFar,
-        delta,
-        thought: undefined,
-        phase: 'Generando respuesta',
-      })
-    },
     signal,
   })
 
@@ -426,21 +401,36 @@ async function llmRouterNode(state: AgentGraphState): Promise<Partial<AgentGraph
 
   const assistantContentStr = messageContentToString(assistantMsg.content)
   if (assistantContentStr || assistantMsg.thought || response.toolCalls.length === 0) {
+    const finalContent =
+      assistantContentStr ||
+      `Invocando ${response.toolCalls.map((tc) => tc.name).join(', ')}...`
+    const turnTokenUsage = {
+      promptTokens: response.promptTokens,
+      completionTokens: response.completionTokens,
+      totalTokens: response.totalTokens,
+    }
     await appendSessionMessage({
       sessionId: state.sessionId,
       role: 'assistant',
-      content:
-        assistantContentStr ||
-        `Invocando ${response.toolCalls.map((tc) => tc.name).join(', ')}...`,
+      content: finalContent,
       thought: assistantMsg.thought,
+      tokenUsage: turnTokenUsage,
+      phaseName: `Turno ${nextTurns}`,
+    })
+    callbacks?.onStreamChunk?.({
+      sessionId: state.sessionId,
+      contentSoFar: finalContent,
+      delta: '',
+      thought: assistantMsg.thought,
+      phase: `Turno ${nextTurns}`,
+      tokenUsage: turnTokenUsage,
+      isFinal: true,
     })
     try {
       await saveEpisodicTurnMemory({
         sessionId: state.sessionId,
         userPrompt: messageContentToString(latestUserMsg?.content),
-        assistantReply:
-          assistantContentStr ||
-          `Invocando ${response.toolCalls.map((tc) => tc.name).join(', ')}...`,
+        assistantReply: finalContent,
         thought: assistantMsg.thought,
         phase: `Turno ${nextTurns}`,
         tags: [state.skill],

@@ -54,6 +54,7 @@ export interface SessionRunHooks {
     phase?: string,
     sdlcPhase?: SdlcPhase | string,
     tokenUsage?: { promptTokens: number; completionTokens: number; totalTokens: number },
+    isFinal?: boolean,
   ) => void
   onProposalCreated?: (sessionId: number, proposalId: number, path: string) => void
 }
@@ -488,6 +489,7 @@ export async function executeSessionTurn(
         chunk.phase,
         chunk.sdlcPhase,
         chunk.tokenUsage,
+        chunk.isFinal,
       )
     },
     onStepUpdate: (id) => {

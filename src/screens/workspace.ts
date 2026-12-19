@@ -1530,15 +1530,16 @@ export function renderLifecycleStepperHtml(phases: SdlcPhaseItem[]): string {
 }
 
 export function updateHeaderStatusInDom(root: HTMLElement, status: SessionStatusType): void {
+  const statusStr = String(status)
   const statusBadge = root.querySelector<HTMLElement>('[data-session-status]')
-  if (statusBadge) {
-    statusBadge.dataset.sessionStatus = String(status)
+  if (statusBadge && statusBadge.dataset.sessionStatus !== statusStr) {
+    statusBadge.dataset.sessionStatus = statusStr
     statusBadge.className = `rounded-md px-2.5 py-0.5 text-[11px] font-semibold ${statusClass(status)}`
     statusBadge.textContent = translateStatus(status)
   }
   const stepper = root.querySelector<HTMLElement>('#sdlc-lifecycle-stepper')
-  if (stepper) {
-    stepper.dataset.sessionStatus = String(status)
+  if (stepper && stepper.dataset.sessionStatus !== statusStr) {
+    stepper.dataset.sessionStatus = statusStr
   }
 }
 
@@ -1607,7 +1608,10 @@ export function updateLifecycleStepperInDom(
     liveStreamPhase: livePhase,
   })
 
-  container.innerHTML = renderLifecycleStepperHtml(phases)
+  const nextStepperHtml = renderLifecycleStepperHtml(phases)
+  if (container.innerHTML !== nextStepperHtml) {
+    container.innerHTML = nextStepperHtml
+  }
 }
 
 interface QueuedChunk {
@@ -1622,6 +1626,7 @@ interface QueuedChunk {
     completionTokens: number
     totalTokens: number
   }
+  isFinal?: boolean
   receivedAt: number
 }
 
@@ -1644,40 +1649,29 @@ export function normalizeStreamingPhaseKey(phase?: string, sdlcPhase?: string): 
 }
 
 /**
- * Cola de Streaming selectiva que acumula los deltas de SSE y actualiza
- * el DOM cada 1000 ms de forma quirúrgica sin alterar la responsividad general.
+ * Acumulador en memoria de respuestas en streaming que evita todo pintado intermedio:
+ * los chunks parciales solo se retienen en memoria y el DOM se actualiza una única vez
+ * cuando la fase/streaming finaliza (`isFinal: true` o al invocar `stop()`/`flush()`).
  */
 export class StreamingQueueBatcher {
   private latestChunk: QueuedChunk | null = null
-  private timer: any = null
   private root: HTMLElement | null = null
   private sessionId = 0
   private isDirty = false
   private currentPhaseKey = ''
-  readonly INTERVAL_MS = 1000
+  private lastRenderedCard: HTMLElement | null = null
 
   start(sessionId: number, root: HTMLElement) {
-    if (this.timer) {
-      clearInterval(this.timer)
-      this.timer = null
-    }
     const isSameSession = this.sessionId === sessionId
     const pendingChunk = isSameSession && this.isDirty ? this.latestChunk : null
     this.sessionId = sessionId
     this.root = root
     this.latestChunk = pendingChunk
     this.isDirty = Boolean(pendingChunk)
-    this.currentPhaseKey = ''
-
-    // Si llegó un chunk de la misma sesión mientras se repintaba el DOM,
-    // mostrarlo una única vez como burbuja activa (En curso) sin sellar tarjetas vacías.
-    if (pendingChunk) {
-      this.flush()
+    this.lastRenderedCard = null
+    if (!isSameSession) {
+      this.currentPhaseKey = ''
     }
-
-    this.timer = setInterval(() => {
-      this.flush()
-    }, this.INTERVAL_MS)
   }
 
   enqueue(chunk: AgentStreamChunkEvent) {
@@ -1687,100 +1681,109 @@ export class StreamingQueueBatcher {
       receivedAt: Date.now(),
     }
     this.isDirty = true
+
+    // Solo pintar en pantalla cuando la respuesta/fase ha finalizado por completo.
+    // Los mensajes intermedios únicamente se acumulan en memoria.
+    if (chunk.isFinal) {
+      this.flush()
+    }
   }
 
   flush() {
     if (!this.isDirty || !this.latestChunk || !this.root) return
+    const chunk = this.latestChunk
+    this.latestChunk = null
     this.isDirty = false
-    this.applySelectiveDomUpdate(this.latestChunk)
+    this.applyCompletedDomUpdate(chunk)
   }
 
-  private applySelectiveDomUpdate(chunk: QueuedChunk) {
+  private hasVisibleChunkContent(chunk: QueuedChunk, renderThinking: boolean): boolean {
+    if (chunk.contentSoFar && chunk.contentSoFar.trim().length > 0) {
+      return true
+    }
+    if (renderThinking && chunk.thought && chunk.thought.trim().length > 0) {
+      return true
+    }
+    return false
+  }
+
+  private applyCompletedDomUpdate(chunk: QueuedChunk) {
     if (!this.root) return
     const scrollContainer = this.root.querySelector<HTMLElement>('#chat-messages-scroll')
     if (!scrollContainer) return
 
     const config = getLlmConfig()
+    if (!this.hasVisibleChunkContent(chunk, config.renderThinking)) {
+      if (chunk.phase || chunk.sdlcPhase) {
+        updateLifecycleStepperInDom(this.root, this.sessionId, chunk.phase, chunk.sdlcPhase)
+      }
+      return
+    }
+
     const newPhaseKey = normalizeStreamingPhaseKey(chunk.phase, chunk.sdlcPhase)
+    const sealedCards = scrollContainer.querySelectorAll<HTMLElement>('[data-sealed-phase="true"]')
+    const canReuseLastCard =
+      Boolean(this.lastRenderedCard) &&
+      Boolean(newPhaseKey) &&
+      this.currentPhaseKey === newPhaseKey &&
+      Array.from(sealedCards).includes(this.lastRenderedCard!)
 
-    let bubble = scrollContainer.querySelector<HTMLElement>(`#live-streaming-bubble-${this.sessionId}`)
-
-    // Si la fase o componente activo cambia (ej. Fase 2 -> Fase 3, o comp_core -> comp_service),
-    // sellamos la tarjeta anterior en el DOM para que permanezca como registro terminado sin desaparecer.
-    if (bubble && this.currentPhaseKey && newPhaseKey && this.currentPhaseKey !== newPhaseKey) {
-      const contentBox = bubble.querySelector<HTMLElement>('#stream-content-box')
-      if (contentBox && contentBox.innerHTML.trim().length > 0) {
-        this.sealStreamingBubble(bubble)
-        bubble = null
+    let card = canReuseLastCard ? this.lastRenderedCard! : null
+    if (!card) {
+      card = document.createElement('div')
+      card.setAttribute('data-sealed-phase', 'true')
+      card.setAttribute('data-message-role', 'assistant')
+      card.className =
+        'max-w-3xl w-full rounded-2xl border border-border-default bg-bg-card p-6 text-xs text-text-primary shadow-sm space-y-3 transition-all'
+      const thinkingPill = scrollContainer.querySelector(`[data-thinking-pill="${this.sessionId}"]`)
+      if (thinkingPill) {
+        scrollContainer.insertBefore(card, thinkingPill)
+      } else {
+        scrollContainer.appendChild(card)
       }
     }
 
     if (newPhaseKey) {
       this.currentPhaseKey = newPhaseKey
+      card.setAttribute('data-phase-key', newPhaseKey)
     }
+    card.setAttribute('data-message-content', chunk.contentSoFar || '')
 
-    if (!bubble) {
-      bubble = document.createElement('div')
-      bubble.id = `live-streaming-bubble-${this.sessionId}`
-      bubble.className =
-        'max-w-3xl w-full rounded-2xl border border-primary/40 bg-bg-card p-6 text-xs text-text-primary shadow-lg space-y-3 transition-all'
-      bubble.innerHTML = `
-        <div class="flex items-center justify-between border-b border-border-default pb-2.5">
-          <div class="flex items-center gap-2">
-            <span class="flex h-2.5 w-2.5 rounded-full bg-primary animate-ping"></span>
-            <span id="stream-phase-title" class="font-display text-xs font-bold text-primary">Conectando con Modelo LLM...</span>
-          </div>
-          <div class="flex items-center gap-2">
-            <span id="stream-tokens-pill" class="hidden rounded bg-bg-app border border-border-default px-2 py-0.5 text-[10px] font-mono text-text-muted"></span>
-            <span id="stream-status-badge" class="rounded bg-primary/15 border border-primary/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-primary">En curso</span>
-          </div>
+    const phaseTitle = chunk.phase ? escapeHtml(chunk.phase) : 'LocalLoop (SDLC Agent)'
+    const tokensPillHtml = chunk.tokenUsage
+      ? `<span id="stream-tokens-pill" class="rounded bg-bg-app border border-border-default px-2 py-0.5 text-[10px] font-mono text-text-muted">Contexto: <strong class="text-text-primary">${chunk.tokenUsage.promptTokens.toLocaleString()}</strong> | Salida: <strong class="text-text-primary">${chunk.tokenUsage.completionTokens.toLocaleString()}</strong></span>`
+      : ''
+    const thoughtHtml =
+      config.renderThinking && chunk.thought && chunk.thought.trim()
+        ? `
+        <details id="stream-thought-box" class="rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-[11px] text-text-secondary">
+          <summary class="cursor-pointer font-semibold text-primary select-none">Razonamiento del Agente (&lt;think&gt;)</summary>
+          <pre class="mt-2 font-mono text-[10px] text-text-muted whitespace-pre-wrap">${escapeHtml(chunk.thought)}</pre>
+        </details>`
+        : ''
+    const renderedContent =
+      chunk.contentSoFar && chunk.contentSoFar.trim().length > 0
+        ? renderFormattedMarkdown(chunk.contentSoFar)
+        : ''
+
+    card.innerHTML = `
+      <div class="flex items-center justify-between border-b border-border-default pb-2.5">
+        <div class="flex items-center gap-2">
+          <span id="stream-phase-title" class="font-display text-xs font-bold text-primary">${phaseTitle}</span>
         </div>
-        ${config.renderThinking
-          ? `
-        <div id="stream-thought-box" class="hidden rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-[11px] text-text-secondary">
-          <div class="font-semibold text-primary mb-1 select-none">Razonamiento del Modelo (&lt;think&gt;)</div>
-          <pre class="font-mono text-[10px] text-text-muted whitespace-pre-wrap"></pre>
-        </div>`
-          : ''
-        }
-        <div id="stream-content-box" class="leading-relaxed space-y-2 text-text-secondary"></div>
-      `
-      const thinkingPill = scrollContainer.querySelector(`[data-thinking-pill="${this.sessionId}"]`)
-      if (thinkingPill) {
-        scrollContainer.insertBefore(bubble, thinkingPill)
-      } else {
-        scrollContainer.appendChild(bubble)
-      }
-    }
+        <div class="flex items-center gap-2">
+          ${tokensPillHtml}
+          <span id="stream-status-badge" class="rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-400">Completado</span>
+        </div>
+      </div>
+      ${thoughtHtml}
+      <div id="stream-content-box" class="leading-relaxed space-y-2 text-text-secondary">${renderedContent}</div>
+    `
 
-    if (chunk.phase) {
-      const titleEl = bubble.querySelector<HTMLElement>('#stream-phase-title')
-      if (titleEl) titleEl.textContent = `${chunk.phase}...`
-    }
+    this.lastRenderedCard = card
 
-    if (chunk.tokenUsage) {
-      const tokensPill = bubble.querySelector<HTMLElement>('#stream-tokens-pill')
-      if (tokensPill) {
-        tokensPill.innerHTML = `Contexto: <strong class="text-text-primary">${chunk.tokenUsage.promptTokens.toLocaleString()}</strong> | Salida: <strong class="text-text-primary">${chunk.tokenUsage.completionTokens.toLocaleString()}</strong>`
-        tokensPill.classList.remove('hidden')
-      }
-    }
-
-    if (config.renderThinking && chunk.thought && chunk.thought.trim()) {
-      const thoughtBox = bubble.querySelector<HTMLElement>('#stream-thought-box')
-      const thoughtPre = thoughtBox?.querySelector<HTMLElement>('pre')
-      if (thoughtBox && thoughtPre) {
-        thoughtBox.classList.remove('hidden')
-        thoughtPre.textContent = chunk.thought
-      }
-    }
-
-    const contentBox = bubble.querySelector<HTMLElement>('#stream-content-box')
-    if (contentBox && chunk.contentSoFar && chunk.contentSoFar.trim().length > 0) {
-      contentBox.innerHTML = renderFormattedMarkdown(chunk.contentSoFar)
-      if (contentBox.querySelector('.mermaid:not([data-processed="true"])')) {
-        void renderMermaidInDom(contentBox)
-      }
+    if (card.querySelector('.mermaid:not([data-processed="true"])')) {
+      void renderMermaidInDom(card)
     }
 
     // Scroll suave solo si el usuario no ha subido intencionalmente
@@ -1790,70 +1793,22 @@ export class StreamingQueueBatcher {
       scrollContainer.scrollTop = scrollContainer.scrollHeight
     }
 
-    // Actualizar selectivamente el stepper del ciclo de vida conforme avanza el proceso
     if (chunk.phase || chunk.sdlcPhase) {
       updateLifecycleStepperInDom(this.root, this.sessionId, chunk.phase, chunk.sdlcPhase)
     }
   }
 
-  private hasVisibleStreamingContent(bubble: HTMLElement): boolean {
-    const contentBox = bubble.querySelector<HTMLElement>('#stream-content-box')
-    if (contentBox && contentBox.innerHTML.trim().length > 0) {
-      return true
-    }
-    const thoughtBox = bubble.querySelector<HTMLElement>('#stream-thought-box')
-    if (thoughtBox && !thoughtBox.classList.contains('hidden')) {
-      const thoughtPre = thoughtBox.querySelector<HTMLElement>('pre')
-      if (thoughtPre && (thoughtPre.textContent || '').trim().length > 0) {
-        return true
-      }
-    }
-    return false
-  }
-
-  private sealStreamingBubble(bubble: HTMLElement) {
-    bubble.removeAttribute('id')
-    bubble.setAttribute('data-sealed-phase', 'true')
-    bubble.className =
-      'max-w-3xl w-full rounded-2xl border border-border-default bg-bg-card p-6 text-xs text-text-primary shadow-sm space-y-3 transition-all'
-
-    const pingEl = bubble.querySelector('.animate-ping')
-    if (pingEl) pingEl.remove()
-
-    const badgeEl = bubble.querySelector('#stream-status-badge')
-    if (badgeEl) {
-      badgeEl.className =
-        'rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-400'
-      badgeEl.textContent = 'Completado'
-    }
-
-    if (bubble.querySelector('.mermaid:not([data-processed="true"])')) {
-      void renderMermaidInDom(bubble)
-    }
-  }
-
   stop() {
-    if (this.timer) {
-      clearInterval(this.timer)
-      this.timer = null
-    }
     if (this.isDirty && this.latestChunk && this.root) {
       this.flush()
     }
-    if (this.root) {
-      const bubble = this.root.querySelector<HTMLElement>(`#live-streaming-bubble-${this.sessionId}`)
-      if (bubble) {
-        if (this.hasVisibleStreamingContent(bubble)) {
-          this.sealStreamingBubble(bubble)
-        } else {
-          bubble.remove()
-        }
-      }
+    if (this.root && this.root.querySelector('.mermaid:not([data-processed="true"])')) {
       void renderMermaidInDom(this.root)
     }
     this.latestChunk = null
     this.isDirty = false
     this.currentPhaseKey = ''
+    this.lastRenderedCard = null
   }
 }
 
@@ -3056,8 +3011,10 @@ async function renderWorkspaceScreenImpl(
                 <span data-thinking-phase="${sessionId}" class="font-bold">Ejecutando ciclo agéntico SDLC...</span>
                 <p data-thinking-text="${sessionId}" class="truncate font-mono text-[11px] text-text-secondary mt-0.5">
                   ${escapeHtml(
-      config.renderThinking
-        ? (thinkingState?.thought ?? 'Procesando paso en LangGraph...')
+      thinkingState?.thought?.trim()
+        ? (thinkingState.thought.trim().length > 180
+          ? `${thinkingState.thought.trim().slice(0, 180)}…`
+          : thinkingState.thought.trim())
         : (thinkingState?.phase === 'executing_tools' && thinkingState.activeTool
           ? `Ejecutando herramienta ${thinkingState.activeTool}...`
           : 'Procesando paso en LangGraph...')
@@ -4165,13 +4122,13 @@ async function renderWorkspaceScreenImpl(
     void renderWorkspaceScreen(root, sessionId, rerender)
   })
 
-  // Iniciar / reactivar la cola selectiva de Streaming SSE (1000 ms)
+  // Iniciar / reactivar acumulador en memoria (solo pinta al finalizar cada fase/streaming)
   if (!activeStreamBatcher) {
     activeStreamBatcher = new StreamingQueueBatcher()
   }
   activeStreamBatcher.start(sessionId, root)
 
-  // Suscripción a Streaming SSE en vivo del LLM acumulando en cola cada 1000ms
+  // Suscripción a eventos de streaming: acumula intermedios en memoria y pinta solo los finalizados
   activeStreamListener?.()
   activeStreamListener = onAgentStreamChunk((evt) => {
     if (evt.sessionId !== sessionId) return
@@ -4186,13 +4143,11 @@ async function renderWorkspaceScreenImpl(
       activeStreamBatcher?.stop()
       await renderWorkspaceScreen(root, sessionId, rerender)
     } else {
-      // Asegurar que cualquier chunk pendiente en el batcher se dibuje en vivo inmediatamente
-      activeStreamBatcher?.flush()
       updateHeaderStatusInDom(root, SessionStatus.RUNNING)
     }
   })
 
-  // Suscripción a Thinking del agente para actualizar el stepper y el banner de estado
+  // Suscripción a avisos discretos de estado del agente para actualizar el stepper y la pastilla de progreso
   activeThinkingListener?.()
   activeThinkingListener = onAgentThinking(async (state) => {
     if (state.sessionId !== sessionId) return
@@ -4206,15 +4161,12 @@ async function renderWorkspaceScreenImpl(
     }
     const text = root.querySelector(`[data-thinking-text="${sessionId}"]`)
     if (text) {
-      const cfg = getLlmConfig()
-      if (cfg.renderThinking) {
-        text.textContent = state.thought
-      } else {
-        text.textContent =
-          state.phase === 'executing_tools' && state.activeTool
-            ? `Ejecutando herramienta ${state.activeTool}...`
-            : 'Procesando paso en LangGraph...'
-      }
+      const discreteNotice = (state.thought || '').trim()
+      text.textContent = discreteNotice
+        ? (discreteNotice.length > 180 ? `${discreteNotice.slice(0, 180)}…` : discreteNotice)
+        : state.phase === 'executing_tools' && state.activeTool
+          ? `Ejecutando herramienta ${state.activeTool}...`
+          : 'Procesando paso en LangGraph...'
     }
     updateLifecycleStepperInDom(root, sessionId, undefined, state.sdlcPhase)
 

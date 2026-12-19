@@ -7,7 +7,6 @@ import {
   restoreSavedWorkspaceDirectory,
 } from '../fs/workspace-fs'
 import { formatText, formatUpdatedTime, t, translateStatus } from '../i18n'
-import { getLlmConfig } from '../llm/llm-config'
 import {
   createSession,
   deleteSession,
@@ -31,12 +30,11 @@ let currentTab: SessionTab = 'active'
 
 function renderThinkingPill(sessionId: number): string {
   const i18n = t()
-  const config = getLlmConfig()
   const state = getSessionThinkingState(sessionId)
   const isThinking = Boolean(state?.isThinking)
-  const rawThought = state?.thought ?? ''
-  const snippet = config.renderThinking
-    ? (rawThought.length > 90 ? `…${rawThought.slice(-90)}` : rawThought || i18n.sessions.card.agentThinking)
+  const rawThought = (state?.thought ?? '').trim()
+  const snippet = rawThought
+    ? (rawThought.length > 90 ? `${rawThought.slice(0, 90)}…` : rawThought)
     : (state?.phase === 'executing_tools' && state.activeTool ? `${state.activeTool}...` : i18n.sessions.card.agentThinking)
 
   const phaseLabel =
@@ -61,7 +59,6 @@ export function updateThinkingPillInDom(sessionId: number): void {
   if (!pill) return
 
   const i18n = t()
-  const config = getLlmConfig()
   const state = getSessionThinkingState(sessionId)
   if (!state?.isThinking) {
     pill.classList.add('hidden')
@@ -81,15 +78,12 @@ export function updateThinkingPillInDom(sessionId: number): void {
         : `${i18n.sessions.card.agentThinking}:`
   }
   if (textEl) {
-    if (config.renderThinking) {
-      const raw = state.thought.trim()
-      textEl.textContent = raw.length > 90 ? `…${raw.slice(-90)}` : raw || i18n.sessions.card.agentThinking
-    } else {
-      textEl.textContent =
-        state.phase === 'executing_tools' && state.activeTool
-          ? `${state.activeTool}...`
-          : i18n.sessions.card.agentThinking
-    }
+    const raw = (state.thought || '').trim()
+    textEl.textContent = raw
+      ? (raw.length > 90 ? `${raw.slice(0, 90)}…` : raw)
+      : state.phase === 'executing_tools' && state.activeTool
+        ? `${state.activeTool}...`
+        : i18n.sessions.card.agentThinking
   }
 }
 

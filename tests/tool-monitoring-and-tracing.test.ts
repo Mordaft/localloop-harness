@@ -131,10 +131,12 @@ async function runToolMonitoringAndTracingTests(): Promise<void> {
   clearDiagnostics()
 
   const capturedThinking: any[] = []
+  const capturedStreamChunks: any[] = []
   let stepUpdateCalled = false
 
   registerSessionCallbacks(sessionId, {
     onThinking: (info) => capturedThinking.push(info),
+    onStreamChunk: (chunk) => capturedStreamChunks.push(chunk),
     onStepUpdate: () => {
       stepUpdateCalled = true
     },
@@ -180,7 +182,25 @@ async function runToolMonitoringAndTracingTests(): Promise<void> {
               id: 'c-2',
               choices: [
                 {
-                  delta: { content: 'Archivos listados.' },
+                  delta: { reasoning_content: 'Razonamiento interno del modelo que solo debe acumularse en memoria.' },
+                },
+              ],
+            }),
+          'data: ' +
+            JSON.stringify({
+              id: 'c-2',
+              choices: [
+                {
+                  delta: { content: 'Archivos ' },
+                },
+              ],
+            }),
+          'data: ' +
+            JSON.stringify({
+              id: 'c-2',
+              choices: [
+                {
+                  delta: { content: 'listados.' },
                   finish_reason: 'stop',
                 },
               ],
@@ -216,10 +236,26 @@ async function runToolMonitoringAndTracingTests(): Promise<void> {
   assert(streamRes.toolCalls.length === 1, 'Debe haber ejecutado 1 tool call')
   assert(streamRes.toolCalls[0].name === 'fs_list_dir', 'La herramienta debe ser fs_list_dir')
 
-  // Comprobar que onThinking se activó con executing_tools
+  // Comprobar que onThinking se activó con avisos discretos (executing_tools), sin volcar tokens de reasoning_content
   const execToolsThinking = capturedThinking.find((t) => t.phase === 'executing_tools')
   assert(Boolean(execToolsThinking), 'onThinking debe recibir phase: "executing_tools"')
   assert(execToolsThinking?.activeTool === 'fs_list_dir', 'activeTool debe ser "fs_list_dir"')
+  assert(
+    !capturedThinking.some((t) => String(t.thought || '').includes('Razonamiento interno del modelo')),
+    'onThinking NO debe emitir tokens intermedios de razonamiento (<think>/reasoning_content) durante el stream',
+  )
+  assert(
+    capturedStreamChunks.length === 0,
+    'streamLlmPhase NO debe emitir chunks intermedios por onStreamChunk durante el streaming',
+  )
+  assert(
+    streamRes.content === 'Archivos listados.',
+    'streamLlmPhase debe acumular el contenido completo en memoria',
+  )
+  assert(
+    streamRes.thought === 'Razonamiento interno del modelo que solo debe acumularse en memoria.',
+    'streamLlmPhase debe conservar el razonamiento acumulado en memoria para el mensaje final',
+  )
 
   // Comprobar que se emitió traza tool.execute.start y tool.execute.complete
   const streamTraces = getTraceEntries()

@@ -436,7 +436,8 @@ assert.strictEqual(
   'Debe limpiar el prefijo interno TETHER_CONNECTED_RETRY_MARKER en la visualización',
 )
 
-// 16. Prueba de regresión: StreamingQueueBatcher NO duplica Fase 1 ni sella tarjetas vacías tras repintar el DOM
+// 16. Prueba de regresión: StreamingQueueBatcher acumula intermedios solo en memoria,
+//     pinta únicamente al finalizar (isFinal / stop), no crea tarjetas vacías ni duplica Fase 2.2
 {
   class MockDomNode {
     id = ''
@@ -463,18 +464,18 @@ assert.strictEqual(
     set innerHTML(val: string) {
       this._innerHTML = val
       this.children = []
-      // Crear subnodos clave cuando se inicializa una burbuja de streaming
       if (val.includes('stream-phase-title')) {
         const title = new MockDomNode()
         title.id = 'stream-phase-title'
         const badge = new MockDomNode()
         badge.id = 'stream-status-badge'
-        badge.textContent = 'En curso'
-        const ping = new MockDomNode()
-        ping.className = 'animate-ping'
+        badge.textContent = val.includes('>Completado<') ? 'Completado' : 'En curso'
         const contentBox = new MockDomNode()
         contentBox.id = 'stream-content-box'
-        this.appendChild(ping)
+        const contentMatch = val.match(/id="stream-content-box"[^>]*>([\s\S]*?)<\/div>/)
+        if (contentMatch) {
+          contentBox._innerHTML = contentMatch[1]
+        }
         this.appendChild(title)
         this.appendChild(badge)
         this.appendChild(contentBox)
@@ -558,22 +559,32 @@ assert.strictEqual(
     const phase1Title =
       'Fase 1: Propuesta de Solución Técnica y DAG —[Skill: Arquitecto de Solución Técnica y Planificador DAG]'
 
-    // 1. Sesión activa en root1; llega un chunk inicial vacío de Fase 1 justo mientras se repinta la pantalla
-    const { root: root1 } = createMockRoot()
+    // 1. Mensajes intermedios (sin isFinal) se acumulan SOLO en memoria sin pintar nada en el DOM
+    const { root: root1, scroll: scroll1 } = createMockRoot()
     batcher.start(77, root1 as unknown as HTMLElement)
     batcher.enqueue({
       sessionId: 77,
-      contentSoFar: '',
-      delta: '',
+      contentSoFar: '## Borrador intermedio 1',
+      delta: 'Borrador',
       phase: phase1Title,
       sdlcPhase: '1_STRATEGY_AND_PLAN',
     })
+    assert.strictEqual(
+      scroll1.children.length,
+      0,
+      'Los mensajes intermedios NO deben pintar nada en el DOM durante el streaming',
+    )
 
-    // 2. renderWorkspaceScreen repinta root2 y vuelve a llamar a batcher.start(77, root2)
+    // 2. Repintado del workspace durante el streaming mantiene el acumulado en memoria sin pintar prematuramente
     const { root: root2, scroll: scroll2 } = createMockRoot()
     batcher.start(77, root2 as unknown as HTMLElement)
+    assert.strictEqual(
+      scroll2.children.length,
+      0,
+      'start() tras repintado no debe pintar mensajes intermedios antes de que termine el streaming',
+    )
 
-    // 3. Llega un segundo chunk de Fase 1 (pensando, todavía sin texto de salida)
+    // 3. Si el buffer solo tiene texto vacío y se llama a stop(), no deja tarjetas vacías
     batcher.enqueue({
       sessionId: 77,
       contentSoFar: '',
@@ -581,25 +592,6 @@ assert.strictEqual(
       phase: phase1Title,
       sdlcPhase: '1_STRATEGY_AND_PLAN',
     })
-    batcher.flush()
-
-    assert.strictEqual(
-      scroll2.children.length,
-      1,
-      'Debe existir UNA sola tarjeta de Fase 1 tras un repintado mid-stream (nunca una vacía Completado + otra En curso)',
-    )
-    assert.strictEqual(
-      scroll2.querySelectorAll('[data-sealed-phase="true"]').length,
-      0,
-      'No debe haberse sellado ninguna tarjeta vacía como Completado',
-    )
-    assert.strictEqual(
-      scroll2.querySelector('#stream-status-badge')?.textContent,
-      'En curso',
-      'La única tarjeta de Fase 1 debe permanecer En curso',
-    )
-
-    // 4. Si se llama a stop() mientras la tarjeta sigue vacía, debe eliminarse en vez de quedar como "Completado" vacía
     batcher.stop()
     assert.strictEqual(
       scroll2.children.length,
@@ -607,24 +599,53 @@ assert.strictEqual(
       'stop() no debe dejar una tarjeta vacía marcada como Completado',
     )
 
-    // 5. Si la tarjeta sí tiene contenido, stop() la sella correctamente como "Completado"
+    // 4. Al finalizar el streaming (isFinal: true), se pinta una única tarjeta completada con métricas de tokens
     batcher.start(77, root2 as unknown as HTMLElement)
     batcher.enqueue({
       sessionId: 77,
-      contentSoFar: '## Arquitectura de Solución\nContenido real de Fase 1.',
-      delta: 'Contenido real',
+      contentSoFar: '## Arquitectura de Solución\nContenido parcial...',
+      delta: 'parcial',
       phase: phase1Title,
       sdlcPhase: '1_STRATEGY_AND_PLAN',
     })
-    batcher.flush()
-    batcher.stop()
-    assert.strictEqual(scroll2.children.length, 1, 'Con contenido real, stop() conserva la tarjeta sellada')
+    assert.strictEqual(scroll2.children.length, 0, 'Sigue sin pintar mientras llegan chunks intermedios')
+
+    batcher.enqueue({
+      sessionId: 77,
+      contentSoFar: '## Arquitectura de Solución\nContenido real completo de Fase 1.',
+      delta: '',
+      phase: phase1Title,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      tokenUsage: { promptTokens: 1200, completionTokens: 450, totalTokens: 1650 },
+      isFinal: true,
+    })
+    assert.strictEqual(scroll2.children.length, 1, 'Al finalizar (isFinal: true) pinta una única tarjeta completada')
     assert.strictEqual(scroll2.querySelectorAll('[data-sealed-phase="true"]').length, 1)
     assert.strictEqual(scroll2.querySelector('#stream-status-badge')?.textContent, 'Completado')
+    assert(
+      scroll2.children[0].innerHTML.includes('stream-tokens-pill'),
+      'La tarjeta completada debe incluir la pastilla de tokens cuando llega tokenUsage',
+    )
+    batcher.stop()
+
+    // 5. Si quedaron datos reales en memoria sin isFinal explícito, stop() los pinta una única vez al finalizar
+    const { root: rootStop, scroll: scrollStop } = createMockRoot()
+    batcher.start(79, rootStop as unknown as HTMLElement)
+    batcher.enqueue({
+      sessionId: 79,
+      contentSoFar: '## Resumen Final en Memoria',
+      delta: 'Resumen',
+      phase: 'Fase 1: Resumen',
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+    })
+    assert.strictEqual(scrollStop.children.length, 0, 'Antes de stop() no hay pintado en DOM')
+    batcher.stop()
+    assert.strictEqual(scrollStop.children.length, 1, 'Al invocar stop() se pinta el resultado acumulado en memoria')
+    assert.strictEqual(scrollStop.querySelectorAll('[data-sealed-phase="true"]').length, 1)
 
     // 6. Regresión Fase 2.2: StreamingQueueBatcher NO debe duplicar la tarjeta de Fase 2.2 cuando
     //    `emitSDLCProgress` envía el cierre con etiqueta sin `[Skill: ...]` o con sufijo `— Ajuste Requerido`,
-    //    pero SÍ debe sellar al cambiar de fase (2.1 -> 2.2) o de componente (comp_a -> comp_b).
+    //    pero SÍ debe crear tarjetas separadas al cambiar de fase (2.1 -> 2.2) o de componente (comp_a -> comp_b).
     assert.strictEqual(
       normalizeStreamingPhaseKey(
         'Fase 2.2: Validación Gatekeeper — comp_orders [Skill: Gatekeeper de Arquitectura Empresarial]',
@@ -653,19 +674,19 @@ assert.strictEqual(
     batcher.enqueue({
       sessionId: 78,
       contentSoFar: '### 🛡️ Fase 2.2: Validación Gatekeeper — `comp_orders`\n- **Veredicto:** APROBADO',
-      delta: 'APROBADO',
+      delta: '',
       phase: 'Fase 2.2: Validación Gatekeeper — comp_orders [Skill: Gatekeeper de Arquitectura Empresarial]',
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      isFinal: true,
     })
-    batcher.flush()
     batcher.enqueue({
       sessionId: 78,
       contentSoFar: '### 🛡️ Fase 2.2: Validación Gatekeeper — `comp_orders`\n- **Veredicto:** APROBADO',
       delta: '',
       phase: 'Fase 2.2: Validación Gatekeeper (comp_orders)',
       sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      isFinal: true,
     })
-    batcher.flush()
     assert.strictEqual(
       scroll3.children.length,
       1,
@@ -673,8 +694,21 @@ assert.strictEqual(
     )
     assert.strictEqual(
       scroll3.querySelectorAll('[data-sealed-phase="true"]').length,
-      0,
-      'La burbuja de Fase 2.2 debe actualizarse in-place sin sellarse y duplicarse',
+      1,
+      'La tarjeta de Fase 2.2 debe actualizarse in-place como tarjeta completada sin duplicarse',
+    )
+    batcher.enqueue({
+      sessionId: 78,
+      contentSoFar: '### 🛡️ Fase 2.2: Validación Gatekeeper — `comp_payments`\n- **Veredicto:** APROBADO',
+      delta: '',
+      phase: 'Fase 2.2: Validación Gatekeeper (comp_payments)',
+      sdlcPhase: '2_TECHNICAL_DESIGN_GATE',
+      isFinal: true,
+    })
+    assert.strictEqual(
+      scroll3.children.length,
+      2,
+      'Un componente distinto debe pintar una nueva tarjeta completada',
     )
     batcher.stop()
   } finally {

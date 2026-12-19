@@ -562,8 +562,10 @@ export function enforceInputTokenLimit(
 
 /**
  * Core OpenAI-compatible SSE Streaming client reused from codereview-ai-assisted (`callSlmWithTools`).
- * Supports `<think>...</think>` reasoning blocks, `delta.reasoning_content`, incremental `tool_calls`,
- * inactivity timeouts, and `SlmConcurrencyGate`.
+ * Keeps HTTP SSE `stream: true` for inactivity timeouts and clean cancellation, while accumulating
+ * `<think>...</think>`, `delta.reasoning_content`, `delta.content`, and incremental `tool_calls`
+ * purely in memory. Optional `onThinking` / `onContentDelta` callbacks are invoked once only when
+ * the stream finishes, avoiding per-token UI/bridge flooding.
  */
 export async function streamChatCompletion(params: {
   scopeId?: string
@@ -942,13 +944,6 @@ export async function streamChatCompletion(params: {
             reasoningChars += closeIdx
             inThinkTag = false
             combined = combined.slice(closeIdx + 8)
-            if (onThinking) {
-              try {
-                void onThinking(accumulatedThought)
-              } catch {
-                // Ignore callback error
-              }
-            }
           } else {
             const possiblePartial = combined.match(/<\/t(?:h(?:i(?:n(?:k)?)?)?)?$/)
             if (possiblePartial && possiblePartial.index !== undefined) {
@@ -961,13 +956,6 @@ export async function streamChatCompletion(params: {
               accumulatedThought += combined
               reasoningChars += combined.length
               combined = ''
-            }
-            if (onThinking) {
-              try {
-                void onThinking(accumulatedThought)
-              } catch {
-                // Ignore callback error
-              }
             }
           }
         } else if (inToolCallTag) {
@@ -1044,13 +1032,6 @@ export async function streamChatCompletion(params: {
         if (typeof rawReasoning === 'string' && rawReasoning.length > 0) {
           accumulatedThought += rawReasoning
           reasoningChars += rawReasoning.length
-          if (onThinking) {
-            try {
-              void onThinking(accumulatedThought)
-            } catch {
-              // Ignore
-            }
-          }
         }
 
         if (Array.isArray(delta.tool_calls)) {
@@ -1063,13 +1044,6 @@ export async function streamChatCompletion(params: {
           const cleanDelta = processContentDelta(delta.content)
           if (cleanDelta.length > 0) {
             contentBuffer += cleanDelta
-            if (onContentDelta) {
-              try {
-                void onContentDelta(contentBuffer, cleanDelta)
-              } catch {
-                // Ignore
-              }
-            }
           }
         }
       }
@@ -1080,13 +1054,6 @@ export async function streamChatCompletion(params: {
         if (typeof rawReasoning === 'string' && rawReasoning.length > 0) {
           accumulatedThought += rawReasoning
           reasoningChars += rawReasoning.length
-          if (onThinking) {
-            try {
-              void onThinking(accumulatedThought)
-            } catch {
-              // Ignore
-            }
-          }
         }
 
         if (Array.isArray(message.tool_calls)) {
@@ -1099,13 +1066,6 @@ export async function streamChatCompletion(params: {
           const cleanContent = processContentDelta(message.content)
           if (cleanContent.length > 0) {
             contentBuffer += cleanContent
-            if (onContentDelta) {
-              try {
-                void onContentDelta(contentBuffer, cleanContent)
-              } catch {
-                // Ignore
-              }
-            }
           }
         }
       }
@@ -1196,6 +1156,22 @@ export async function streamChatCompletion(params: {
     // Asegurar que ningún bloque residual de <tool_call> contamine contentBuffer
     if (contentBuffer.includes('<tool_call>') || contentBuffer.includes('</tool_call>')) {
       contentBuffer = contentBuffer.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim()
+    }
+
+    // Política de acumulación en memoria: notificar callbacks opcionales únicamente al finalizar el streaming.
+    if (onThinking && accumulatedThought.length > 0) {
+      try {
+        void onThinking(accumulatedThought)
+      } catch {
+        // Ignore callback error
+      }
+    }
+    if (onContentDelta && contentBuffer.length > 0) {
+      try {
+        void onContentDelta(contentBuffer, contentBuffer)
+      } catch {
+        // Ignore callback error
+      }
     }
 
     const toolCalls: ParsedToolCall[] = [...toolCallsMap.entries()]
@@ -1736,7 +1712,6 @@ export async function procesarNodoScope(
         tools: stableScopeTools,
         toolChoice: 'required',
         concurrencyGate: context.concurrencyGate,
-        onThinking: context.onThinking,
         signal: context.signal,
       })
 

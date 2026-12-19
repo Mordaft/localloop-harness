@@ -455,14 +455,6 @@ export async function streamLlmPhase(params: {
       phase: 'thinking',
       sdlcPhase,
     })
-    callbacks.onStreamChunk?.({
-      sessionId,
-      contentSoFar: '',
-      delta: '',
-      thought: `Analizando ${phaseName} con ${effectiveLlm.model}...`,
-      phase: phaseName,
-      sdlcPhase,
-    })
   }
 
   let accumulatedContent = ''
@@ -502,19 +494,14 @@ export async function streamLlmPhase(params: {
     return subagentPool
   }
 
-  const composeStreamContent = (currentIterContent: string): string => {
-    const trimmedCurrent = currentIterContent.trim()
-    if (completedIterationContents.length === 0) {
-      return trimmedCurrent ? currentIterContent : accumulatedContent
-    }
-    if (!trimmedCurrent) {
-      return completedIterationContents.join('\n\n')
-    }
-    const lastSaved = completedIterationContents[completedIterationContents.length - 1]
-    if (trimmedCurrent === lastSaved || lastSaved.includes(trimmedCurrent)) {
-      return completedIterationContents.join('\n\n')
-    }
-    return [...completedIterationContents, currentIterContent].join('\n\n')
+  const appendAccumulatedThought = (rawThought: string): void => {
+    const trimmed = rawThought.trim()
+    if (!trimmed) return
+    accumulatedThought = accumulatedThought
+      ? (accumulatedThought.includes(trimmed)
+          ? accumulatedThought
+          : `${accumulatedThought}\n\n${trimmed}`)
+      : trimmed
   }
 
   try {
@@ -577,53 +564,6 @@ export async function streamLlmPhase(params: {
         messages: conversationMessages,
         tools: publishedTools,
         toolChoice: effectiveToolChoice,
-        onThinking: (thought) => {
-          accumulatedThought = thought
-          if (sessionId) {
-            callbacks?.onThinking?.({
-              sessionId,
-              thought,
-              phase: 'thinking',
-              sdlcPhase,
-            })
-            const currentPrompt = totalPhasePromptTokens || Math.max(1, Math.ceil((enrichedSystemPrompt.length + userPrompt.length) / 4))
-            const currentCompletion = totalPhaseCompletionTokens + Math.max(1, Math.ceil((accumulatedContent.length + accumulatedThought.length) / 4))
-            callbacks?.onStreamChunk?.({
-              sessionId,
-              contentSoFar: accumulatedContent,
-              delta: '',
-              thought,
-              phase: phaseName,
-              sdlcPhase,
-              tokenUsage: {
-                promptTokens: currentPrompt,
-                completionTokens: currentCompletion,
-                totalTokens: currentPrompt + currentCompletion,
-              },
-            })
-          }
-        },
-        onContentDelta: (contentSoFar, delta) => {
-          const composed = composeStreamContent(contentSoFar)
-          accumulatedContent = composed
-          if (sessionId && composed.trim().length > 0) {
-            const currentPrompt = totalPhasePromptTokens || Math.max(1, Math.ceil((enrichedSystemPrompt.length + userPrompt.length) / 4))
-            const currentCompletion = totalPhaseCompletionTokens + Math.max(1, Math.ceil((composed.length + accumulatedThought.length) / 4))
-            callbacks?.onStreamChunk?.({
-              sessionId,
-              contentSoFar: composed,
-              delta,
-              thought: accumulatedThought,
-              phase: phaseName,
-              sdlcPhase,
-              tokenUsage: {
-                promptTokens: currentPrompt,
-                completionTokens: currentCompletion,
-                totalTokens: currentPrompt + currentCompletion,
-              },
-            })
-          }
-        },
         signal: callbacks?.signal,
         requestTimeoutMs: phaseRequestTimeoutMs,
       })
@@ -639,13 +579,7 @@ export async function streamLlmPhase(params: {
         }
         accumulatedContent = completedIterationContents.join('\n\n')
       }
-      if (response.thoughtBuffer.trim().length > 0) {
-        accumulatedThought = accumulatedThought
-          ? (accumulatedThought.includes(response.thoughtBuffer.trim())
-            ? accumulatedThought
-            : `${accumulatedThought}\n\n${response.thoughtBuffer.trim()}`)
-          : response.thoughtBuffer.trim()
-      }
+      appendAccumulatedThought(response.thoughtBuffer)
 
       if (!response.toolCalls || response.toolCalls.length === 0) {
         const currentPool = getActiveSubagentPool()
@@ -1381,37 +1315,12 @@ export async function streamLlmPhase(params: {
         messages: conversationMessages,
         tools: useStableToolCatalog ? publishedTools : [],
         toolChoice: 'none',
-        onThinking: (thought) => {
-          accumulatedThought = thought
-          if (sessionId) {
-            callbacks?.onThinking?.({
-              sessionId,
-              thought,
-              phase: 'thinking',
-              sdlcPhase,
-            })
-          }
-        },
-        onContentDelta: (contentSoFar, delta) => {
-          if (contentSoFar.trim().length > priorAccumulated.trim().length) {
-            accumulatedContent = contentSoFar
-          }
-          if (sessionId && contentSoFar.trim().length > 0) {
-            callbacks?.onStreamChunk?.({
-              sessionId,
-              contentSoFar: accumulatedContent,
-              delta,
-              thought: accumulatedThought,
-              phase: phaseName,
-              sdlcPhase,
-            })
-          }
-        },
         signal: callbacks?.signal,
         requestTimeoutMs: phaseRequestTimeoutMs,
       })
       totalPhasePromptTokens += synthResponse.promptTokens || 0
       totalPhaseCompletionTokens += synthResponse.completionTokens || 0
+      appendAccumulatedThought(synthResponse.thoughtBuffer)
       if (synthResponse.contentBuffer.trim().length > priorAccumulated.trim().length) {
         accumulatedContent = synthResponse.contentBuffer.trim()
       } else {
@@ -1443,32 +1352,10 @@ export async function streamLlmPhase(params: {
             messages: conversationMessages,
             tools: useStableToolCatalog ? publishedTools : [],
             toolChoice: 'none',
-            onThinking: (thought) => {
-              accumulatedThought = thought
-              if (sessionId) {
-                callbacks?.onThinking?.({
-                  sessionId,
-                  thought,
-                  phase: 'thinking',
-                  sdlcPhase,
-                })
-              }
-            },
-            onContentDelta: (contentSoFar, delta) => {
-              if (sessionId && contentSoFar.trim().length > 0) {
-                callbacks?.onStreamChunk?.({
-                  sessionId,
-                  contentSoFar,
-                  delta,
-                  thought: accumulatedThought,
-                  phase: phaseName,
-                  sdlcPhase,
-                })
-              }
-            },
             signal: callbacks?.signal,
             requestTimeoutMs: phaseRequestTimeoutMs,
           })
+          appendAccumulatedThought(correctedResp.thoughtBuffer)
           const correctedTrimmed = correctedResp.contentBuffer.trim()
           const minAcceptableLen = Math.min(200, Math.floor(content.length * 0.35))
           if (correctedTrimmed.length >= minAcceptableLen) {
@@ -1555,28 +1442,6 @@ export async function streamLlmPhase(params: {
   const fallbackPromptTokens = Math.max(1, Math.ceil((enrichedSystemPrompt.length + userPrompt.length) / 4))
   const fallbackCompletionTokens = Math.max(1, Math.ceil((fallback.content.length + (fallback.thought?.length || 0)) / 4))
   const fallbackTotalTokens = fallbackPromptTokens + fallbackCompletionTokens
-
-  if (sessionId && callbacks?.onStreamChunk) {
-    const lines = fallback.content.split('\n')
-    let current = ''
-    for (const line of lines) {
-      current += (current ? '\n' : '') + line
-      callbacks.onStreamChunk({
-        sessionId,
-        contentSoFar: current,
-        delta: line + '\n',
-        thought: fallback.thought,
-        phase: phaseName,
-        sdlcPhase,
-        tokenUsage: {
-          promptTokens: fallbackPromptTokens,
-          completionTokens: Math.max(1, Math.ceil(current.length / 4)),
-          totalTokens: fallbackPromptTokens + Math.max(1, Math.ceil(current.length / 4)),
-        },
-      })
-      await new Promise((r) => setTimeout(r, 20))
-    }
-  }
 
   if (sessionId) {
     try {

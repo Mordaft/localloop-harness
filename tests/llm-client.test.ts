@@ -350,6 +350,80 @@ async function runTests() {
     assert.equal(trimmedIter3.messages[3].tool_call_id, 'c2')
   }
 
+  // Test 8: Política de acumulación en memoria durante streaming SSE (stream: true):
+  // Los chunks intermedios de reasoning_content y content solo se acumulan en memoria y
+  // nunca disparan callbacks por token; onThinking / onContentDelta solo se invocan al finalizar el stream.
+  {
+    const encoder = new TextEncoder()
+    let streamClosed = false
+    let capturedRequestBody: Record<string, unknown> | null = null
+    const thinkingEvents: Array<{ thought: string; afterClose: boolean }> = []
+    const contentEvents: Array<{ content: string; delta: string; afterClose: boolean }> = []
+
+    const multiChunkStream = new ReadableStream({
+      async start(controller) {
+        const sseLines = [
+          'data: {"choices":[{"delta":{"reasoning_content":"Paso 1. "}}]}\n\n',
+          'data: {"choices":[{"delta":{"reasoning_content":"Paso 2."}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"Hola "}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"mundo "}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"cloud!"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ]
+        for (const chunk of sseLines) {
+          controller.enqueue(encoder.encode(chunk))
+          await new Promise((r) => setTimeout(r, 5))
+        }
+        streamClosed = true
+        controller.close()
+      },
+    })
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (typeof init?.body === 'string') {
+        capturedRequestBody = JSON.parse(init.body) as Record<string, unknown>
+      }
+      return new Response(multiChunkStream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }) as typeof fetch
+
+    try {
+      const res = await streamChatCompletion({
+        scopeId: 'test_memory_only_stream',
+        messages: [{ role: 'user', content: 'Saluda en streaming' }],
+        onThinking: (thought) => {
+          thinkingEvents.push({ thought, afterClose: streamClosed })
+        },
+        onContentDelta: (content, delta) => {
+          contentEvents.push({ content, delta, afterClose: streamClosed })
+        },
+      })
+
+      assert.equal(capturedRequestBody?.stream, true, 'Debe mantener stream: true en la petición HTTP')
+      assert.equal(res.thoughtBuffer, 'Paso 1. Paso 2.')
+      assert.equal(res.contentBuffer, 'Hola mundo cloud!')
+      assert.equal(
+        thinkingEvents.length,
+        1,
+        'onThinking solo debe invocarse UNA vez al concluir el stream (nunca por cada token intermedio)',
+      )
+      assert.equal(thinkingEvents[0].afterClose, true, 'onThinking debe ejecutarse solo tras cerrarse el stream')
+      assert.equal(thinkingEvents[0].thought, 'Paso 1. Paso 2.')
+      assert.equal(
+        contentEvents.length,
+        1,
+        'onContentDelta solo debe invocarse UNA vez al concluir el stream (nunca por cada token intermedio)',
+      )
+      assert.equal(contentEvents[0].afterClose, true, 'onContentDelta debe ejecutarse solo tras cerrarse el stream')
+      assert.equal(contentEvents[0].content, 'Hola mundo cloud!')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
   console.log('✓ Todas las pruebas de Cliente LLM pasaron exitosamente.')
 }
 
