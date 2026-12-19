@@ -17,8 +17,10 @@ import {
   defaultCodingLlmConfig,
   getLlmConfig,
   getRecommendedTemperatureForThinking,
+  isCloudLlmUrl,
   saveLlmConfig,
   testLlmConnection,
+  validateLlmBaseUrl,
 } from '../llm/llm-config'
 import {
   analyzeAndAssignMcpCapabilities,
@@ -41,10 +43,21 @@ import { applyPwaUpdate, checkForPwaUpdates, isPwaUpdateReady } from '../pwa-upd
 import { syncWorkerEnvironment } from '../worker/agent-bridge'
 import { bindLangToggle, renderLangToggle, renderSidebar, toggleTheme } from './shared'
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
 export async function renderSettingsScreen(root: HTMLElement, rerender: () => void): Promise<void> {
   let config = getLlmConfig()
   let codingConfig = config.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: config.baseUrl }
   const isCodingEnabled = Boolean(codingConfig.enabled)
+  const isApiKeyEnabled = Boolean(config.useApiKey)
+  const hasSessionApiKey = Boolean(config.useApiKey && config.apiKey)
+  const isPrimaryCloud = isCloudLlmUrl(config.baseUrl)
   const brand = getBrandConfig()
   const mcpServers = await listMcpServers()
   const i18n = t()
@@ -127,25 +140,123 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
           <form id="llm-settings-form" class="space-y-6">
             <!-- 1. OpenAI-Compatible Runtime -->
             <section class="rounded-2xl border border-border-default bg-bg-card p-6">
-              <div class="mb-5 border-b border-border-subtle pb-4">
-                <p class="text-xs uppercase tracking-widest text-primary">${i18n.settings.connEyebrow}</p>
-                <h2 class="mt-1 font-display text-lg font-bold text-text-primary">${i18n.settings.connTitle}</h2>
-                <p class="mt-0.5 text-xs text-text-muted">${i18n.settings.connDesc}</p>
+              <div class="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-border-subtle pb-4">
+                <div>
+                  <p class="text-xs uppercase tracking-widest text-primary">${i18n.settings.connEyebrow}</p>
+                  <h2 class="mt-1 font-display text-lg font-bold text-text-primary">${i18n.settings.connTitle}</h2>
+                  <p class="mt-0.5 text-xs text-text-muted">${i18n.settings.connDesc}</p>
+                </div>
+                <span id="primary-endpoint-badge" class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${isPrimaryCloud ? 'bg-sky-500/15 text-sky-400' : 'bg-slate-500/15 text-text-muted'}">
+                  ${isPrimaryCloud ? heroIcon('cloud', 'h-3.5 w-3.5') : heroIcon('cpu-chip', 'h-3.5 w-3.5')}
+                  <span>${isPrimaryCloud ? i18n.settings.endpointBadgeCloud : i18n.settings.endpointBadgeLocal}</span>
+                </span>
               </div>
 
               <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
                 <div class="md:col-span-2">
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="runtimeUrl">${i18n.settings.runtimeUrlLabel}</label>
-                  <input id="runtimeUrl" name="runtimeUrl" value="${config.baseUrl}" placeholder="http://127.0.0.1:1234/v1" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary" required />
-                  <p class="mt-1 text-[11px] text-text-muted">${i18n.settings.runtimeUrlHint}</p>
+                  <input
+                    id="runtimeUrl"
+                    name="runtimeUrl"
+                    type="url"
+                    value="${escapeHtmlAttr(config.baseUrl)}"
+                    placeholder="${escapeHtmlAttr(i18n.settings.runtimeUrlPlaceholder)}"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="runtime-url-hint"
+                    class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary"
+                    required
+                  />
+                  <p id="runtime-url-hint" class="mt-1 text-[11px] text-text-muted">${i18n.settings.runtimeUrlHint}</p>
+                </div>
+
+                <div class="md:col-span-2 space-y-3">
+                  <label class="flex cursor-pointer items-start gap-3 rounded-xl border border-border-default bg-bg-app p-3.5 transition hover:border-primary/40">
+                    <input
+                      id="useApiKey"
+                      name="useApiKey"
+                      type="checkbox"
+                      aria-expanded="${isApiKeyEnabled ? 'true' : 'false'}"
+                      aria-controls="api-key-fields"
+                      ${isApiKeyEnabled ? 'checked' : ''}
+                      class="mt-0.5 h-4 w-4 rounded border-border-default text-primary focus:ring-primary"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-text-primary">
+                          ${heroIcon('key', 'h-3.5 w-3.5 text-primary')}
+                          <span>${i18n.settings.useApiKeyLabel}</span>
+                        </span>
+                        <span id="api-key-session-badge" class="${isApiKeyEnabled ? 'inline-flex' : 'hidden'} items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${hasSessionApiKey ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}">
+                          ${hasSessionApiKey ? `● ${i18n.settings.apiKeyStatusActive}` : `○ ${i18n.settings.apiKeyStatusRequired}`}
+                        </span>
+                      </div>
+                      <span class="mt-0.5 block text-[11px] text-text-muted">${i18n.settings.useApiKeyHint}</span>
+                    </div>
+                  </label>
+
+                  <div id="api-key-fields" class="${isApiKeyEnabled ? '' : 'hidden'} rounded-xl border border-border-default bg-bg-app/60 p-4">
+                    <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="apiKey">
+                      ${i18n.settings.apiKeyLabel}
+                    </label>
+                    <div class="flex items-center gap-2">
+                      <input
+                        id="apiKey"
+                        name="apiKey"
+                        type="password"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-lpignore="true"
+                        data-1p-ignore="true"
+                        placeholder="${escapeHtmlAttr(i18n.settings.apiKeyPlaceholder)}"
+                        aria-describedby="api-key-hint"
+                        class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 font-mono text-sm text-text-primary outline-none transition focus:border-primary"
+                        ${isApiKeyEnabled ? 'required' : ''}
+                      />
+                      <button
+                        type="button"
+                        id="toggle-api-key-visibility"
+                        aria-pressed="false"
+                        aria-label="${escapeHtmlAttr(i18n.settings.apiKeyShowLabel)}"
+                        aria-describedby="api-key-visibility-warning"
+                        title="${escapeHtmlAttr(i18n.settings.apiKeyShowLabel)}"
+                        class="inline-flex shrink-0 items-center justify-center rounded-lg border border-border-default bg-bg-app p-2.5 text-text-secondary transition hover:border-primary/40 hover:bg-bg-elevated hover:text-text-primary"
+                      >
+                        <span data-eye-show>${heroIcon('eye', 'h-4 w-4')}</span>
+                        <span data-eye-hide class="hidden">${heroIcon('eye-slash', 'h-4 w-4')}</span>
+                      </button>
+                      <span id="api-key-visibility-warning" class="sr-only">${i18n.settings.apiKeyRevealWarning}</span>
+                    </div>
+                    <p id="api-key-hint" class="mt-1.5 flex items-start gap-1.5 text-[11px] text-text-muted">
+                      <span class="mt-0.5 shrink-0 text-primary">${heroIcon('lock-closed', 'h-3.5 w-3.5')}</span>
+                      <span>${i18n.settings.apiKeyHint}</span>
+                    </p>
+                  </div>
                 </div>
 
                 <div class="md:col-span-2">
                   <label class="mb-1.5 block text-xs font-medium text-text-secondary" for="model">${i18n.settings.modelLabel}</label>
                   <div class="flex items-center gap-2">
-                    <select id="model" name="model" class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary" required>
-                      <option value="${config.model}" selected>${config.model}</option>
-                    </select>
+                    <input
+                      id="model"
+                      name="model"
+                      type="text"
+                      list="primary-models-list"
+                      value="${escapeHtmlAttr(config.model)}"
+                      placeholder="${escapeHtmlAttr(i18n.settings.modelPlaceholder)}"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      aria-describedby="model-hint"
+                      class="w-full rounded-lg border border-border-default bg-bg-app px-3.5 py-2.5 text-sm text-text-primary outline-none transition focus:border-primary"
+                      required
+                    />
+                    <datalist id="primary-models-list">
+                      <option value="${escapeHtmlAttr(config.model)}"></option>
+                    </datalist>
                     <button type="button" id="refresh-models-btn" class="inline-flex shrink-0 items-center justify-center rounded-lg border border-border-default bg-bg-app p-2.5 text-text-secondary transition hover:border-primary/40 hover:bg-bg-elevated hover:text-text-primary" title="${i18n.settings.refreshModelsTitle}">
                       ${heroIcon('arrow-path', 'h-4 w-4')}
                     </button>
@@ -599,7 +710,14 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   root.querySelector<HTMLButtonElement>('#theme-toggle')?.addEventListener('click', toggleTheme)
 
   const runtimeUrlInput = root.querySelector<HTMLInputElement>('#runtimeUrl')!
-  const modelSelect = root.querySelector<HTMLSelectElement>('#model')!
+  const primaryEndpointBadge = root.querySelector<HTMLElement>('#primary-endpoint-badge')
+  const useApiKeyCheckbox = root.querySelector<HTMLInputElement>('#useApiKey')
+  const apiKeyFieldsContainer = root.querySelector<HTMLElement>('#api-key-fields')
+  const apiKeySessionBadge = root.querySelector<HTMLElement>('#api-key-session-badge')
+  const apiKeyInput = root.querySelector<HTMLInputElement>('#apiKey')
+  const toggleApiKeyVisibilityBtn = root.querySelector<HTMLButtonElement>('#toggle-api-key-visibility')
+  const modelInput = root.querySelector<HTMLInputElement>('#model')!
+  const modelsDatalist = root.querySelector<HTMLDataListElement>('#primary-models-list')
   const modelHint = root.querySelector<HTMLElement>('#model-hint')!
   const primaryEnableThinkingSelect = root.querySelector<HTMLSelectElement>('#enableThinking')
   const primaryTemperatureInput = root.querySelector<HTMLInputElement>('#temperature')
@@ -620,19 +738,114 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
   const testLlmStatus = root.querySelector<HTMLElement>('#test-llm-status')
   const saveBtnHeader = root.querySelector<HTMLButtonElement>('#save-llm-btn-header')
 
+  // Asignar el valor en memoria mediante propiedad DOM (nunca en atributos HTML/innerHTML)
+  if (apiKeyInput && config.useApiKey && config.apiKey) {
+    apiKeyInput.value = config.apiKey
+  }
+
+  function setApiKeyMasked(masked: boolean) {
+    if (!apiKeyInput || !toggleApiKeyVisibilityBtn) return
+    apiKeyInput.type = masked ? 'password' : 'text'
+    toggleApiKeyVisibilityBtn.setAttribute('aria-pressed', masked ? 'false' : 'true')
+    const label = masked ? i18n.settings.apiKeyShowLabel : i18n.settings.apiKeyHideLabel
+    toggleApiKeyVisibilityBtn.setAttribute('aria-label', label)
+    toggleApiKeyVisibilityBtn.title = label
+    toggleApiKeyVisibilityBtn.querySelector<HTMLElement>('[data-eye-show]')?.classList.toggle('hidden', !masked)
+    toggleApiKeyVisibilityBtn.querySelector<HTMLElement>('[data-eye-hide]')?.classList.toggle('hidden', masked)
+  }
+
+  function updatePrimaryEndpointBadge(rawUrl: string) {
+    if (!primaryEndpointBadge) return
+    const isCloud = isCloudLlmUrl(rawUrl)
+    primaryEndpointBadge.className = `inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+      isCloud ? 'bg-sky-500/15 text-sky-400' : 'bg-slate-500/15 text-text-muted'
+    }`
+    primaryEndpointBadge.innerHTML = `${isCloud ? heroIcon('cloud', 'h-3.5 w-3.5') : heroIcon('cpu-chip', 'h-3.5 w-3.5')}<span>${isCloud ? i18n.settings.endpointBadgeCloud : i18n.settings.endpointBadgeLocal}</span>`
+  }
+
+  function updateApiKeySessionBadge(enabled: boolean, hasValue: boolean) {
+    if (!apiKeySessionBadge) return
+    apiKeySessionBadge.className = `${enabled ? 'inline-flex' : 'hidden'} items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+      hasValue ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'
+    }`
+    apiKeySessionBadge.textContent = hasValue
+      ? `● ${i18n.settings.apiKeyStatusActive}`
+      : `○ ${i18n.settings.apiKeyStatusRequired}`
+  }
+
+  runtimeUrlInput.addEventListener('input', () => {
+    runtimeUrlInput.setCustomValidity('')
+    runtimeUrlInput.removeAttribute('aria-invalid')
+    updatePrimaryEndpointBadge(runtimeUrlInput.value)
+  })
+
+  runtimeUrlInput.addEventListener('blur', () => {
+    const val = runtimeUrlInput.value.trim()
+    if (!val) return
+    try {
+      validateLlmBaseUrl(val)
+      runtimeUrlInput.setCustomValidity('')
+      runtimeUrlInput.removeAttribute('aria-invalid')
+    } catch (err) {
+      runtimeUrlInput.setCustomValidity(err instanceof Error ? err.message : i18n.settings.errorSave)
+      runtimeUrlInput.setAttribute('aria-invalid', 'true')
+    }
+  })
+
+  useApiKeyCheckbox?.addEventListener('change', () => {
+    const enabled = Boolean(useApiKeyCheckbox.checked)
+    useApiKeyCheckbox.setAttribute('aria-expanded', enabled ? 'true' : 'false')
+    apiKeyFieldsContainer?.classList.toggle('hidden', !enabled)
+    if (apiKeyInput) {
+      apiKeyInput.required = enabled
+      apiKeyInput.setCustomValidity('')
+      apiKeyInput.removeAttribute('aria-invalid')
+      if (!enabled) {
+        apiKeyInput.value = ''
+        setApiKeyMasked(true)
+      }
+    }
+    updateApiKeySessionBadge(enabled, Boolean(apiKeyInput?.value.trim()))
+  })
+
+  apiKeyInput?.addEventListener('input', () => {
+    apiKeyInput.setCustomValidity('')
+    apiKeyInput.removeAttribute('aria-invalid')
+  })
+
+  toggleApiKeyVisibilityBtn?.addEventListener('click', () => {
+    if (!apiKeyInput) return
+    setApiKeyMasked(apiKeyInput.type !== 'password')
+  })
+
   async function populateModelsList(selectedModel?: string) {
     const url = runtimeUrlInput.value.trim()
     if (!url) return
+    const useKey = Boolean(useApiKeyCheckbox?.checked)
+    const currentKey = useKey ? (apiKeyInput?.value.trim() ?? '') : ''
+    if (useKey && !currentKey) {
+      modelHint.textContent = i18n.settings.apiKeyRequiredToLoadModels
+      return
+    }
     modelHint.textContent = i18n.settings.loadingModels
     try {
-      const res = await testLlmConnection({ baseUrl: url })
-      const availableModels = (res.data ?? []).map((item) => item.id)
-      const currentVal = selectedModel ?? (modelSelect.value || config.model)
+      const res = await testLlmConnection({
+        baseUrl: url,
+        useApiKey: useKey,
+        apiKey: currentKey || undefined,
+      })
+      const availableModels = (res.data ?? []).map((item) => item.id).filter(Boolean)
+      const currentVal = selectedModel ?? (modelInput.value.trim() || config.model)
       const models = availableModels.length > 0 ? [...availableModels] : [currentVal]
-      if (!models.includes(currentVal)) models.unshift(currentVal)
-      modelSelect.innerHTML = models
-        .map((m: string) => `<option value="${m}" ${m === currentVal ? 'selected' : ''}>${m}</option>`)
-        .join('')
+      if (currentVal && !models.includes(currentVal)) models.unshift(currentVal)
+      if (modelsDatalist) {
+        modelsDatalist.innerHTML = models
+          .map((m: string) => `<option value="${escapeHtmlAttr(m)}"></option>`)
+          .join('')
+      }
+      if (!modelInput.value.trim() && models.length > 0) {
+        modelInput.value = models[0]
+      }
       modelHint.textContent = formatText(i18n.settings.modelsAvailable, {
         count: availableModels.length,
       })
@@ -768,6 +981,9 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
       return
     }
 
+    const useKey = Boolean(useApiKeyCheckbox?.checked)
+    const currentKey = useKey ? (apiKeyInput?.value.trim() ?? '') : ''
+
     if (testLlmBtn) testLlmBtn.disabled = true
     if (testLlmStatus) {
       testLlmStatus.textContent = i18n.settings.testConnectionTesting
@@ -775,7 +991,11 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
     }
 
     try {
-      const res = await testLlmConnection({ baseUrl: url })
+      const res = await testLlmConnection({
+        baseUrl: url,
+        useApiKey: useKey,
+        apiKey: currentKey || undefined,
+      })
       const count = res.data?.length ?? 0
       if (testLlmStatus) {
         testLlmStatus.textContent = formatText(i18n.settings.testConnectionSuccess, { count })
@@ -830,9 +1050,13 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
       return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback
     }
     try {
+      const useApiKey = fd.get('useApiKey') === 'on'
+      const rawApiKey = useApiKey ? String(fd.get('apiKey') ?? '') : undefined
       const saved = saveLlmConfig({
         baseUrl: String(fd.get('runtimeUrl') ?? config.baseUrl),
         model: String(fd.get('model') ?? config.model),
+        useApiKey,
+        apiKey: rawApiKey,
         enableThinking: fd.get('enableThinking') !== 'false',
         renderThinking: fd.get('renderThinking') === 'true',
         supportsVision:
@@ -867,6 +1091,15 @@ export async function renderSettingsScreen(root: HTMLElement, rerender: () => vo
       })
       config = saved
       codingConfig = saved.codingModel ?? { ...defaultCodingLlmConfig, baseUrl: saved.baseUrl }
+      updatePrimaryEndpointBadge(saved.baseUrl)
+      updateApiKeySessionBadge(Boolean(saved.useApiKey), Boolean(saved.apiKey))
+      root
+        .querySelector<HTMLElement>('#sidebar-settings-apikey-dot')
+        ?.classList.toggle('hidden', !(saved.useApiKey && !saved.apiKey))
+      setApiKeyMasked(true)
+      if (!saved.useApiKey && apiKeyInput) {
+        apiKeyInput.value = ''
+      }
       if (codingMaxTokensInput && codingConfig.maxTokens) {
         codingMaxTokensInput.value = String(codingConfig.maxTokens)
       }

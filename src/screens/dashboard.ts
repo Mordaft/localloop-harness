@@ -24,7 +24,7 @@ import {
   runAgentSessionTurn,
   syncWorkerEnvironment,
 } from '../worker/agent-bridge'
-import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleTheme } from './shared'
+import { bindLangToggle, renderLangToggle, renderMissingApiKeyBanner, renderSidebar, statusClass, toggleTheme } from './shared'
 
 type SessionTab = 'active' | 'completed'
 let currentTab: SessionTab = 'active'
@@ -220,6 +220,7 @@ export async function renderSessionsDashboard(root: HTMLElement, rerender: () =>
         </header>
 
         <main class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-8 py-7">
+          ${renderMissingApiKeyBanner()}
           <section class="rounded-2xl border border-primary/25 bg-gradient-to-r from-primary/10 via-bg-card to-accent/10 p-6">
             <h2 class="font-display text-xl font-bold text-text-primary">${i18n.sessions.heroTitle}</h2>
             <p class="mt-1 max-w-3xl text-sm text-text-secondary">${i18n.sessions.heroSubtitle}</p>

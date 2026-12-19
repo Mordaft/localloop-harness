@@ -145,8 +145,26 @@ export interface TranslationDictionary {
     connTitle: string
     connDesc: string
     runtimeUrlLabel: string
+    runtimeUrlPlaceholder: string
     runtimeUrlHint: string
+    endpointBadgeLocal: string
+    endpointBadgeCloud: string
     modelLabel: string
+    modelPlaceholder: string
+    useApiKeyLabel: string
+    useApiKeyHint: string
+    apiKeyLabel: string
+    apiKeyPlaceholder: string
+    apiKeyHint: string
+    apiKeyStatusActive: string
+    apiKeyStatusRequired: string
+    apiKeyShowLabel: string
+    apiKeyHideLabel: string
+    apiKeyRevealWarning: string
+    apiKeyRequiredToLoadModels: string
+    apiKeyBannerTitle: string
+    apiKeyBannerDesc: string
+    apiKeyBannerAction: string
     refreshModelsTitle: string
     loadingModels: string
     modelsAvailable: string

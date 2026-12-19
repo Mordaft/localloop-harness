@@ -32,7 +32,7 @@ import {
   syncWorkerEnvironment,
   type AgentStreamChunkEvent,
 } from '../worker/agent-bridge'
-import { bindLangToggle, renderLangToggle, renderSidebar, statusClass, toggleTheme } from './shared'
+import { bindLangToggle, renderLangToggle, renderMissingApiKeyBanner, renderSidebar, statusClass, toggleTheme } from './shared'
 import type { Phase0DesignDocument, Phase0ThreeStepData, SdlcPhase, SolutionComponentMapping } from '../agent/sdlc-state'
 import {
   ARCHITECTURE_STANDARDS,
@@ -2154,6 +2154,7 @@ async function renderWorkspaceScreenImpl(
 
         <!-- Sub-header: Contexto & Stepper de Fases SDLC Progresivo Dinámico -->
         <div class="border-b border-border-default bg-bg-app px-8 py-3 space-y-2">
+          ${renderMissingApiKeyBanner()}
           <div class="flex flex-wrap items-center justify-between gap-3">
             <p class="text-xs text-text-muted font-medium truncate">
               ${escapeHtml(session.goal || 'Ciclo de Vida de Software Guiado por Árbol de Habilidades y Arquitectura Empresarial')}

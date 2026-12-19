@@ -608,6 +608,11 @@ export async function streamChatCompletion(params: {
 
   try {
     const config = resolveEffectiveLlmConfig(requestedProfile)
+    if (config.useApiKey && !config.apiKey) {
+      throw new Error(
+        'El modelo principal requiere una API Key para esta sesión. Ve a Configuración para introducirla de nuevo.',
+      )
+    }
     const maxInputTokens = config.maxTokens
     const startedAt = performance.now()
     const hasTools = Boolean(tools && tools.length > 0)
@@ -646,6 +651,8 @@ export async function streamChatCompletion(params: {
       modelProfile: config.profile,
       model: config.model,
       baseUrl: config.baseUrl,
+      isCloudApi: config.isCloudApi,
+      hasAuth: Boolean(config.useApiKey && config.apiKey),
       temperature: config.temperature ?? 'runtime-default',
       maxInputTokens,
       promptChars,
@@ -659,6 +666,8 @@ export async function streamChatCompletion(params: {
 
     // No enviar `max_tokens` ni `max_completion_tokens`: los límites de tokens aplican
     // únicamente a la entrada para evitar truncar código o respuestas válidas del modelo.
+    // Para APIs cloud HTTPS se envían únicamente campos estándar OpenAI Chat Completions,
+    // omitiendo extensiones locales (llama.cpp/vLLM) que provocan HTTP 400 en proveedores cloud.
     const buildRequestBody = (msgs: ChatMessage[]): Record<string, unknown> => {
       const body: Record<string, unknown> = {
         model: config.model,
@@ -666,11 +675,15 @@ export async function streamChatCompletion(params: {
           ? { temperature: config.temperature }
           : {}),
         stream: true,
-        cache_prompt: true,
-        ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
-        chat_template_kwargs: {
-          enable_thinking: config.enableThinking,
-        },
+        ...(!config.isCloudApi
+          ? {
+              cache_prompt: true,
+              ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
+              chat_template_kwargs: {
+                enable_thinking: config.enableThinking,
+              },
+            }
+          : {}),
         messages: msgs,
       }
       if (hasTools) {
@@ -680,10 +693,15 @@ export async function streamChatCompletion(params: {
       return body
     }
 
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(config.useApiKey && config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+    }
+
     const endpointUrl = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`
     let response = await fetch(endpointUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: requestHeaders,
       signal: requestAbortController.signal,
       body: JSON.stringify(buildRequestBody(finalMessages)),
     })
@@ -712,7 +730,7 @@ export async function streamChatCompletion(params: {
           resetInactivityTimer()
           response = await fetch(endpointUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: requestHeaders,
             signal: requestAbortController.signal,
             body: JSON.stringify(buildRequestBody(finalMessages)),
           })
@@ -729,6 +747,11 @@ export async function streamChatCompletion(params: {
           status: response.status,
           errorDetail: errorDetail.slice(0, 400),
         })
+        if (response.status === 401 || response.status === 403) {
+          throw new Error(
+            `El runtime LLM respondió ${response.status} (acceso no autorizado: verifica tu API Key)${errorDetail ? `: ${errorDetail.slice(0, 200)}` : '.'}`,
+          )
+        }
         throw new Error(
           `El runtime LLM respondió ${response.status}${errorDetail ? `: ${errorDetail.slice(0, 200)}` : '.'}`,
         )

@@ -56,6 +56,13 @@ export interface CodingLlmConfig {
 export interface LlmConfig {
   baseUrl: string
   model: string
+  /** Habilita autenticación opcional mediante API Key para el modelo principal (retenida solo en memoria). */
+  useApiKey?: boolean
+  /**
+   * API Key confidencial (Bearer token) del modelo principal.
+   * NUNCA se persiste en localStorage, sessionStorage ni IndexedDB; solo se retiene en memoria durante la sesión.
+   */
+  apiKey?: string
   /**
    * Temperatura del modelo principal.
    * Por defecto `0.6` cuando `enableThinking` es `true` o `0.2` cuando es `false`.
@@ -92,6 +99,11 @@ export interface ResolvedLlmEndpointConfig {
   usesDedicatedCodingModel: boolean
   baseUrl: string
   model: string
+  useApiKey: boolean
+  /** Solo se adjunta cuando se usa el modelo principal (nunca hacia un codingModel dedicado). */
+  apiKey?: string
+  /** Indica si el endpoint apunta a una API cloud pública sobre HTTPS. */
+  isCloudApi: boolean
   /** `undefined` indica delegar el muestreo al preset del runtime local. */
   temperature?: number
   /** Límite máximo de tokens de ENTRADA (contexto/prompt) por llamada. La salida no se limita. */
@@ -103,6 +115,77 @@ export interface ResolvedLlmEndpointConfig {
 }
 
 const STORAGE_KEY = 'localloop-llm-config'
+
+/**
+ * Determina si un hostname pertenece a la máquina local o a una red privada (LAN / loopback / .local).
+ * Las direcciones de internet públicas (cloud) requieren obligatoriamente protocolo HTTPS.
+ */
+export function isLocalOrPrivateHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, '').trim().toLowerCase()
+  if (!normalized) return false
+  if (
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '0.0.0.0' ||
+    !normalized.includes('.')
+  ) {
+    return true
+  }
+  if (
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.internal') ||
+    normalized.endsWith('.lan') ||
+    normalized.endsWith('.home') ||
+    normalized.endsWith('.home.arpa')
+  ) {
+    return true
+  }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized)) return true
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized)) return true
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(normalized)) return true
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(normalized)) return true
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(normalized)) return true
+  if (/^f[cd][0-9a-f]{2}:/i.test(normalized) || /^fe[89ab][0-9a-f]:/i.test(normalized)) return true
+  return false
+}
+
+/**
+ * Indica si la URL corresponde a una API cloud / dirección pública de internet sobre HTTPS.
+ */
+export function isCloudLlmUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl.trim())
+    return url.protocol === 'https:' && !isLocalOrPrivateHostname(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Valida y normaliza la URL base del runtime LLM.
+ * - Entornos locales / LAN: permite `http:` o `https:`.
+ * - Direcciones públicas de internet (APIs cloud): exige obligatoriamente `https:`.
+ */
+export function validateLlmBaseUrl(rawUrl: string): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+  if (!trimmed) {
+    throw new Error('Debes indicar la URL del runtime LLM.')
+  }
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    throw new Error('La URL del runtime LLM no es válida. Usa http:// para entornos locales o https:// para APIs cloud.')
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new Error('La URL del runtime LLM debe usar HTTP o HTTPS.')
+  }
+  if (!isLocalOrPrivateHostname(url.hostname) && url.protocol !== 'https:') {
+    throw new Error('Las APIs cloud / direcciones de internet deben utilizar protocolo HTTPS (https://...).')
+  }
+  return url.toString().replace(/\/$/, '')
+}
 
 export const defaultSystemPrompt = `Eres LocalLoop, un agente autónomo que se ejecuta localmente en un Web Worker sobre LangGraph.js con memoria episódica engram-ts y acceso al sistema de archivos del usuario.
 Reglas operativas:
@@ -126,6 +209,8 @@ export const defaultCodingLlmConfig: CodingLlmConfig = {
 export const defaultLlmConfig: LlmConfig = {
   baseUrl: 'http://localhost:11434/v1',
   model: 'llama3.2',
+  useApiKey: false,
+  apiKey: undefined,
   temperature: DEFAULT_THINKING_TEMPERATURE,
   maxTokens: 32768,
   maxTurns: 12,
@@ -198,6 +283,9 @@ export function resolveEffectiveLlmConfig(
       usesDedicatedCodingModel: true,
       baseUrl: cfg.codingModel.baseUrl,
       model: cfg.codingModel.model,
+      useApiKey: false,
+      apiKey: undefined,
+      isCloudApi: isCloudLlmUrl(cfg.codingModel.baseUrl),
       temperature: codingTemperature,
       maxTokens: codingMaxTokens,
       maxConcurrency: cfg.codingModel.maxConcurrency,
@@ -212,11 +300,19 @@ export function resolveEffectiveLlmConfig(
     'temperature' in cfg
       ? normalizeOptionalTemperature(cfg.temperature, primaryTempFallback)
       : primaryTempFallback
+  const primaryUseApiKey = Boolean(cfg.useApiKey)
+  const primaryApiKey =
+    primaryUseApiKey && typeof cfg.apiKey === 'string' && cfg.apiKey.trim()
+      ? cfg.apiKey.trim()
+      : undefined
   return {
     profile: 'primary',
     usesDedicatedCodingModel: false,
     baseUrl: cfg.baseUrl,
     model: cfg.model,
+    useApiKey: primaryUseApiKey,
+    apiKey: primaryApiKey,
+    isCloudApi: isCloudLlmUrl(cfg.baseUrl),
     temperature: primaryTemperature,
     maxTokens: cfg.maxTokens,
     maxConcurrency: cfg.maxConcurrency,
@@ -249,6 +345,9 @@ export async function checkModelVisionSupport(config?: LlmConfig): Promise<boole
   }
   if (isModelVisionCapable(cfg.model)) {
     return true
+  }
+  if (isCloudLlmUrl(cfg.baseUrl)) {
+    return false
   }
   try {
     const url = new URL(cfg.baseUrl)
@@ -394,19 +493,87 @@ function normalizeCodingModelForSave(raw: CodingLlmConfig | undefined): CodingLl
 }
 
 let workerConfigOverride: LlmConfig | undefined
+/**
+ * Retiene en memoria RAM únicamente la API Key del modelo principal durante la sesión activa.
+ * Nunca se persiste en localStorage, sessionStorage ni IndexedDB.
+ */
+let sessionPrimaryApiKey: string | undefined
+
+export function hasSessionPrimaryApiKey(): boolean {
+  return Boolean(sessionPrimaryApiKey)
+}
+
+export function getSessionPrimaryApiKey(): string | undefined {
+  return sessionPrimaryApiKey
+}
+
+export function setSessionPrimaryApiKey(apiKey?: string): void {
+  const trimmed = typeof apiKey === 'string' ? apiKey.trim() : ''
+  sessionPrimaryApiKey = trimmed || undefined
+  if (workerConfigOverride) {
+    workerConfigOverride = {
+      ...workerConfigOverride,
+      apiKey: workerConfigOverride.useApiKey ? sessionPrimaryApiKey : undefined,
+    }
+  }
+}
+
+export function clearSessionPrimaryApiKey(): void {
+  sessionPrimaryApiKey = undefined
+  if (workerConfigOverride) {
+    workerConfigOverride = {
+      ...workerConfigOverride,
+      apiKey: undefined,
+    }
+  }
+}
+
+/**
+ * Restablece únicamente el estado en memoria de sesión (útil para pruebas de recarga limpia).
+ */
+export function resetInMemoryLlmSessionState(): void {
+  workerConfigOverride = undefined
+  sessionPrimaryApiKey = undefined
+}
 
 export function setWorkerLlmConfig(config: LlmConfig): void {
-  workerConfigOverride = cloneLlmConfig(config)
+  const useApiKey = Boolean(config.useApiKey)
+  const trimmedApiKey =
+    useApiKey && typeof config.apiKey === 'string' && config.apiKey.trim()
+      ? config.apiKey.trim()
+      : undefined
+  sessionPrimaryApiKey = trimmedApiKey
+  workerConfigOverride = cloneLlmConfig({
+    ...config,
+    useApiKey,
+    apiKey: trimmedApiKey,
+  })
 }
 
 export function getLlmConfig(): LlmConfig {
-  if (workerConfigOverride) return cloneLlmConfig(workerConfigOverride)
+  if (workerConfigOverride) {
+    const useApiKey = Boolean(workerConfigOverride.useApiKey)
+    return cloneLlmConfig({
+      ...workerConfigOverride,
+      useApiKey,
+      apiKey: useApiKey ? sessionPrimaryApiKey : undefined,
+    })
+  }
   if (typeof localStorage === 'undefined') return cloneLlmConfig(defaultLlmConfig)
   const saved = localStorage.getItem(STORAGE_KEY)
   if (!saved) return cloneLlmConfig(defaultLlmConfig)
   try {
     const rawParsed = JSON.parse(saved) as Partial<LlmConfig>
     const parsed = { ...defaultLlmConfig, ...rawParsed }
+    try {
+      parsed.baseUrl = validateLlmBaseUrl(parsed.baseUrl)
+    } catch {
+      parsed.baseUrl = defaultLlmConfig.baseUrl
+    }
+    const useApiKey = Boolean(rawParsed.useApiKey)
+    parsed.useApiKey = useApiKey
+    // Nunca leer apiKey desde almacenamiento persistente; únicamente desde memoria de sesión.
+    parsed.apiKey = useApiKey ? sessionPrimaryApiKey : undefined
     parsed.enableThinking = typeof rawParsed.enableThinking === 'boolean' ? rawParsed.enableThinking : true
     const primaryTempFallback = getRecommendedTemperatureForThinking(parsed.enableThinking)
     parsed.temperature =
@@ -443,12 +610,15 @@ export function getLlmConfig(): LlmConfig {
 }
 
 export function saveLlmConfig(config: LlmConfig): LlmConfig {
-  const url = new URL(config.baseUrl)
-  if (!['http:', 'https:'].includes(url.protocol)) {
-    throw new Error('La URL del runtime LLM debe usar HTTP o HTTPS.')
-  }
+  const normalizedBaseUrl = validateLlmBaseUrl(config.baseUrl)
   if (!config.model.trim()) {
     throw new Error('Debes indicar el nombre del modelo LLM/SLM.')
+  }
+  const useApiKey = Boolean(config.useApiKey)
+  const trimmedApiKey =
+    useApiKey && typeof config.apiKey === 'string' ? config.apiKey.trim() : ''
+  if (useApiKey && !trimmedApiKey) {
+    throw new Error('Debes introducir una API Key para esta sesión o desactivar la opción de API Key.')
   }
   const enableThinking = typeof config.enableThinking === 'boolean' ? config.enableThinking : true
   const primaryTempFallback = getRecommendedTemperatureForThinking(enableThinking)
@@ -457,9 +627,12 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
       ? normalizeOptionalTemperature(config.temperature, primaryTempFallback)
       : primaryTempFallback
   const normalizedCodingModel = normalizeCodingModelForSave(config.codingModel)
+  sessionPrimaryApiKey = useApiKey ? trimmedApiKey : undefined
   const normalized: LlmConfig = {
-    baseUrl: url.toString().replace(/\/$/, ''),
+    baseUrl: normalizedBaseUrl,
     model: config.model.trim(),
+    useApiKey,
+    apiKey: sessionPrimaryApiKey,
     temperature,
     maxTokens: Number.isInteger(config.maxTokens) ? Math.max(256, config.maxTokens) : 32768,
     maxTurns: Number.isInteger(config.maxTurns) ? Math.min(50, Math.max(1, config.maxTurns)) : 12,
@@ -480,8 +653,9 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
   }
   workerConfigOverride = cloneLlmConfig(normalized)
   if (typeof localStorage !== 'undefined') {
+    const { apiKey: _discardedApiKey, ...persistedConfig } = normalized
     const serializedForStorage = {
-      ...normalized,
+      ...persistedConfig,
       temperature: normalized.temperature ?? null,
       codingModel: normalized.codingModel
         ? {
@@ -495,11 +669,29 @@ export function saveLlmConfig(config: LlmConfig): LlmConfig {
   return cloneLlmConfig(normalized)
 }
 
-export async function testLlmConnection(config: Pick<LlmConfig, 'baseUrl'>): Promise<{
+export async function testLlmConnection(
+  config: Pick<LlmConfig, 'baseUrl'> & Partial<Pick<LlmConfig, 'useApiKey' | 'apiKey'>>,
+): Promise<{
   data?: Array<{ id: string }>
 }> {
-  const response = await fetch(`${config.baseUrl.replace(/\/$/, '')}/models`)
+  const normalizedBaseUrl = validateLlmBaseUrl(config.baseUrl)
+  const useApiKey = config.useApiKey
+  const trimmedApiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : ''
+  if (useApiKey === true && !trimmedApiKey) {
+    throw new Error('Debes introducir una API Key para probar la conexión con este endpoint.')
+  }
+  const shouldSendBearer =
+    useApiKey === false ? false : Boolean(trimmedApiKey)
+  const requestInit: RequestInit | undefined = shouldSendBearer
+    ? { headers: { Authorization: `Bearer ${trimmedApiKey}` } }
+    : undefined
+  const response = await fetch(`${normalizedBaseUrl}/models`, requestInit)
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(
+        `El runtime LLM respondió ${response.status} (acceso no autorizado: verifica tu API Key).`,
+      )
+    }
     throw new Error(`El runtime LLM respondió ${response.status}.`)
   }
   return response.json() as Promise<{ data?: Array<{ id: string }> }>

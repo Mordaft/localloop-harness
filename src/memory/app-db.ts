@@ -7,7 +7,7 @@ import {
   type McpTransportType as McpTransportTypeValue,
   type SessionStatus as SessionStatusType,
 } from '../enums'
-import { getLlmConfig } from '../llm/llm-config'
+import { clearSessionPrimaryApiKey, getLlmConfig } from '../llm/llm-config'
 import { getPersistentEngram, resetEngramMemoryDatabase } from './engram-memory'
 import { CHECKPOINT_DB_NAME, getSharedIndexedDBSaver } from './indexeddb-saver'
 import { resetWebGuidanceDatabase } from './web-guidance-manager'
@@ -546,6 +546,7 @@ export async function resetDatabaseAndCache(): Promise<void> {
   }
 
   try {
+    clearSessionPrimaryApiKey()
     if (typeof localStorage !== 'undefined') localStorage.clear()
     if (typeof sessionStorage !== 'undefined') sessionStorage.clear()
   } catch (err) {

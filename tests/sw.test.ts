@@ -25,12 +25,16 @@ for (const url of [
   )
 }
 
-// 2. Endpoints de inferencia LLM y servidores MCP NUNCA deben cachearse
+// 2. Endpoints de inferencia LLM (locales y cloud HTTPS) y servidores MCP NUNCA deben cachearse
 for (const url of [
   'http://127.0.0.1:1234/v1/models',
   'http://127.0.0.1:1234/v1/chat/completions',
   'http://localhost:11434/api/chat',
   'http://localhost:3001/mcp/sse',
+  'https://api.openai.com/v1/models',
+  'https://openrouter.ai/api/v1/models',
+  'https://generativelanguage.googleapis.com/v1beta/openai/models',
+  'https://api.groq.com/openai/v1/chat/completions',
 ]) {
   assert.equal(
     isStaticRequest({ method: 'GET', url, headers: new Headers() }),
@@ -38,5 +42,16 @@ for (const url of [
     `La petición dinámica ${url} NO debe cachearse`,
   )
 }
+
+// 3. Cualquier petición con cabecera Authorization NUNCA debe cachearse
+assert.equal(
+  isStaticRequest({
+    method: 'GET',
+    url: 'https://custom-llm.example.com/custom/endpoint',
+    headers: new Headers({ Authorization: 'Bearer sk-secret' }),
+  }),
+  false,
+  'Las peticiones autenticadas con Authorization NO deben cachearse',
+)
 
 console.log('✓ Todas las pruebas de Service Worker pasaron exitosamente.')

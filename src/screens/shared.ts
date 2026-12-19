@@ -2,6 +2,7 @@ import { applyBrandCssVariables, getBrandConfig } from '../config/brand-config'
 import { heroIcon } from '../config/heroicons'
 import { SessionStatus } from '../enums'
 import { t, toggleLanguage } from '../i18n'
+import { getLlmConfig } from '../llm/llm-config'
 import { updateMermaidTheme } from '../mermaid'
 
 export type NavSection = 'sessions' | 'memory' | 'settings'
@@ -69,9 +70,32 @@ export function statusClass(status: number | string): string {
   return 'bg-secondary/15 text-secondary border border-secondary/30'
 }
 
+export function renderMissingApiKeyBanner(): string {
+  const config = getLlmConfig()
+  if (!config.useApiKey || config.apiKey) return ''
+  const i18n = t()
+  return `
+    <div role="alert" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-300">
+      <div class="flex items-start gap-2.5 min-w-0">
+        <span class="mt-0.5 shrink-0 text-amber-400">${heroIcon('key', 'h-4 w-4')}</span>
+        <div class="min-w-0">
+          <p class="font-semibold text-amber-200">${i18n.settings.apiKeyBannerTitle}</p>
+          <p class="mt-0.5 text-[11px] leading-relaxed text-amber-300/90">${i18n.settings.apiKeyBannerDesc}</p>
+        </div>
+      </div>
+      <a href="#/settings" class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30">
+        ${heroIcon('lock-closed', 'h-3.5 w-3.5')}
+        <span>${i18n.settings.apiKeyBannerAction}</span>
+      </a>
+    </div>
+  `
+}
+
 export function renderSidebar(active: NavSection): string {
   const i18n = t()
   const brand = getBrandConfig()
+  const llmConfig = getLlmConfig()
+  const needsSessionApiKey = Boolean(llmConfig.useApiKey && !llmConfig.apiKey)
   const itemClass = (tab: NavSection) =>
     tab === active
       ? 'flex w-full items-center gap-3 rounded-lg bg-primary/15 px-3 py-2.5 text-left text-sm font-medium text-primary border border-primary/30'
@@ -101,7 +125,8 @@ export function renderSidebar(active: NavSection): string {
           </a>
           <a href="#/settings" class="${itemClass('settings')}">
             ${heroIcon('cog-6-tooth', 'h-4 w-4 shrink-0')}
-            <span>${i18n.sidebar.settings}</span>
+            <span class="flex-1">${i18n.sidebar.settings}</span>
+            <span id="sidebar-settings-apikey-dot" class="${needsSessionApiKey ? '' : 'hidden '}h-2 w-2 shrink-0 rounded-full bg-amber-400" title="${i18n.settings.apiKeyBannerTitle}" aria-label="${i18n.settings.apiKeyBannerTitle}"></span>
           </a>
         </nav>
       </div>
