@@ -1166,8 +1166,14 @@ async function runPerFileSubagentRepairBatch(params: {
     const exactFileSpecJson = compSpecArt?.specJson?.files?.find(
       (f) => f.path.replace(/\\/g, '/').toLowerCase() === filePath.replace(/\\/g, '/').toLowerCase(),
     )
-    const compSpecContext = exactFileSpecJson
-      ? `\n\n[CONTRATO JSON EXACTO FASE 2 — ${filePath}]\n${JSON.stringify(exactFileSpecJson, null, 2)}`
+    const contractWithoutSpeculativeImports = exactFileSpecJson
+      ? (() => {
+          const { imports: _speculativeImports, ...rest } = exactFileSpecJson
+          return rest
+        })()
+      : null
+    const compSpecContext = contractWithoutSpeculativeImports
+      ? `\n\n[CONTRATO JSON EXACTO FASE 2 — ${filePath}]\n${JSON.stringify(contractWithoutSpeculativeImports, null, 2)}`
       : compSpecArt?.specMarkdown
         ? `\n\n[EXTRACTO ESPECIFICACIÓN FASE 2 — ${compId}]\n${compSpecArt.specMarkdown.slice(0, 1400)}`
         : ''
@@ -1188,7 +1194,9 @@ async function runPerFileSubagentRepairBatch(params: {
           `NO modifiques la lógica de negocio, NO renombres símbolos ni alteres firmas/contratos exportados ni elimines casos de prueba.`
         : errorCategory === 'local_compile'
           ? `Repara ÚNICAMENTE los errores locales de compilación indicados en la versión previa de "${filePath}" ` +
-            `(imports, visibilidad, tipos/variables locales). Preserva estrictamente todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
+            `(imports, visibilidad, tipos, variables o parámetros locales). Elimina declaraciones o imports que queden sin usar ` +
+            `y aplica el mecanismo idiomático del lenguaje para parámetros requeridos por firma pero no leídos, preservando ` +
+            `estrictamente todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
           : `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
             `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
     const taskInput: SubagentFileTaskInput = {

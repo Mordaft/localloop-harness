@@ -504,6 +504,27 @@ async function runTests(): Promise<void> {
     assert.strictEqual(rescued.summary, 'Resumen determinista')
     assert.ok(rescued.lintAndQualityRules.some((r) => r.includes('noUnusedLocals')))
 
+    // Si el LLM devuelve 10 reglas prolijas, las reglas deterministas reales de configuración no deben truncarse
+    const llmVerbose = {
+      ...baseMeta,
+      applicable: true,
+      summary: 'Resumen verbose',
+      compilerAndLanguageRules: Array.from({ length: 12 }, (_, i) => `LLM compiler rule ${i + 1}`),
+      forbiddenPatterns: Array.from({ length: 10 }, (_, i) => `LLM forbidden rule ${i + 1}`),
+      moduleAndImportConventions: [],
+      lintAndQualityRules: Array.from({ length: 10 }, (_, i) => `LLM lint rule ${i + 1}`),
+      testingRules: [],
+    }
+    const mergedVerbose = mergeProjectCodingRulesProfiles(llmVerbose, deterministic)
+    assert.ok(
+      mergedVerbose.forbiddenPatterns[0]?.includes('noUnusedLocals'),
+      'Las reglas deterministas de configuración deben priorizarse antes que las del LLM para evitar truncado',
+    )
+    assert.ok(
+      mergedVerbose.lintAndQualityRules[0]?.includes('noUnusedLocals'),
+      'Las reglas deterministas de lint/calidad no deben quedar truncadas tras 10 reglas del LLM',
+    )
+
     // Stack sin reglas en ninguno de los dos -> applicable: false
     const emptyBoth = mergeProjectCodingRulesProfiles(llmFalse, { ...llmFalse })
     assert.strictEqual(emptyBoth.applicable, false)

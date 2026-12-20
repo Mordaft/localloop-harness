@@ -696,23 +696,48 @@ export function buildCompactCodingRulesBlock(
   const maxForbidden = compactMode ? 8 : 10
   const maxOther = compactMode ? 6 : 8
 
-  if (codingRules.compilerAndLanguageRules.length > 0) {
-    lines.push(...codingRules.compilerAndLanguageRules.slice(0, maxCompiler).map((r) => `- ${r}`))
-  }
   if (codingRules.forbiddenPatterns?.length > 0) {
     lines.push(...codingRules.forbiddenPatterns.slice(0, maxForbidden).map((r) => `- PROHIBIDO: ${r}`))
   }
-  if (codingRules.moduleAndImportConventions?.length > 0) {
-    lines.push(...codingRules.moduleAndImportConventions.slice(0, maxOther).map((r) => `- ${r}`))
+  if (codingRules.compilerAndLanguageRules.length > 0) {
+    lines.push(...codingRules.compilerAndLanguageRules.slice(0, maxCompiler).map((r) => `- ${r}`))
   }
   if (codingRules.lintAndQualityRules?.length > 0) {
     lines.push(...codingRules.lintAndQualityRules.slice(0, maxOther).map((r) => `- ${r}`))
+  }
+  if (codingRules.moduleAndImportConventions?.length > 0) {
+    lines.push(...codingRules.moduleAndImportConventions.slice(0, maxOther).map((r) => `- ${r}`))
   }
   if (codingRules.testingRules.length > 0) {
     lines.push(...codingRules.testingRules.slice(0, maxOther).map((r) => `- ${r}`))
   }
   if (lines.length === 0) return ''
   return `[LIMITACIONES DE LENGUAJE, COMPILADOR Y PRUEBAS DEL PROYECTO (FASE 1.5)]\n${lines.join('\n')}`
+}
+
+/**
+ * Proyecta la especificación parcial para el prompt del sub-agente eliminando listas redundantes
+ * de importaciones especulativas (`consumedContracts`, `externalImports`, `imports`) que ya se
+ * presentan como catálogo opcional o mediante firmas reales en disco, sin alterar el fichero
+ * persistido en `.localloop/`.
+ */
+function sanitizePartialSpecForPrompt(rawPartialSpec: string, mode: SubagentWorkMode): string {
+  const trimmed = rawPartialSpec.trim()
+  if (!trimmed.startsWith('{')) return trimmed
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return trimmed
+    const projected: Record<string, unknown> = { ...parsed }
+    delete projected.consumedContracts
+    delete projected.externalImports
+    delete projected.imports
+    if (mode === 'fix') {
+      delete projected.dependsOnFiles
+    }
+    return JSON.stringify(projected, null, 2)
+  } catch {
+    return trimmed
+  }
 }
 
 function buildCompactLearnedGuardrailsBlock(
@@ -932,6 +957,7 @@ function buildSubagentPrompts(params: {
 - NO añadas introducciones, resúmenes, bloques Markdown \`\`\` ni texto fuera de <<<FILE:...>>> ... <<<END_FILE>>>.
 - NO emitas llamadas a herramientas ni etiquetas internas (<tool_call>, <|"|>, etc.).
 - Respeta literalmente los nombres de tipos, constantes, propiedades, funciones, rutas de importación y valores exportados en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS]. NUNCA inventes propiedades, acciones, firmas ni enums inexistentes.
+- Higiene estricta de declaraciones y dependencias: importa y declara ÚNICAMENTE símbolos (imports, variables locales, propiedades privadas o helpers internos) que realmente se lean o invoquen en el fichero. Si una firma, interfaz o callback exige un parámetro que no se utiliza en el cuerpo, aplica el mecanismo idiomático de descarte/ignorado del lenguaje objetivo.
 - Si se indica entorno Node puro para tests (sin jsdom/happy-dom), NO uses \`document\`, \`window\` ni \`DOMParser\` fuera de bloques \`describe.skipIf(typeof document === "undefined")\`; verifica el HTML mediante aserciones sobre la cadena.`,
     rulesBlock,
     lessonsBlock,
@@ -960,9 +986,19 @@ function buildSubagentPrompts(params: {
     `\n[FORMATO DE SALIDA EXACTO PARA ESTA TAREA]\n${expectedSections.join('\n\n')}`,
   ]
 
+  // En `mode: 'fix'` sobre un fichero que ya existe en disco, NO re-inyectar las importaciones
+  // especulativas originales de Fase 2: el modelo ya dispone del contenido actual del fichero,
+  // de los errores reales y de las firmas reales de sus dependencias.
+  const isFixingExistingFile =
+    mode === 'fix' &&
+    Boolean(
+      (sourcePath && existingSourceContent?.trim()) ||
+        (testPath && existingTestContent?.trim()),
+    )
+
   // Las importaciones de la tarea están redactadas respecto a `ruta_codigo`, NO respecto a `ruta_test`.
   // Inyectarlas en un paso solo-test induce rutas relativas erróneas (ej. `./constants.ts` desde `tests/`).
-  const importsText = sourcePath ? formatImportsField(task.importaciones) : ''
+  const importsText = sourcePath && !isFixingExistingFile ? formatImportsField(task.importaciones) : ''
   if (importsText) {
     userParts.push(
       `\n[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]\n` +
@@ -986,14 +1022,21 @@ function buildSubagentPrompts(params: {
     userParts.push(`\n[MÉTODOS / FUNCIONES PÚBLICAS A IMPLEMENTAR]\n${methodsText}`)
   }
 
-  const consumedText = formatStringOrList(task.interfaces_consumidas)
+  const hasResolvedDeps = Boolean(resolvedDependencies && resolvedDependencies.length > 0)
+  const consumedText =
+    !isFixingExistingFile && !(importsText && hasResolvedDeps)
+      ? formatStringOrList(task.interfaces_consumidas)
+      : ''
   if (consumedText) {
-    userParts.push(`\n[INTERFACES CONSUMIDAS POR ESTE FICHERO]\n${truncateForSubagentBudget(consumedText, maxFieldChars)}`)
+    userParts.push(
+      `\n[INTERFACES CONSUMIDAS POR ESTE FICHERO (REFERENCIA OPCIONAL — IMPORTA SOLO LO QUE USES)]\n${truncateForSubagentBudget(consumedText, maxFieldChars)}`,
+    )
   }
 
   if (partialSpecMarkdown?.trim()) {
+    const projectedPartialSpec = sanitizePartialSpecForPrompt(partialSpecMarkdown, mode)
     userParts.push(
-      `\n[ESPECIFICACIÓN PARCIAL DEL FICHERO (${partialSpecPath || 'partial.spec.md'})]\n${truncateForSubagentBudget(partialSpecMarkdown.trim(), maxFieldChars)}`,
+      `\n[ESPECIFICACIÓN PARCIAL DEL FICHERO (${partialSpecPath || 'partial.spec.md'})]\n${truncateForSubagentBudget(projectedPartialSpec, maxFieldChars)}`,
     )
   }
 
@@ -1092,7 +1135,8 @@ function buildSubagentPrompts(params: {
     userParts.push(
       `\n[REGLA ANTI-BORRADO OBLIGATORIA EN MODO FIX]\n` +
         `- PROHIBIDO eliminar, renombrar, comentar o vaciar clases, funciones, tipos, propiedades, métodos públicos o casos de prueba (\`it.skip\`/\`describe.skip\`) declarados en el contrato original solo para silenciar errores de compilación o pruebas.\n` +
-        `- Esta regla protege el contrato público/exportado y los tests: SÍ está permitido (y debes hacerlo cuando lo exijan las reglas del proyecto o el compilador) eliminar imports, variables locales o parámetros no usados.\n` +
+        `- Esta regla protege únicamente el contrato público/exportado y los tests activos: SÍ está permitido (y debes hacerlo cuando lo exijan las reglas del proyecto o el compilador) eliminar imports, variables locales o parámetros no usados.\n` +
+        `- Tras aplicar la corrección, revisa la coherencia entre declaraciones y usos en todo el fichero: retira cualquier import o símbolo interno que quede sin leer tras tu edición y, si un parámetro obligatorio por firma o interfaz no se utiliza en el cuerpo, aplica el mecanismo idiomático de descarte/ignorado del lenguaje.\n` +
         `- Corrige la causa raíz alineando tipos, imports, llamadas e invariantes con las firmas reales de sus dependencias y los consumidores del proyecto.`,
     )
     if (consumerRefs && consumerRefs.length > 0) {

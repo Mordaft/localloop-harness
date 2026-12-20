@@ -833,18 +833,65 @@ async function runTests() {
   assert.ok(compactRulesText.includes('noUnusedLocals'), 'compactMode debe preservar lintAndQualityRules')
   assert.ok(compactRulesText.includes('noUnusedParameters'), 'compactMode debe preservar lintAndQualityRules')
   assert.ok(compactRulesText.includes('rule-forbidden-6'), 'compactMode no debe recortar la 6ª regla prohibida')
+  assert.ok(
+    compactRulesText.indexOf('rule-forbidden-1') < compactRulesText.indexOf('rule-test-1'),
+    'Las reglas prohibitivas/compilación deben aparecer antes que las reglas secundarias de pruebas',
+  )
 
+  let capturedCreateSystemPrompt = ''
   let capturedCreateUserPrompt = ''
   let capturedFixUserPrompt = ''
-  setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+  let capturedFixExistingUserPrompt = ''
+  setSubagentRunnerOverride(async ({ task, systemPrompt, userPrompt }) => {
+    if (task.mode === 'fix' && task.ruta_codigo?.endsWith('existing-fix.ts')) {
+      capturedFixExistingUserPrompt = userPrompt
+      return { sourceCode: 'export const ok = true\n' }
+    }
     if (task.mode === 'fix') {
       capturedFixUserPrompt = userPrompt
       return { sourceCode: 'export const ok = true\n' }
     }
+    capturedCreateSystemPrompt = systemPrompt
     capturedCreateUserPrompt = userPrompt
     return { sourceCode: 'export const ok = true\n' }
   })
-  const importPromptPool = new ComponentSubagentPool({ projectRootDir: 'demo' })
+  // Preparar un fichero existente en workspace para validar que mode: 'fix' NO re-inyecta imports especulativos hidratados
+  const existingPoolSetup = new ComponentSubagentPool({ projectRootDir: 'demo' })
+  setSubagentRunnerOverride(async () => ({ sourceCode: 'import { StaleSpecImport } from "./helper.ts"\nexport const ok = true\n' }))
+  existingPoolSetup.enqueue({
+    id_componente: 'Demo.Setup',
+    mode: 'create',
+    ruta_codigo: 'demo/src/existing-fix.ts',
+    responsabilidad_e_invariantes: 'Fichero previo en disco',
+  })
+  await existingPoolSetup.waitForWorking('Demo.Setup', 5000)
+
+  setSubagentRunnerOverride(async ({ task, systemPrompt, userPrompt }) => {
+    if (task.mode === 'fix' && task.ruta_codigo?.endsWith('existing-fix.ts')) {
+      capturedFixExistingUserPrompt = userPrompt
+      return { sourceCode: 'export const ok = true\n' }
+    }
+    if (task.mode === 'fix') {
+      capturedFixUserPrompt = userPrompt
+      return { sourceCode: 'export const ok = true\n' }
+    }
+    capturedCreateSystemPrompt = systemPrompt
+    capturedCreateUserPrompt = userPrompt
+    return { sourceCode: 'export const ok = true\n' }
+  })
+
+  const importPromptPool = new ComponentSubagentPool({
+    projectRootDir: 'demo',
+    persistedFileTaskSpecs: {
+      'demo/src/existing-fix.ts': {
+        id_componente: 'Demo.Core',
+        ruta_codigo: 'demo/src/existing-fix.ts',
+        importaciones: [{ from: './helper.ts', symbols: ['StaleSpecImport'] }],
+        interfaces_consumidas: ['from "./helper.ts": StaleSpecImport'],
+        interfaces_exportadas: ['ok: boolean'],
+      },
+    },
+  })
   importPromptPool.enqueue({
     id_componente: 'Demo.Core',
     mode: 'create',
@@ -859,10 +906,22 @@ async function runTests() {
     errores_a_corregir: 'Unused import',
     instrucciones_reparacion: 'Retirar import no usado',
   })
+  importPromptPool.enqueue({
+    id_componente: 'Demo.Core',
+    mode: 'fix',
+    ruta_codigo: 'demo/src/existing-fix.ts',
+    errores_a_corregir: 'Unused import StaleSpecImport',
+    instrucciones_reparacion: 'Eliminar import no utilizado',
+  })
   const importPromptSnap = await importPromptPool.waitForWorking('Demo.Core', 5000)
   assert.equal(importPromptSnap.failedCount, 0)
   setSubagentRunnerOverride(null)
 
+  assert.ok(
+    capturedCreateSystemPrompt.includes('Higiene estricta de declaraciones y dependencias') &&
+      capturedCreateSystemPrompt.includes('mecanismo idiomático de descarte/ignorado del lenguaje objetivo'),
+    'El system prompt debe incluir la regla agnóstica de higiene de declaraciones y descarte idiomático de parámetros',
+  )
   assert.ok(
     capturedCreateUserPrompt.includes('[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]'),
     'El prompt de creación debe usar [DEPENDENCIAS E IMPORTACIONES DISPONIBLES]',
@@ -877,8 +936,18 @@ async function runTests() {
     'El bloque de imports debe permitir omitir los no usados y prohibir reimplementar',
   )
   assert.ok(
-    capturedFixUserPrompt.includes('eliminar imports, variables locales o parámetros no usados'),
-    'La regla anti-borrado en modo fix debe aclarar que se pueden eliminar imports/locales/parámetros no usados',
+    !capturedCreateUserPrompt.includes('"imports":'),
+    'La proyección de partial.spec.json en el prompt no debe duplicar la lista especulativa de imports',
+  )
+  assert.ok(
+    capturedFixUserPrompt.includes('eliminar imports, variables locales o parámetros no usados') &&
+      capturedFixUserPrompt.includes('mecanismo idiomático de descarte/ignorado del lenguaje'),
+    'La regla anti-borrado en modo fix debe aclarar la higiene de símbolos no usados y el descarte idiomático',
+  )
+  assert.ok(
+    !capturedFixExistingUserPrompt.includes('[DEPENDENCIAS E IMPORTACIONES DISPONIBLES]') &&
+      !capturedFixExistingUserPrompt.includes('[INTERFACES CONSUMIDAS POR ESTE FICHERO'),
+    'En modo fix sobre un fichero existente no se deben re-inyectar las importaciones especulativas hidratadas de Fase 2',
   )
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')

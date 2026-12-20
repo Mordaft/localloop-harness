@@ -868,7 +868,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y cerrado del componente:
    - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`.
    - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` y \`testCases[]\` apuntando a \`targetSymbol\` reales de \`exports[]\`.
-   - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) tanto para ficheros propios como de dependencias (\`sourceType: "internal_file"\`), con nombres exactos de símbolos y \`typeOnly: true\` cuando importes únicamente definiciones de tipo/interfaz.
+   - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) tanto para ficheros propios como de dependencias (\`sourceType: "internal_file"\`), con nombres exactos de símbolos y \`typeOnly: true\` cuando importes únicamente definiciones de tipo/interfaz. Declara EXCLUSIVAMENTE los símbolos estrictamente necesarios para la responsabilidad y firmas del fichero; evita importaciones especulativas "por si acaso" que luego no se utilicen en la implementación.
    - \`exports[]\`: firma exacta (\`signature\`), \`kind\`, \`fields\` y \`methods\` de cada símbolo público.${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: designOnlyTools.map((t) => t.function.name),

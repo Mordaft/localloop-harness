@@ -754,41 +754,41 @@ export function mergeProjectCodingRulesProfiles(
 ): ProjectCodingRulesProfile {
   const compilerAndLanguageRules = dedupeAndCap(
     [
-      ...(llmProfile.applicable ? llmProfile.compilerAndLanguageRules : []),
       ...deterministicProfile.compilerAndLanguageRules,
+      ...(llmProfile.applicable ? llmProfile.compilerAndLanguageRules : []),
     ],
     12,
   )
   const forbiddenPatterns = dedupeAndCap(
     [
-      ...(llmProfile.applicable ? llmProfile.forbiddenPatterns : []),
       ...deterministicProfile.forbiddenPatterns,
+      ...(llmProfile.applicable ? llmProfile.forbiddenPatterns : []),
     ],
     10,
   )
   const moduleAndImportConventions = dedupeAndCap(
     [
-      ...(llmProfile.applicable ? llmProfile.moduleAndImportConventions : []),
       ...deterministicProfile.moduleAndImportConventions,
+      ...(llmProfile.applicable ? llmProfile.moduleAndImportConventions : []),
     ],
     10,
   )
   const lintAndQualityRules = dedupeAndCap(
     [
-      ...(llmProfile.applicable ? llmProfile.lintAndQualityRules : []),
       ...deterministicProfile.lintAndQualityRules,
+      ...(llmProfile.applicable ? llmProfile.lintAndQualityRules : []),
     ],
     10,
   )
   const testingRules = dedupeAndCap(
     [
-      ...(llmProfile.applicable ? llmProfile.testingRules : []),
       ...deterministicProfile.testingRules,
+      ...(llmProfile.applicable ? llmProfile.testingRules : []),
     ],
     10,
   )
   const observedToolchain = dedupeAndCap(
-    [...(llmProfile.observedToolchain || []), ...(deterministicProfile.observedToolchain || [])],
+    [...(deterministicProfile.observedToolchain || []), ...(llmProfile.observedToolchain || [])],
     10,
   )
 
@@ -852,7 +852,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
     'REGLAS ESTRICTAS:\n' +
     '1. Basa CADA regla exclusivamente en lo observado en los ficheros proporcionados, citando el fichero y el flag/opción exacta cuando exista (ej. `tsconfig.json: verbatimModuleSyntax: true`, `erasableSyntaxOnly: true`, `noUnusedLocals: true`, `include: ["src", "tests"]`, `types: ["vitest/globals"]`, `package.json: "type": "module"`, `Cargo.toml`, `pyproject.toml`, `*.csproj`, etc.).\n' +
     '2. Sé 100% agnóstico de tecnología. Si el proyecto no tiene ficheros de configuración restrictivos o en esta tecnología no aplican reglas estrictas de compilador/linter, devuelve `"applicable": false` con listas vacías y un `summary` claro. NUNCA inventes reglas ni supongas flags que no estén en los ficheros.\n' +
-    '3. Incluye patrones explícitamente PROHIBIDOS en `forbiddenPatterns` cuando una opción del compilador/linter bloquee construcciones concretas (por ejemplo: `enum`, `namespace` o parameter properties con `erasableSyntaxOnly: true`; imports de tipos sin `import type` con `verbatimModuleSyntax: true`; variables/parámetros sin usar con `noUnusedLocals`/`noUnusedParameters`).\n' +
+    '3. Incluye patrones explícitamente PROHIBIDOS en `forbiddenPatterns` cuando una opción del compilador/linter bloquee construcciones concretas, acompañando CADA prohibición con la alternativa idiomática válida en el lenguaje del proyecto (por ejemplo, cómo sustituir sintaxis bloqueada o cómo descartar/ignorar idiomáticamente un parámetro exigido por una firma/interfaz que no se lee en el cuerpo cuando el compilador prohíbe símbolos o parámetros sin usar).\n' +
     '4. Si los tests están incluidos en el chequeo de tipos/compilación o usan globals específicos (ej. `vitest/globals`, `jest`, `pytest`), indícalo explícitamente en `testingRules`.\n' +
     '5. NO propongas ni cambies comandos CLI de build/test/setup; limítate a las reglas de código y pruebas.\n' +
     '6. Reglas breves, imperativas y de alta señal (1 línea por regla, máx. 8 por categoría).\n' +
