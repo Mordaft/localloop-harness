@@ -267,9 +267,13 @@ async function persistProjectScaffoldingEvidence(
 async function persistProjectCodingRulesDoc(
   project: ProjectWorkspaceSpec,
   profile: ProjectCodingRulesProfile,
-): Promise<string> {
+): Promise<{ rulesPath: string; profileJsonPath: string }> {
   const rulesPath = resolveLocalloopDocPath(
     'doc/fase-1-5-scaffolding/REGLAS_CODIFICACION.md',
+    project.rootDir || project.projectId,
+  )
+  const profileJsonPath = resolveLocalloopDocPath(
+    'doc/fase-1-5-scaffolding/project-profile.json',
     project.rootDir || project.projectId,
   )
   try {
@@ -277,7 +281,33 @@ async function persistProjectCodingRulesDoc(
   } catch (err) {
     trace(`[Phase1.5] Aviso guardando reglas de codificación (${rulesPath}): ${err}`)
   }
-  return rulesPath
+  try {
+    const profilePayload = {
+      schemaVersion: '1.0',
+      projectId: profile.projectId,
+      projectName: profile.projectName,
+      projectRootDir: profile.projectRootDir,
+      stackTitle: profile.stackTitle,
+      analyzedAt: profile.analyzedAt,
+      sourceConfigFiles: profile.sourceConfigFiles,
+      allowedExternalPackages: profile.allowedExternalPackages || [],
+      ...(profile.checkCommand ? { checkCommand: profile.checkCommand } : {}),
+      ...(profile.requiresExplicitTypeOnlyImports !== undefined
+        ? { requiresExplicitTypeOnlyImports: profile.requiresExplicitTypeOnlyImports }
+        : {}),
+      applicable: profile.applicable,
+      summary: profile.summary,
+      compilerAndLanguageRules: profile.compilerAndLanguageRules,
+      forbiddenPatterns: profile.forbiddenPatterns,
+      moduleAndImportConventions: profile.moduleAndImportConventions,
+      lintAndQualityRules: profile.lintAndQualityRules,
+      testingRules: profile.testingRules,
+    }
+    await writeWorkspaceFileDirect(profileJsonPath, JSON.stringify(profilePayload, null, 2))
+  } catch (err) {
+    trace(`[Phase1.5] Aviso guardando perfil JSON de Fase 1.5 (${profileJsonPath}): ${err}`)
+  }
+  return { rulesPath, profileJsonPath }
 }
 
 function normalizeProjectsOrder(state: SDLCStateType): ProjectWorkspaceSpec[] {
@@ -1157,7 +1187,10 @@ export async function runPhase1_5Scaffolding(
         }),
       )
 
-      const rulesDocPath = await persistProjectCodingRulesDoc(project, profile)
+      const { rulesPath: rulesDocPath, profileJsonPath } = await persistProjectCodingRulesDoc(
+        project,
+        profile,
+      )
       const rulesCount =
         profile.compilerAndLanguageRules.length +
         profile.forbiddenPatterns.length +
@@ -1167,14 +1200,20 @@ export async function runPhase1_5Scaffolding(
 
       project.codingRules = profile
       project.codingRulesValidated = true
+      if (Array.isArray(profile.allowedExternalPackages)) {
+        project.allowedExternalPackages = [...profile.allowedExternalPackages]
+      }
+      if (profile.checkCommand && !project.checkCmd) {
+        project.checkCmd = profile.checkCommand
+      }
       project.scaffoldingEvidences = {
         ...(project.scaffoldingEvidences || {}),
         codingRulesAnalysis: {
           status: profile.applicable ? 'verified' : 'not_needed',
           via: 'inspection',
           summary: profile.applicable
-            ? `${profile.summary} (${rulesCount} regla(s) documentadas en \`${rulesDocPath}\` para el bloque fijo \`[S5]\` de Fase 3).`
-            : `${profile.summary} (documentado en \`${rulesDocPath}\`).`,
+            ? `${profile.summary} (${rulesCount} regla(s) documentadas en \`${rulesDocPath}\` y perfil JSON en \`${profileJsonPath}\` para el bloque fijo \`[S5]\` de Fase 3).`
+            : `${profile.summary} (documentado en \`${rulesDocPath}\` y \`${profileJsonPath}\`).`,
           hitlEntryReason:
             'No aplica HITL (análisis automático del proyecto generado para ingeniería de contexto de Fase 3).',
           output:

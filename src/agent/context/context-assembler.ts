@@ -527,9 +527,9 @@ export function formatPlatformScaffoldingRequirementsMarkdown(
       `- **Raíz:** \`${proj.rootDir}\` | **Fuente:** \`${proj.sourceDirectory || 'src'}\` | **Tests:** \`${proj.testDirectory || 'tests'}\``,
       `- **Stack / Runtime:** ${proj.frameworkTitle} (\`${proj.runtime}\`, arquetipo \`${proj.archetype}\`${proj.packageManager ? `, PM: \`${proj.packageManager}\`` : ''})`,
     ]
-    if (proj.buildCmd || proj.testCmd) {
+    if (proj.buildCmd || proj.testCmd || proj.checkCmd) {
       lines.push(
-        `- **Comandos verificados:** build=\`${proj.buildCmd || 'N/A'}\` | test=\`${proj.testCmd || 'N/A'}\`${proj.coverageCmd ? ` | coverage=\`${proj.coverageCmd}\`` : ''}`,
+        `- **Comandos verificados:** build=\`${proj.buildCmd || 'N/A'}\` | test=\`${proj.testCmd || 'N/A'}\`${proj.checkCmd ? ` | check=\`${proj.checkCmd}\`` : ''}${proj.coverageCmd ? ` | coverage=\`${proj.coverageCmd}\`` : ''}`,
       )
     }
     if (proj.wbsDirectories && proj.wbsDirectories.length > 0) {
@@ -565,6 +565,20 @@ export function formatPlatformScaffoldingRequirementsMarkdown(
       } else if (rules.summary) {
         lines.push(`- **Reglas de plataforma:** ${rules.summary}`)
       }
+      const allowedPkgs = rules.allowedExternalPackages ?? proj.allowedExternalPackages
+      if (Array.isArray(allowedPkgs)) {
+        lines.push(
+          `- **Paquetes externos permitidos (Fase 1.5 — lista cerrada):** ${allowedPkgs.length > 0 ? allowedPkgs.map((p) => `\`${p}\``).join(', ') : '(ninguno; usar solo stdlib/ficheros internos)'}`,
+        )
+      }
+      const checkCmd = rules.checkCommand || proj.checkCmd
+      if (checkCmd) {
+        lines.push(`- **Comando de verificación rápida (\`checkCommand\`):** \`${checkCmd}\``)
+      }
+    } else if (Array.isArray(proj.allowedExternalPackages)) {
+      lines.push(
+        `- **Paquetes externos permitidos (Fase 1.5 — lista cerrada):** ${proj.allowedExternalPackages.length > 0 ? proj.allowedExternalPackages.map((p) => `\`${p}\``).join(', ') : '(ninguno; usar solo stdlib/ficheros internos)'}`,
+      )
     }
     blocks.push(lines.join('\n'))
   }
@@ -670,6 +684,14 @@ export function renderProjectCodingRulesSection(
     }
     if (profile.observedToolchain && profile.observedToolchain.length > 0) {
       projLines.push(`- Toolchain observado: ${profile.observedToolchain.join(' | ')}`)
+    }
+    if (Array.isArray(profile.allowedExternalPackages)) {
+      projLines.push(
+        `- Paquetes externos permitidos (lista cerrada de Fase 1.5 — NO importar paquetes fuera de esta lista salvo stdlib): ${profile.allowedExternalPackages.length > 0 ? profile.allowedExternalPackages.join(', ') : '(ninguno)'}`,
+      )
+    }
+    if (profile.checkCommand) {
+      projLines.push(`- Comando de verificación rápida: \`${profile.checkCommand}\``)
     }
 
     blocks.push(projLines.join('\n'))

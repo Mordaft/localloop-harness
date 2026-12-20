@@ -541,6 +541,150 @@ async function runTests(): Promise<void> {
     console.log('✓ Test 5: Fusión LLM+determinista y preservación de lintAndQualityRules en fallback verificadas.')
   }
 
+  // 6. Extracción agnóstica de `allowedExternalPackages`, `checkCommand` y `requiresExplicitTypeOnlyImports`
+  //    para múltiples ecosistemas (TS, Rust, Go, C#, Python)
+  {
+    const tsProf = extractProjectCodingRulesDeterministic(
+      {
+        projectId: 'ts-app',
+        name: 'TS App',
+        rootDir: 'ts-app',
+        runtime: 'node',
+        archetype: 'WEB_APP',
+        frameworkTitle: 'Vite + TS',
+        hasUI: true,
+        packageManager: 'pnpm',
+      },
+      {
+        directoryTree: 'package.json\ntsconfig.json',
+        source: 'workspace_fs',
+        files: [
+          { path: 'package.json', content: WORKBOARD_PACKAGE_JSON },
+          { path: 'tsconfig.json', content: WORKBOARD_TSCONFIG },
+        ],
+      },
+    )
+    assert.deepStrictEqual(
+      [...(tsProf.allowedExternalPackages || [])].sort(),
+      ['react', 'typescript', 'vite', 'vitest'],
+    )
+    assert.strictEqual(tsProf.checkCommand, 'pnpm exec tsc --noEmit')
+    assert.strictEqual(tsProf.requiresExplicitTypeOnlyImports, true)
+
+    const rustProf = extractProjectCodingRulesDeterministic(
+      {
+        projectId: 'rust-svc',
+        name: 'Rust Svc',
+        rootDir: 'rust-svc',
+        runtime: 'rust',
+        archetype: 'API_SERVICE',
+        frameworkTitle: 'Rust',
+        hasUI: false,
+      },
+      {
+        directoryTree: 'Cargo.toml',
+        source: 'workspace_fs',
+        files: [
+          {
+            path: 'Cargo.toml',
+            content: `[package]\nname = "svc"\nedition = "2021"\n\n[dependencies]\nserde = "1.0"\ntokio = { version = "1", features = ["full"] }\n\n[dev-dependencies]\npretty_assertions = "1"\n`,
+          },
+        ],
+      },
+    )
+    assert.deepStrictEqual(
+      [...(rustProf.allowedExternalPackages || [])].sort(),
+      ['pretty_assertions', 'serde', 'tokio'],
+    )
+    assert.strictEqual(rustProf.checkCommand, 'cargo check')
+    assert.strictEqual(rustProf.requiresExplicitTypeOnlyImports, false)
+
+    const goProf = extractProjectCodingRulesDeterministic(
+      {
+        projectId: 'go-svc',
+        name: 'Go Svc',
+        rootDir: 'go-svc',
+        runtime: 'go',
+        archetype: 'API_SERVICE',
+        frameworkTitle: 'Go',
+        hasUI: false,
+      },
+      {
+        directoryTree: 'go.mod',
+        source: 'workspace_fs',
+        files: [
+          {
+            path: 'go.mod',
+            content: `module example.com/svc\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgithub.com/stretchr/testify v1.9.0\n)\n`,
+          },
+        ],
+      },
+    )
+    assert.deepStrictEqual(
+      [...(goProf.allowedExternalPackages || [])].sort(),
+      ['github.com/gin-gonic/gin', 'github.com/stretchr/testify'],
+    )
+    assert.strictEqual(goProf.checkCommand, 'go vet ./...')
+    assert.strictEqual(goProf.requiresExplicitTypeOnlyImports, false)
+
+    const csProf = extractProjectCodingRulesDeterministic(
+      {
+        projectId: 'cs-svc',
+        name: 'CS Svc',
+        rootDir: 'cs-svc',
+        runtime: 'dotnet',
+        archetype: 'API_SERVICE',
+        frameworkTitle: '.NET 8',
+        hasUI: false,
+      },
+      {
+        directoryTree: 'App.csproj',
+        source: 'workspace_fs',
+        files: [
+          {
+            path: 'App.csproj',
+            content: `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="FluentValidation" Version="11.9.0" /><PackageReference Include="xunit" Version="2.7.0" /></ItemGroup></Project>`,
+          },
+        ],
+      },
+    )
+    assert.deepStrictEqual(
+      [...(csProf.allowedExternalPackages || [])].sort(),
+      ['FluentValidation', 'xunit'],
+    )
+    assert.strictEqual(csProf.checkCommand, 'dotnet build --no-restore')
+    assert.strictEqual(csProf.requiresExplicitTypeOnlyImports, false)
+
+    const pyProf = extractProjectCodingRulesDeterministic(
+      {
+        projectId: 'py-svc',
+        name: 'Py Svc',
+        rootDir: 'py-svc',
+        runtime: 'python',
+        archetype: 'API_SERVICE',
+        frameworkTitle: 'Python',
+        hasUI: false,
+      },
+      {
+        directoryTree: 'pyproject.toml',
+        source: 'workspace_fs',
+        files: [
+          {
+            path: 'pyproject.toml',
+            content: `[project]\nname = "svc"\ndependencies = ["fastapi>=0.110", "pydantic>=2.0"]\n\n[tool.mypy]\nstrict = true\n\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n`,
+          },
+        ],
+      },
+    )
+    assert.deepStrictEqual(
+      [...(pyProf.allowedExternalPackages || [])].sort(),
+      ['fastapi', 'pydantic', 'pytest'],
+    )
+    assert.strictEqual(pyProf.checkCommand, 'mypy .')
+    assert.strictEqual(pyProf.requiresExplicitTypeOnlyImports, false)
+    console.log('✓ Test 6: Extracción de allowedExternalPackages, checkCommand y requiresExplicitTypeOnlyImports en TS/Rust/Go/C#/Python verificada.')
+  }
+
   clearVirtualFiles()
   console.log('\n=== ¡Todas las pruebas de Reglas de Codificación Fase 1.5 y Fase 3 [S5] pasaron! ===')
 }

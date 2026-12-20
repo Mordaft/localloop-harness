@@ -52,6 +52,7 @@ export {
   computeRelativeImportFromTo,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
+  validateSpecAntiRegression,
   topologicalSortSpecFiles,
   compilePartialFileSpecJson,
   type ComponentSpecValidationContext,

@@ -104,6 +104,7 @@ export function classifyProjectConfigPriority(relPath: string): 0 | 1 | 2 | 3 {
       /^(?:vite|vitest|jest|webpack|rollup|esbuild|next|nuxt|astro|svelte|remix)\.config\.[a-z0-9]+$/.test(lower) ||
       lower === 'angular.json' ||
       lower === 'pyproject.toml' ||
+      lower === 'requirements.txt' ||
       lower === 'setup.cfg' ||
       lower === 'mypy.ini' ||
       lower === 'pyrightconfig.json' ||
@@ -529,12 +530,23 @@ export function extractProjectCodingRulesDeterministic(
   const lintAndQualityRules: string[] = []
   const testingRules: string[] = []
   const observedToolchain: string[] = []
+  const allowedExternalPackages: string[] = []
+  let checkCommand: string | undefined
+  let requiresExplicitTypeOnlyImports: boolean | undefined
+  let sawTsConfig = false
   const sourceConfigFiles = snapshot.files.map((f) => f.path)
+
+  const addAllowedPkg = (raw: string) => {
+    const clean = raw.trim().replace(/^['"]|['"]$/g, '')
+    if (!clean) return
+    allowedExternalPackages.push(clean)
+  }
 
   for (const file of snapshot.files) {
     const lower = file.path.toLowerCase()
 
     if (/tsconfig(?:\.[^.]+)?\.json$/i.test(lower)) {
+      sawTsConfig = true
       const parsed = parseJsoncObject(file.content)
       const opts =
         parsed?.compilerOptions && typeof parsed.compilerOptions === 'object'
@@ -543,6 +555,7 @@ export function extractProjectCodingRulesDeterministic(
 
       if (opts) {
         if (opts.verbatimModuleSyntax === true) {
+          requiresExplicitTypeOnlyImports = true
           compilerAndLanguageRules.push(
             `Usa siempre \`import type { ... }\` para importaciones exclusivas de tipos (${file.path}: \`verbatimModuleSyntax: true\`).`,
           )
@@ -628,15 +641,41 @@ export function extractProjectCodingRulesDeterministic(
         }
         const deps = Object.keys((pkg.dependencies as Record<string, unknown>) || {})
         const devDeps = Object.keys((pkg.devDependencies as Record<string, unknown>) || {})
+        const peerDeps = Object.keys((pkg.peerDependencies as Record<string, unknown>) || {})
+        for (const p of [...deps, ...devDeps, ...peerDeps]) {
+          addAllowedPkg(p)
+        }
         const notable = [...deps, ...devDeps].slice(0, 14)
         if (notable.length > 0) {
           observedToolchain.push(`package.json deps: ${notable.join(', ')}`)
+        }
+        const scripts =
+          pkg.scripts && typeof pkg.scripts === 'object'
+            ? (pkg.scripts as Record<string, unknown>)
+            : null
+        const pm = project.packageManager?.trim() || 'npm'
+        const runPrefix = pm === 'npm' ? 'npm run' : `${pm} run`
+        if (!checkCommand && scripts) {
+          if (typeof scripts.typecheck === 'string') {
+            checkCommand = `${runPrefix} typecheck`
+          } else if (typeof scripts.check === 'string') {
+            checkCommand = `${runPrefix} check`
+          } else if (typeof scripts['type-check'] === 'string') {
+            checkCommand = `${runPrefix} type-check`
+          } else if (
+            typeof scripts.build === 'string' &&
+            /\btsc\b/i.test(scripts.build)
+          ) {
+            checkCommand = pm === 'pnpm' ? 'pnpm exec tsc --noEmit' : 'npx tsc --noEmit'
+          }
         }
       }
       continue
     }
 
     if (lower === 'go.mod') {
+      if (requiresExplicitTypeOnlyImports === undefined) requiresExplicitTypeOnlyImports = false
+      if (!checkCommand) checkCommand = 'go vet ./...'
       const modMatch = file.content.match(/^\s*module\s+(\S+)/m)
       const goMatch = file.content.match(/^\s*go\s+(\S+)/m)
       if (modMatch?.[1]) {
@@ -645,38 +684,112 @@ export function extractProjectCodingRulesDeterministic(
       if (goMatch?.[1]) {
         compilerAndLanguageRules.push(`Versión de Go declarada: \`go ${goMatch[1]}\` (\`go.mod\`).`)
       }
+      // Extraer dependencias de `require (...)` y `require pkg ver`
+      for (const reqBlock of file.content.matchAll(/require\s*\(([\s\S]*?)\)/g)) {
+        for (const line of reqBlock[1].split(/\r?\n/)) {
+          const cleanLine = line.replace(/\/\/.*$/, '').trim()
+          const m = cleanLine.match(/^([^\s]+)\s+\S+/)
+          if (m?.[1]) addAllowedPkg(m[1])
+        }
+      }
+      for (const reqSingle of file.content.matchAll(/^\s*require\s+([^\s(]+)\s+\S+/gm)) {
+        if (reqSingle[1]) addAllowedPkg(reqSingle[1])
+      }
       continue
     }
 
     if (lower === 'cargo.toml') {
+      if (requiresExplicitTypeOnlyImports === undefined) requiresExplicitTypeOnlyImports = false
+      if (!checkCommand) checkCommand = 'cargo check'
       const editionMatch = file.content.match(/^\s*edition\s*=\s*"([^"]+)"/m)
       if (editionMatch?.[1]) {
         compilerAndLanguageRules.push(`Edición de Rust configurada: \`edition = "${editionMatch[1]}"\` (\`Cargo.toml\`).`)
+      }
+      let inDepsSection = false
+      for (const line of file.content.split(/\r?\n/)) {
+        const trimmed = line.replace(/#.*$/, '').trim()
+        if (!trimmed) continue
+        if (trimmed.startsWith('[')) {
+          inDepsSection = /^\[(?:dev-|build-)?dependencies(?:\.[^\]]+)?\]$/i.test(trimmed)
+          continue
+        }
+        if (inDepsSection) {
+          const kv = trimmed.match(/^([A-Za-z0-9_-]+)\s*=/)
+          if (kv?.[1]) addAllowedPkg(kv[1])
+        }
       }
       continue
     }
 
     if (lower.endsWith('.csproj')) {
+      if (requiresExplicitTypeOnlyImports === undefined) requiresExplicitTypeOnlyImports = false
+      if (!checkCommand) checkCommand = 'dotnet build --no-restore'
       if (/<Nullable>\s*enable\s*<\/Nullable>/i.test(file.content)) {
         compilerAndLanguageRules.push(`Tipos anulables estrictos habilitados (\`<Nullable>enable</Nullable>\` en \`${file.path}\`).`)
       }
       if (/<ImplicitUsings>\s*enable\s*<\/ImplicitUsings>/i.test(file.content)) {
         moduleAndImportConventions.push(`\`ImplicitUsings\` habilitado en \`${file.path}\`.`)
       }
+      for (const pkgRef of file.content.matchAll(/<PackageReference\s+[^>]*Include=["']([^"']+)["']/gi)) {
+        if (pkgRef[1]) addAllowedPkg(pkgRef[1])
+      }
       continue
     }
 
     if (lower === 'pyproject.toml') {
+      if (requiresExplicitTypeOnlyImports === undefined) requiresExplicitTypeOnlyImports = false
       if (/\[tool\.ruff/i.test(file.content)) {
         lintAndQualityRules.push('Proyecto configurado con Ruff en `pyproject.toml`: respeta reglas de estilo e imports sin usar.')
       }
-      if (/\[tool\.mypy/i.test(file.content) || /\[tool\.pyright/i.test(file.content)) {
+      if (/\[tool\.mypy/i.test(file.content)) {
         compilerAndLanguageRules.push('Chequeo estático de tipos Python configurado en `pyproject.toml`: añade anotaciones de tipo completas.')
+        if (!checkCommand) checkCommand = 'mypy .'
+      } else if (/\[tool\.pyright/i.test(file.content)) {
+        compilerAndLanguageRules.push('Chequeo estático de tipos Python configurado en `pyproject.toml`: añade anotaciones de tipo completas.')
+        if (!checkCommand) checkCommand = 'pyright'
       }
       if (/\[tool\.pytest/i.test(file.content)) {
         testingRules.push('Pruebas configuradas con `pytest` en `pyproject.toml`.')
+        addAllowedPkg('pytest')
+      }
+      // Extraer dependencias de PEP 621 `dependencies = [...]` y optional-dependencies
+      for (const arrMatch of file.content.matchAll(/^\s*(?:dependencies|dev|test)\s*=\s*\[([\s\S]*?)\]/gm)) {
+        for (const strMatch of arrMatch[1].matchAll(/["']([^"']+)["']/g)) {
+          const pkgName = strMatch[1].trim().split(/[<>=\[~!;@\s]/)[0]?.trim()
+          if (pkgName) addAllowedPkg(pkgName)
+        }
+      }
+      // Extraer dependencias de [tool.poetry.dependencies] / dev-dependencies
+      let inPoetryDeps = false
+      for (const line of file.content.split(/\r?\n/)) {
+        const trimmed = line.replace(/#.*$/, '').trim()
+        if (!trimmed) continue
+        if (trimmed.startsWith('[')) {
+          inPoetryDeps = /^\[tool\.poetry\.(?:group\.[^.]+\.)?(?:dev-)?dependencies\]$/i.test(trimmed)
+          continue
+        }
+        if (inPoetryDeps) {
+          const kv = trimmed.match(/^([A-Za-z0-9_.-]+)\s*=/)
+          if (kv?.[1] && kv[1].toLowerCase() !== 'python') addAllowedPkg(kv[1])
+        }
+      }
+      continue
+    }
+
+    if (lower === 'requirements.txt') {
+      if (requiresExplicitTypeOnlyImports === undefined) requiresExplicitTypeOnlyImports = false
+      for (const line of file.content.split(/\r?\n/)) {
+        const clean = line.replace(/#.*$/, '').trim()
+        if (!clean || clean.startsWith('-')) continue
+        const pkgName = clean.split(/[<>=\[~!;@\s]/)[0]?.trim()
+        if (pkgName) addAllowedPkg(pkgName)
       }
     }
+  }
+
+  if (!checkCommand && sawTsConfig) {
+    const pm = project.packageManager?.trim() || 'npm'
+    checkCommand = pm === 'pnpm' ? 'pnpm exec tsc --noEmit' : 'npx tsc --noEmit'
   }
 
   const dedupedCompiler = dedupeAndCap(compilerAndLanguageRules, 10)
@@ -685,6 +798,7 @@ export function extractProjectCodingRulesDeterministic(
   const dedupedLint = dedupeAndCap(lintAndQualityRules, 8)
   const dedupedTesting = dedupeAndCap(testingRules, 8)
   const dedupedToolchain = dedupeAndCap(observedToolchain, 8)
+  const dedupedAllowedPkgs = dedupeAndCap(allowedExternalPackages, 200)
 
   const totalRules =
     dedupedCompiler.length +
@@ -714,6 +828,11 @@ export function extractProjectCodingRulesDeterministic(
     lintAndQualityRules: dedupedLint,
     testingRules: dedupedTesting,
     ...(dedupedToolchain.length > 0 ? { observedToolchain: dedupedToolchain } : {}),
+    ...(dedupedAllowedPkgs.length > 0 || snapshot.files.length > 0
+      ? { allowedExternalPackages: dedupedAllowedPkgs }
+      : {}),
+    ...(checkCommand ? { checkCommand } : {}),
+    ...(requiresExplicitTypeOnlyImports !== undefined ? { requiresExplicitTypeOnlyImports } : {}),
   }
 }
 
@@ -740,6 +859,9 @@ interface RawLlmCodingRulesResponse {
   lintAndQualityRules?: string[]
   testingRules?: string[]
   observedToolchain?: string[]
+  allowedExternalPackages?: string[]
+  checkCommand?: string | null
+  requiresExplicitTypeOnlyImports?: boolean
 }
 
 /**
@@ -791,6 +913,24 @@ export function mergeProjectCodingRulesProfiles(
     [...(deterministicProfile.observedToolchain || []), ...(llmProfile.observedToolchain || [])],
     10,
   )
+  const allowedExternalPackages = dedupeAndCap(
+    [
+      ...(deterministicProfile.allowedExternalPackages || []),
+      ...(llmProfile.allowedExternalPackages || []),
+    ],
+    200,
+  )
+  const hasAllowedPkgsField =
+    Array.isArray(deterministicProfile.allowedExternalPackages) ||
+    Array.isArray(llmProfile.allowedExternalPackages)
+  const checkCommand =
+    (typeof llmProfile.checkCommand === 'string' && llmProfile.checkCommand.trim()) ||
+    deterministicProfile.checkCommand ||
+    undefined
+  const requiresExplicitTypeOnlyImports =
+    deterministicProfile.requiresExplicitTypeOnlyImports !== undefined
+      ? deterministicProfile.requiresExplicitTypeOnlyImports
+      : llmProfile.requiresExplicitTypeOnlyImports
 
   const hasAnyRule =
     compilerAndLanguageRules.length +
@@ -820,6 +960,9 @@ export function mergeProjectCodingRulesProfiles(
     lintAndQualityRules: applicable ? lintAndQualityRules : [],
     testingRules: applicable ? testingRules : [],
     ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
+    ...(hasAllowedPkgsField ? { allowedExternalPackages } : {}),
+    ...(checkCommand ? { checkCommand } : {}),
+    ...(requiresExplicitTypeOnlyImports !== undefined ? { requiresExplicitTypeOnlyImports } : {}),
   }
 }
 
@@ -854,9 +997,11 @@ export async function extractProjectCodingRulesWithLlm(params: {
     '2. Sé 100% agnóstico de tecnología. Si el proyecto no tiene ficheros de configuración restrictivos o en esta tecnología no aplican reglas estrictas de compilador/linter, devuelve `"applicable": false` con listas vacías y un `summary` claro. NUNCA inventes reglas ni supongas flags que no estén en los ficheros.\n' +
     '3. Incluye patrones explícitamente PROHIBIDOS en `forbiddenPatterns` cuando una opción del compilador/linter bloquee construcciones concretas, acompañando CADA prohibición con la alternativa idiomática válida en el lenguaje del proyecto (por ejemplo, cómo sustituir sintaxis bloqueada o cómo descartar/ignorar idiomáticamente un parámetro exigido por una firma/interfaz que no se lee en el cuerpo cuando el compilador prohíbe símbolos o parámetros sin usar).\n' +
     '4. Si los tests están incluidos en el chequeo de tipos/compilación o usan globals específicos (ej. `vitest/globals`, `jest`, `pytest`), indícalo explícitamente en `testingRules`.\n' +
-    '5. NO propongas ni cambies comandos CLI de build/test/setup; limítate a las reglas de código y pruebas.\n' +
-    '6. Reglas breves, imperativas y de alta señal (1 línea por regla, máx. 8 por categoría).\n' +
-    '7. Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:\n' +
+    '5. Extrae SIEMPRE `allowedExternalPackages`: lista exhaustiva de los paquetes/módulos de terceros REALMENTE declarados/instalados en los manifiestos proporcionados (incluyendo dependencias de desarrollo/tests como el test runner), expresados con el identificador importable en el lenguaje del proyecto (sin incluir librerías estándar `stdlib`). Si no hay paquetes de terceros en los manifiestos, devuelve `[]`.\n' +
+    '6. Extrae `checkCommand`: el comando rápido de verificación estática o compilación ligera observado para este stack (p. ej. `pnpm exec tsc --noEmit`, `cargo check`, `go vet ./...`, `dotnet build --no-restore`, `mypy .`) o `null` si no aplica. NO cambies los comandos de build/test/setup ya establecidos.\n' +
+    '7. Indica `requiresExplicitTypeOnlyImports: true` únicamente si el compilador del proyecto exige diferenciar imports de solo-tipo (ej. `verbatimModuleSyntax: true`); en caso contrario devuelve `false`.\n' +
+    '8. Reglas breves, imperativas y de alta señal (1 línea por regla, máx. 8 por categoría).\n' +
+    '9. Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:\n' +
     '{\n' +
     '  "applicable": true | false,\n' +
     '  "summary": "resumen conciso de 1-2 líneas",\n' +
@@ -865,7 +1010,10 @@ export async function extractProjectCodingRulesWithLlm(params: {
     '  "moduleAndImportConventions": ["..."],\n' +
     '  "lintAndQualityRules": ["..."],\n' +
     '  "testingRules": ["..."],\n' +
-    '  "observedToolchain": ["..."]\n' +
+    '  "observedToolchain": ["..."],\n' +
+    '  "allowedExternalPackages": ["..."],\n' +
+    '  "checkCommand": "comando rápido de verificación o null",\n' +
+    '  "requiresExplicitTypeOnlyImports": true | false\n' +
     '}'
 
   const userPrompt =
@@ -905,6 +1053,17 @@ export async function extractProjectCodingRulesWithLlm(params: {
       const lintAndQualityRules = dedupeAndCap(parsed.lintAndQualityRules, 8)
       const testingRules = dedupeAndCap(parsed.testingRules, 8)
       const observedToolchain = dedupeAndCap(parsed.observedToolchain, 10)
+      const allowedExternalPackages = Array.isArray(parsed.allowedExternalPackages)
+        ? dedupeAndCap(parsed.allowedExternalPackages, 200)
+        : undefined
+      const checkCommand =
+        typeof parsed.checkCommand === 'string' && parsed.checkCommand.trim()
+          ? parsed.checkCommand.trim()
+          : undefined
+      const requiresExplicitTypeOnlyImports =
+        typeof parsed.requiresExplicitTypeOnlyImports === 'boolean'
+          ? parsed.requiresExplicitTypeOnlyImports
+          : undefined
 
       const hasAnyRule =
         compilerAndLanguageRules.length +
@@ -935,6 +1094,11 @@ export async function extractProjectCodingRulesWithLlm(params: {
         lintAndQualityRules: applicable ? lintAndQualityRules : [],
         testingRules: applicable ? testingRules : [],
         ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
+        ...(allowedExternalPackages !== undefined ? { allowedExternalPackages } : {}),
+        ...(checkCommand ? { checkCommand } : {}),
+        ...(requiresExplicitTypeOnlyImports !== undefined
+          ? { requiresExplicitTypeOnlyImports }
+          : {}),
       }
 
       const profile = mergeProjectCodingRulesProfiles(llmProfile, deterministicProfile)
@@ -992,6 +1156,19 @@ export function renderProjectCodingRulesMarkdown(profile: ProjectCodingRulesProf
   appendList('Reglas para Pruebas Unitarias', profile.testingRules)
   if (profile.observedToolchain && profile.observedToolchain.length > 0) {
     appendList('Toolchain Observado en Manifiestos', profile.observedToolchain)
+  }
+  if (Array.isArray(profile.allowedExternalPackages)) {
+    lines.push(
+      '',
+      '## Paquetes Externos Permitidos (Fase 1.5)',
+      '',
+      profile.allowedExternalPackages.length > 0
+        ? profile.allowedExternalPackages.map((p) => `- \`${p}\``).join('\n')
+        : '- (Ningún paquete externo declarado en manifiestos)',
+    )
+  }
+  if (profile.checkCommand) {
+    lines.push('', '## Comando de Verificación Rápida (`checkCommand`)', '', `- \`${profile.checkCommand}\``)
   }
 
   return lines.join('\n')

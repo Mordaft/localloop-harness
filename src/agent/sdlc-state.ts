@@ -141,8 +141,12 @@ export interface ProjectWorkspaceSpec {
   expectedFiles?: string[]
   setupCmd?: string
   buildCmd?: string
+  /** Comando agnóstico de verificación/compilación rápida extraído en Fase 1.5 */
+  checkCmd?: string
   testCmd?: string
   coverageCmd?: string
+  /** Paquetes externos permitidos extraídos estrictamente de los manifiestos reales de Fase 1.5 */
+  allowedExternalPackages?: string[]
   externalInterfaces?: Array<{
     name: string
     standard: 'openapi' | 'asyncapi' | 'json-schema' | 'graphql' | 'protobuf'

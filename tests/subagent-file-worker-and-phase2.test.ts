@@ -950,6 +950,33 @@ async function runTests() {
     'En modo fix sobre un fichero existente no se deben re-inyectar las importaciones especulativas hidratadas de Fase 2',
   )
 
+  // 9. Simetría src/ y tests/ en paquetes externos permitidos de Fase 1.5
+  const srcDisallowedPkg = validateGeneratedSubagentCode({
+    filePath: 'demo/src/service.ts',
+    kind: 'source',
+    content: `import { magic } from 'non-existent-pkg'\nexport function run() { return magic() }\n`,
+    allowedExternalPackages: ['zod', 'vitest'],
+  })
+  assert.equal(srcDisallowedPkg.ok, false, 'src/ debe rechazar paquetes externos ausentes en allowedExternalPackages')
+  assert.ok(srcDisallowedPkg.issues.some((i) => i.includes('Paquete externo no permitido')))
+
+  const testDisallowedPkg = validateGeneratedSubagentCode({
+    filePath: 'demo/tests/service.test.ts',
+    kind: 'test',
+    content: `import { describe, it, expect } from 'vitest'\nimport { fake } from 'non-existent-pkg'\ndescribe('s', () => { it('ok', () => expect(fake).toBeDefined()) })\n`,
+    allowedExternalPackages: ['zod', 'vitest'],
+  })
+  assert.equal(testDisallowedPkg.ok, false, 'tests/ debe rechazar paquetes externos ausentes en allowedExternalPackages con la misma regla que src/')
+  assert.ok(testDisallowedPkg.issues.some((i) => i.includes('Paquete externo no permitido')))
+
+  const srcAllowedPkg = validateGeneratedSubagentCode({
+    filePath: 'demo/src/service.ts',
+    kind: 'source',
+    content: `import { z } from 'zod'\nexport const schema = z.string()\n`,
+    allowedExternalPackages: ['zod', 'vitest'],
+  })
+  assert.equal(srcAllowedPkg.ok, true, 'Paquete listado en allowedExternalPackages debe pasar')
+
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }
 

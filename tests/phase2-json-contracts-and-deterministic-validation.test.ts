@@ -11,11 +11,14 @@ import {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
+  setPhase2IncrementalCheckRunnerOverride,
+  setSubagentContractAuditorOverride,
   setSubagentRunnerOverride,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
+  validateSpecAntiRegression,
   type ComponentTechnicalSpec,
 } from '../src/agent/sdlc'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
@@ -799,7 +802,15 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [
-            { name: 'OrderedItem', kind: 'interface', signature: 'class OrderedItem(Protocol): id: str; order: int' },
+            {
+              name: 'OrderedItem',
+              kind: 'interface',
+              signature: 'class OrderedItem(Protocol): id: str; order: int',
+              fields: [
+                { name: 'id', type: 'str', required: true },
+                { name: 'order', type: 'int', required: true },
+              ],
+            },
             { name: 'sort_by_order', kind: 'function', signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]' },
           ],
           pairedTestPath: 'inventory/tests/utils/test_ordering.py',
@@ -910,7 +921,14 @@ async function runTests(): Promise<void> {
           responsibility: 'Tipos del servicio.',
           dependsOnFiles: [],
           imports: [],
-          exports: [{ name: 'ServiceState', kind: 'interface', signature: 'class ServiceState(TypedDict): status: str' }],
+          exports: [
+            {
+              name: 'ServiceState',
+              kind: 'interface',
+              signature: 'class ServiceState(TypedDict): status: str',
+              fields: [{ name: 'status', type: 'str', required: true }],
+            },
+          ],
         },
         {
           path: 'inventory/src/service/handler.py',
@@ -1038,7 +1056,21 @@ async function runTests(): Promise<void> {
             responsibility: 'Servicio de pedidos.',
             dependsOnFiles: [],
             imports: [],
-            exports: [{ name: 'OrderService', kind: 'class', signature: 'public class OrderService' }],
+            exports: [
+              {
+                name: 'OrderService',
+                kind: 'class',
+                signature: 'public class OrderService',
+                methods: [
+                  {
+                    name: 'CreateOrder',
+                    params: [{ name: 'sku', type: 'string', optional: false }],
+                    returnType: 'string',
+                    async: false,
+                  },
+                ],
+              },
+            ],
             pairedTestPath: 'orders-cs/MyApp.Tests/OrderServiceTests.cs',
           },
           {
@@ -1062,7 +1094,7 @@ async function runTests(): Promise<void> {
             kind: 'test',
             layer: 'test',
             responsibility: 'Pruebas unitarias de OrderService.',
-            dependsOnFiles: ['MyApp.Domain/order.service.cs'],
+            dependsOnFiles: ['MyApp.Domain/order.service.cs', 'MyApp.Domain/DomainExports.cs'],
             imports: [
               {
                 from: '../MyApp.Domain',
@@ -1325,6 +1357,545 @@ async function runTests(): Promise<void> {
     }
 
     console.log('✓ 7. Regresión agnóstica de lenguaje (Python, Go, C#), autocorrección test->código y Re-validar HITL Fase 2.2 verificada.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. Nuevas reglas deterministas (A.1/A.2/B.1-B.6 + Matices 1-4):
+  //    entrypoint/asset, isMarker, struct/trait/protocol/record, stdlib vs external_package
+  //    (estrictamente Fase 1.5), barrel, ownerComponentId, dependsOnFiles<->imports,
+  //    cross-project block, ExportName.methodName, anti-vaciado en parseo y preservación DAG.
+  // ---------------------------------------------------------------------------
+  {
+    // 8a. parseComponentTechnicalSpec rechaza specs vaciados y nunca pisa dependsOnComponents con []
+    const emptiedRaw = {
+      componentId: 'Shop.Orders',
+      projectId: 'shop',
+      projectRootDir: 'shop',
+      dependsOnComponents: [],
+      summary: { purpose: 'Pedidos', approachName: 'Modular', invariants: [] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'shop/src/orders.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Pedidos vaciados',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [],
+        },
+      ],
+    }
+    const parsedEmpty = parseComponentTechnicalSpec(emptiedRaw, {
+      componentId: 'Shop.Orders',
+      dependsOnComponents: ['Shop.Catalog'],
+    })
+    assert.equal(parsedEmpty.ok, false, 'parseComponentTechnicalSpec debe rechazar spec vaciado en Intento 1')
+
+    const validWithEmptyDagField = {
+      componentId: 'Shop.Orders',
+      projectId: 'shop',
+      projectRootDir: 'shop',
+      dependsOnComponents: [],
+      summary: { purpose: 'Pedidos', approachName: 'Modular', invariants: ['Total >= 0'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'shop/src/main.rs',
+          kind: 'entrypoint',
+          layer: 'application',
+          responsibility: 'Punto de entrada binario',
+          dependsOnFiles: [],
+          imports: [
+            { from: 'std::collections', sourceType: 'stdlib', symbols: [{ name: 'HashMap', typeOnly: false }] },
+          ],
+          exports: [],
+        },
+        {
+          path: 'shop/assets/theme.css',
+          kind: 'asset',
+          layer: 'presentation',
+          responsibility: 'Estilos estáticos',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [],
+        },
+      ],
+    }
+    const parsedValidEntry = parseComponentTechnicalSpec(validWithEmptyDagField, {
+      componentId: 'Shop.Orders',
+      dependsOnComponents: ['Shop.Catalog'],
+    })
+    assert.equal(parsedValidEntry.ok, true, 'entrypoint y asset deben parsear sin exports')
+    if (!parsedValidEntry.ok) throw new Error(parsedValidEntry.errors.join('; '))
+    assert.deepEqual(
+      parsedValidEntry.data.dependsOnComponents,
+      ['Shop.Catalog'],
+      'parseComponentTechnicalSpec no debe sobrescribir dependsOnComponents del DAG con []',
+    )
+
+    // 8b. Validación Nivel 1 + Nivel 2: compound exports, isMarker, qualified targetSymbol,
+    //     stdlib permitido vs external_package no permitido en Fase 1.5, ownerComponentId, cross-project
+    const rustSpec: ComponentTechnicalSpec = {
+      schemaVersion: '1.0',
+      componentId: 'Core.Model',
+      projectId: 'rust-svc',
+      projectRootDir: 'rust-svc',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Modelo Rust', approachName: 'Hexagonal', invariants: ['No NaN'] },
+      externalDependencies: [
+        { packageName: 'serde', importedSymbols: ['Serialize'], purpose: 'Serialización' },
+      ],
+      files: [
+        {
+          path: 'rust-svc/src/model.rs',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Estructuras y traits de dominio',
+          dependsOnFiles: [],
+          imports: [
+            { from: 'std::fmt', sourceType: 'stdlib', symbols: [{ name: 'Display', typeOnly: false }] },
+            { from: 'serde', sourceType: 'external_package', symbols: [{ name: 'Serialize', typeOnly: false }] },
+          ],
+          exports: [
+            {
+              name: 'Order',
+              kind: 'struct',
+              signature: 'pub struct Order { pub id: String }',
+              fields: [{ name: 'id', type: 'String', required: true }],
+              methods: [{ name: 'validate', params: [], returnType: 'bool', async: false }],
+            },
+            {
+              name: 'DomainMarker',
+              kind: 'trait',
+              signature: 'pub trait DomainMarker {}',
+              isMarker: true,
+            },
+          ],
+        },
+        {
+          path: 'rust-svc/src/main.rs',
+          kind: 'entrypoint',
+          layer: 'application',
+          responsibility: 'Arranque del binario',
+          dependsOnFiles: ['rust-svc/src/model.rs'],
+          imports: [
+            {
+              from: 'rust-svc/src/model.rs',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Core.Model',
+              symbols: [{ name: 'Order', typeOnly: false }],
+            },
+          ],
+          exports: [],
+        },
+        {
+          path: 'rust-svc/tests/model_test.rs',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas del modelo',
+          dependsOnFiles: ['rust-svc/src/model.rs'],
+          imports: [
+            {
+              from: 'rust-svc/src/model.rs',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Core.Model',
+              symbols: [{ name: 'Order', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          sutPath: 'rust-svc/src/model.rs',
+          testCases: [
+            {
+              id: 'RS-1',
+              targetSymbol: 'Order.validate', // Matiz 4: notación cualificada ExportName.methodName
+              scenario: 'valida pedido con id no vacío',
+              expectedOutcome: 'retorna true',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const rustValid = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Core.Model': rustSpec },
+      componentsGraph: {
+        'Core.Model': {
+          id: 'Core.Model',
+          name: 'Core Model',
+          description: 'Modelo Rust',
+          dependsOn: [],
+          status: 'DESIGN_PENDING_APPROVAL',
+          projectId: 'rust-svc',
+          projectRootDir: 'rust-svc',
+        },
+      },
+      projects: [
+        {
+          projectId: 'rust-svc',
+          name: 'Rust Svc',
+          rootDir: 'rust-svc',
+          sourceDirectory: 'src',
+          testDirectory: 'tests',
+          runtime: 'rust',
+          archetype: 'API_SERVICE',
+          frameworkTitle: 'Rust',
+          hasUI: false,
+          allowedExternalPackages: ['serde'],
+          componentIds: ['Core.Model'],
+        },
+      ],
+      projectCodingRules: {
+        'rust-svc': {
+          projectId: 'rust-svc',
+          projectName: 'Rust Svc',
+          projectRootDir: 'rust-svc',
+          stackTitle: 'Rust',
+          analyzedAt: new Date().toISOString(),
+          applicable: true,
+          summary: 'Rust 2021',
+          sourceConfigFiles: ['Cargo.toml'],
+          compilerAndLanguageRules: [],
+          forbiddenPatterns: [],
+          moduleAndImportConventions: [],
+          lintAndQualityRules: [],
+          testingRules: [],
+          allowedExternalPackages: ['serde'],
+          checkCommand: 'cargo check',
+          requiresExplicitTypeOnlyImports: false,
+        },
+      },
+    })
+    assert.equal(
+      rustValid.errorCount,
+      0,
+      `Spec Rust con struct/isMarker/entrypoint/stdlib/Order.validate debe pasar sin errores. Obtenidos: ${JSON.stringify(rustValid.issues)}`,
+    )
+
+    // 8c. Errores deterministas: paquete externo no permitido en Fase 1.5 (aunque esté en Fase 1),
+    //     empty exports, empty barrel, ownerComponentId incorrecto, cross-project internal_file,
+    //     invariants vacío como WARNING y missing component in dependsOnComponents
+    const brokenExternalSpec: ComponentTechnicalSpec = {
+      schemaVersion: '1.0',
+      componentId: 'Web.Ui',
+      projectId: 'web-app',
+      projectRootDir: 'web-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: { purpose: 'UI rota', approachName: 'UI', invariants: [] },
+      externalDependencies: [
+        { packageName: 'invented-pkg', importedSymbols: ['foo'], purpose: 'Alucinado' },
+      ],
+      files: [
+        {
+          path: 'web-app/src/empty.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos vacíos',
+          dependsOnFiles: [],
+          imports: [
+            { from: 'invented-pkg', sourceType: 'external_package', symbols: [{ name: 'foo', typeOnly: false }] },
+            {
+              from: 'rust-svc/src/model.rs',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Wrong.Owner',
+              symbols: [{ name: 'Order', typeOnly: false }],
+            },
+          ],
+          exports: [],
+        },
+        {
+          path: 'web-app/src/index.ts',
+          kind: 'barrel',
+          layer: 'domain',
+          responsibility: 'Barrel vacío',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [],
+        },
+      ],
+    }
+
+    const brokenRes = validateGlobalSpecsCoherence({
+      specsByComponent: { 'Core.Model': rustSpec, 'Web.Ui': brokenExternalSpec },
+      componentsGraph: {
+        'Core.Model': {
+          id: 'Core.Model',
+          name: 'Core Model',
+          description: 'Modelo Rust',
+          dependsOn: [],
+          status: 'DESIGN_PENDING_APPROVAL',
+          projectId: 'rust-svc',
+          projectRootDir: 'rust-svc',
+        },
+        'Web.Ui': {
+          id: 'Web.Ui',
+          name: 'Web UI',
+          description: 'Frontend',
+          dependsOn: ['Core.Model'],
+          status: 'DESIGN_PENDING_APPROVAL',
+          projectId: 'web-app',
+          projectRootDir: 'web-app',
+        },
+      },
+      declaredDependencies: { 'invented-pkg': '^1.0.0' }, // Aunque estuviera en Fase 1, Fase 1.5 NO lo instaló
+      projects: [
+        {
+          projectId: 'rust-svc',
+          name: 'Rust Svc',
+          rootDir: 'rust-svc',
+          runtime: 'rust',
+          archetype: 'API_SERVICE',
+          frameworkTitle: 'Rust',
+          hasUI: false,
+          allowedExternalPackages: ['serde'],
+          componentIds: ['Core.Model'],
+        },
+        {
+          projectId: 'web-app',
+          name: 'Web App',
+          rootDir: 'web-app',
+          runtime: 'browser',
+          archetype: 'WEB_APP',
+          frameworkTitle: 'TS',
+          hasUI: true,
+          allowedExternalPackages: ['react'],
+          componentIds: ['Web.Ui'],
+        },
+      ],
+    })
+    const bCodes = new Set(brokenRes.issues.map((i) => i.code))
+    assert.ok(bCodes.has('EMPTY_EXPORTS'), 'Debe rechazar types con exports: []')
+    assert.ok(bCodes.has('EMPTY_BARREL_CONTRACT'), 'Debe rechazar barrel vacío')
+    assert.ok(bCodes.has('DISALLOWED_EXTERNAL_PACKAGE'), 'Debe rechazar paquete ausente en Fase 1.5 aunque esté en Fase 1')
+    assert.ok(bCodes.has('MISMATCHED_IMPORT_OWNER_COMPONENT'), 'Debe detectar ownerComponentId incorrecto')
+    assert.ok(bCodes.has('IMPORT_MISSING_FROM_DEPENDS_ON_FILES'), 'Debe exigir import interno en dependsOnFiles')
+    assert.ok(bCodes.has('CROSS_PROJECT_INTERNAL_IMPORT'), 'Debe bloquear internal_file entre proyectos distintos')
+    assert.ok(bCodes.has('MISSING_COMPONENT_IN_DEPENDS_ON'), 'Debe exigir ownerComponentId externo en dependsOnComponents')
+    const invWarn = brokenRes.issues.find((i) => i.code === 'EMPTY_INVARIANTS')
+    assert.equal(invWarn?.severity, 'WARNING', 'summary.invariants: [] debe ser WARNING')
+    console.log('✓ 8. Reglas deterministas A.1/A.2/B.1-B.6 y Matices 1-4 verificadas.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. Guardia anti-regresión en reintentos de Fase 2.2 (B.7)
+  // ---------------------------------------------------------------------------
+  {
+    const prevSpec = buildDefaultComponentTechnicalSpec({
+      comp: makeState().componentsGraph['Billing.Core'],
+      projectId: 'billing-app',
+      projectRootDir: 'billing-app',
+      sourceDir: 'billing-app/src',
+      testDir: 'billing-app/tests',
+      fileExtension: '.ts',
+      archStandard: 'MODULAR_MONOLITH',
+    })
+    const degradedSpec = structuredClone(prevSpec)
+    degradedSpec.summary.invariants = []
+    for (const f of degradedSpec.files) {
+      f.exports = []
+      f.imports = []
+      f.dependsOnFiles = []
+    }
+    const regIssues = validateSpecAntiRegression(prevSpec, degradedSpec)
+    assert.ok(regIssues.length >= 4, 'Debe detectar regresión en exports, imports, dependsOnFiles e invariants')
+    assert.ok(regIssues.every((i) => i.code === 'SPEC_REGRESSION_DETECTED' && i.severity === 'ERROR'))
+    console.log('✓ 9. Guardia anti-regresión (B.7) bloquea degradación de specs en reintentos.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. Propagación completa de fields[] y methods[] en .partial.spec.json (A.3)
+  //     (directa y transitiva a través de barrel)
+  // ---------------------------------------------------------------------------
+  {
+    const state = makeState()
+    const coreSpec = buildDefaultComponentTechnicalSpec({
+      comp: state.componentsGraph['Billing.Core'],
+      projectId: 'billing-app',
+      projectRootDir: 'billing-app',
+      sourceDir: 'billing-app/src',
+      testDir: 'billing-app/tests',
+      fileExtension: '.ts',
+      archStandard: 'MODULAR_MONOLITH',
+    })
+    const apiSpec = buildDefaultComponentTechnicalSpec({
+      comp: state.componentsGraph['Billing.Api'],
+      projectId: 'billing-app',
+      projectRootDir: 'billing-app',
+      sourceDir: 'billing-app/src',
+      testDir: 'billing-app/tests',
+      fileExtension: '.ts',
+      archStandard: 'MODULAR_MONOLITH',
+      dependencySpecs: [coreSpec],
+    })
+    const { partialJson, subagentTask } = compilePartialFileSpecJson({
+      spec: apiSpec,
+      file: apiSpec.files[0],
+      mode: 'create',
+      allSpecsByComponent: { 'Billing.Core': coreSpec, 'Billing.Api': apiSpec },
+    })
+    assert.equal(partialJson.consumedContracts.length, 1)
+    const consumedSym = partialJson.consumedContracts[0].symbols[0]
+    assert.equal(consumedSym.name, 'BillingCoreResult')
+    assert.ok(Array.isArray(consumedSym.fields) && consumedSym.fields.length === 2, 'Debe propagar fields[] completos')
+    assert.equal(consumedSym.fields[0].name, 'ok')
+    assert.ok(Array.isArray(subagentTask.exports_to_define) && subagentTask.exports_to_define.length > 0)
+    assert.ok(Array.isArray(subagentTask.consumed_contracts) && subagentTask.consumed_contracts[0].symbols[0].fields?.length === 2)
+    console.log('✓ 10. Propagación completa de fields[] y methods[] en .partial.spec.json verificada.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 11. Auditoría contractual post-subagente simétrica (src y tests) + bloqueo
+  //     de dependientes/componente + checkCommand incremental en Fase 2.3 (C.1-C.3)
+  // ---------------------------------------------------------------------------
+  {
+    clearVirtualFiles()
+    const state = makeState({
+      projectCodingRules: {
+        'billing-app': {
+          projectId: 'billing-app',
+          projectName: 'Billing App',
+          projectRootDir: 'billing-app',
+          stackTitle: 'TypeScript + Node',
+          analyzedAt: new Date().toISOString(),
+          applicable: true,
+          summary: 'TS estricto',
+          sourceConfigFiles: ['package.json', 'tsconfig.json'],
+          compilerAndLanguageRules: [],
+          forbiddenPatterns: [],
+          moduleAndImportConventions: [],
+          lintAndQualityRules: [],
+          testingRules: [],
+          allowedExternalPackages: ['zod', 'vitest'],
+          checkCommand: 'pnpm exec tsc --noEmit',
+        },
+      },
+    })
+    const coreSpec = buildDefaultComponentTechnicalSpec({
+      comp: state.componentsGraph['Billing.Core'],
+      projectId: 'billing-app',
+      projectRootDir: 'billing-app',
+      sourceDir: 'billing-app/src',
+      testDir: 'billing-app/tests',
+      fileExtension: '.ts',
+      archStandard: 'MODULAR_MONOLITH',
+    })
+    const corePath = '.localloop/billing-app/doc/fase-2-diseno-tecnico/Billing.Core.spec.json'
+    await writeWorkspaceFileDirect(corePath, JSON.stringify(coreSpec, null, 2))
+
+    const auditedFiles: string[] = []
+    try {
+      // 11a. Si el auditor contractual detecta deriva en src/ (missing fields),
+      //      bloquea src/ y deja el componente en FAILED (sin marcarlo VERIFIED).
+      setSubagentRunnerOverride(async ({ task }) => ({
+        sourceCode: task.ruta_codigo ? 'export interface BillingCoreResult { wrongField: number }\n' : undefined,
+        testCode: task.ruta_test ? 'import { describe, it } from "vitest"; describe("t", () => { it("ok", () => {}) })' : undefined,
+      }))
+      setSubagentContractAuditorOverride(async ({ filePath, fileKind }) => {
+        auditedFiles.push(`${fileKind}:${filePath}`)
+        if (fileKind === 'source') {
+          return {
+            verdict: 'FAIL',
+            missingOrDriftedExports: [
+              {
+                symbolName: 'BillingCoreResult',
+                missingFields: ['ok', 'data'],
+                missingMethods: [],
+                reason: 'La interfaz generada inventó wrongField y omitió ok y data.',
+              },
+            ],
+            invalidInternalImports: [],
+            disallowedExternalPackages: [],
+          }
+        }
+        return {
+          verdict: 'PASS',
+          missingOrDriftedExports: [],
+          invalidInternalImports: [],
+          disallowedExternalPackages: [],
+        }
+      })
+
+      const failRes = await node_phase2_implement_component({
+        ...state,
+        activeComponentId: 'Billing.Core',
+        componentsGraph: {
+          ...state.componentsGraph,
+          'Billing.Core': {
+            ...state.componentsGraph['Billing.Core'],
+            status: 'IN_BUILD',
+            specFilePath: corePath,
+          },
+        },
+      })
+      assert.equal(
+        failRes.componentsGraph?.['Billing.Core']?.status,
+        'FAILED',
+        'Un fallo del auditor contractual en src/ debe bloquear el componente como FAILED',
+      )
+      assert.ok(
+        auditedFiles.some((f) => f.startsWith('source:billing-app/src/invoice.ts')),
+        'Debe auditar el fichero src/',
+      )
+
+      // 11b. checkCommand incremental en Fase 2.3: falla en intento 0 con error del componente,
+      //      dispara reparación local y pasa en intento 1 -> componente VERIFIED.
+      clearVirtualFiles()
+      await writeWorkspaceFileDirect(corePath, JSON.stringify(coreSpec, null, 2))
+      let checkCalls = 0
+      setSubagentContractAuditorOverride(async () => ({
+        verdict: 'PASS',
+        missingOrDriftedExports: [],
+        invalidInternalImports: [],
+        disallowedExternalPackages: [],
+      }))
+      setSubagentRunnerOverride(async ({ task }) => ({
+        sourceCode: task.ruta_codigo
+          ? 'export interface BillingCoreResult { ok: boolean; data: string }\nexport class BillingCoreService { execute(input: string): BillingCoreResult { return { ok: true, data: input } } }\n'
+          : undefined,
+        testCode: task.ruta_test
+          ? 'import { describe, it, expect } from "vitest";\nimport { BillingCoreService } from "../src/invoice.ts";\ndescribe("s", () => { it("ok", () => expect(new BillingCoreService().execute("x").ok).toBe(true)) })\n'
+          : undefined,
+      }))
+      setPhase2IncrementalCheckRunnerOverride(async ({ command, attempt }) => {
+        checkCalls++
+        assert.equal(command, 'pnpm exec tsc --noEmit')
+        if (attempt === 0) {
+          return {
+            ok: false,
+            exitCode: 2,
+            output: 'billing-app/src/invoice.ts(1,10): error TS2322: Type mismatch temporal',
+          }
+        }
+        return { ok: true, exitCode: 0, output: '' }
+      })
+
+      const repairedRes = await node_phase2_implement_component({
+        ...state,
+        activeComponentId: 'Billing.Core',
+        componentsGraph: {
+          ...state.componentsGraph,
+          'Billing.Core': {
+            ...state.componentsGraph['Billing.Core'],
+            status: 'IN_BUILD',
+            specFilePath: corePath,
+          },
+        },
+      })
+      assert.equal(checkCalls, 2, 'Debe ejecutar checkCommand inicial + re-chequeo tras reparación local')
+      assert.equal(
+        repairedRes.componentsGraph?.['Billing.Core']?.status,
+        'VERIFIED',
+        'Tras superar checkCommand incremental, el componente pasa a VERIFIED',
+      )
+    } finally {
+      setSubagentRunnerOverride(null)
+      setSubagentContractAuditorOverride(null)
+      setPhase2IncrementalCheckRunnerOverride(null)
+    }
+    console.log('✓ 11. Auditor contractual agnóstico simétrico + checkCommand incremental en Fase 2.3 verificados.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

@@ -189,20 +189,55 @@ export async function runStaticCrossComponentIntegrationAudit(
     }
   }
 
-  // Leer package.json solo si existe en el workspace del proyecto (no confundir si no se generó)
+  // Recopilar paquetes permitidos estrictamente desde Fase 1.5 o package.json del workspace/proyectos
   let declaredPackages: Set<string> | null = null
-  const pkgRaw = getVirtualFile('package.json')
-  if (pkgRaw) {
-    try {
-      const pkg = JSON.parse(pkgRaw) as Record<string, any>
-      declaredPackages = new Set<string>([
-        ...Object.keys(pkg.dependencies || {}),
-        ...Object.keys(pkg.devDependencies || {}),
-        ...Object.keys(pkg.peerDependencies || {}),
-      ])
-    } catch {
-      declaredPackages = null
+  const phase15Pkgs = new Set<string>()
+  let hasPhase15Profile = false
+  for (const rules of Object.values(state.projectCodingRules || {})) {
+    if (Array.isArray(rules?.allowedExternalPackages)) {
+      hasPhase15Profile = true
+      for (const p of rules.allowedExternalPackages) {
+        if (p?.trim()) phase15Pkgs.add(p.trim())
+      }
     }
+  }
+  for (const proj of state.projects || []) {
+    if (Array.isArray(proj.allowedExternalPackages)) {
+      hasPhase15Profile = true
+      for (const p of proj.allowedExternalPackages) {
+        if (p?.trim()) phase15Pkgs.add(p.trim())
+      }
+    }
+  }
+  if (hasPhase15Profile) {
+    declaredPackages = phase15Pkgs
+  } else {
+    const pkgCandidates = [
+      'package.json',
+      ...(state.projects || [])
+        .map((p) => (p.rootDir && p.rootDir !== '.' ? `${normalizePosixPath(p.rootDir)}/package.json` : ''))
+        .filter(Boolean),
+    ]
+    const collected = new Set<string>()
+    let foundAnyPkg = false
+    for (const pkgPath of pkgCandidates) {
+      const pkgRaw = getVirtualFile(pkgPath)
+      if (!pkgRaw) continue
+      try {
+        const pkg = JSON.parse(pkgRaw) as Record<string, any>
+        foundAnyPkg = true
+        for (const k of [
+          ...Object.keys(pkg.dependencies || {}),
+          ...Object.keys(pkg.devDependencies || {}),
+          ...Object.keys(pkg.peerDependencies || {}),
+        ]) {
+          collected.add(k)
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+    declaredPackages = foundAnyPkg ? collected : null
   }
 
   const issues: StaticIntegrationIssue[] = []
@@ -211,7 +246,6 @@ export async function runStaticCrossComponentIntegrationAudit(
   for (const [filePath, content] of filesMap.entries()) {
     if (!/\.(?:ts|tsx|js|jsx|mjs)$/i.test(filePath)) continue
     checkedFiles++
-    const isTestFile = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[jt]sx?$/i.test(filePath)
 
     const importRegex =
       /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm
@@ -295,7 +329,7 @@ export async function runStaticCrossComponentIntegrationAudit(
             }
           }
         }
-      } else if (declaredPackages && !isTestFile) {
+      } else if (declaredPackages) {
         if (spec.startsWith('node:') || spec.startsWith('http://') || spec.startsWith('https://')) {
           continue
         }
@@ -311,7 +345,7 @@ export async function runStaticCrossComponentIntegrationAudit(
             kind: 'UNDECLARED_DEPENDENCY',
             sourceFile: filePath,
             targetRef: pkgName,
-            message: `${filePath}: importa el paquete externo "${pkgName}", que no está declarado en package.json.`,
+            message: `${filePath}: importa el paquete externo "${pkgName}", que no está declarado en los manifiestos/allowedExternalPackages de Fase 1.5.`,
           })
         }
       }

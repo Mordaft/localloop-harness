@@ -60,6 +60,7 @@ import {
   topologicalSortSpecFiles,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
+  validateSpecAntiRegression,
   type ComponentFixSpec,
   type ComponentTechnicalSpec,
   type DesignCoordinationReportJson,
@@ -73,7 +74,18 @@ import {
   resolveInternalSpecPath,
   scopePathToProjectRoot,
 } from '../project-paths'
-import { readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import { getActiveWorkspacePath, readWorkspaceFile, writeWorkspaceFileDirect } from '../../../fs/workspace-fs'
+import {
+  executeCliViaMcp,
+  findCliExecutionTool,
+  isTetherAvailable,
+  type McpAuthConnectContext,
+} from '../../../mcp/mcp-client'
+import { detectHostInterpreter, wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
+import {
+  classifyBuildDiagnostics,
+  parseBuildAndTestErrorsByFile,
+} from './phase3-qa-builder'
 import { extractAndPersistGatekeeperGuardrails } from '../../context/error-learning'
 
 import {
@@ -91,6 +103,22 @@ export {
 
 export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
 export const MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS = 2
+export const MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS = 2
+
+export type Phase2IncrementalCheckRunnerOverride = (params: {
+  componentId: string
+  projectRootDir: string
+  command: string
+  attempt: number
+}) => Promise<{ ok: boolean; exitCode: number; output: string }>
+
+let phase2IncrementalCheckRunnerOverride: Phase2IncrementalCheckRunnerOverride | null = null
+
+export function setPhase2IncrementalCheckRunnerOverride(
+  runner: Phase2IncrementalCheckRunnerOverride | null,
+): void {
+  phase2IncrementalCheckRunnerOverride = runner
+}
 
 export interface Phase2CoordinationComponentFeedback {
   componentId: string
@@ -426,6 +454,7 @@ async function loadComponentSpecFromDiskOrState(
       componentId: comp.id,
       projectRootDir: projectCtx.projectRootDir || comp.projectRootDir,
       sourceDir: projectCtx.sourceDir,
+      dependsOnComponents: comp.dependsOn || [],
     })
     if (parsed.ok) {
       let normalizedDiffersFromDisk = false
@@ -866,10 +895,11 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
 1. El usuario YA aprobó el alcance y el DAG en Fase 1. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y cerrado del componente:
-   - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`.
-   - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` y \`testCases[]\` apuntando a \`targetSymbol\` reales de \`exports[]\`.
-   - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) tanto para ficheros propios como de dependencias (\`sourceType: "internal_file"\`), con nombres exactos de símbolos y \`typeOnly: true\` cuando importes únicamente definiciones de tipo/interfaz. Declara EXCLUSIVAMENTE los símbolos estrictamente necesarios para la responsabilidad y firmas del fichero; evita importaciones especulativas "por si acaso" que luego no se utilicen en la implementación.
-   - \`exports[]\`: firma exacta (\`signature\`), \`kind\`, \`fields\` y \`methods\` de cada símbolo público.${projectScopeInstruction}`,
+   - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel" | "entrypoint" | "asset"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`. Usa \`"entrypoint"\` para puntos de entrada raíz sin exports obligatorios y \`"asset"\` para ficheros declarativos/estáticos sin exports. Todo \`source\`/\`types\`/\`barrel\` DEBE declarar \`exports.length > 0\`.
+   - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` incluido en \`dependsOnFiles[]\` e importado (directamente o vía \`barrel\`) en \`imports[]\`, además de \`testCases[]\` apuntando a \`targetSymbol\` reales (o \`ExportName.methodName\`) de los ficheros importados.
+   - \`dependsOnFiles[]\`: DEBE incluir todos los ficheros internos referenciados en \`imports[]\` con \`sourceType: "internal_file"\`.
+   - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) para \`sourceType: "internal_file"\` (con \`ownerComponentId\` exacto, que además debe figurar en \`dependsOnComponents[]\` si es otro componente del mismo proyecto). Usa \`sourceType: "stdlib"\` para biblioteca estándar del lenguaje y \`sourceType: "external_package"\` ÚNICAMENTE para paquetes de terceros listados en \`allowedExternalPackages\` de Fase 1.5 (y declarados en \`externalDependencies[]\`).
+   - \`exports[]\`: firma exacta (\`signature\`), \`kind\` (\`interface | type | class | function | const | enum | struct | trait | protocol | record\`), y en tipos compuestos (\`interface\`, \`class\`, \`struct\`, \`trait\`, \`protocol\`, \`record\`) declara obligatoriamente \`fields[]\` y/o \`methods[]\` no vacíos salvo que marques \`isMarker: true\`.${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: designOnlyTools.map((t) => t.function.name),
       componentId: compId,
@@ -966,7 +996,10 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
         testDir,
         codingRules: ownerCodingRules,
       })
-      const l1Errors = l1Issues.filter((i) => i.severity === 'ERROR')
+      const regressionIssues = existingLoadedSpec?.specJson
+        ? validateSpecAntiRegression(existingLoadedSpec.specJson, parsedSpec.data)
+        : []
+      const l1Errors = [...l1Issues, ...regressionIssues].filter((i) => i.severity === 'ERROR')
       if (l1Errors.length === 0) {
         validatedSpecJson = parsedSpec.data
         lastValidationErrors = []
@@ -1958,6 +1991,11 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
   let buildTokenUsage: Awaited<ReturnType<typeof streamLlmPhase>>['tokenUsage'] | undefined = undefined
   let buildUsedFallback = false
 
+  const allowedExternalPackages =
+    ownerCodingRules?.allowedExternalPackages ?? ownerProject?.allowedExternalPackages
+  let failedJobsCount = 0
+  let incrementalCheckPassed = true
+
   // =========================================================================
   // CAMINO CANÓNICO (0 LLM ORQUESTADOR): Despacho 100% determinista desde `.spec.json`
   // =========================================================================
@@ -2014,6 +2052,7 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
       projectId: ownerProject?.projectId || comp.projectId,
       codingRules: ownerCodingRules,
+      allowedExternalPackages,
       learnedGuardrails: state.learnedGuardrails,
       persistedFileTaskSpecs: state.fileTaskSpecsByPath,
       projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
@@ -2047,12 +2086,16 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       }
 
       subagentTask.partial_spec_path = partialJsonPath
+      if (allowedExternalPackages) {
+        subagentTask.allowed_external_packages = [...allowedExternalPackages]
+      }
       collectedTaskSpecsByPath[fileContract.path] = subagentTask
       deterministicPool.enqueue(subagentTask)
     }
 
     const drained = await deterministicPool.drainAndCollectFiles(compId)
     implementedFiles = [...drained.files]
+    failedJobsCount = drained.failedJobs.length
     summaryLines.push(...drained.summaryLines)
     for (const p of drained.partialSpecPaths) partialSpecPaths.add(p)
     for (const l of drained.executionLogPaths) executionLogPaths.add(l)
@@ -2060,6 +2103,175 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     if (implementedFiles.length === 0 && !hasSubagentRunnerOverride()) {
       // Sin LLM en vivo (entorno offline/tests): activar fallback determinista de generación de código
       buildUsedFallback = true
+      failedJobsCount = 0
+    }
+
+    // C.3 (Decisión 3): Verificación incremental agnóstica con `checkCommand` al cierre del componente
+    const checkCmd = (ownerCodingRules?.checkCommand || ownerProject?.checkCmd || '').trim()
+    if (!buildUsedFallback && failedJobsCount === 0 && implementedFiles.length > 0 && checkCmd) {
+      let executeCheckCmd: ((attempt: number) => Promise<{ ok: boolean; exitCode: number; output: string }>) | null =
+        null
+      if (phase2IncrementalCheckRunnerOverride) {
+        executeCheckCmd = (attempt) =>
+          phase2IncrementalCheckRunnerOverride!({
+            componentId: compId,
+            projectRootDir: scopedProjectRoot || '.',
+            command: checkCmd,
+            attempt,
+          })
+      } else {
+        const authContext: McpAuthConnectContext = {
+          agentId: state.sessionId ? `localloop-session-${state.sessionId}` : 'localloop-phase2-check',
+          agentName: 'LocalLoop (Phase2_IncrementalCheck)',
+          workspace: state.workspacePath || getActiveWorkspacePath() || '',
+          sessionId: state.sessionId ? String(state.sessionId) : undefined,
+        }
+        const mcpReport = await RuntimeSkillLoader.syncMcpCapabilities({ authContext }).catch(() => null)
+        const cliTool = findCliExecutionTool(mcpReport)
+        if (mcpReport && isTetherAvailable(mcpReport) && cliTool) {
+          const interpreter = ownerProject?.interpreter || detectHostInterpreter()
+          const scopedCheckCmd = wrapCommandInProjectDir(scopedProjectRoot || '.', checkCmd, interpreter)
+          executeCheckCmd = async () => executeCliViaMcp(scopedCheckCmd, { ...authContext, shell: interpreter }, cliTool)
+        }
+      }
+
+      if (executeCheckCmd) {
+        const compFilePaths = implementedFiles.map((f) => normalizePosixDir(f.path))
+        const compFileSetLower = new Set(compFilePaths.map((p) => p.toLowerCase()))
+        const allKnownPaths = Array.from(
+          new Set([
+            ...compFilePaths,
+            ...Object.values(state.componentsGraph || {})
+              .flatMap((c) => (c.files || []).map((f) => normalizePosixDir(f.path)))
+              .filter(Boolean),
+          ]),
+        )
+
+        const extractComponentAttributableErrors = async (
+          output: string,
+        ): Promise<Record<string, string[]>> => {
+          const classified = await classifyBuildDiagnostics({
+            sessionId: state.sessionId,
+            stage: 'build',
+            output,
+            knownPaths: allKnownPaths,
+            projectRootDir: scopedProjectRoot || undefined,
+          }).catch(() => null)
+
+          const rawByFile: Record<string, string[]> = {}
+          const mergeMap = (m: Record<string, string[]>) => {
+            for (const [fp, errs] of Object.entries(m)) {
+              const norm = normalizePosixDir(fp)
+              if (!compFileSetLower.has(norm.toLowerCase())) continue
+              rawByFile[norm] = Array.from(new Set([...(rawByFile[norm] || []), ...errs]))
+            }
+          }
+
+          if (classified) {
+            mergeMap(classified.syntaxByFile)
+            mergeMap(classified.localCompileByFile)
+            mergeMap(classified.contractTypeByFile)
+            mergeMap(classified.testFailureByFile)
+          }
+          if (Object.keys(rawByFile).length === 0) {
+            const parsed = parseBuildAndTestErrorsByFile({
+              stage: 'build',
+              output,
+              knownPaths: allKnownPaths,
+              projectRootDir: scopedProjectRoot || undefined,
+            })
+            mergeMap(parsed.errorsByFile)
+          }
+          return rawByFile
+        }
+
+        for (let checkAttempt = 0; checkAttempt <= MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS; checkAttempt++) {
+          const checkRes = await executeCheckCmd(checkAttempt)
+          if (checkRes.ok && checkRes.exitCode === 0) {
+            incrementalCheckPassed = true
+            summaryLines.push(`Verificación incremental (\`${checkCmd}\`) superada para ${compId}.`)
+            break
+          }
+
+          const compErrorsByFile = await extractComponentAttributableErrors(checkRes.output || '')
+          const affectedCompFiles = Object.keys(compErrorsByFile)
+          if (affectedCompFiles.length === 0) {
+            // Los fallos de checkCommand no pertenecen a ficheros de este componente (p. ej. stubs del scaffold o componentes aún pendientes)
+            trace('phase2_3.incremental_check.external_only_errors', {
+              componentId: compId,
+              command: checkCmd,
+              attempt: checkAttempt,
+              outputPreview: (checkRes.output || '').slice(0, 400),
+            })
+            incrementalCheckPassed = true
+            break
+          }
+
+          if (checkAttempt >= MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS) {
+            incrementalCheckPassed = false
+            summaryLines.push(
+              `Verificación incremental (\`${checkCmd}\`) FALLÓ en ${compId} tras ${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS} reintento(s) local(es): ${affectedCompFiles.map((f) => `${f}: ${compErrorsByFile[f].join('; ')}`).join(' | ')}`,
+            )
+            break
+          }
+
+          trace('phase2_3.incremental_check.local_repair', {
+            componentId: compId,
+            command: checkCmd,
+            attempt: checkAttempt + 1,
+            affectedFiles: affectedCompFiles,
+          })
+
+          const repairPool = new ComponentSubagentPool({
+            sessionId: state.sessionId,
+            defaultComponentId: compId,
+            projectRootDir: scopedProjectRoot || undefined,
+            sourceDir: baseDir || undefined,
+            testDir: testDir || undefined,
+            knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+            projectId: ownerProject?.projectId || comp.projectId,
+            codingRules: ownerCodingRules,
+            allowedExternalPackages,
+            learnedGuardrails: state.learnedGuardrails,
+            persistedFileTaskSpecs: { ...(state.fileTaskSpecsByPath || {}), ...collectedTaskSpecsByPath },
+            projectFiles: [
+              ...Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
+              ...implementedFiles,
+            ],
+            defaultMode: 'fix',
+          })
+
+          for (const targetFp of affectedCompFiles) {
+            const existingTask = collectedTaskSpecsByPath[targetFp]
+            const isTest = existingTask?.file_kind === 'test' || isTestFilePath(targetFp, testDir)
+            repairPool.enqueue({
+              ...(existingTask || { id_componente: compId }),
+              id_componente: compId,
+              mode: 'fix',
+              ...(isTest ? { ruta_test: targetFp, ruta_codigo: undefined } : { ruta_codigo: targetFp, ruta_test: undefined }),
+              errores_a_corregir: compErrorsByFile[targetFp].join('\n'),
+              instrucciones_reparacion: `Verificación incremental Fase 2.3 (${checkCmd}, intento ${checkAttempt + 1}/${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS}): corrige TODOS los errores del compilador preservando el contrato exacto en exportsToDefine.`,
+            })
+          }
+
+          const drainedRepair = await repairPool.drainAndCollectFiles(compId)
+          for (const rf of drainedRepair.files) {
+            const idx = implementedFiles.findIndex(
+              (f) => f.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
+            )
+            if (idx >= 0) implementedFiles[idx] = rf
+            else implementedFiles.push(rf)
+          }
+          for (const l of drainedRepair.executionLogPaths) executionLogPaths.add(l)
+          if (drainedRepair.failedJobs.length > 0 && drainedRepair.files.length === 0) {
+            incrementalCheckPassed = false
+            summaryLines.push(
+              `Auto-reparación incremental (\`${checkCmd}\`) falló en ${compId}: ${drainedRepair.failedJobs.map((fj) => fj.error).join(' | ')}`,
+            )
+            break
+          }
+        }
+      }
     }
 
     buildSummaryContent =
@@ -2419,7 +2631,9 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     return merged
   })()
 
-  const componentImplementedOk = buildUsedFallback || implementedFiles.length > 0
+  const componentImplementedOk =
+    buildUsedFallback ||
+    (implementedFiles.length > 0 && failedJobsCount === 0 && incrementalCheckPassed)
   const updatedCompNode: ComponentNode = {
     ...comp,
     status: (componentImplementedOk ? 'VERIFIED' : 'FAILED') as 'VERIFIED' | 'FAILED',

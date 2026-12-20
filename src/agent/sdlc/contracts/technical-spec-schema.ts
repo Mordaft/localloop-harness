@@ -22,9 +22,20 @@ export const SpecExportKindSchema = z.enum([
   'function',
   'const',
   'enum',
+  'struct',
+  'trait',
+  'protocol',
+  'record',
 ])
 
-export const SpecFileKindSchema = z.enum(['source', 'test', 'types', 'barrel'])
+export const SpecFileKindSchema = z.enum([
+  'source',
+  'test',
+  'types',
+  'barrel',
+  'entrypoint',
+  'asset',
+])
 
 export const SpecLayerSchema = z.enum([
   'domain',
@@ -37,6 +48,7 @@ export const SpecLayerSchema = z.enum([
 export const SpecImportSourceTypeSchema = z.enum([
   'internal_file',
   'external_package',
+  'stdlib',
   'builtin',
 ])
 
@@ -78,6 +90,7 @@ export const SpecExportSchema = z.object({
   name: z.string().trim().min(1, 'El nombre del símbolo exportado es obligatorio'),
   kind: SpecExportKindSchema,
   signature: z.string().trim().min(1, 'La firma exacta del símbolo exportado es obligatoria'),
+  isMarker: z.boolean().optional(),
   fields: z.array(SpecFieldSchema).optional(),
   methods: z.array(SpecMethodSchema).optional(),
   description: z.string().trim().optional(),
@@ -204,6 +217,9 @@ export const ResolvedConsumedContractSchema = z.object({
       typeOnly: z.boolean().default(false),
       kind: SpecExportKindSchema.optional(),
       signature: z.string().trim().optional(),
+      isMarker: z.boolean().optional(),
+      fields: z.array(SpecFieldSchema).optional(),
+      methods: z.array(SpecMethodSchema).optional(),
     }),
   ),
 })
@@ -250,17 +266,30 @@ export interface DesignValidationIssue {
     | 'MISSING_PAIRED_TEST'
     | 'MISSING_TEST_SUT'
     | 'MISSING_TEST_CASES'
+    | 'MISSING_SUT_IN_TEST_DEPENDENCIES'
+    | 'MISSING_SUT_IN_TEST_IMPORTS'
     | 'TEST_TARGET_SYMBOL_NOT_EXPORTED'
+    | 'EMPTY_EXPORTS'
+    | 'EMPTY_BARREL_CONTRACT'
+    | 'BARREL_EXPORT_NOT_IMPORTED'
+    | 'INCOMPLETE_COMPOUND_EXPORT'
+    | 'EMPTY_INVARIANTS'
     | 'UI_COMPONENT_FILE_NOT_FOUND'
     | 'INTRA_COMPONENT_CYCLE'
     | 'MISSING_DEPENDENCY_FILE'
+    | 'IMPORT_MISSING_FROM_DEPENDS_ON_FILES'
+    | 'MISMATCHED_IMPORT_OWNER_COMPONENT'
     | 'DUPLICATE_FILE_PATH_ACROSS_COMPONENTS'
     | 'MISSING_INTERNAL_IMPORT_FILE'
     | 'MISSING_EXPORTED_SYMBOL'
     | 'INCOMPATIBLE_TYPE_ONLY_IMPORT'
     | 'DAG_DEPENDENCY_VIOLATION'
+    | 'MISSING_COMPONENT_IN_DEPENDS_ON'
+    | 'CROSS_PROJECT_INTERNAL_IMPORT'
     | 'GLOBAL_FILE_DEPENDENCY_CYCLE'
     | 'UNDECLARED_EXTERNAL_DEPENDENCY'
+    | 'DISALLOWED_EXTERNAL_PACKAGE'
+    | 'SPEC_REGRESSION_DETECTED'
     | 'FIX_BROKEN_PRESERVED_CONTRACT'
   severity: 'ERROR' | 'WARNING'
   componentId: string
@@ -537,14 +566,70 @@ export function parseComponentTechnicalSpec(
       ? (rawObj.spec as Record<string, unknown>)
       : rawObj
 
+  // Guardia anti-vaciado silencioso (Intento 1 y recarga): no permitir que archivos con
+  // `exports`/`imports`/`dependsOnFiles` omitidos o malformados se conviertan en [] silenciosamente.
+  if (Array.isArray(unwrapped.files) && unwrapped.files.length > 0) {
+    const rawStructureErrors: string[] = []
+    let hasAnyCodeContractFile = false
+    let allCodeContractFilesEmpty = true
+    for (let idx = 0; idx < unwrapped.files.length; idx++) {
+      const item = unwrapped.files[idx]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const f = item as Record<string, unknown>
+      const kind = typeof f.kind === 'string' ? f.kind : ''
+      if (f.exports !== undefined && !Array.isArray(f.exports)) {
+        rawStructureErrors.push(`files[${idx}].exports debe ser un array.`)
+      }
+      if (f.imports !== undefined && !Array.isArray(f.imports)) {
+        rawStructureErrors.push(`files[${idx}].imports debe ser un array.`)
+      }
+      if (f.dependsOnFiles !== undefined && !Array.isArray(f.dependsOnFiles)) {
+        rawStructureErrors.push(`files[${idx}].dependsOnFiles debe ser un array.`)
+      }
+      if (kind === 'source' || kind === 'types' || kind === 'barrel') {
+        hasAnyCodeContractFile = true
+        if (f.exports === undefined) {
+          rawStructureErrors.push(
+            `files[${idx}].exports es obligatorio para ficheros kind="${kind}" (no puede omitirse silenciosamente).`,
+          )
+        }
+        const expLen = Array.isArray(f.exports) ? f.exports.length : 0
+        const impLen = Array.isArray(f.imports) ? f.imports.length : 0
+        const depLen = Array.isArray(f.dependsOnFiles) ? f.dependsOnFiles.length : 0
+        if (expLen > 0 || impLen > 0 || depLen > 0) {
+          allCodeContractFilesEmpty = false
+        }
+      }
+    }
+    if (hasAnyCodeContractFile && allCodeContractFilesEmpty) {
+      rawStructureErrors.push(
+        'files[] contiene ficheros de código/tipos/barrel pero todos carecen de exports, imports y dependsOnFiles (spec vaciado rechazado en parseo).',
+      )
+    }
+    if (rawStructureErrors.length > 0) {
+      return { ok: false, errors: rawStructureErrors }
+    }
+  }
+
+  // Nunca permitir que un `dependsOnComponents: []` u omitido vacíe silenciosamente el DAG recibido en `defaults`
+  const incomingDependsOn = Array.isArray(unwrapped.dependsOnComponents)
+    ? unwrapped.dependsOnComponents.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+    : []
+  const effectiveDependsOn =
+    incomingDependsOn.length > 0
+      ? incomingDependsOn
+      : defaults?.dependsOnComponents && defaults.dependsOnComponents.length > 0
+        ? [...defaults.dependsOnComponents]
+        : []
+
   const merged: Record<string, unknown> = {
     schemaVersion: SPEC_SCHEMA_VERSION,
     ...(defaults?.componentId ? { componentId: defaults.componentId } : {}),
     ...(defaults?.projectId ? { projectId: defaults.projectId } : {}),
     ...(defaults?.projectRootDir ? { projectRootDir: defaults.projectRootDir } : {}),
     ...(defaults?.archStandard ? { archStandard: defaults.archStandard } : {}),
-    ...(defaults?.dependsOnComponents ? { dependsOnComponents: defaults.dependsOnComponents } : {}),
     ...unwrapped,
+    dependsOnComponents: effectiveDependsOn,
   }
 
   const normalized = normalizeSpecPaths(merged, { sourceDir: defaults?.sourceDir })
@@ -925,21 +1010,31 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
         type: 'object',
         properties: {
           path: { type: 'string', description: 'Ruta relativa con extensión explícita acotada a projectRootDir.' },
-          kind: { type: 'string', enum: ['source', 'test', 'types', 'barrel'] },
+          kind: {
+            type: 'string',
+            enum: ['source', 'test', 'types', 'barrel', 'entrypoint', 'asset'],
+            description:
+              'source (lógica con exports y test emparejado), types (tipos/contratos con exports), barrel (re-exportador), test (pruebas unitarias), entrypoint (punto de entrada raíz sin exports obligatorios), asset (fichero declarativo/estático sin exports ni test).',
+          },
           layer: { type: 'string', enum: ['domain', 'application', 'infrastructure', 'presentation', 'test'] },
           responsibility: { type: 'string', description: 'Responsabilidad técnica concisa del fichero (sin código fuente).' },
           dependsOnFiles: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Rutas exactas relativas a la raíz del workspace (mismo formato que files[].path) de ficheros internos de los que depende este fichero.',
+            description: 'Rutas exactas relativas a la raíz del workspace (mismo formato que files[].path) de ficheros internos de los que depende este fichero. Debe incluir todo fichero importado con sourceType="internal_file".',
           },
           imports: {
             type: 'array',
             items: {
               type: 'object',
               properties: {
-                from: { type: 'string', description: 'Ruta exacta de fichero interno relativa a la raíz del workspace (mismo formato que files[].path) o nombre de paquete externo.' },
-                sourceType: { type: 'string', enum: ['internal_file', 'external_package', 'builtin'] },
+                from: { type: 'string', description: 'Ruta exacta de fichero interno relativa a la raíz del workspace (mismo formato que files[].path), módulo de stdlib o nombre de paquete externo permitido en Fase 1.5.' },
+                sourceType: {
+                  type: 'string',
+                  enum: ['internal_file', 'external_package', 'stdlib', 'builtin'],
+                  description:
+                    'internal_file (fichero del proyecto), external_package (paquete de terceros declarado en Fase 1.5), stdlib/builtin (biblioteca estándar del lenguaje/runtime, exenta de allowedExternalPackages).',
+                },
                 ownerComponentId: { type: 'string', description: 'ID del componente propietario si sourceType es internal_file.' },
                 symbols: {
                   type: 'array',
@@ -963,8 +1058,15 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
               type: 'object',
               properties: {
                 name: { type: 'string' },
-                kind: { type: 'string', enum: ['interface', 'type', 'class', 'function', 'const', 'enum'] },
+                kind: {
+                  type: 'string',
+                  enum: ['interface', 'type', 'class', 'function', 'const', 'enum', 'struct', 'trait', 'protocol', 'record'],
+                },
                 signature: { type: 'string', description: 'Firma exacta del tipo/función/clase exportada.' },
+                isMarker: {
+                  type: 'boolean',
+                  description: 'true solo para interfaces/traits/tipos marcador intencionalmente vacíos sin fields ni methods.',
+                },
                 fields: {
                   type: 'array',
                   items: {
@@ -1091,7 +1193,10 @@ export function getPhase2DesignToolSpecs(isRemediation = false): OpenAiToolSpec[
                   properties: {
                     filePath: { type: 'string' },
                     symbolName: { type: 'string' },
-                    kind: { type: 'string', enum: ['interface', 'type', 'class', 'function', 'const', 'enum'] },
+                    kind: {
+                      type: 'string',
+                      enum: ['interface', 'type', 'class', 'function', 'const', 'enum', 'struct', 'trait', 'protocol', 'record'],
+                    },
                     consumerComponentIds: { type: 'array', items: { type: 'string' } },
                   },
                   required: ['filePath', 'symbolName'],

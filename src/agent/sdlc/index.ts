@@ -23,6 +23,11 @@ export {
   resolveSubagentTargetPath,
   computeRelativeImportPath,
   validateGeneratedSubagentCode,
+  AUDIT_GENERATED_FILE_CONTRACT_TOOL_NAME,
+  SubagentContractAuditResultSchema,
+  auditGeneratedFileContractWithLlm,
+  setSubagentContractAuditorOverride,
+  hasSubagentContractAuditorOverride,
   buildSubagentSystemPromptKey,
   isContextExceededError,
   setSubagentRunnerOverride,
@@ -37,6 +42,8 @@ export {
   type SubagentCustomLlmRunner,
   type ResolvedDependencyContext,
   type StaticSubagentValidationResult,
+  type SubagentContractAuditResult,
+  type SubagentContractAuditorOverride,
 } from './execution/subagent-file-worker'
 
 // Contratos Deterministas JSON (Fase 2) y Validadores Estáticos Nivel 1 + Nivel 2
@@ -73,6 +80,7 @@ export {
   computeRelativeImportFromTo,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
+  validateSpecAntiRegression,
   topologicalSortSpecFiles,
   compilePartialFileSpecJson,
   renderComponentSpecToMarkdown,
@@ -250,6 +258,9 @@ export {
   node_phase2_gatekeeper,
   node_phase2_gatekeeper_hitl,
   MAX_PHASE2_GATEKEEPER_AUTO_RETRIES,
+  MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS,
+  setPhase2IncrementalCheckRunnerOverride,
+  type Phase2IncrementalCheckRunnerOverride,
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,

@@ -1141,6 +1141,8 @@ async function runPerFileSubagentRepairBatch(params: {
     (project.projectId ? state.projectCodingRules?.[project.projectId] : undefined) ||
     project.codingRules ||
     Object.values(state.projectCodingRules || {})[0]
+  const allowedExternalPackages =
+    codingRules?.allowedExternalPackages ?? project.allowedExternalPackages
 
   const pool = new ComponentSubagentPool({
     sessionId: state.sessionId,
@@ -1150,6 +1152,7 @@ async function runPerFileSubagentRepairBatch(params: {
     knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
     projectId: project.projectId,
     codingRules,
+    allowedExternalPackages,
     learnedGuardrails: state.learnedGuardrails,
     persistedFileTaskSpecs: state.fileTaskSpecsByPath,
     projectFiles: effectiveProjectFiles,
@@ -1202,6 +1205,9 @@ async function runPerFileSubagentRepairBatch(params: {
     const taskInput: SubagentFileTaskInput = {
       id_componente: compId,
       mode: 'fix',
+      ...(exactFileSpecJson?.kind ? { file_kind: exactFileSpecJson.kind } : { file_kind: isTest ? 'test' : 'source' }),
+      ...(exactFileSpecJson?.exports?.length ? { exports_to_define: exactFileSpecJson.exports } : {}),
+      ...(allowedExternalPackages ? { allowed_external_packages: allowedExternalPackages } : {}),
       ...(isTest ? { ruta_test: filePath } : { ruta_codigo: filePath }),
       errores_a_corregir: `${categoryHeader}${fileErrors.join('\n')}`,
       instrucciones_reparacion:

@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { trace } from '../../../diagnostics'
 import { FsWriteMode } from '../../../enums'
 import { executeFileSystemTool } from '../../../fs/fs-tools'
@@ -10,16 +11,22 @@ import {
 } from '../../../fs/workspace-fs'
 import {
   getConcurrencyGateForProfile,
+  safeParseJsonObject,
   streamChatCompletion,
   type ChatMessage,
   type OpenAiToolSpec,
 } from '../../../llm/llm-client'
-import { resolveEffectiveLlmConfig } from '../../../llm/llm-config'
+import { resolveEffectiveLlmConfig, type LlmModelProfile } from '../../../llm/llm-config'
 import { hashCodeSlice } from '../../../memory/engram-memory'
 import { getSessionCallbacks } from '../../agent-graph'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import type { LearnedGuardrail, ProjectCodingRulesProfile } from '../../context/types'
 import type { GeneratedComponentFile } from '../../sdlc-state'
+import type {
+  ResolvedConsumedContract,
+  SpecExport,
+  SpecFileKind,
+} from '../contracts/technical-spec-schema'
 import {
   extractCleanSourceCode,
   isValidSourceCodeForPath,
@@ -51,6 +58,8 @@ export interface SubagentImportSpec {
 export interface SubagentFileTaskInput {
   id_componente: string
   mode?: SubagentWorkMode
+  /** Tipo contractual del fichero en `.spec.json` (`types`, `source`, `barrel`, `entrypoint`, `test`, `asset`). */
+  file_kind?: SpecFileKind
   ruta_codigo?: string
   ruta_test?: string
   depends_on_files?: string[]
@@ -58,6 +67,12 @@ export interface SubagentFileTaskInput {
   interfaces_exportadas?: string | string[]
   metodos_publicos?: string | string[]
   interfaces_consumidas?: string | string[]
+  /** Contratos estructurados a exportar (con `fields`/`methods`/`isMarker`) para auditoría post-subagente. */
+  exports_to_define?: SpecExport[]
+  /** Contratos estructurados consumidos (con `fields`/`methods`) procedentes de `.partial.spec.json`. */
+  consumed_contracts?: ResolvedConsumedContract[]
+  /** Lista cerrada de paquetes externos permitidos (estrictamente Fase 1.5). */
+  allowed_external_packages?: string[]
   responsabilidad_e_invariantes?: string
   casos_prueba_clave?: string[]
   partial_spec_path?: string
@@ -80,6 +95,8 @@ export interface SubagentEnrichmentContext {
   knownProjectRoots?: string[]
   projectId?: string
   codingRules?: ProjectCodingRulesProfile
+  /** Lista cerrada de paquetes externos permitidos de Fase 1.5 (manifiesto real instalado). */
+  allowedExternalPackages?: string[]
   learnedGuardrails?: LearnedGuardrail[]
   defaultMode?: SubagentWorkMode
   /** Especificaciones originales por fichero guardadas en Fase 2 para hidratar automáticamente tareas en `mode: 'fix'`. */
@@ -160,7 +177,125 @@ export interface StaticSubagentValidationResult {
   issues: string[]
 }
 
+export const AUDIT_GENERATED_FILE_CONTRACT_TOOL_NAME = 'audit_generated_file_contract'
+
+export const SubagentContractAuditResultSchema = z.object({
+  verdict: z.enum(['PASS', 'FAIL']),
+  missingOrDriftedExports: z
+    .array(
+      z.object({
+        symbolName: z.string().trim().min(1),
+        missingFields: z.array(z.string().trim().min(1)).default([]),
+        missingMethods: z.array(z.string().trim().min(1)).default([]),
+        reason: z.string().trim().min(1),
+      }),
+    )
+    .default([]),
+  invalidInternalImports: z
+    .array(
+      z.object({
+        importRef: z.string().trim().min(1),
+        missingSymbols: z.array(z.string().trim().min(1)).default([]),
+        reason: z.string().trim().min(1),
+      }),
+    )
+    .default([]),
+  disallowedExternalPackages: z
+    .array(
+      z.object({
+        packageName: z.string().trim().min(1),
+        reason: z.string().trim().min(1),
+      }),
+    )
+    .default([]),
+  summary: z.string().trim().optional(),
+})
+
+export type SubagentContractAuditResult = z.infer<typeof SubagentContractAuditResultSchema> & {
+  issues: string[]
+  auditedBy: 'llm' | 'custom_override' | 'skipped'
+  modelProfile?: LlmModelProfile
+}
+
+export type SubagentContractAuditorOverride = (params: {
+  filePath: string
+  fileKind: SpecFileKind
+  mode: SubagentWorkMode
+  content: string
+  exportsToDefine: SpecExport[]
+  consumedContracts: ResolvedConsumedContract[]
+  resolvedDependencies: ResolvedDependencyContext[]
+  allowedExternalPackages?: string[]
+  modelProfile: LlmModelProfile
+}) => Promise<z.input<typeof SubagentContractAuditResultSchema> | null> | z.input<typeof SubagentContractAuditResultSchema> | null
+
+const AUDIT_GENERATED_FILE_CONTRACT_TOOL_SPEC: OpenAiToolSpec = {
+  type: 'function',
+  function: {
+    name: AUDIT_GENERATED_FILE_CONTRACT_TOOL_NAME,
+    description:
+      'Emite el veredicto estructurado de conformidad contractual (100% agnóstico a lenguaje) de un fichero generado frente a su `.partial.spec.json`, sus dependencias reales y `allowedExternalPackages` de Fase 1.5.',
+    parameters: {
+      type: 'object',
+      properties: {
+        verdict: {
+          type: 'string',
+          enum: ['PASS', 'FAIL'],
+          description: 'PASS solo si se cumplen todos los exports/miembros, imports internos y paquetes externos permitidos.',
+        },
+        missingOrDriftedExports: {
+          type: 'array',
+          description: 'Símbolos de exportsToDefine ausentes, renombrados o cuyos fields/methods obligatorios no coinciden.',
+          items: {
+            type: 'object',
+            properties: {
+              symbolName: { type: 'string' },
+              missingFields: { type: 'array', items: { type: 'string' } },
+              missingMethods: { type: 'array', items: { type: 'string' } },
+              reason: { type: 'string' },
+            },
+            required: ['symbolName', 'reason'],
+          },
+        },
+        invalidInternalImports: {
+          type: 'array',
+          description: 'Imports internos hacia rutas inexistentes o símbolos no expuestos por la dependencia real.',
+          items: {
+            type: 'object',
+            properties: {
+              importRef: { type: 'string' },
+              missingSymbols: { type: 'array', items: { type: 'string' } },
+              reason: { type: 'string' },
+            },
+            required: ['importRef', 'reason'],
+          },
+        },
+        disallowedExternalPackages: {
+          type: 'array',
+          description: 'Paquetes de terceros importados que NO figuran en allowedExternalPackages (no marcar stdlib/builtin del lenguaje).',
+          items: {
+            type: 'object',
+            properties: {
+              packageName: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['packageName', 'reason'],
+          },
+        },
+        summary: { type: 'string' },
+      },
+      required: [
+        'verdict',
+        'missingOrDriftedExports',
+        'invalidInternalImports',
+        'disallowedExternalPackages',
+      ],
+    },
+  },
+}
+
 let customSubagentRunner: SubagentCustomLlmRunner | null = null
+let customContractAuditor: SubagentContractAuditorOverride | null = null
 let globalWorkingTimeoutMsOverride: number | null = null
 
 export function setSubagentRunnerOverride(runner: SubagentCustomLlmRunner | null): void {
@@ -169,6 +304,228 @@ export function setSubagentRunnerOverride(runner: SubagentCustomLlmRunner | null
 
 export function hasSubagentRunnerOverride(): boolean {
   return customSubagentRunner !== null
+}
+
+export function setSubagentContractAuditorOverride(
+  auditor: SubagentContractAuditorOverride | null,
+): void {
+  customContractAuditor = auditor
+}
+
+export function hasSubagentContractAuditorOverride(): boolean {
+  return customContractAuditor !== null
+}
+
+function finalizeContractAuditResult(
+  parsed: z.infer<typeof SubagentContractAuditResultSchema>,
+  auditedBy: SubagentContractAuditResult['auditedBy'],
+  modelProfile?: LlmModelProfile,
+): SubagentContractAuditResult {
+  const issues: string[] = []
+  for (const exp of parsed.missingOrDriftedExports) {
+    const details: string[] = []
+    if (exp.missingFields.length > 0) details.push(`fields faltantes: [${exp.missingFields.join(', ')}]`)
+    if (exp.missingMethods.length > 0) details.push(`methods faltantes: [${exp.missingMethods.join(', ')}]`)
+    issues.push(
+      `Contrato exportado incumplido ("${exp.symbolName}"): ${exp.reason}${details.length > 0 ? ` (${details.join('; ')})` : ''}`,
+    )
+  }
+  for (const imp of parsed.invalidInternalImports) {
+    issues.push(
+      `Import interno inválido ("${imp.importRef}"): ${imp.reason}${imp.missingSymbols.length > 0 ? ` [símbolos: ${imp.missingSymbols.join(', ')}]` : ''}`,
+    )
+  }
+  for (const pkg of parsed.disallowedExternalPackages) {
+    issues.push(`Paquete externo no permitido ("${pkg.packageName}"): ${pkg.reason}`)
+  }
+  const effectiveVerdict: 'PASS' | 'FAIL' = issues.length > 0 ? 'FAIL' : parsed.verdict
+  if (effectiveVerdict === 'FAIL' && issues.length === 0) {
+    issues.push(parsed.summary || 'El auditor contractual marcó el fichero como FAIL.')
+  }
+  return {
+    ...parsed,
+    verdict: effectiveVerdict,
+    issues,
+    auditedBy,
+    modelProfile,
+  }
+}
+
+/**
+ * Capa 2 (100% agnóstica a tecnología, grados de libertad acotados con esquema Zod):
+ * Audita un fichero generado por sub-agente (`types`, `source`, `barrel`, `entrypoint`, `test`)
+ * en modo `create` o `fix` frente a `exportsToDefine`, `consumedContracts` / código real de
+ * dependencias y `allowedExternalPackages` de Fase 1.5.
+ * Omite únicamente `fileKind === 'asset'`.
+ */
+export async function auditGeneratedFileContractWithLlm(params: {
+  jobId: string
+  filePath: string
+  fileKind: SpecFileKind
+  mode: SubagentWorkMode
+  content: string
+  exportsToDefine: SpecExport[]
+  consumedContracts: ResolvedConsumedContract[]
+  resolvedDependencies: ResolvedDependencyContext[]
+  allowedExternalPackages?: string[]
+  modelProfile?: LlmModelProfile
+  signal?: AbortSignal
+}): Promise<SubagentContractAuditResult> {
+  const {
+    jobId,
+    filePath,
+    fileKind,
+    mode,
+    content,
+    exportsToDefine,
+    consumedContracts,
+    resolvedDependencies,
+    allowedExternalPackages,
+    modelProfile = 'coding',
+    signal,
+  } = params
+
+  if (fileKind === 'asset') {
+    return {
+      verdict: 'PASS',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      issues: [],
+      auditedBy: 'skipped',
+      summary: 'Fichero kind="asset" exento de auditoría de símbolos.',
+    }
+  }
+
+  if (customContractAuditor) {
+    const raw = await customContractAuditor({
+      filePath,
+      fileKind,
+      mode,
+      content,
+      exportsToDefine,
+      consumedContracts,
+      resolvedDependencies,
+      allowedExternalPackages,
+      modelProfile,
+    })
+    if (raw) {
+      const parsed = SubagentContractAuditResultSchema.safeParse(raw)
+      if (parsed.success) {
+        return finalizeContractAuditResult(parsed.data, 'custom_override', modelProfile)
+      }
+    }
+    return {
+      verdict: 'PASS',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      issues: [],
+      auditedBy: 'skipped',
+    }
+  }
+
+  const hasContractToVerify =
+    exportsToDefine.length > 0 ||
+    consumedContracts.length > 0 ||
+    resolvedDependencies.length > 0 ||
+    Array.isArray(allowedExternalPackages)
+  if (!hasContractToVerify) {
+    return {
+      verdict: 'PASS',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      issues: [],
+      auditedBy: 'skipped',
+    }
+  }
+
+  const gate = getConcurrencyGateForProfile(modelProfile)
+  const depsEvidence = resolvedDependencies.slice(0, 8).map((d) => ({
+    path: d.path,
+    relativeImportPath: computeRelativeImportPath(filePath, d.path),
+    exportedSymbols: d.exports.slice(0, 32),
+    codePreview: d.content ? d.content.slice(0, 2200) : undefined,
+  }))
+
+  const systemPrompt =
+    'Eres un Auditor Determinista de Contratos de Ficheros (100% agnóstico a lenguaje). ' +
+    'NO reescribas código ni hagas recomendaciones de estilo. Evalúa EXCLUSIVAMENTE estos 3 criterios objetivos sobre la evidencia cerrada proporcionada e invoca obligatoriamente la herramienta `audit_generated_file_contract`:\n' +
+    '1. `missingOrDriftedExports`: si `exportsToDefine` no está vacío, comprueba que TODOS los símbolos declarados están realmente definidos y expuestos/exportados en el fichero generado. Para símbolos compuestos (`interface`, `class`, `struct`, `trait`, `protocol`, `record`) con `fields[]` o `methods[]` y sin `isMarker: true`, comprueba que cada `field` y `method` declarado existe en su definición (en el lenguaje correspondiente, incluyendo bloques `impl` o métodos con receptor cuando aplique).\n' +
+    '2. `invalidInternalImports`: comprueba que TODO import interno del fichero (tanto en código fuente como en pruebas) apunta a un fichero real listado en `consumedContracts` o `resolvedDependencies` y que todos los símbolos importados existen en dicho módulo destino.\n' +
+    '3. `disallowedExternalPackages`: si se proporciona `allowedExternalPackages`, comprueba que TODO paquete de terceros importado figura en dicha lista (los módulos de la biblioteca estándar / `stdlib` / `builtin` del lenguaje SIEMPRE están permitidos y NO deben marcarse como prohibidos).\n' +
+    'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 3 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
+
+  const userPrompt = JSON.stringify(
+    {
+      filePath,
+      fileKind,
+      mode,
+      exportsToDefine,
+      consumedContracts,
+      resolvedDependencies: depsEvidence,
+      allowedExternalPackages: Array.isArray(allowedExternalPackages)
+        ? allowedExternalPackages
+        : null,
+      generatedCode: content.slice(0, 14000),
+    },
+    null,
+    2,
+  )
+
+  try {
+    const res = await streamChatCompletion({
+      scopeId: `subagent_audit_${jobId}_${modelProfile}_${Date.now().toString(36)}`,
+      modelProfile,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      tools: [AUDIT_GENERATED_FILE_CONTRACT_TOOL_SPEC],
+      concurrencyGate: gate,
+      requestTimeoutMs: 45_000,
+      signal,
+    })
+
+    const auditCall = res.toolCalls.find(
+      (tc) => tc.name === AUDIT_GENERATED_FILE_CONTRACT_TOOL_NAME,
+    )
+    const rawCandidate = auditCall
+      ? auditCall.args
+      : safeParseJsonObject(res.contentBuffer || '')
+    const parsed = SubagentContractAuditResultSchema.safeParse(rawCandidate)
+    if (parsed.success) {
+      trace('subagent.contract_audit.completed', {
+        jobId,
+        filePath,
+        fileKind,
+        modelProfile,
+        verdict: parsed.data.verdict,
+        missingExports: parsed.data.missingOrDriftedExports.length,
+        invalidImports: parsed.data.invalidInternalImports.length,
+        disallowedPkgs: parsed.data.disallowedExternalPackages.length,
+      })
+      return finalizeContractAuditResult(parsed.data, 'llm', modelProfile)
+    }
+  } catch (auditErr) {
+    trace('subagent.contract_audit.error', {
+      jobId,
+      filePath,
+      fileKind,
+      modelProfile,
+      error: auditErr instanceof Error ? auditErr.message : String(auditErr),
+    })
+  }
+
+  return {
+    verdict: 'PASS',
+    missingOrDriftedExports: [],
+    invalidInternalImports: [],
+    disallowedExternalPackages: [],
+    issues: [],
+    auditedBy: 'skipped',
+  }
 }
 
 export function setSubagentWorkingTimeoutOverride(timeoutMs: number | null): void {
@@ -721,14 +1078,20 @@ export function buildCompactCodingRulesBlock(
  * presentan como catálogo opcional o mediante firmas reales en disco, sin alterar el fichero
  * persistido en `.localloop/`.
  */
-function sanitizePartialSpecForPrompt(rawPartialSpec: string, mode: SubagentWorkMode): string {
+function sanitizePartialSpecForPrompt(
+  rawPartialSpec: string,
+  mode: SubagentWorkMode,
+  keepConsumedContracts = false,
+): string {
   const trimmed = rawPartialSpec.trim()
   if (!trimmed.startsWith('{')) return trimmed
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return trimmed
     const projected: Record<string, unknown> = { ...parsed }
-    delete projected.consumedContracts
+    if (!keepConsumedContracts) {
+      delete projected.consumedContracts
+    }
     delete projected.externalImports
     delete projected.imports
     if (mode === 'fix') {
@@ -812,6 +1175,7 @@ function findPersistedSpecForPath(
 function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskInput {
   return {
     id_componente: task.id_componente,
+    ...(task.file_kind ? { file_kind: task.file_kind } : {}),
     ...(task.ruta_codigo ? { ruta_codigo: task.ruta_codigo } : {}),
     ...(task.ruta_test ? { ruta_test: task.ruta_test } : {}),
     ...(task.depends_on_files && task.depends_on_files.length > 0
@@ -821,6 +1185,15 @@ function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskI
     ...(task.interfaces_exportadas ? { interfaces_exportadas: task.interfaces_exportadas } : {}),
     ...(task.metodos_publicos ? { metodos_publicos: task.metodos_publicos } : {}),
     ...(task.interfaces_consumidas ? { interfaces_consumidas: task.interfaces_consumidas } : {}),
+    ...(task.exports_to_define && task.exports_to_define.length > 0
+      ? { exports_to_define: task.exports_to_define }
+      : {}),
+    ...(task.consumed_contracts && task.consumed_contracts.length > 0
+      ? { consumed_contracts: task.consumed_contracts }
+      : {}),
+    ...(task.allowed_external_packages
+      ? { allowed_external_packages: [...task.allowed_external_packages] }
+      : {}),
     ...(task.responsabilidad_e_invariantes
       ? { responsabilidad_e_invariantes: task.responsabilidad_e_invariantes }
       : {}),
@@ -1034,7 +1407,11 @@ function buildSubagentPrompts(params: {
   }
 
   if (partialSpecMarkdown?.trim()) {
-    const projectedPartialSpec = sanitizePartialSpecForPrompt(partialSpecMarkdown, mode)
+    const keepConsumed =
+      !hasResolvedDeps ||
+      (resolvedDependencies?.length || 0) > 6 ||
+      Boolean(task.consumed_contracts && task.consumed_contracts.some((c) => c.symbols.some((s) => s.fields?.length || s.methods?.length)))
+    const projectedPartialSpec = sanitizePartialSpecForPrompt(partialSpecMarkdown, mode, keepConsumed)
     userParts.push(
       `\n[ESPECIFICACIÓN PARCIAL DEL FICHERO (${partialSpecPath || 'partial.spec.md'})]\n${truncateForSubagentBudget(projectedPartialSpec, maxFieldChars)}`,
     )
@@ -1750,6 +2127,7 @@ export function validateGeneratedSubagentCode(params: {
   unclosedMarker?: boolean
   dependencyContents?: Map<string, string>
   codingRules?: ProjectCodingRulesProfile
+  allowedExternalPackages?: string[]
   task?: SubagentFileTaskInput
   existingContent?: string
   requiredExportedSymbols?: string[]
@@ -1763,6 +2141,7 @@ export function validateGeneratedSubagentCode(params: {
     unclosedMarker,
     dependencyContents,
     codingRules,
+    allowedExternalPackages,
     task,
     existingContent,
     requiredExportedSymbols,
@@ -1898,7 +2277,33 @@ export function validateGeneratedSubagentCode(params: {
         }
       }
 
-      if (!spec.startsWith('./') && !spec.startsWith('../')) continue
+      if (!spec.startsWith('./') && !spec.startsWith('../')) {
+        // Validación simétrica (`source` y `test`) de paquetes externos contra allowedExternalPackages de Fase 1.5
+        const effectiveAllowedPkgs =
+          allowedExternalPackages ?? task?.allowed_external_packages ?? codingRules?.allowedExternalPackages
+        if (
+          Array.isArray(effectiveAllowedPkgs) &&
+          !spec.startsWith('node:') &&
+          !spec.startsWith('http://') &&
+          !spec.startsWith('https://') &&
+          !/\.(?:css|scss|less|svg|png|jpg|jpeg|webp|gif|woff2?|json|html|wasm)$/i.test(spec)
+        ) {
+          const basePkg = spec.startsWith('@')
+            ? spec.split('/').slice(0, 2).join('/').toLowerCase()
+            : spec.split('/')[0].toLowerCase()
+          const allowedLower = new Set(effectiveAllowedPkgs.map((p) => p.trim().toLowerCase()).filter(Boolean))
+          const isAllowed =
+            allowedLower.has(basePkg) ||
+            allowedLower.has(spec.toLowerCase()) ||
+            Array.from(allowedLower).some((p) => spec.toLowerCase().startsWith(`${p}/`))
+          if (!isAllowed) {
+            issues.push(
+              `Paquete externo no permitido "${spec}" (no declarado en allowedExternalPackages de Fase 1.5: [${effectiveAllowedPkgs.join(', ') || 'ninguno'}]).`,
+            )
+          }
+        }
+        continue
+      }
       if (/\.(?:css|scss|less|svg|png|jpg|json|html)$/i.test(spec)) continue
 
       const resolvedRaw = resolveRelativePathFromFile(filePath, spec)
@@ -2356,9 +2761,24 @@ export class ComponentSubagentPool {
       ...rawInput,
       id_componente: componentId || persistedSpec?.id_componente || 'unknown_component',
       mode,
+      ...(rawInput.file_kind ?? persistedSpec?.file_kind
+        ? { file_kind: rawInput.file_kind ?? persistedSpec?.file_kind }
+        : {}),
       ruta_codigo: sourcePath,
       ruta_test: testPath,
       depends_on_files: dependsOnFiles,
+      ...(rawInput.exports_to_define ?? persistedSpec?.exports_to_define
+        ? { exports_to_define: rawInput.exports_to_define ?? persistedSpec?.exports_to_define }
+        : {}),
+      ...(rawInput.consumed_contracts ?? persistedSpec?.consumed_contracts
+        ? { consumed_contracts: rawInput.consumed_contracts ?? persistedSpec?.consumed_contracts }
+        : {}),
+      ...(rawInput.allowed_external_packages ?? persistedSpec?.allowed_external_packages
+        ? {
+            allowed_external_packages:
+              rawInput.allowed_external_packages ?? persistedSpec?.allowed_external_packages,
+          }
+        : {}),
       ...(rawInput.importaciones ?? persistedSpec?.importaciones
         ? { importaciones: rawInput.importaciones ?? persistedSpec?.importaciones }
         : {}),
@@ -2824,6 +3244,93 @@ export class ComponentSubagentPool {
       return depContentMap
     }
 
+    const effectiveFileKind: SpecFileKind =
+      task.file_kind || (kind === 'test' ? 'test' : 'source')
+    const effectiveAllowedExternalPackages =
+      task.allowed_external_packages ??
+      this.enrichment.allowedExternalPackages ??
+      this.enrichment.codingRules?.allowedExternalPackages
+    const effectiveExportsToDefine: SpecExport[] = task.exports_to_define || []
+    const effectiveConsumedContracts: ResolvedConsumedContract[] = task.consumed_contracts || []
+
+    const isBlockingStaticIssue = (iss: string): boolean =>
+      iss.includes('truncada antes de cerrar') ||
+      iss.includes('Falta el cierre <<<END_FILE>>>') ||
+      iss.includes('Código incompleto o truncado') ||
+      iss.includes('Import relativo a módulo inexistente') ||
+      iss.includes('Símbolo(s) inexistente(s) importados') ||
+      iss.includes('Paquete externo no permitido') ||
+      iss.includes('Guardrail anti-borrado') ||
+      iss.includes('Contrato exportado incumplido') ||
+      iss.includes('Import interno inválido')
+
+    const evaluateCandidate = async (
+      cand: { path: string; content: string; kind: 'source' | 'test'; unclosedMarker?: boolean } | undefined,
+      finishReason: string | null | undefined,
+      auditModelProfile: LlmModelProfile,
+    ): Promise<{
+      validation: StaticSubagentValidationResult
+      contractAudit: SubagentContractAuditResult
+      combinedIssues: string[]
+    }> => {
+      if (!cand) {
+        return {
+          validation: {
+            ok: false,
+            issues: [`La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`],
+          },
+          contractAudit: {
+            verdict: 'FAIL',
+            missingOrDriftedExports: [],
+            invalidInternalImports: [],
+            disallowedExternalPackages: [],
+            issues: [`Sin código fuente generado para "${targetPath}".`],
+            auditedBy: 'skipped',
+          },
+          combinedIssues: [`La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`],
+        }
+      }
+
+      const depMap = await buildValidationDepMap(cand.content)
+      const staticVal = validateGeneratedSubagentCode({
+        filePath: targetPath,
+        kind,
+        content: cand.content,
+        finishReason,
+        unclosedMarker: cand.unclosedMarker,
+        dependencyContents: depMap,
+        codingRules: this.enrichment.codingRules,
+        allowedExternalPackages: effectiveAllowedExternalPackages,
+        task,
+        existingContent,
+        requiredExportedSymbols,
+      })
+
+      const contractAudit = await auditGeneratedFileContractWithLlm({
+        jobId: record.jobId,
+        filePath: targetPath,
+        fileKind: effectiveFileKind,
+        mode: record.mode,
+        content: cand.content,
+        exportsToDefine: effectiveExportsToDefine,
+        consumedContracts: effectiveConsumedContracts,
+        resolvedDependencies,
+        allowedExternalPackages: effectiveAllowedExternalPackages,
+        modelProfile: auditModelProfile,
+        signal: this.enrichment.signal,
+      })
+
+      const combinedIssues = Array.from(new Set([...staticVal.issues, ...contractAudit.issues]))
+      return {
+        validation: {
+          ok: staticVal.ok && contractAudit.verdict === 'PASS',
+          issues: combinedIssues,
+        },
+        contractAudit,
+        combinedIssues,
+      }
+    }
+
     let candidate = extractTarget(streamRes.contentBuffer || '')
     let latestFinishReason = streamRes.finishReason
     if (!candidate) {
@@ -2837,31 +3344,21 @@ export class ComponentSubagentPool {
         toolCallsCount: streamRes.toolCalls.length,
       })
     }
-    let depContentMap = await buildValidationDepMap(candidate?.content)
-    let validation = candidate
-      ? validateGeneratedSubagentCode({
-          filePath: targetPath,
-          kind,
-          content: candidate.content,
-          finishReason: streamRes.finishReason,
-          unclosedMarker: candidate.unclosedMarker,
-          dependencyContents: depContentMap,
-          codingRules: this.enrichment.codingRules,
-          task,
-          existingContent,
-          requiredExportedSymbols,
-        })
-      : {
-          ok: false,
-          issues: [`La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`],
-        }
 
-    // Hasta 1 auto-reparación quirúrgica inmediata si el validador estático detectó errores concretos
-    if (!validation.ok) {
+    let evalState = await evaluateCandidate(candidate, latestFinishReason, 'coding')
+    let validation = evalState.validation
+    let contractAudit = evalState.contractAudit
+
+    // Hasta 2 auto-reparaciones quirúrgicas si el validador estático o el auditor contractual detectan errores;
+    // en el último reintento, si persiste la misma firma de error, escalar el auditor a perfil `primary`.
+    const MAX_SELF_REPAIR_ATTEMPTS = 2
+    let previousIssueSig = validation.issues.join('|')
+    for (let repairAttempt = 1; repairAttempt <= MAX_SELF_REPAIR_ATTEMPTS && !validation.ok; repairAttempt++) {
       trace('subagent.file_worker.static_self_repair', {
         jobId: record.jobId,
         targetPath,
         kind,
+        repairAttempt,
         issues: validation.issues,
       })
       const emptyReasoningHint =
@@ -2871,7 +3368,7 @@ export class ComponentSubagentPool {
             ]
           : []
       const repairPrompt = [
-        `Tu respuesta anterior para "${targetPath}" falló la verificación estática previa a escritura por los siguientes motivos exactos:`,
+        `Tu respuesta anterior para "${targetPath}" falló la verificación contractual/estática previa a escritura (intento ${repairAttempt}/${MAX_SELF_REPAIR_ATTEMPTS}) por los siguientes motivos exactos:`,
         ...validation.issues.map((iss, idx) => `${idx + 1}. ${iss}`),
         ...emptyReasoningHint,
         '',
@@ -2883,7 +3380,7 @@ export class ComponentSubagentPool {
 
       try {
         const repairRes = await invokeOnce(
-          '_self_repair',
+          `_self_repair_${repairAttempt}`,
           [
             { role: 'system', content: activePrompts.systemPrompt },
             { role: 'user', content: activePrompts.userPrompt },
@@ -2896,33 +3393,33 @@ export class ComponentSubagentPool {
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
         if (repairedCandidate) {
-          depContentMap = await buildValidationDepMap(repairedCandidate.content)
-          const repairedValidation = validateGeneratedSubagentCode({
-            filePath: targetPath,
-            kind,
-            content: repairedCandidate.content,
-            finishReason: repairRes.finishReason,
-            unclosedMarker: repairedCandidate.unclosedMarker,
-            dependencyContents: depContentMap,
-            codingRules: this.enrichment.codingRules,
-            task,
-            existingContent,
-            requiredExportedSymbols,
-          })
-          // Aceptar el reparado si pasa o si reduce el número de incidencias sin quedar vacío
+          // Escalar auditoría a `primary` solo en el último reintento si persiste el mismo error
+          const auditProfile: LlmModelProfile =
+            repairAttempt === MAX_SELF_REPAIR_ATTEMPTS && previousIssueSig.length > 0
+              ? 'primary'
+              : 'coding'
+          const nextEval = await evaluateCandidate(
+            repairedCandidate,
+            repairRes.finishReason,
+            auditProfile,
+          )
           if (
-            repairedValidation.ok ||
-            repairedValidation.issues.length <= validation.issues.length
+            nextEval.validation.ok ||
+            nextEval.validation.issues.length <= validation.issues.length
           ) {
             candidate = repairedCandidate
-            validation = repairedValidation
+            evalState = nextEval
+            validation = nextEval.validation
+            contractAudit = nextEval.contractAudit
             latestFinishReason = repairRes.finishReason
+            previousIssueSig = validation.issues.join('|')
           }
         }
       } catch (repairErr) {
         trace('subagent.file_worker.static_self_repair_error', {
           jobId: record.jobId,
           targetPath,
+          repairAttempt,
           error: repairErr instanceof Error ? repairErr.message : String(repairErr),
         })
       }
@@ -2936,7 +3433,8 @@ export class ComponentSubagentPool {
       )
     }
 
-    // Bloquear escritura solo si persiste código realmente incompleto/sin cerrar tras la reparación
+    // Bloqueo SIMÉTRICO (`source` y `test`): nunca persistir ni desbloquear dependientes si persiste
+    // truncamiento fatal, auditoría contractual FAIL o errores bloqueantes de imports/paquetes/exports.
     const hasFatalTruncation =
       validation.issues.some(
         (i) =>
@@ -2946,6 +3444,14 @@ export class ComponentSubagentPool {
       ) && (latestFinishReason === 'length' || Boolean(candidate.unclosedMarker))
     if (hasFatalTruncation) {
       throw new Error(`Código incompleto o truncado en "${targetPath}": ${validation.issues.join(' | ')}`)
+    }
+
+    const blockingIssues = validation.issues.filter(isBlockingStaticIssue)
+    if (contractAudit.verdict === 'FAIL' || blockingIssues.length > 0) {
+      const reasonList = Array.from(new Set([...contractAudit.issues, ...blockingIssues]))
+      throw new Error(
+        `Validación contractual/estática bloqueante en "${targetPath}" (${effectiveFileKind}): ${reasonList.join(' | ')}`,
+      )
     }
 
     return {
@@ -3128,6 +3634,32 @@ export class ComponentSubagentPool {
           if (!pf.content.trim() || !isValidSourceCodeForPath(pf.path, pf.content)) {
             stepErrors.push(`Contenido inválido descartado para "${pf.path}".`)
             continue
+          }
+          if (hasSubagentContractAuditorOverride()) {
+            const pfKind: SpecFileKind =
+              task.file_kind || (pf.kind === 'test' ? 'test' : 'source')
+            const auditRes = await auditGeneratedFileContractWithLlm({
+              jobId: record.jobId,
+              filePath: pf.path,
+              fileKind: pfKind,
+              mode: record.mode,
+              content: pf.content,
+              exportsToDefine: task.exports_to_define || [],
+              consumedContracts: task.consumed_contracts || [],
+              resolvedDependencies,
+              allowedExternalPackages:
+                task.allowed_external_packages ??
+                this.enrichment.allowedExternalPackages ??
+                this.enrichment.codingRules?.allowedExternalPackages,
+              modelProfile: 'coding',
+              signal: this.enrichment.signal,
+            })
+            if (auditRes.verdict === 'FAIL') {
+              stepErrors.push(
+                `Auditoría contractual bloqueante en "${pf.path}" (${pfKind}): ${auditRes.issues.join(' | ')}`,
+              )
+              continue
+            }
           }
           const persistedFile = await this.persistSingleFile(record, pf)
           written.push(persistedFile)

@@ -48,8 +48,97 @@ function normKey(filePath: string): string {
   return normalizePosixDir(filePath || '').toLowerCase()
 }
 
+const COMPOUND_EXPORT_KINDS = new Set<SpecExportKind>([
+  'interface',
+  'class',
+  'struct',
+  'trait',
+  'protocol',
+  'record',
+])
+
 function isPureTypeKind(kind?: SpecExportKind): boolean {
-  return kind === 'interface' || kind === 'type'
+  return kind === 'interface' || kind === 'type' || kind === 'trait' || kind === 'protocol'
+}
+
+function matchesExportTargetSymbol(
+  targetSymbol: string,
+  availableExports: Array<{
+    name: string
+    fields?: Array<{ name: string }>
+    methods?: Array<{ name: string }>
+    fromVerifiedDigest?: boolean
+  }>,
+): boolean {
+  const clean = targetSymbol.trim()
+  if (!clean) return false
+  if (availableExports.some((e) => e.name === clean)) return true
+
+  // Matiz 4: aceptar notación cualificada `ExportName.methodName` / `ExportName.fieldName`
+  const dotIdx = clean.indexOf('.')
+  if (dotIdx > 0 && dotIdx < clean.length - 1) {
+    const parentName = clean.slice(0, dotIdx).trim()
+    const memberName = clean.slice(dotIdx + 1).trim()
+    const parentExp = availableExports.find((e) => e.name === parentName)
+    if (!parentExp) return false
+    if (parentExp.fromVerifiedDigest) return true
+    if (parentExp.methods?.some((m) => m.name === memberName)) return true
+    if (parentExp.fields?.some((f) => f.name === memberName)) return true
+  }
+  return false
+}
+
+function matchesAllowedPackage(importFrom: string, allowedSet: Set<string>): boolean {
+  const clean = importFrom.trim().toLowerCase()
+  if (!clean || allowedSet.size === 0) return false
+  if (allowedSet.has(clean)) return true
+  const normUnderscore = clean.replace(/-/g, '_')
+  for (const pkg of allowedSet) {
+    if (pkg === clean) return true
+    if (pkg.replace(/-/g, '_') === normUnderscore) return true
+    if (clean.startsWith(`${pkg}/`) || clean.startsWith(`${pkg}.`)) return true
+    const pkgUnder = pkg.replace(/-/g, '_')
+    if (normUnderscore.startsWith(`${pkgUnder}/`) || normUnderscore.startsWith(`${pkgUnder}.`)) {
+      return true
+    }
+  }
+  return false
+}
+
+function formatExportSignatureWithMembers(exp: {
+  name: string
+  kind?: SpecExportKind
+  signature?: string
+  isMarker?: boolean
+  fields?: Array<{ name: string; type: string; required?: boolean }>
+  methods?: Array<{
+    name: string
+    params?: Array<{ name: string; type: string; optional?: boolean }>
+    returnType: string
+    async?: boolean
+  }>
+}): string {
+  const parts: string[] = []
+  if (exp.signature) parts.push(exp.signature)
+  if (exp.fields && exp.fields.length > 0) {
+    parts.push(
+      `fields: { ${exp.fields.map((f) => `${f.name}${f.required === false ? '?' : ''}: ${f.type}`).join('; ')} }`,
+    )
+  }
+  if (exp.methods && exp.methods.length > 0) {
+    parts.push(
+      `methods: { ${exp.methods
+        .map(
+          (m) =>
+            `${m.async ? 'async ' : ''}${m.name}(${(m.params || [])
+              .map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`)
+              .join(', ')}): ${m.returnType}`,
+        )
+        .join('; ')} }`,
+    )
+  }
+  if (exp.isMarker) parts.push('[marker]')
+  return parts.join(' | ')
 }
 
 export function computeRelativeImportFromTo(fromFile: string, toFile: string): string {
@@ -121,7 +210,18 @@ export function validateComponentSpecLevel1(
   const enforceRootPrefix = Boolean(rootDir && rootDir !== '.')
   const fileByKey = new Map<string, SpecFileContract>()
 
-  // 0. Verificar que no haya bloques de código fuente en campos descriptivos
+  // 0. Verificar que no haya bloques de código fuente en campos descriptivos y validar invariants
+  if (!spec.summary.invariants || spec.summary.invariants.length === 0) {
+    pushIssue({
+      code: 'EMPTY_INVARIANTS',
+      severity: 'WARNING',
+      componentId: spec.componentId,
+      message: `El componente "${spec.componentId}" no declara invariantes en summary.invariants[].`,
+      expected: 'Al menos 1 invariante verificable de negocio/dominio',
+      actual: '[]',
+      expectedImpact: 'Reduce las restricciones deterministas disponibles para sub-agentes y pruebas.',
+    })
+  }
   const proseFields: Array<{ label: string; text: string }> = [
     { label: 'summary.purpose', text: spec.summary.purpose },
     ...spec.summary.invariants.map((inv, idx) => ({ label: `summary.invariants[${idx}]`, text: inv })),
@@ -205,11 +305,138 @@ export function validateComponentSpecLevel1(
         })
       }
       seenExports.add(exp.name)
+
+      // B.4: Completitud estructural de contratos compuestos salvo `isMarker: true`
+      // (en ficheros `barrel`, los símbolos son re-exportaciones validadas en su fichero origen)
+      if (
+        file.kind !== 'barrel' &&
+        COMPOUND_EXPORT_KINDS.has(exp.kind) &&
+        !exp.isMarker &&
+        (!exp.fields || exp.fields.length === 0) &&
+        (!exp.methods || exp.methods.length === 0)
+      ) {
+        pushIssue({
+          code: 'INCOMPLETE_COMPOUND_EXPORT',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: file.path,
+          symbolName: exp.name,
+          message: `El símbolo compuesto "${exp.name}" (kind="${exp.kind}") en "${file.path}" debe declarar fields[] y/o methods[] no vacíos (o marcar isMarker: true si es un marcador intencionalmente vacío).`,
+          expected: 'fields[] y/o methods[] no vacíos, o isMarker: true',
+          actual: 'fields: [], methods: [], isMarker: false',
+          expectedImpact: 'Sin miembros explícitos, consumidores y sub-agentes inventan propiedades o métodos incompatibles.',
+        })
+      }
+    }
+
+    // B.3: Completitud mínima por `kind` (`entrypoint` y `asset` quedan exentos de exports obligatorios)
+    if (file.kind === 'source' || file.kind === 'types') {
+      if (file.exports.length === 0) {
+        pushIssue({
+          code: 'EMPTY_EXPORTS',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: file.path,
+          message: `El fichero "${file.path}" (kind="${file.kind}") tiene exports: []. Todo fichero source/types debe declarar al menos un símbolo exportado (usa kind="entrypoint" o "asset" si no exporta símbolos).`,
+          expected: 'exports.length > 0',
+          actual: 'exports: []',
+          expectedImpact: 'Un contrato vacío impide verificar consumidores y provoca deriva silenciosa en sub-agentes.',
+        })
+      }
+    }
+
+    if (file.kind === 'barrel') {
+      if (
+        file.dependsOnFiles.length === 0 ||
+        file.imports.length === 0 ||
+        file.exports.length === 0
+      ) {
+        pushIssue({
+          code: 'EMPTY_BARREL_CONTRACT',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: file.path,
+          message: `El fichero barrel "${file.path}" debe declarar dependsOnFiles[], imports[] y exports[] no vacíos.`,
+          expected: 'dependsOnFiles.length > 0, imports.length > 0 y exports.length > 0',
+          actual: `dependsOnFiles=${file.dependsOnFiles.length}, imports=${file.imports.length}, exports=${file.exports.length}`,
+          expectedImpact: 'Un barrel vacío no expone la fachada del módulo y rompe las importaciones por directorio.',
+        })
+      } else {
+        const hasWildcardImport = file.imports.some((imp) =>
+          imp.symbols.some((s) => s.name === '*'),
+        )
+        if (!hasWildcardImport) {
+          const importedNames = new Set<string>()
+          for (const imp of file.imports) {
+            for (const s of imp.symbols) {
+              importedNames.add(s.alias || s.name)
+              importedNames.add(s.name)
+            }
+          }
+          for (const exp of file.exports) {
+            if (!importedNames.has(exp.name)) {
+              pushIssue({
+                code: 'BARREL_EXPORT_NOT_IMPORTED',
+                severity: 'ERROR',
+                componentId: spec.componentId,
+                filePath: file.path,
+                symbolName: exp.name,
+                message: `El barrel "${file.path}" exporta "${exp.name}", pero dicho símbolo no proviene de ninguno de sus imports[].`,
+                expected: `Símbolo presente en imports[] del barrel: [${Array.from(importedNames).join(', ')}]`,
+                actual: exp.name,
+                expectedImpact: 'Un barrel solo debe re-exportar símbolos importados explícitamente.',
+              })
+            }
+          }
+        }
+      }
     }
   }
 
-  // 2. Completitud código <-> tests
+  // 2. Completitud código <-> tests y coherencia local `imports` <-> `dependsOnFiles`
   for (const file of spec.files) {
+    const resolvedLocalDeps = new Set<string>()
+    for (const dep of file.dependsOnFiles) {
+      const depMatch = resolveInternalSpecPath({
+        rawTarget: dep,
+        fromFilePath: file.path,
+        fromFileKind: file.kind,
+        sutPath: file.sutPath,
+        projectRootDir: rootDir,
+        sourceDir: ctx.sourceDir,
+        lookup: fileByKey,
+        isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
+      })
+      if (depMatch) resolvedLocalDeps.add(depMatch.key)
+    }
+    for (const imp of file.imports) {
+      if (imp.sourceType !== 'internal_file') continue
+      const impMatch = resolveInternalSpecPath({
+        rawTarget: imp.from,
+        fromFilePath: file.path,
+        fromFileKind: file.kind,
+        sutPath: file.sutPath,
+        projectRootDir: rootDir,
+        sourceDir: ctx.sourceDir,
+        lookup: fileByKey,
+        isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
+      })
+      if (impMatch && !resolvedLocalDeps.has(impMatch.key)) {
+        pushIssue({
+          code: 'IMPORT_MISSING_FROM_DEPENDS_ON_FILES',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: file.path,
+          message: `"${file.path}" importa el fichero interno "${impMatch.entry.path}", pero no lo declara en dependsOnFiles[].`,
+          expected: `Incluir "${impMatch.entry.path}" en dependsOnFiles[]`,
+          actual: `[${file.dependsOnFiles.join(', ')}]`,
+          expectedImpact: 'El planificador de sub-agentes podría ejecutar el consumidor en paralelo antes que el proveedor.',
+        })
+      }
+    }
+
     if (file.kind === 'source') {
       if (!file.pairedTestPath) {
         pushIssue({
@@ -277,6 +504,72 @@ export function validateComponentSpecLevel1(
             expectedImpact: 'La suite unitaria importaría un fichero inexistente.',
           })
         } else {
+          // B.3: sutPath debe estar en dependsOnFiles y (directamente o vía barrel) en imports
+          if (!resolvedLocalDeps.has(sutMatch.key)) {
+            pushIssue({
+              code: 'MISSING_SUT_IN_TEST_DEPENDENCIES',
+              severity: 'ERROR',
+              componentId: spec.componentId,
+              filePath: file.path,
+              message: `El fichero de pruebas "${file.path}" declara sutPath="${sut.path}", pero no lo incluye en dependsOnFiles[].`,
+              expected: `Incluir "${sut.path}" en dependsOnFiles[]`,
+              actual: `[${file.dependsOnFiles.join(', ')}]`,
+              expectedImpact: 'El sub-agente de tests podría ejecutarse antes que el fichero bajo prueba.',
+            })
+          }
+
+          const importedLocalFiles: SpecFileContract[] = []
+          let importsSutOrBarrel = false
+          for (const imp of file.imports) {
+            if (imp.sourceType !== 'internal_file') continue
+            const impMatch = resolveInternalSpecPath({
+              rawTarget: imp.from,
+              fromFilePath: file.path,
+              fromFileKind: file.kind,
+              sutPath: file.sutPath,
+              projectRootDir: rootDir,
+              sourceDir: ctx.sourceDir,
+              lookup: fileByKey,
+              isBarrel: (e) => e.kind === 'barrel',
+              isTestEntry: (e) => e.kind === 'test',
+            })
+            if (!impMatch) continue
+            importedLocalFiles.push(impMatch.entry)
+            if (impMatch.key === sutMatch.key) {
+              importsSutOrBarrel = true
+            } else if (impMatch.entry.kind === 'barrel') {
+              // Permitir importación del SUT a través de un barrel que re-exporta dicho sutPath
+              const barrelImportsSut = impMatch.entry.imports.some((bImp) => {
+                if (bImp.sourceType !== 'internal_file') return false
+                const bMatch = resolveInternalSpecPath({
+                  rawTarget: bImp.from,
+                  fromFilePath: impMatch.entry.path,
+                  fromFileKind: impMatch.entry.kind,
+                  projectRootDir: rootDir,
+                  sourceDir: ctx.sourceDir,
+                  lookup: fileByKey,
+                  isBarrel: (e) => e.kind === 'barrel',
+                  isTestEntry: (e) => e.kind === 'test',
+                })
+                return bMatch?.key === sutMatch.key
+              })
+              if (barrelImportsSut) importsSutOrBarrel = true
+            }
+          }
+
+          if (!importsSutOrBarrel) {
+            pushIssue({
+              code: 'MISSING_SUT_IN_TEST_IMPORTS',
+              severity: 'ERROR',
+              componentId: spec.componentId,
+              filePath: file.path,
+              message: `El fichero de pruebas "${file.path}" declara sutPath="${sut.path}", pero no lo importa en imports[] (ni directamente ni mediante un barrel que lo re-exporte).`,
+              expected: `Importar "${sut.path}" en imports[]`,
+              actual: `[${file.imports.map((i) => i.from).join(', ')}]`,
+              expectedImpact: 'El sub-agente de tests carece del contrato importado del SUT.',
+            })
+          }
+
           const testCases = file.testCases || []
           if (testCases.length === 0) {
             pushIssue({
@@ -288,20 +581,42 @@ export function validateComponentSpecLevel1(
               expectedImpact: 'Pruebas unitarias insuficientes o genéricas sin validación de contratos reales.',
             })
           } else {
-            const sutExportNames = new Set(sut.exports.map((e) => e.name))
-            for (const tc of testCases) {
-              if (sutExportNames.size > 0 && !sutExportNames.has(tc.targetSymbol)) {
-                pushIssue({
-                  code: 'TEST_TARGET_SYMBOL_NOT_EXPORTED',
-                  severity: 'ERROR',
-                  componentId: spec.componentId,
-                  filePath: file.path,
-                  symbolName: tc.targetSymbol,
-                  message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero "${sut.path}" solo exporta [${Array.from(sutExportNames).join(', ')}].`,
-                  expected: Array.from(sutExportNames).join(', '),
-                  actual: tc.targetSymbol,
-                  expectedImpact: 'Error de compilación/importación en pruebas unitarias.',
-                })
+            // B.3 + Matiz 4: validar targetSymbol contra exports[] de cualquiera de los ficheros importados
+            // (o del SUT si aún no fue importado, sin bypass cuando exports esté vacío).
+            const candidateExports =
+              importedLocalFiles.length > 0
+                ? importedLocalFiles.flatMap((f) => f.exports)
+                : sut.exports
+            const hasCrossComponentImport = file.imports.some((imp) => {
+              if (imp.sourceType !== 'internal_file') return false
+              return !resolveInternalSpecPath({
+                rawTarget: imp.from,
+                fromFilePath: file.path,
+                fromFileKind: file.kind,
+                sutPath: file.sutPath,
+                projectRootDir: rootDir,
+                sourceDir: ctx.sourceDir,
+                lookup: fileByKey,
+                isBarrel: (e) => e.kind === 'barrel',
+                isTestEntry: (e) => e.kind === 'test',
+              })
+            })
+            if (!hasCrossComponentImport) {
+              const availableNames = Array.from(new Set(candidateExports.map((e) => e.name)))
+              for (const tc of testCases) {
+                if (!matchesExportTargetSymbol(tc.targetSymbol, candidateExports)) {
+                  pushIssue({
+                    code: 'TEST_TARGET_SYMBOL_NOT_EXPORTED',
+                    severity: 'ERROR',
+                    componentId: spec.componentId,
+                    filePath: file.path,
+                    symbolName: tc.targetSymbol,
+                    message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${availableNames.join(', ') || 'ninguno'}].`,
+                    expected: availableNames.join(', ') || 'Al menos un símbolo exportado',
+                    actual: tc.targetSymbol,
+                    expectedImpact: 'Error de compilación/importación en pruebas unitarias.',
+                  })
+                }
               }
             }
           }
@@ -437,8 +752,6 @@ export function validateGlobalSpecsCoherence(params: {
     fixSpecsByComponent = {},
     verifiedDigestsByComponent = {},
     componentsGraph,
-    declaredDependencies = {},
-    declaredDevDependencies = {},
     projects = [],
     projectCodingRules = {},
   } = params
@@ -474,11 +787,22 @@ export function validateGlobalSpecsCoherence(params: {
   }
 
   // 2. Índice global de ficheros y símbolos exportados
+  interface GlobalExportEntry {
+    name: string
+    kind?: SpecExportKind
+    signature?: string
+    isMarker?: boolean
+    fields?: Array<{ name: string; type: string; required?: boolean }>
+    methods?: Array<{ name: string; returnType: string }>
+    fromVerifiedDigest?: boolean
+  }
   interface GlobalFileEntry {
     componentId: string
+    projectId?: string
+    projectRootDir?: string
     path: string
     kind?: SpecFileKind
-    exportsByName: Map<string, { name: string; kind?: SpecExportKind; signature?: string }>
+    exportsByName: Map<string, GlobalExportEntry>
     fromVerifiedDigest: boolean
   }
   const globalIndex = new Map<string, GlobalFileEntry>()
@@ -486,15 +810,18 @@ export function validateGlobalSpecsCoherence(params: {
   // 2a. Indexar componentes VERIFIED desde ComponentInterfaceDigest (solo si no están en specsByComponent)
   for (const [compId, digest] of Object.entries(verifiedDigestsByComponent)) {
     if (specsByComponent[compId]) continue
+    const compNode = componentsGraph[compId]
     for (const df of digest.files || []) {
       const k = normKey(df.path)
       if (!k) continue
-      const exportsByName = new Map<string, { name: string; kind?: SpecExportKind; signature?: string }>()
+      const exportsByName = new Map<string, GlobalExportEntry>()
       for (const sym of df.exports || []) {
-        exportsByName.set(sym, { name: sym })
+        exportsByName.set(sym, { name: sym, fromVerifiedDigest: true })
       }
       globalIndex.set(k, {
         componentId: compId,
+        projectId: compNode?.projectId,
+        projectRootDir: normalizePosixDir(compNode?.projectRootDir),
         path: normalizePosixDir(df.path),
         exportsByName,
         fromVerifiedDigest: true,
@@ -504,6 +831,14 @@ export function validateGlobalSpecsCoherence(params: {
 
   // 2b. Indexar todos los specs activos y detectar colisiones entre componentes
   for (const [compId, spec] of Object.entries(specsByComponent)) {
+    const compNode = componentsGraph[compId]
+    const ownerProject =
+      projects.find((p) => p.projectId === (compNode?.projectId || spec.projectId)) ||
+      projects.find((p) => p.componentIds?.includes(compId))
+    const resolvedProjectId = compNode?.projectId || ownerProject?.projectId || spec.projectId
+    const resolvedProjectRoot = normalizePosixDir(
+      compNode?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir,
+    )
     for (const file of spec.files) {
       const k = normKey(file.path)
       const existing = globalIndex.get(k)
@@ -519,12 +854,22 @@ export function validateGlobalSpecsCoherence(params: {
         })
         continue
       }
-      const exportsByName = new Map<string, { name: string; kind?: SpecExportKind; signature?: string }>()
+      const exportsByName = new Map<string, GlobalExportEntry>()
       for (const exp of file.exports) {
-        exportsByName.set(exp.name, { name: exp.name, kind: exp.kind, signature: exp.signature })
+        exportsByName.set(exp.name, {
+          name: exp.name,
+          kind: exp.kind,
+          signature: exp.signature,
+          isMarker: exp.isMarker,
+          fields: exp.fields,
+          methods: exp.methods,
+          fromVerifiedDigest: false,
+        })
       }
       globalIndex.set(k, {
         componentId: compId,
+        projectId: resolvedProjectId,
+        projectRootDir: resolvedProjectRoot,
         path: normalizePosixDir(file.path),
         kind: file.kind,
         exportsByName,
@@ -534,12 +879,16 @@ export function validateGlobalSpecsCoherence(params: {
   }
 
   const dagAncestors = buildTransitiveDagAncestors(componentsGraph)
-  const knownDeclaredPkgs = new Set<string>([
-    ...Object.keys(declaredDependencies).map((k) => k.toLowerCase()),
-    ...Object.keys(declaredDevDependencies).map((k) => k.toLowerCase()),
-  ])
-
   const globalAdj = new Map<string, string[]>()
+
+  const hasIssueAlready = (code: DesignValidationIssue['code'], compId: string, filePath?: string, sym?: string) =>
+    issues.some(
+      (i) =>
+        i.code === code &&
+        i.componentId === compId &&
+        (filePath === undefined || i.filePath === filePath) &&
+        (sym === undefined || i.symbolName === sym),
+    )
 
   // 3. Validar cada import interno, externo, dependsOnFiles y alineación DAG
   for (const [compId, spec] of Object.entries(specsByComponent)) {
@@ -547,14 +896,30 @@ export function validateGlobalSpecsCoherence(params: {
     const ownerProject =
       projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
       projects.find((p) => p.componentIds?.includes(compId))
-    const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
+    const codingRules =
+      (ownerProject?.projectId ? projectCodingRules[ownerProject.projectId] : undefined) ||
+      (comp?.projectId ? projectCodingRules[comp.projectId] : undefined) ||
+      ownerProject?.codingRules
+    const specProjectId = comp?.projectId || ownerProject?.projectId || spec.projectId
+    const specRootDir = normalizePosixDir(comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir)
     const specSourceDir = ownerProject?.sourceDirectory
     const allowedAncestors = dagAncestors.get(compId) || new Set<string>()
+    const specDependsOnSet = new Set((spec.dependsOnComponents || []).map((d) => d.trim()).filter(Boolean))
     const specExternalPkgs = new Set(spec.externalDependencies.map((d) => d.packageName.toLowerCase()))
+    // Decisión 1: allowedExternalPackages estrictamente desde Fase 1.5 (manifiesto real instalado)
+    const phase15AllowedPkgsRaw =
+      codingRules?.allowedExternalPackages ?? ownerProject?.allowedExternalPackages
+    const enforcePhase15ExternalPkgs = Array.isArray(phase15AllowedPkgsRaw)
+    const phase15AllowedPkgsSet = new Set(
+      (phase15AllowedPkgsRaw || []).map((p) => p.trim().toLowerCase()).filter(Boolean),
+    )
+    const enforceTypeOnlyCheck = codingRules?.requiresExplicitTypeOnlyImports !== false
 
     for (const file of spec.files) {
       const fileKey = normKey(file.path)
       const adjTargets = new Set<string>()
+      const resolvedDependsOnKeys = new Set<string>()
+      const importedGlobalTargets: GlobalFileEntry[] = []
 
       // 3a. dependsOnFiles
       for (const depFile of file.dependsOnFiles) {
@@ -583,6 +948,7 @@ export function validateGlobalSpecsCoherence(params: {
           continue
         }
         const target = resolvedDep.entry
+        resolvedDependsOnKeys.add(resolvedDep.key)
         adjTargets.add(resolvedDep.key)
         if (target.componentId !== compId && !allowedAncestors.has(target.componentId)) {
           pushIssue({
@@ -600,25 +966,41 @@ export function validateGlobalSpecsCoherence(params: {
       }
 
       // 3b. imports
+      const barrelReachableExports = new Set<string>()
       for (const imp of file.imports) {
+        // Matiz 1: stdlib y builtin están exentos de allowedExternalPackages
+        if (imp.sourceType === 'stdlib' || imp.sourceType === 'builtin') continue
+
         if (imp.sourceType === 'external_package') {
-          const basePkg = imp.from.startsWith('@')
-            ? imp.from.split('/').slice(0, 2).join('/').toLowerCase()
-            : imp.from.split('/')[0].toLowerCase()
-          if (!specExternalPkgs.has(basePkg) && !knownDeclaredPkgs.has(basePkg)) {
+          if (!matchesAllowedPackage(imp.from, specExternalPkgs)) {
             pushIssue({
               code: 'UNDECLARED_EXTERNAL_DEPENDENCY',
-              severity: 'WARNING',
+              severity: 'ERROR',
               componentId: compId,
               filePath: file.path,
-              message: `"${file.path}" importa el paquete externo "${imp.from}" sin declararlo en externalDependencies ni en las dependencias del proyecto.`,
-              expectedImpact: 'Fase 3 tendrá que inferir e instalar el paquete manualmente.',
+              message: `"${file.path}" importa el paquete externo "${imp.from}" sin declararlo en externalDependencies[] del componente.`,
+              expected: `Declarar "${imp.from}" en externalDependencies[] (si está permitido en Fase 1.5)`,
+              actual: imp.from,
+              expectedImpact: 'Inconsistencia de contrato externo que deriva en paquetes no gestionados.',
+            })
+          }
+          if (enforcePhase15ExternalPkgs && !matchesAllowedPackage(imp.from, phase15AllowedPkgsSet)) {
+            pushIssue({
+              code: 'DISALLOWED_EXTERNAL_PACKAGE',
+              severity: 'ERROR',
+              componentId: compId,
+              filePath: file.path,
+              message: `"${file.path}" importa el paquete externo "${imp.from}", que NO figura en allowedExternalPackages de Fase 1.5 [${Array.from(phase15AllowedPkgsSet).join(', ') || 'ninguno'}].`,
+              expected:
+                phase15AllowedPkgsSet.size > 0
+                  ? `Uno de: [${Array.from(phase15AllowedPkgsSet).join(', ')}] (o usar sourceType="stdlib" si es biblioteca estándar)`
+                  : 'Ningún paquete de terceros permitido; usar solo ficheros internos o stdlib',
+              actual: imp.from,
+              expectedImpact: 'Error garantizado de paquete no instalado (ModuleNotFoundError / TS2307 / Cargo/Go/NuGet missing package).',
             })
           }
           continue
         }
-
-        if (imp.sourceType === 'builtin') continue
 
         // sourceType === 'internal_file'
         const resolvedImport = resolveInternalSpecPath({
@@ -658,8 +1040,69 @@ export function validateGlobalSpecsCoherence(params: {
         const targetKey = resolvedImport.key
         const target = resolvedImport.entry
         adjTargets.add(targetKey)
+        importedGlobalTargets.push(target)
 
         let rowBroken = false
+
+        // B.1: Coherencia de ownerComponentId cuando está declarado
+        if (imp.ownerComponentId && imp.ownerComponentId.trim() !== target.componentId) {
+          rowBroken = true
+          pushIssue({
+            code: 'MISMATCHED_IMPORT_OWNER_COMPONENT',
+            severity: 'ERROR',
+            componentId: compId,
+            targetComponentId: target.componentId,
+            filePath: file.path,
+            message: `"${file.path}" declara ownerComponentId="${imp.ownerComponentId}" para "${target.path}", pero su propietario real es "${target.componentId}".`,
+            expected: target.componentId,
+            actual: imp.ownerComponentId,
+            expectedImpact: 'Rompe la trazabilidad de dependencias entre componentes y el desbloqueo del DAG.',
+          })
+        }
+
+        // B.2: Coherencia `imports` internos <-> `dependsOnFiles` en el índice global
+        if (
+          !resolvedDependsOnKeys.has(targetKey) &&
+          !hasIssueAlready('IMPORT_MISSING_FROM_DEPENDS_ON_FILES', compId, file.path)
+        ) {
+          rowBroken = true
+          pushIssue({
+            code: 'IMPORT_MISSING_FROM_DEPENDS_ON_FILES',
+            severity: 'ERROR',
+            componentId: compId,
+            targetComponentId: target.componentId,
+            filePath: file.path,
+            message: `"${file.path}" importa el fichero interno "${target.path}", pero no lo incluye en dependsOnFiles[].`,
+            expected: `Incluir "${target.path}" en dependsOnFiles[]`,
+            actual: `[${file.dependsOnFiles.join(', ')}]`,
+            expectedImpact: 'El planificador de sub-agentes podría ejecutar el fichero sin esperar a su proveedor.',
+          })
+        }
+
+        // B.6 (Aclaración 1 + Matiz 2): bloquear `internal_file` cruzando proyectos distintos
+        const crossesDistinctProjectId =
+          Boolean(specProjectId && target.projectId) &&
+          specProjectId !== 'default' &&
+          target.projectId !== 'default' &&
+          specProjectId !== target.projectId
+        const crossesDistinctRoot =
+          Boolean(specRootDir && target.projectRootDir) &&
+          specRootDir.toLowerCase() !== target.projectRootDir!.toLowerCase()
+        if (crossesDistinctProjectId || crossesDistinctRoot) {
+          rowBroken = true
+          pushIssue({
+            code: 'CROSS_PROJECT_INTERNAL_IMPORT',
+            severity: 'ERROR',
+            componentId: compId,
+            targetComponentId: target.componentId,
+            filePath: file.path,
+            message: `"${file.path}" (proyecto "${specProjectId || specRootDir}") importa con sourceType="internal_file" el fichero "${target.path}" de otro proyecto ("${target.projectId || target.projectRootDir}"). Las relaciones entre proyectos deben ir por contrato/API, no por importación de ficheros internos.`,
+            expected: `Import interno dentro del mismo proyecto ("${specProjectId || specRootDir}")`,
+            actual: target.projectId || target.projectRootDir,
+            expectedImpact: 'Acoplamiento ilegal entre proyectos separados que rompe compilación y despliegue independiente.',
+          })
+        }
+
         if (target.componentId !== compId && !allowedAncestors.has(target.componentId)) {
           rowBroken = true
           pushIssue({
@@ -672,6 +1115,22 @@ export function validateGlobalSpecsCoherence(params: {
             expected: `Dependencias permitidas en DAG: [${Array.from(allowedAncestors).join(', ') || 'ninguna'}]`,
             actual: target.componentId,
             expectedImpact: 'Inversión de dependencias respecto a la arquitectura de Fase 1.',
+          })
+        }
+
+        // Matiz 2: todo componente externo usado en `imports` debe figurar en `spec.dependsOnComponents`
+        if (target.componentId !== compId && !specDependsOnSet.has(target.componentId)) {
+          rowBroken = true
+          pushIssue({
+            code: 'MISSING_COMPONENT_IN_DEPENDS_ON',
+            severity: 'ERROR',
+            componentId: compId,
+            targetComponentId: target.componentId,
+            filePath: file.path,
+            message: `"${file.path}" (${compId}) importa desde "${target.path}" (${target.componentId}), pero "${target.componentId}" no figura en dependsOnComponents[] de "${compId}".`,
+            expected: `Incluir "${target.componentId}" en dependsOnComponents[]`,
+            actual: `[${spec.dependsOnComponents.join(', ')}]`,
+            expectedImpact: 'Desconexión del grafo de dependencias del contrato JSON respecto a sus imports reales.',
           })
         }
 
@@ -692,9 +1151,16 @@ export function validateGlobalSpecsCoherence(params: {
                 actual: '*',
                 expectedImpact: 'Re-exportación o namespace vacío sin símbolos disponibles.',
               })
+            } else {
+              for (const expName of target.exportsByName.keys()) {
+                barrelReachableExports.add(expName)
+              }
             }
             continue
           }
+
+          barrelReachableExports.add(sym.alias || sym.name)
+          barrelReachableExports.add(sym.name)
 
           const exported = target.exportsByName.get(sym.name)
           if (!exported) {
@@ -712,7 +1178,7 @@ export function validateGlobalSpecsCoherence(params: {
               actual: sym.name,
               expectedImpact: 'Error garantizado de símbolo no exportado (TS2305 / ImportError) en compilación.',
             })
-          } else if (!sym.typeOnly && isPureTypeKind(exported.kind)) {
+          } else if (enforceTypeOnlyCheck && !sym.typeOnly && isPureTypeKind(exported.kind)) {
             rowBroken = true
             pushIssue({
               code: 'INCOMPATIBLE_TYPE_ONLY_IMPORT',
@@ -738,6 +1204,54 @@ export function validateGlobalSpecsCoherence(params: {
             symbols: imp.symbols.map((s) => s.name),
             status: rowBroken ? 'BROKEN' : 'VALID',
           })
+        }
+      }
+
+      // B.3 (L2): validar re-exports de barrel incluyendo wildcards `*` resueltos globalmente
+      if (file.kind === 'barrel' && file.imports.length > 0 && file.exports.length > 0) {
+        for (const exp of file.exports) {
+          if (
+            !barrelReachableExports.has(exp.name) &&
+            !hasIssueAlready('BARREL_EXPORT_NOT_IMPORTED', compId, file.path, exp.name)
+          ) {
+            pushIssue({
+              code: 'BARREL_EXPORT_NOT_IMPORTED',
+              severity: 'ERROR',
+              componentId: compId,
+              filePath: file.path,
+              symbolName: exp.name,
+              message: `El barrel "${file.path}" exporta "${exp.name}", pero ningún módulo importado expone ese símbolo.`,
+              expected: `Símbolo alcanzable desde imports[]: [${Array.from(barrelReachableExports).join(', ') || 'ninguno'}]`,
+              actual: exp.name,
+              expectedImpact: 'Re-exportación rota en el punto de entrada del paquete/módulo.',
+            })
+          }
+        }
+      }
+
+      // B.3 + Matiz 4 (L2): validar testCases[].targetSymbol contra todos los ficheros importados en el índice global
+      if (file.kind === 'test' && file.testCases && file.testCases.length > 0 && importedGlobalTargets.length > 0) {
+        const allImportedExports: GlobalExportEntry[] = importedGlobalTargets.flatMap((t) =>
+          Array.from(t.exportsByName.values()),
+        )
+        const availableNames = Array.from(new Set(allImportedExports.map((e) => e.name)))
+        for (const tc of file.testCases) {
+          if (
+            !matchesExportTargetSymbol(tc.targetSymbol, allImportedExports) &&
+            !hasIssueAlready('TEST_TARGET_SYMBOL_NOT_EXPORTED', compId, file.path, tc.targetSymbol)
+          ) {
+            pushIssue({
+              code: 'TEST_TARGET_SYMBOL_NOT_EXPORTED',
+              severity: 'ERROR',
+              componentId: compId,
+              filePath: file.path,
+              symbolName: tc.targetSymbol,
+              message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${availableNames.join(', ') || 'ninguno'}].`,
+              expected: availableNames.join(', ') || 'Símbolo exportado por un fichero importado',
+              actual: tc.targetSymbol,
+              expectedImpact: 'Error de compilación/importación en pruebas unitarias.',
+            })
+          }
         }
       }
 
@@ -894,10 +1408,18 @@ export function compilePartialFileSpecJson(params: {
     extraRepairInstructions,
   } = params
 
-  // Construir mapa rápido de exports por fichero para enriquecer imports con firmas exactas
+  // Construir mapa rápido de exports por fichero para enriquecer imports con firmas, fields y methods exactos
+  // (incluyendo resolución transitiva a través de ficheros `barrel` si el barrel solo declara la cabecera)
   const fileExportsMap = new Map<
     string,
-    { componentId: string; path: string; kind: SpecFileKind; exports: Map<string, SpecExport> }
+    {
+      componentId: string
+      path: string
+      kind: SpecFileKind
+      projectRootDir: string
+      imports: SpecFileContract['imports']
+      exports: Map<string, SpecExport>
+    }
   >()
   for (const [cid, sp] of Object.entries({ [spec.componentId]: spec, ...allSpecsByComponent })) {
     for (const sf of sp.files) {
@@ -907,9 +1429,64 @@ export function compilePartialFileSpecJson(params: {
         componentId: cid,
         path: normalizePosixDir(sf.path),
         kind: sf.kind,
+        projectRootDir: sp.projectRootDir,
+        imports: sf.imports,
         exports: em,
       })
     }
+  }
+  const resolveExportWithMembers = (
+    targetEntry: {
+      path: string
+      kind: SpecFileKind
+      projectRootDir: string
+      imports: SpecFileContract['imports']
+      exports: Map<string, SpecExport>
+    },
+    symbolName: string,
+    visited = new Set<string>(),
+  ): SpecExport | undefined => {
+    const direct = targetEntry.exports.get(symbolName)
+    if (
+      direct &&
+      ((direct.fields && direct.fields.length > 0) ||
+        (direct.methods && direct.methods.length > 0) ||
+        targetEntry.kind !== 'barrel')
+    ) {
+      return direct
+    }
+    if (targetEntry.kind === 'barrel') {
+      const visitKey = normKey(targetEntry.path)
+      if (visited.has(visitKey)) return direct
+      visited.add(visitKey)
+      for (const bImp of targetEntry.imports) {
+        if (bImp.sourceType !== 'internal_file') continue
+        const matchesSym = bImp.symbols.some(
+          (s) => s.name === '*' || s.name === symbolName || s.alias === symbolName,
+        )
+        if (!matchesSym) continue
+        const origSym =
+          bImp.symbols.find((s) => s.alias === symbolName || s.name === symbolName)?.name || symbolName
+        const nextMatch = resolveInternalSpecPath({
+          rawTarget: bImp.from,
+          fromFilePath: targetEntry.path,
+          fromFileKind: targetEntry.kind,
+          projectRootDir: targetEntry.projectRootDir,
+          lookup: fileExportsMap,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (nextMatch) {
+          const deeper = resolveExportWithMembers(
+            nextMatch.entry,
+            origSym === '*' ? symbolName : origSym,
+            visited,
+          )
+          if (deeper) return deeper
+        }
+      }
+    }
+    return direct
   }
   const digestExportsMap = new Map<string, { componentId: string; path: string; exports: Set<string> }>()
   for (const [cid, digest] of Object.entries(verifiedDigestsByComponent)) {
@@ -955,19 +1532,44 @@ export function compilePartialFileSpecJson(params: {
       (isExplicitRelativeImport(imp.from) ? resolvePosixRelativePath(file.path, imp.from) : null) ||
       normalizePosixDir(imp.from)
     const relPath = computeRelativeImportFromTo(file.path, canonicalFromPath)
+    const expandedSymbols: ResolvedConsumedContract['symbols'] = []
+    for (const s of imp.symbols) {
+      if (s.name === '*' && targetInfo && targetInfo.exports.size > 0) {
+        for (const expKey of targetInfo.exports.keys()) {
+          const resolvedExp = resolveExportWithMembers(targetInfo, expKey) || targetInfo.exports.get(expKey)!
+          expandedSymbols.push({
+            name: resolvedExp.name,
+            typeOnly: s.typeOnly || isPureTypeKind(resolvedExp.kind),
+            kind: resolvedExp.kind,
+            signature: resolvedExp.signature,
+            ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
+            ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
+            ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
+          })
+        }
+        continue
+      }
+      const resolvedExp = targetInfo ? resolveExportWithMembers(targetInfo, s.name) : undefined
+      expandedSymbols.push({
+        name: s.name,
+        ...(s.alias ? { alias: s.alias } : {}),
+        typeOnly: s.typeOnly,
+        ...(resolvedExp
+          ? {
+              kind: resolvedExp.kind,
+              signature: resolvedExp.signature,
+              ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
+              ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
+              ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
+            }
+          : {}),
+      })
+    }
     consumedContracts.push({
       fromPath: canonicalFromPath,
       relativeImportPath: relPath,
       ownerComponentId: imp.ownerComponentId || targetInfo?.componentId || digestInfo?.componentId,
-      symbols: imp.symbols.map((s) => {
-        const resolvedExp = targetInfo?.exports.get(s.name)
-        return {
-          name: s.name,
-          ...(s.alias ? { alias: s.alias } : {}),
-          typeOnly: s.typeOnly,
-          ...(resolvedExp ? { kind: resolvedExp.kind, signature: resolvedExp.signature } : {}),
-        }
-      }),
+      symbols: expandedSymbols,
     })
   }
 
@@ -1037,15 +1639,28 @@ export function compilePartialFileSpecJson(params: {
   }
 
   const exportedInterfaces = file.exports
-    .filter((e) => e.kind === 'interface' || e.kind === 'type' || e.kind === 'enum' || e.kind === 'const')
-    .map((e) => `${e.kind} ${e.name}: ${e.signature}`)
+    .filter(
+      (e) =>
+        e.kind === 'interface' ||
+        e.kind === 'type' ||
+        e.kind === 'enum' ||
+        e.kind === 'const' ||
+        e.kind === 'struct' ||
+        e.kind === 'trait' ||
+        e.kind === 'protocol' ||
+        e.kind === 'record',
+    )
+    .map((e) => `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`)
   const exportedMethods = file.exports
     .filter((e) => e.kind === 'class' || e.kind === 'function')
-    .map((e) => `${e.kind} ${e.name}: ${e.signature}`)
+    .map((e) => `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`)
 
   const consumedSummaries = consumedContracts.map((c) => {
     const syms = c.symbols
-      .map((s) => `${s.typeOnly ? 'type ' : ''}${s.name}${s.signature ? ` (${s.signature})` : ''}`)
+      .map((s) => {
+        const detail = formatExportSignatureWithMembers(s)
+        return `${s.typeOnly ? 'type ' : ''}${s.name}${detail ? ` (${detail})` : ''}`
+      })
       .join(', ')
     return `from "${c.relativeImportPath}" [${c.fromPath}]: ${syms}`
   })
@@ -1053,8 +1668,11 @@ export function compilePartialFileSpecJson(params: {
   const subagentTask: SubagentFileTaskInput = {
     id_componente: spec.componentId,
     mode,
+    file_kind: file.kind,
     ...(file.kind === 'test' ? { ruta_test: file.path } : { ruta_codigo: file.path }),
     depends_on_files: partialJson.dependsOnFiles,
+    exports_to_define: file.exports,
+    consumed_contracts: consumedContracts,
     importaciones: [
       ...consumedContracts.map((c) => ({
         from: c.relativeImportPath,
@@ -1268,4 +1886,128 @@ export function autoCorrectTestToCodeSpecPaths(params: {
     correctedComponentIds: Array.from(correctedComponentIds),
     corrections,
   }
+}
+
+/**
+ * Guardia anti-regresión determinista (B.7 — 0 LLM) para reintentos en Fase 2.2 / 2.1:
+ * Compara la especificación candidata contra la especificación previa en disco y rechaza
+ * cualquier regeneración que vacíe a `0` contratos estructurales que previamente existían
+ * (`exports`, `imports`, `dependsOnFiles`, `invariants` o ficheros completos).
+ */
+export function validateSpecAntiRegression(
+  previousSpec: ComponentTechnicalSpec,
+  candidateSpec: ComponentTechnicalSpec,
+): DesignValidationIssue[] {
+  const issues: DesignValidationIssue[] = []
+  let seq = 1
+  const pushIssue = (partial: Omit<DesignValidationIssue, 'id'>): void => {
+    issues.push({
+      id: `REG-${candidateSpec.componentId}-${seq++}`,
+      ...partial,
+    })
+  }
+
+  const summarize = (sp: ComponentTechnicalSpec) => {
+    let totalExports = 0
+    let totalImports = 0
+    let totalDependsOn = 0
+    for (const f of sp.files) {
+      totalExports += f.exports.length
+      totalImports += f.imports.length
+      totalDependsOn += f.dependsOnFiles.length
+    }
+    return {
+      filesCount: sp.files.length,
+      totalExports,
+      totalImports,
+      totalDependsOn,
+      invariantsCount: sp.summary.invariants?.length || 0,
+    }
+  }
+
+  const prev = summarize(previousSpec)
+  const next = summarize(candidateSpec)
+
+  if (prev.filesCount > 0 && next.filesCount === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació files[] (${prev.filesCount} -> 0).`,
+      expected: `Conservar los ficheros válidos del contrato previo (${prev.filesCount})`,
+      actual: '0',
+      expectedImpact: 'Degradaría el contrato dejando el componente vacío.',
+    })
+  }
+
+  if (prev.totalExports > 0 && next.totalExports === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento redujo todos los exports[] del componente a 0 (antes: ${prev.totalExports}).`,
+      expected: 'Mantener los símbolos exportados existentes corrigiendo solo los errores reportados',
+      actual: '0 exports',
+      expectedImpact: 'Rompería a todos los consumidores del componente y produciría parciales vacíos.',
+    })
+  }
+
+  if (prev.totalImports > 0 && next.totalImports === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento redujo todos los imports[] del componente a 0 (antes: ${prev.totalImports}).`,
+      expected: 'Corregir los imports erróneos sin vaciar todas las dependencias',
+      actual: '0 imports',
+      expectedImpact: 'Desconecta el componente de sus proveedores y hace que los sub-agentes inventen contratos.',
+    })
+  }
+
+  if (prev.totalDependsOn > 0 && next.totalDependsOn === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento redujo todos los dependsOnFiles[] del componente a 0 (antes: ${prev.totalDependsOn}).`,
+      expected: 'Conservar las dependencias de ficheros válidas',
+      actual: '0 dependsOnFiles',
+      expectedImpact: 'Ejecutaría los sub-agentes en paralelo sin orden topológico.',
+    })
+  }
+
+  if (prev.invariantsCount > 0 && next.invariantsCount === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació summary.invariants[] (antes: ${prev.invariantsCount}).`,
+      expected: 'Preservar los invariantes del componente',
+      actual: '0 invariants',
+      expectedImpact: 'Pérdida de restricciones de dominio en la regeneración del contrato.',
+    })
+  }
+
+  const prevFilesByKey = new Map<string, SpecFileContract>()
+  for (const pf of previousSpec.files) {
+    prevFilesByKey.set(normKey(pf.path), pf)
+  }
+  for (const nf of candidateSpec.files) {
+    if (nf.kind !== 'source' && nf.kind !== 'types' && nf.kind !== 'barrel') continue
+    const prevFile = prevFilesByKey.get(normKey(nf.path))
+    if (prevFile && prevFile.exports.length > 0 && nf.exports.length === 0) {
+      pushIssue({
+        code: 'SPEC_REGRESSION_DETECTED',
+        severity: 'ERROR',
+        componentId: candidateSpec.componentId,
+        filePath: nf.path,
+        message: `Regresión destructiva en "${nf.path}": el reintento eliminó todos los exports[] del fichero (antes: ${prevFile.exports.length}).`,
+        expected: 'Conservar los exports públicos del fichero',
+        actual: '0 exports',
+        expectedImpact: 'Rompe contratos consumidos por otros ficheros y pruebas.',
+      })
+    }
+  }
+
+  return issues
 }
