@@ -13,7 +13,18 @@ export const SUBMIT_COMPONENT_SPEC_TOOL_NAME = 'submit_component_spec'
 export const SUBMIT_FIX_SPEC_TOOL_NAME = 'submit_fix_spec'
 export const PATCH_COMPONENT_SPEC_TOOL_NAME = 'patch_component_spec'
 
-export const SPEC_SCHEMA_VERSION = '1.0' as const
+export const SPEC_SCHEMA_VERSION = '2.0' as const
+
+export const SpecDataRoleSchema = z.enum([
+  'domain_entity',
+  'value_object',
+  'persistence_entity',
+  'transport_dto',
+  'presentation_view_model',
+  'service_or_logic',
+  'error_type',
+  'config_or_constant',
+])
 
 export const SpecExportKindSchema = z.enum([
   'interface',
@@ -70,6 +81,7 @@ export const SpecFieldSchema = z.object({
   type: z.string().trim().min(1),
   required: z.boolean().default(true),
   description: z.string().trim().optional(),
+  constraints: z.string().trim().optional(),
 })
 
 export const SpecMethodParamSchema = z.object({
@@ -78,21 +90,77 @@ export const SpecMethodParamSchema = z.object({
   optional: z.boolean().default(false),
 })
 
+export const SpecUsedEntityRefSchema = z.object({
+  entityName: z.string().trim().min(1),
+  role: SpecDataRoleSchema,
+  usage: z.enum(['read', 'write', 'transform_in', 'transform_out', 'validate']),
+})
+
+export const SpecFailureModeSchema = z.object({
+  condition: z.string().trim().min(3),
+  mechanism: z.enum(['throw', 'return_result', 'return_null', 'http_status', 'ui_error_state']),
+  errorTypeOrCode: z.string().trim().min(1),
+})
+
+export const SpecCollaboratorCallSchema = z.object({
+  target: z.string().trim().min(1),
+  when: z.string().trim().min(3),
+  onFailure: z.string().trim().optional(),
+})
+
+export const SpecStorageContractSchema = z.object({
+  storeKeyOrTable: z.string().trim().min(1),
+  primaryKey: z.string().trim().min(1),
+  uniqueKeys: z.array(z.string().trim().min(1)).default([]),
+  emptyStateBehavior: z.string().trim().min(3),
+  serializationNote: z.string().trim().optional(),
+})
+
+export const SpecStateLifecycleSchema = z.object({
+  states: z.array(z.string().trim().min(1)).min(1),
+  transitions: z.array(z.string().trim().min(3)).min(1),
+})
+
+export const SpecBusinessConstantSchema = z.object({
+  name: z.string().trim().min(1),
+  valueOrRule: z.string().trim().min(1),
+  purpose: z.string().trim().min(3),
+})
+
+const METHOD_BEHAVIOR_FIELDS = {
+  implementsFeatures: z.array(z.string().trim().min(1)).default([]),
+  purpose: z.string().trim().optional(),
+  behaviorSteps: z.array(z.string().trim().min(1)).default([]),
+  usedDataEntities: z.array(SpecUsedEntityRefSchema).default([]),
+  validations: z.array(z.string().trim().min(1)).default([]),
+  failureModes: z.array(SpecFailureModeSchema).default([]),
+  sideEffects: z.array(z.string().trim().min(1)).default([]),
+  mappingRules: z.array(z.string().trim().min(1)).default([]),
+  collaboratorCalls: z.array(SpecCollaboratorCallSchema).default([]),
+}
+
+export const SpecFunctionBehaviorSchema = z.object(METHOD_BEHAVIOR_FIELDS)
+
 export const SpecMethodSchema = z.object({
   name: z.string().trim().min(1),
   params: z.array(SpecMethodParamSchema).default([]),
   returnType: z.string().trim().min(1),
   async: z.boolean().default(false),
   description: z.string().trim().optional(),
+  ...METHOD_BEHAVIOR_FIELDS,
 })
 
 export const SpecExportSchema = z.object({
   name: z.string().trim().min(1, 'El nombre del símbolo exportado es obligatorio'),
   kind: SpecExportKindSchema,
   signature: z.string().trim().min(1, 'La firma exacta del símbolo exportado es obligatoria'),
+  dataRole: SpecDataRoleSchema.optional(),
   isMarker: z.boolean().optional(),
   fields: z.array(SpecFieldSchema).optional(),
   methods: z.array(SpecMethodSchema).optional(),
+  functionBehavior: SpecFunctionBehaviorSchema.optional(),
+  storageContract: SpecStorageContractSchema.optional(),
+  stateLifecycle: SpecStateLifecycleSchema.optional(),
   description: z.string().trim().optional(),
 })
 
@@ -112,6 +180,7 @@ export const SpecFileContractSchema = z.object({
   dependsOnFiles: z.array(z.string().trim().min(1)).default([]),
   imports: z.array(SpecFileImportSchema).default([]),
   exports: z.array(SpecExportSchema).default([]),
+  businessConstants: z.array(SpecBusinessConstantSchema).default([]),
   pairedTestPath: z.string().trim().min(1).optional(),
   sutPath: z.string().trim().min(1).optional(),
   testCases: z.array(SpecTestCaseSchema).optional(),
@@ -133,10 +202,13 @@ export const SpecUiComponentSchema = z.object({
   componentName: z.string().trim().min(1),
   filePath: z.string().trim().min(1),
   purpose: z.string().trim().min(3),
+  viewModelType: z.string().trim().optional(),
   visualHierarchy: z.string().trim().optional(),
   props: z.array(SpecUiPropSchema).default([]),
   states: z.array(z.string().trim().min(1)).default([]),
   events: z.array(SpecUiEventSchema).default([]),
+  dataBindings: z.array(z.string().trim().min(1)).default([]),
+  testSelectors: z.array(z.string().trim().min(1)).default([]),
 })
 
 export const SpecExternalDependencySchema = z.object({
@@ -162,6 +234,15 @@ export const ComponentTechnicalSpecSchema = z.object({
   uiComponents: z.array(SpecUiComponentSchema).optional(),
 })
 
+export type SpecDataRole = z.infer<typeof SpecDataRoleSchema>
+export type SpecUsedEntityRef = z.infer<typeof SpecUsedEntityRefSchema>
+export type SpecFailureMode = z.infer<typeof SpecFailureModeSchema>
+export type SpecCollaboratorCall = z.infer<typeof SpecCollaboratorCallSchema>
+export type SpecStorageContract = z.infer<typeof SpecStorageContractSchema>
+export type SpecStateLifecycle = z.infer<typeof SpecStateLifecycleSchema>
+export type SpecBusinessConstant = z.infer<typeof SpecBusinessConstantSchema>
+export type SpecFunctionBehavior = z.infer<typeof SpecFunctionBehaviorSchema>
+export type SpecMethod = z.infer<typeof SpecMethodSchema>
 export type SpecExportKind = z.infer<typeof SpecExportKindSchema>
 export type SpecFileKind = z.infer<typeof SpecFileKindSchema>
 export type SpecLayer = z.infer<typeof SpecLayerSchema>
@@ -216,10 +297,15 @@ export const ResolvedConsumedContractSchema = z.object({
       alias: z.string().trim().optional(),
       typeOnly: z.boolean().default(false),
       kind: SpecExportKindSchema.optional(),
+      dataRole: SpecDataRoleSchema.optional(),
+      description: z.string().trim().optional(),
       signature: z.string().trim().optional(),
       isMarker: z.boolean().optional(),
       fields: z.array(SpecFieldSchema).optional(),
       methods: z.array(SpecMethodSchema).optional(),
+      functionBehavior: SpecFunctionBehaviorSchema.optional(),
+      storageContract: SpecStorageContractSchema.optional(),
+      stateLifecycle: SpecStateLifecycleSchema.optional(),
     }),
   ),
 })
@@ -236,11 +322,14 @@ export const PartialFileSpecJsonSchema = z.object({
   responsibility: z.string().trim().min(1),
   dependsOnFiles: z.array(z.string()).default([]),
   exportsToDefine: z.array(SpecExportSchema).default([]),
+  businessConstants: z.array(SpecBusinessConstantSchema).default([]),
+  uiSpecs: z.array(SpecUiComponentSchema).default([]),
   consumedContracts: z.array(ResolvedConsumedContractSchema).default([]),
   externalImports: z.array(SpecFileImportSchema).default([]),
   sutPath: z.string().optional(),
   pairedTestPath: z.string().optional(),
   testCases: z.array(SpecTestCaseSchema).default([]),
+  expectedTestScenarios: z.array(SpecTestCaseSchema).default([]),
   constraints: z.array(z.string()).default([]),
   fixContext: z
     .object({
@@ -273,6 +362,12 @@ export interface DesignValidationIssue {
     | 'EMPTY_BARREL_CONTRACT'
     | 'BARREL_EXPORT_NOT_IMPORTED'
     | 'INCOMPLETE_COMPOUND_EXPORT'
+    | 'MISSING_DATA_ROLE'
+    | 'INCOMPLETE_METHOD_BEHAVIOR'
+    | 'MISSING_FAILURE_SEMANTICS'
+    | 'UNCOVERED_PHASE1_FEATURE'
+    | 'UNDECLARED_USED_DATA_ENTITY'
+    | 'MISSING_PERSISTENCE_CONTRACT'
     | 'EMPTY_INVARIANTS'
     | 'UI_COMPONENT_FILE_NOT_FOUND'
     | 'INTRA_COMPONENT_CYCLE'
@@ -480,6 +575,30 @@ function normalizeSpecPaths(
           return impObj
         })
       }
+      if (Array.isArray(f.exports)) {
+        f.exports = f.exports.map((exp) => {
+          if (!exp || typeof exp !== 'object') return exp
+          const expObj = { ...(exp as Record<string, unknown>) }
+          if (Array.isArray(expObj.methods)) {
+            expObj.methods = expObj.methods.map((m) => {
+              if (!m || typeof m !== 'object') return m
+              const mObj = { ...(m as Record<string, unknown>) }
+              if (!mObj.purpose && typeof mObj.description === 'string' && mObj.description.trim()) {
+                mObj.purpose = mObj.description.trim()
+              }
+              return mObj
+            })
+          }
+          if (expObj.functionBehavior && typeof expObj.functionBehavior === 'object') {
+            const fbObj = { ...(expObj.functionBehavior as Record<string, unknown>) }
+            if (!fbObj.purpose && typeof expObj.description === 'string' && expObj.description.trim()) {
+              fbObj.purpose = expObj.description.trim()
+            }
+            expObj.functionBehavior = fbObj
+          }
+          return expObj
+        })
+      }
       return f
     })
   }
@@ -623,12 +742,12 @@ export function parseComponentTechnicalSpec(
         : []
 
   const merged: Record<string, unknown> = {
-    schemaVersion: SPEC_SCHEMA_VERSION,
     ...(defaults?.componentId ? { componentId: defaults.componentId } : {}),
     ...(defaults?.projectId ? { projectId: defaults.projectId } : {}),
     ...(defaults?.projectRootDir ? { projectRootDir: defaults.projectRootDir } : {}),
     ...(defaults?.archStandard ? { archStandard: defaults.archStandard } : {}),
     ...unwrapped,
+    schemaVersion: SPEC_SCHEMA_VERSION,
     dependsOnComponents: effectiveDependsOn,
   }
 
@@ -665,13 +784,13 @@ export function parseComponentFixSpec(
       : rawObj
 
   const merged: Record<string, unknown> = {
-    schemaVersion: SPEC_SCHEMA_VERSION,
     ...(defaults?.componentId ? { componentId: defaults.componentId } : {}),
     ...(defaults?.projectId ? { projectId: defaults.projectId } : {}),
     ...(defaults?.projectRootDir ? { projectRootDir: defaults.projectRootDir } : {}),
     ...(defaults?.cycleNumber ? { cycleNumber: defaults.cycleNumber } : {}),
     ...(defaults?.baseSpecPath ? { baseSpecPath: defaults.baseSpecPath } : {}),
     ...unwrapped,
+    schemaVersion: SPEC_SCHEMA_VERSION,
   }
 
   const fixProjectRootDir =
@@ -809,6 +928,11 @@ export function buildDefaultComponentTechnicalSpec(params: {
     })
   }
 
+  const featureIds =
+    comp.functionalities && comp.functionalities.length > 0
+      ? comp.functionalities.map((f) => f.id)
+      : ['F1']
+
   return {
     schemaVersion: SPEC_SCHEMA_VERSION,
     componentId: comp.id,
@@ -838,25 +962,55 @@ export function buildDefaultComponentTechnicalSpec(params: {
             name: dtoName,
             kind: 'interface',
             signature: `interface ${dtoName} { ok: boolean; data: string }`,
+            dataRole: isUiComp ? 'presentation_view_model' : 'transport_dto',
             fields: [
-              { name: 'ok', type: 'boolean', required: true },
-              { name: 'data', type: 'string', required: true },
+              { name: 'ok', type: 'boolean', required: true, description: 'Indica si la operación finalizó correctamente.' },
+              { name: 'data', type: 'string', required: true, description: 'Carga resultante normalizada.' },
             ],
+            description: `Resultado estructurado devuelto por ${serviceName}.`,
           },
           {
             name: serviceName,
             kind: 'class',
             signature: `class ${serviceName} { execute(input: string): ${dtoName} }`,
+            dataRole: 'service_or_logic',
             methods: [
               {
                 name: 'execute',
                 params: [{ name: 'input', type: 'string', optional: false }],
                 returnType: dtoName,
                 async: false,
+                implementsFeatures: featureIds,
+                purpose: `Valida la entrada y ejecuta la operación principal de ${comp.name}.`,
+                behaviorSteps: [
+                  '1. Normalizar input con trim',
+                  '2. Validar que input no esté vacío',
+                  `3. Construir y devolver ${dtoName} con ok=true`,
+                ],
+                usedDataEntities: [
+                  {
+                    entityName: dtoName,
+                    role: isUiComp ? 'presentation_view_model' : 'transport_dto',
+                    usage: 'transform_out',
+                  },
+                ],
+                validations: ['input trimmed debe ser no vacío'],
+                failureModes: [
+                  {
+                    condition: 'input vacío o solo espacios',
+                    mechanism: 'throw',
+                    errorTypeOrCode: 'Error("INVALID_INPUT")',
+                  },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
               },
             ],
+            description: `Servicio principal que implementa las funcionalidades de ${comp.name}.`,
           },
         ],
+        businessConstants: [],
         pairedTestPath: testPath,
       },
       {
@@ -874,6 +1028,7 @@ export function buildDefaultComponentTechnicalSpec(params: {
           },
         ],
         exports: [],
+        businessConstants: [],
         sutPath: primaryPath,
         testCases: [
           {
@@ -887,7 +1042,7 @@ export function buildDefaultComponentTechnicalSpec(params: {
             id: 'TC-2',
             targetSymbol: serviceName,
             scenario: `Manejo de entrada vacía o inválida en ${serviceName}.execute`,
-            expectedOutcome: 'Gestiona el caso borde de forma segura sin excepciones no controladas',
+            expectedOutcome: 'Lanza Error("INVALID_INPUT") de forma determinista',
             category: 'error',
           },
         ],
@@ -900,10 +1055,13 @@ export function buildDefaultComponentTechnicalSpec(params: {
               componentName: `${pascalClass}View`,
               filePath: primaryPath,
               purpose: `Componente visual principal de ${comp.name}`,
+              viewModelType: dtoName,
               visualHierarchy: 'Contenedor -> Cabecera -> Contenido -> Estado',
               props: [{ name: 'initialState', type: 'string', required: false }],
               states: ['idle', 'loading', 'ready', 'error'],
               events: [{ name: 'onAction', payloadType: 'string' }],
+              dataBindings: [`Muestra ${dtoName}.data en el cuerpo y estado de error cuando ok=false`],
+              testSelectors: [`[data-testid="${comp.id}-root"]`, `[data-testid="${comp.id}-action"]`],
             },
           ],
         }
@@ -964,6 +1122,96 @@ export function buildDefaultComponentFixSpec(params: {
       }
     }),
   }
+}
+
+const DATA_ROLE_ENUM = [
+  'domain_entity',
+  'value_object',
+  'persistence_entity',
+  'transport_dto',
+  'presentation_view_model',
+  'service_or_logic',
+  'error_type',
+  'config_or_constant',
+]
+
+const METHOD_BEHAVIOR_JSON_PROPERTIES: Record<string, unknown> = {
+  implementsFeatures: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'IDs de funcionalidades de Fase 1 que implementa (ej. ["F1"], o ["INTERNAL"] para utilidades internas).',
+  },
+  purpose: {
+    type: 'string',
+    description: '1 frase clara explicando qué hace el método/función (0 código fuente).',
+  },
+  behaviorSteps: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Flujo ordenado de ejecución en 2-6 pasos telegráficos en lenguaje natural (0 código fuente).',
+  },
+  usedDataEntities: {
+    type: 'array',
+    description: 'Entidades/tipos del modelo de datos usados por el método, indicando su rol (persistencia, transporte, presentación, dominio...) y tipo de uso.',
+    items: {
+      type: 'object',
+      properties: {
+        entityName: { type: 'string', description: 'Nombre exacto del tipo/entidad usado.' },
+        role: { type: 'string', enum: DATA_ROLE_ENUM, description: 'Rol del modelo de datos.' },
+        usage: {
+          type: 'string',
+          enum: ['read', 'write', 'transform_in', 'transform_out', 'validate'],
+          description: 'Cómo interviene la entidad en este método.',
+        },
+      },
+      required: ['entityName', 'role', 'usage'],
+    },
+  },
+  validations: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Lista telegráfica de validaciones, precondiciones y reglas de negocio que aplica el método.',
+  },
+  failureModes: {
+    type: 'array',
+    description: 'Semántica exacta de errores (obligatorio si validations no está vacío): condición, mecanismo y tipo/código exacto.',
+    items: {
+      type: 'object',
+      properties: {
+        condition: { type: 'string', description: 'Condición exacta que dispara el fallo.' },
+        mechanism: {
+          type: 'string',
+          enum: ['throw', 'return_result', 'return_null', 'http_status', 'ui_error_state'],
+          description: 'Mecanismo exacto de reporte del error.',
+        },
+        errorTypeOrCode: { type: 'string', description: 'Clase/código exacto del error o valor devuelto (ej. "ValidationError(\'EMPTY_TITLE\')", "null", "409").' },
+      },
+      required: ['condition', 'mechanism', 'errorTypeOrCode'],
+    },
+  },
+  sideEffects: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Efectos secundarios explícitos: ["pure"] si es puro o lista telegráfica (persistencia, eventos, I/O, mutación de estado).',
+  },
+  mappingRules: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'Opcional. Reglas de transformación entre capas (campos derivados/fórmulas, defaults, normalizaciones, campos ocultados en DTO/UI).',
+  },
+  collaboratorCalls: {
+    type: 'array',
+    description: 'Opcional. Invocaciones concretas a métodos de dependencias y qué hacer si fallan o devuelven vacío.',
+    items: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Símbolo y método invocado (ej. "TaskRepository.save").' },
+        when: { type: 'string', description: 'Paso o condición en la que se invoca.' },
+        onFailure: { type: 'string', description: 'Cómo actuar si falla o devuelve vacío.' },
+      },
+      required: ['target', 'when'],
+    },
+  },
 }
 
 const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
@@ -1062,10 +1310,41 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
                   type: 'string',
                   enum: ['interface', 'type', 'class', 'function', 'const', 'enum', 'struct', 'trait', 'protocol', 'record'],
                 },
+                dataRole: {
+                  type: 'string',
+                  enum: DATA_ROLE_ENUM,
+                  description:
+                    'Obligatorio en interface/type/class/struct/record/enum: clasifica si es domain_entity, value_object, persistence_entity, transport_dto, presentation_view_model, service_or_logic, error_type o config_or_constant.',
+                },
+                description: {
+                  type: 'string',
+                  description: '1 frase clara explicando qué representa o hace este símbolo (0 código).',
+                },
                 signature: { type: 'string', description: 'Firma exacta del tipo/función/clase exportada.' },
                 isMarker: {
                   type: 'boolean',
                   description: 'true solo para interfaces/traits/tipos marcador intencionalmente vacíos sin fields ni methods.',
+                },
+                storageContract: {
+                  type: 'object',
+                  description: 'Recomendado cuando dataRole="persistence_entity": clave/tabla, PK, claves únicas y estado inicial vacío.',
+                  properties: {
+                    storeKeyOrTable: { type: 'string' },
+                    primaryKey: { type: 'string' },
+                    uniqueKeys: { type: 'array', items: { type: 'string' } },
+                    emptyStateBehavior: { type: 'string' },
+                    serializationNote: { type: 'string' },
+                  },
+                  required: ['storeKeyOrTable', 'primaryKey', 'emptyStateBehavior'],
+                },
+                stateLifecycle: {
+                  type: 'object',
+                  description: 'Opcional. Máquina de estados cuando la entidad tiene ciclo de vida.',
+                  properties: {
+                    states: { type: 'array', items: { type: 'string' } },
+                    transitions: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['states', 'transitions'],
                 },
                 fields: {
                   type: 'array',
@@ -1075,8 +1354,10 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
                       name: { type: 'string' },
                       type: { type: 'string' },
                       required: { type: 'boolean' },
+                      description: { type: 'string', description: 'Significado funcional del campo.' },
+                      constraints: { type: 'string', description: 'Opcional. Restricciones (rango, formato, trim, oculto en DTO/UI).' },
                     },
-                    required: ['name', 'type', 'required'],
+                    required: ['name', 'type', 'required', 'description'],
                   },
                 },
                 methods: {
@@ -1099,12 +1380,32 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
                       },
                       returnType: { type: 'string' },
                       async: { type: 'boolean' },
+                      ...METHOD_BEHAVIOR_JSON_PROPERTIES,
                     },
-                    required: ['name', 'params', 'returnType'],
+                    required: ['name', 'params', 'returnType', 'implementsFeatures', 'purpose', 'behaviorSteps', 'usedDataEntities', 'validations', 'failureModes', 'sideEffects'],
                   },
                 },
+                functionBehavior: {
+                  type: 'object',
+                  description: 'Obligatorio cuando kind="function" en ficheros source: describe el comportamiento completo de la función exportada.',
+                  properties: METHOD_BEHAVIOR_JSON_PROPERTIES,
+                  required: ['implementsFeatures', 'purpose', 'behaviorSteps', 'usedDataEntities', 'validations', 'failureModes', 'sideEffects'],
+                },
               },
-              required: ['name', 'kind', 'signature'],
+              required: ['name', 'kind', 'signature', 'description'],
+            },
+          },
+          businessConstants: {
+            type: 'array',
+            description: 'Opcional. Constantes y límites de negocio explícitos compartidos entre código y pruebas.',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                valueOrRule: { type: 'string' },
+                purpose: { type: 'string' },
+              },
+              required: ['name', 'valueOrRule', 'purpose'],
             },
           },
           pairedTestPath: { type: 'string', description: 'Ruta del fichero de test emparejado (obligatorio si kind es source).' },
@@ -1138,6 +1439,7 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
           componentName: { type: 'string' },
           filePath: { type: 'string' },
           purpose: { type: 'string' },
+          viewModelType: { type: 'string', description: 'Nombre del tipo presentation_view_model que consume esta vista.' },
           visualHierarchy: { type: 'string' },
           props: {
             type: 'array',
@@ -1163,8 +1465,18 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
               required: ['name', 'payloadType'],
             },
           },
+          dataBindings: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Cómo se muestran los campos del viewModel y qué renderiza en estados empty/loading/error.',
+          },
+          testSelectors: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Selectores estables (data-testid, roles ARIA) compartidos entre UI y tests.',
+          },
         },
-        required: ['componentName', 'filePath', 'purpose', 'props', 'states', 'events'],
+        required: ['componentName', 'filePath', 'purpose', 'props', 'states', 'events', 'dataBindings', 'testSelectors'],
       },
     },
   },

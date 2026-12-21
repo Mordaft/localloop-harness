@@ -797,7 +797,36 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` e incluir explícitamente la extensión adecuada para cada fichero según su tecnología/rol, sin mezclar desarrollos de otros proyectos.`
     : ''
 
+  const phase1FunctionalContractMd =
+    (comp.functionalities && comp.functionalities.length > 0) ||
+    (comp.dependencyJustifications && comp.dependencyJustifications.length > 0)
+      ? [
+          `[CONTRATO FUNCIONAL DE FASE 1 PARA \`${compId}\` — TRADUCCIÓN OBLIGATORIA 1:1 EN FASE 2.1]`,
+          ...(comp.functionalities && comp.functionalities.length > 0
+            ? [
+                `Funcionalidades obligatorias (TODAS deben quedar cubiertas en \`implementsFeatures[]\`):`,
+                ...comp.functionalities.map((f) => {
+                  const vals = f.validations?.length ? ` | Validaciones: ${f.validations.join('; ')}` : ''
+                  const data = f.dataUsage?.length
+                    ? ` | Uso de info: ${f.dataUsage.map((d) => `${d.info} (cómo: ${d.howUsed}; por qué: ${d.whyRequired})`).join('; ')}`
+                    : ''
+                  return `- **${f.id} (${f.name}):** ${f.description}${vals}${data}`
+                }),
+              ]
+            : []),
+          ...(comp.dependencyJustifications && comp.dependencyJustifications.length > 0
+            ? [
+                `Dependencias justificadas en Fase 1 (traducir a \`imports[]\` y \`collaboratorCalls[]\`):`,
+                ...comp.dependencyJustifications.map(
+                  (dj) => `- \`${dj.targetComponentId}\`: por qué=${dj.whyUsed} | casos=${dj.whenUsedCases.join('; ')}`,
+                ),
+              ]
+            : []),
+        ].join('\n')
+      : ''
+
   const engramSliceParts = [
+    phase1FunctionalContractMd,
     isCrossComponentRemediation
       ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
       : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
@@ -892,14 +921,16 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         ? `MODO FASE 2.1 — CONTRATO JSON DETERMINISTA DE REMEDIACIÓN (TOOL CALLING OBLIGATORIO):
 1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). NO redactes prosa Markdown extensa ni código fuente.
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` entregando el contrato estructurado JSON (\`ComponentFixSpec\`) para los ficheros objetivo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`), preservando todos los contratos y símbolos consumidos.${projectScopeInstruction}`
-        : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
-1. El usuario YA aprobó el alcance y el DAG en Fase 1. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
-2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` con el contrato JSON completo y cerrado del componente:
-   - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel" | "entrypoint" | "asset"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`. Usa \`"entrypoint"\` para puntos de entrada raíz sin exports obligatorios y \`"asset"\` para ficheros declarativos/estáticos sin exports. Todo \`source\`/\`types\`/\`barrel\` DEBE declarar \`exports.length > 0\`.
+        : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON v2.0 (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
+1. El usuario YA aprobó el alcance funcional y el DAG en Fase 1. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
+2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` traduciendo al 100% las funcionalidades (\`F1..Fn\`), validaciones, uso de información y dependencias justificadas de Fase 1 en un contrato JSON v2.0 completo, telegráfico y verificable:
+   - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel" | "entrypoint" | "asset"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`. Usa \`"entrypoint"\` para puntos de entrada raíz sin exports obligatorios y \`"asset"\` para ficheros declarativos/estáticos sin exports. Todo \`source\`/\`types\`/\`barrel\` DEBE declarar \`exports.length > 0\`. Declara \`businessConstants[]\` si el fichero define límites o constantes compartidas con los tests.
    - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` incluido en \`dependsOnFiles[]\` e importado (directamente o vía \`barrel\`) en \`imports[]\`, además de \`testCases[]\` apuntando a \`targetSymbol\` reales (o \`ExportName.methodName\`) de los ficheros importados.
    - \`dependsOnFiles[]\`: DEBE incluir todos los ficheros internos referenciados en \`imports[]\` con \`sourceType: "internal_file"\`.
    - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) para \`sourceType: "internal_file"\` (con \`ownerComponentId\` exacto, que además debe figurar en \`dependsOnComponents[]\` si es otro componente del mismo proyecto). Usa \`sourceType: "stdlib"\` para biblioteca estándar del lenguaje y \`sourceType: "external_package"\` ÚNICAMENTE para paquetes de terceros listados en \`allowedExternalPackages\` de Fase 1.5 (y declarados en \`externalDependencies[]\`).
-   - \`exports[]\`: firma exacta (\`signature\`), \`kind\` (\`interface | type | class | function | const | enum | struct | trait | protocol | record\`), y en tipos compuestos (\`interface\`, \`class\`, \`struct\`, \`trait\`, \`protocol\`, \`record\`) declara obligatoriamente \`fields[]\` y/o \`methods[]\` no vacíos salvo que marques \`isMarker: true\`.${projectScopeInstruction}`,
+   - \`exports[]\`: firma exacta (\`signature\`), \`description\` (1 frase sin código), \`kind\`, y **\`dataRole\` OBLIGATORIO** en \`interface | type | class | struct | record | enum\` (\`domain_entity | value_object | persistence_entity | transport_dto | presentation_view_model | service_or_logic | error_type | config_or_constant\`). En tipos compuestos declara \`fields[]\` (con \`description\` y \`constraints?\`) y/o \`methods[]\` salvo \`isMarker: true\`. Si \`dataRole === "persistence_entity"\` incluye \`storageContract\`; si la entidad tiene estados incluye \`stateLifecycle\`.
+   - **Semántica obligatoria por método (en \`methods[]\`) y por función top-level (en \`functionBehavior\` si \`kind === "function"\`):** declara SIEMPRE de forma telegráfica y 0 código: \`implementsFeatures[]\` (cubriendo TODAS las funcionalidades \`F1..Fn\` de Fase 1), \`purpose\`, \`behaviorSteps[]\` (2-6 pasos ordenados), \`usedDataEntities[]\` (entidad + rol + uso: transporte, persistencia, presentación o dominio), \`validations[]\`, \`failureModes[]\` (OBLIGATORIO si \`validations\` no está vacío: condición + mecanismo \`throw|return_result|return_null|http_status|ui_error_state\` + tipo/código exacto), \`sideEffects[]\` (\`["pure"]\` o efectos concretos), \`mappingRules[]\` (si transforma entre capas) y \`collaboratorCalls[]\` (llamadas a dependencias y manejo de su fallo).
+   - En \`uiComponents[]\` (si aplica UI): incluye \`viewModelType\`, \`dataBindings[]\` (campos + estados empty/loading/error) y \`testSelectors[]\` (\`data-testid\` / ARIA).${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
       allowedToolNames: designOnlyTools.map((t) => t.function.name),
       componentId: compId,
@@ -995,6 +1026,7 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
         sourceDir: baseDir,
         testDir,
         codingRules: ownerCodingRules,
+        expectedPhase1Features: comp.functionalities,
       })
       const regressionIssues = existingLoadedSpec?.specJson
         ? validateSpecAntiRegression(existingLoadedSpec.specJson, parsedSpec.data)
@@ -2038,6 +2070,7 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
             dependsOnFiles: [],
             imports: [],
             exports: [],
+            businessConstants: [],
           })
         }
       }

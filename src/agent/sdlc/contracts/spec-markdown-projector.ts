@@ -2,7 +2,45 @@ import type {
   ComponentFixSpec,
   ComponentTechnicalSpec,
   DesignCoordinationReportJson,
+  SpecFunctionBehavior,
 } from './technical-spec-schema'
+
+function formatBehaviorBullets(behavior: SpecFunctionBehavior | undefined, indent = '    '): string[] {
+  if (!behavior) return []
+  const lines: string[] = []
+  if (behavior.purpose) {
+    const feats = behavior.implementsFeatures?.length ? ` [${behavior.implementsFeatures.join(', ')}]` : ''
+    lines.push(`${indent}- *Qué hace${feats}:* ${behavior.purpose}`)
+  }
+  if (behavior.usedDataEntities?.length) {
+    lines.push(
+      `${indent}- *Entidades usadas:* ${behavior.usedDataEntities.map((u) => `\`${u.entityName}\` (\`${u.role}\`, ${u.usage})`).join('; ')}`,
+    )
+  }
+  if (behavior.behaviorSteps?.length) {
+    lines.push(`${indent}- *Flujo:* ${behavior.behaviorSteps.join(' → ')}`)
+  }
+  if (behavior.validations?.length) {
+    lines.push(`${indent}- *Validaciones:* ${behavior.validations.join('; ')}`)
+  }
+  if (behavior.failureModes?.length) {
+    lines.push(
+      `${indent}- *Errores:* ${behavior.failureModes.map((fm) => `${fm.condition} ⇒ \`${fm.mechanism}\` \`${fm.errorTypeOrCode}\``).join('; ')}`,
+    )
+  }
+  if (behavior.sideEffects?.length) {
+    lines.push(`${indent}- *Efectos secundarios:* ${behavior.sideEffects.join('; ')}`)
+  }
+  if (behavior.mappingRules?.length) {
+    lines.push(`${indent}- *Reglas de mapeo:* ${behavior.mappingRules.join('; ')}`)
+  }
+  if (behavior.collaboratorCalls?.length) {
+    lines.push(
+      `${indent}- *Colaboradores:* ${behavior.collaboratorCalls.map((c) => `\`${c.target}\` (${c.when}${c.onFailure ? `; fallo: ${c.onFailure}` : ''})`).join('; ')}`,
+    )
+  }
+  return lines
+}
 
 /**
  * Proyección determinista (0 LLM) de `<compId>.spec.json` a Markdown legible para el chat/UI y Fase 6.
@@ -21,7 +59,9 @@ export function renderComponentSpecToMarkdown(
     .map((f) => {
       const exportsStr =
         f.exports.length > 0
-          ? f.exports.map((e) => `\`${e.kind} ${e.name}\``).join(', ')
+          ? f.exports
+              .map((e) => `\`${e.kind} ${e.name}\`${e.dataRole ? ` (${e.dataRole})` : ''}`)
+              .join(', ')
           : '—'
       const importsStr =
         f.imports.length > 0
@@ -34,29 +74,63 @@ export function renderComponentSpecToMarkdown(
     .join('\n')
 
   const contractsSection = spec.files
-    .filter((f) => f.exports.length > 0)
-    .map(
-      (f) =>
-        `- **\`${f.path}\`**:\n` +
-        f.exports.map((e) => `  - \`${e.kind} ${e.name}\`: \`${e.signature}\``).join('\n'),
-    )
+    .filter((f) => f.exports.length > 0 || (f.businessConstants && f.businessConstants.length > 0))
+    .map((f) => {
+      const lines: string[] = [`- **\`${f.path}\`**:`]
+      if (f.businessConstants && f.businessConstants.length > 0) {
+        lines.push(
+          `  - *Constantes de negocio:* ${f.businessConstants.map((c) => `\`${c.name}\` = \`${c.valueOrRule}\` (${c.purpose})`).join('; ')}`,
+        )
+      }
+      for (const e of f.exports) {
+        const roleTag = e.dataRole ? ` [rol: \`${e.dataRole}\`]` : ''
+        const descTag = e.description ? ` — ${e.description}` : ''
+        lines.push(`  - \`${e.kind} ${e.name}\`${roleTag}: \`${e.signature}\`${descTag}`)
+        if (e.storageContract) {
+          lines.push(
+            `    - *Persistencia:* store=\`${e.storageContract.storeKeyOrTable}\`, PK=\`${e.storageContract.primaryKey}\`${e.storageContract.uniqueKeys?.length ? `, unique=[${e.storageContract.uniqueKeys.join(', ')}]` : ''}, vacío=${e.storageContract.emptyStateBehavior}`,
+          )
+        }
+        if (e.stateLifecycle) {
+          lines.push(
+            `    - *Ciclo de vida:* estados=[${e.stateLifecycle.states.join(', ')}] | transiciones: ${e.stateLifecycle.transitions.join('; ')}`,
+          )
+        }
+        if (e.fields && e.fields.length > 0) {
+          lines.push(
+            `    - *Campos:* ${e.fields.map((fl) => `\`${fl.name}${fl.required === false ? '?' : ''}: ${fl.type}\`${fl.description ? ` (${fl.description}${fl.constraints ? `; ${fl.constraints}` : ''})` : ''}`).join('; ')}`,
+          )
+        }
+        if (e.methods && e.methods.length > 0) {
+          for (const m of e.methods) {
+            const sig = `${m.async ? 'async ' : ''}${m.name}(${(m.params || []).map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ')}): ${m.returnType}`
+            lines.push(`    - Método \`${sig}\`:`)
+            lines.push(...formatBehaviorBullets(m, '      '))
+          }
+        }
+        if (e.functionBehavior) {
+          lines.push(...formatBehaviorBullets(e.functionBehavior, '    '))
+        }
+      }
+      return lines.join('\n')
+    })
     .join('\n')
 
   const uiSection =
     spec.uiComponents && spec.uiComponents.length > 0
       ? `\n\n#### 4. Catálogo de Componentes UI\n` +
-        `| Componente | Fichero | Propósito | Estados | Eventos |\n` +
-        `| :--- | :--- | :--- | :--- | :--- |\n` +
+        `| Componente | Fichero | ViewModel | Propósito | Estados | Eventos | Bindings / Selectores |\n` +
+        `| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n` +
         spec.uiComponents
           .map(
             (ui) =>
-              `| \`${ui.componentName}\` | \`${ui.filePath}\` | ${ui.purpose} | ${ui.states.join(', ') || '—'} | ${ui.events.map((e) => e.name).join(', ') || '—'} |`,
+              `| \`${ui.componentName}\` | \`${ui.filePath}\` | ${ui.viewModelType ? `\`${ui.viewModelType}\`` : '—'} | ${ui.purpose} | ${ui.states.join(', ') || '—'} | ${ui.events.map((e) => e.name).join(', ') || '—'} | ${[...(ui.dataBindings || []), ...(ui.testSelectors || [])].join('; ') || '—'} |`,
           )
           .join('\n')
       : ''
 
   return (
-    `### 📐 Fase 2.1: Contrato Técnico Determinista (JSON) — \`${spec.componentId}\`\n\n` +
+    `### 📐 Fase 2.1: Contrato Técnico Determinista (JSON v${spec.schemaVersion}) — \`${spec.componentId}\`\n\n` +
     `- **Proyecto:** \`${spec.projectId}\` (\`${spec.projectRootDir}\`)\n` +
     `- **Estándar Arquitectónico:** \`${spec.archStandard}\`\n` +
     `- **Enfoque:** ${spec.summary.approachName}\n` +
@@ -70,7 +144,7 @@ export function renderComponentSpecToMarkdown(
     `| Fichero | Tipo / Capa | Exports | Imports | Responsabilidad |\n` +
     `| :--- | :--- | :--- | :--- | :--- |\n` +
     `${filesRows}\n\n` +
-    `#### 3. Firmas de Contratos Exportados\n${contractsSection || '- Sin símbolos exportados.'}` +
+    `#### 3. Contratos, Roles de Datos y Comportamiento de Métodos\n${contractsSection || '- Sin símbolos exportados.'}` +
     uiSection
   )
 }

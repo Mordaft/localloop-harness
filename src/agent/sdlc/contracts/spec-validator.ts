@@ -1,4 +1,5 @@
 import type {
+  ComponentFunctionalitySpec,
   ComponentInterfaceDigest,
   ComponentNode,
   ProjectCodingRulesProfile,
@@ -20,10 +21,13 @@ import {
   type DesignValidationIssue,
   type PartialFileSpecJson,
   type ResolvedConsumedContract,
+  type SpecDataRole,
   type SpecExport,
   type SpecExportKind,
   type SpecFileContract,
   type SpecFileKind,
+  type SpecFunctionBehavior,
+  type SpecMethod,
 } from './technical-spec-schema'
 
 export interface ComponentSpecValidationContext {
@@ -31,6 +35,7 @@ export interface ComponentSpecValidationContext {
   sourceDir?: string
   testDir?: string
   codingRules?: ProjectCodingRulesProfile
+  expectedPhase1Features?: ComponentFunctionalitySpec[]
 }
 
 export interface GlobalValidationResult {
@@ -42,7 +47,7 @@ export interface GlobalValidationResult {
 }
 
 const SOURCE_CODE_SNIPPET_RE =
-  /(?:```(?:ts|typescript|tsx|js|javascript|jsx|py|python|go|rs|cs|java|html|css)\b|^\s*(?:export\s+(?:default\s+)?(?:class|function|const)\s+\w+\s*[{(]|import\s+\{[^}]+\}\s+from\s+['"]))/m
+  /(?:```(?:ts|typescript|tsx|js|javascript|jsx|py|python|go|rs|cs|java|html|css)\b|^\s*(?:export\s+(?:default\s+)?(?:(?:async\s+)?function|class|const|let)\s+\w+\s*[{(=\n]|import\s+\{[^}]+\}\s+from\s+['"]|def\s+[a-zA-Z_]\w*\s*\(|func\s+(?:\([^)]+\)\s*)?[A-Za-z_]\w*\s*\(|(?:pub\s+)?fn\s+[a-z_]\w*\s*\(|public\s+(?:sealed\s+|abstract\s+)?class\s+[A-Z]\w*))/m
 
 function normKey(filePath: string): string {
   return normalizePosixDir(filePath || '').toLowerCase()
@@ -56,6 +61,78 @@ const COMPOUND_EXPORT_KINDS = new Set<SpecExportKind>([
   'protocol',
   'record',
 ])
+
+const DATA_ROLE_REQUIRED_KINDS = new Set<SpecExportKind>([
+  'interface',
+  'type',
+  'class',
+  'struct',
+  'record',
+  'enum',
+])
+
+const STANDARD_BUILTIN_TYPE_NAMES = new Set<string>([
+  'string',
+  'number',
+  'boolean',
+  'void',
+  'null',
+  'undefined',
+  'unknown',
+  'any',
+  'never',
+  'object',
+  'symbol',
+  'bigint',
+  'int',
+  'float',
+  'double',
+  'bool',
+  'str',
+  'bytes',
+  'byte',
+  'rune',
+  'error',
+  'array',
+  'record',
+  'map',
+  'set',
+  'promise',
+  'date',
+  'regexp',
+  'url',
+  'uint8array',
+  'buffer',
+  'htmlelement',
+  'element',
+  'event',
+  'partial',
+  'readonly',
+  'pick',
+  'omit',
+  'required',
+  'list',
+  'dict',
+  'tuple',
+  'optional',
+  'result',
+  'option',
+  'vec',
+  'hashmap',
+  'context',
+  'datetime',
+  'uuid',
+  'json',
+])
+
+function extractBaseEntityName(rawName: string): string {
+  return rawName
+    .trim()
+    .replace(/\[\]$/g, '')
+    .replace(/^readonly\s+/i, '')
+    .replace(/<[\s\S]*>$/g, '')
+    .trim()
+}
 
 function isPureTypeKind(kind?: SpecExportKind): boolean {
   return kind === 'interface' || kind === 'type' || kind === 'trait' || kind === 'protocol'
@@ -105,37 +182,100 @@ function matchesAllowedPackage(importFrom: string, allowedSet: Set<string>): boo
   return false
 }
 
+function formatMethodBehaviorBrief(behavior?: SpecFunctionBehavior): string {
+  if (!behavior) return ''
+  const segs: string[] = []
+  if (behavior.purpose) segs.push(`purpose: ${behavior.purpose}`)
+  if (behavior.implementsFeatures?.length) segs.push(`features: [${behavior.implementsFeatures.join(', ')}]`)
+  if (behavior.usedDataEntities?.length) {
+    segs.push(
+      `entities: [${behavior.usedDataEntities.map((u) => `${u.entityName}:${u.role}(${u.usage})`).join(', ')}]`,
+    )
+  }
+  if (behavior.behaviorSteps?.length) segs.push(`steps: [${behavior.behaviorSteps.join(' -> ')}]`)
+  if (behavior.validations?.length) segs.push(`validations: [${behavior.validations.join('; ')}]`)
+  if (behavior.failureModes?.length) {
+    segs.push(
+      `failures: [${behavior.failureModes.map((fm) => `${fm.condition} => ${fm.mechanism} ${fm.errorTypeOrCode}`).join('; ')}]`,
+    )
+  }
+  if (behavior.sideEffects?.length) segs.push(`sideEffects: [${behavior.sideEffects.join('; ')}]`)
+  if (behavior.mappingRules?.length) segs.push(`mapping: [${behavior.mappingRules.join('; ')}]`)
+  if (behavior.collaboratorCalls?.length) {
+    segs.push(
+      `calls: [${behavior.collaboratorCalls.map((c) => `${c.target} (${c.when}${c.onFailure ? `; fail: ${c.onFailure}` : ''})`).join('; ')}]`,
+    )
+  }
+  return segs.join(' | ')
+}
+
 function formatExportSignatureWithMembers(exp: {
   name: string
   kind?: SpecExportKind
+  dataRole?: SpecDataRole
+  description?: string
   signature?: string
   isMarker?: boolean
-  fields?: Array<{ name: string; type: string; required?: boolean }>
-  methods?: Array<{
+  fields?: Array<{ name: string; type: string; required?: boolean; description?: string; constraints?: string }>
+  methods?: Array<SpecMethod | {
     name: string
     params?: Array<{ name: string; type: string; optional?: boolean }>
     returnType: string
     async?: boolean
   }>
+  functionBehavior?: SpecFunctionBehavior
+  storageContract?: {
+    storeKeyOrTable: string
+    primaryKey: string
+    uniqueKeys?: string[]
+    emptyStateBehavior: string
+    serializationNote?: string
+  }
+  stateLifecycle?: {
+    states: string[]
+    transitions: string[]
+  }
 }): string {
   const parts: string[] = []
+  if (exp.dataRole) parts.push(`[role=${exp.dataRole}]`)
   if (exp.signature) parts.push(exp.signature)
+  if (exp.description) parts.push(`desc: ${exp.description}`)
+  if (exp.storageContract) {
+    parts.push(
+      `storage: { key/table=${exp.storageContract.storeKeyOrTable}, pk=${exp.storageContract.primaryKey}${exp.storageContract.uniqueKeys?.length ? `, unique=[${exp.storageContract.uniqueKeys.join(', ')}]` : ''}, empty=${exp.storageContract.emptyStateBehavior}${exp.storageContract.serializationNote ? `, ser=${exp.storageContract.serializationNote}` : ''} }`,
+    )
+  }
+  if (exp.stateLifecycle) {
+    parts.push(
+      `lifecycle: { states=[${exp.stateLifecycle.states.join(', ')}], transitions=[${exp.stateLifecycle.transitions.join('; ')}] }`,
+    )
+  }
   if (exp.fields && exp.fields.length > 0) {
     parts.push(
-      `fields: { ${exp.fields.map((f) => `${f.name}${f.required === false ? '?' : ''}: ${f.type}`).join('; ')} }`,
+      `fields: { ${exp.fields
+        .map(
+          (f) =>
+            `${f.name}${f.required === false ? '?' : ''}: ${f.type}${f.description || f.constraints ? ` (${[f.description, f.constraints].filter(Boolean).join('; ')})` : ''}`,
+        )
+        .join('; ')} }`,
     )
   }
   if (exp.methods && exp.methods.length > 0) {
     parts.push(
       `methods: { ${exp.methods
-        .map(
-          (m) =>
-            `${m.async ? 'async ' : ''}${m.name}(${(m.params || [])
-              .map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`)
-              .join(', ')}): ${m.returnType}`,
-        )
+        .map((m) => {
+          const baseSig = `${m.async ? 'async ' : ''}${m.name}(${(m.params || [])
+            .map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`)
+            .join(', ')}): ${m.returnType}`
+          const beh = formatMethodBehaviorBrief('behaviorSteps' in m ? m : undefined)
+          return beh ? `${baseSig} [ ${beh} ]` : baseSig
+        })
         .join('; ')} }`,
     )
+  }
+  if (exp.functionBehavior) {
+    const beh = formatMethodBehaviorBrief(exp.functionBehavior)
+    if (beh) parts.push(`behavior: [ ${beh} ]`)
   }
   if (exp.isMarker) parts.push('[marker]')
   return parts.join(' | ')
@@ -291,6 +431,153 @@ export function validateComponentSpecLevel1(
       })
     }
 
+    const checkNoCode = (label: string, text: string | undefined, filePath?: string, symbolName?: string) => {
+      if (text && SOURCE_CODE_SNIPPET_RE.test(text)) {
+        pushIssue({
+          code: 'FORBIDDEN_SOURCE_CODE_IN_SPEC',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          ...(filePath ? { filePath } : {}),
+          ...(symbolName ? { symbolName } : {}),
+          message: `El campo "${label}"${filePath ? ` en "${filePath}"` : ''} contiene código fuente ejecutable prohibido en Fase 2.`,
+          expectedImpact: 'Viola el guardrail de cero código fuente en especificaciones de Fase 2.',
+        })
+      }
+    }
+
+    const validateBehaviorBlock = (params: {
+      behavior: SpecFunctionBehavior | undefined
+      ownerLabel: string
+      filePath: string
+      symbolName: string
+      requireCompleteBehavior: boolean
+      knownSymbolNamesLower: Set<string>
+      coveredFeatureIdsLower: Set<string>
+    }) => {
+      const {
+        behavior,
+        ownerLabel,
+        filePath,
+        symbolName,
+        requireCompleteBehavior,
+        knownSymbolNamesLower,
+        coveredFeatureIdsLower,
+      } = params
+
+      if (!behavior) {
+        if (requireCompleteBehavior) {
+          pushIssue({
+            code: 'INCOMPLETE_METHOD_BEHAVIOR',
+            severity: 'ERROR',
+            componentId: spec.componentId,
+            filePath,
+            symbolName,
+            message: `${ownerLabel} en "${filePath}" debe declarar su comportamiento estructurado (implementsFeatures, purpose, behaviorSteps, sideEffects).`,
+            expected: 'purpose, behaviorSteps[], implementsFeatures[] y sideEffects[] no vacíos',
+            actual: 'ausente',
+            expectedImpact: 'Sin semántica explícita el sub-agente de código inventa la lógica de negocio.',
+          })
+        }
+        return
+      }
+
+      for (const fid of behavior.implementsFeatures || []) {
+        coveredFeatureIdsLower.add(fid.trim().toLowerCase())
+      }
+
+      checkNoCode(`${ownerLabel}.purpose`, behavior.purpose, filePath, symbolName)
+      for (let i = 0; i < (behavior.behaviorSteps || []).length; i++) {
+        checkNoCode(`${ownerLabel}.behaviorSteps[${i}]`, behavior.behaviorSteps[i], filePath, symbolName)
+      }
+      for (let i = 0; i < (behavior.validations || []).length; i++) {
+        checkNoCode(`${ownerLabel}.validations[${i}]`, behavior.validations[i], filePath, symbolName)
+      }
+      for (let i = 0; i < (behavior.mappingRules || []).length; i++) {
+        checkNoCode(`${ownerLabel}.mappingRules[${i}]`, behavior.mappingRules[i], filePath, symbolName)
+      }
+      for (let i = 0; i < (behavior.sideEffects || []).length; i++) {
+        checkNoCode(`${ownerLabel}.sideEffects[${i}]`, behavior.sideEffects[i], filePath, symbolName)
+      }
+      for (let i = 0; i < (behavior.failureModes || []).length; i++) {
+        checkNoCode(`${ownerLabel}.failureModes[${i}].condition`, behavior.failureModes[i].condition, filePath, symbolName)
+      }
+      for (let i = 0; i < (behavior.collaboratorCalls || []).length; i++) {
+        checkNoCode(`${ownerLabel}.collaboratorCalls[${i}].when`, behavior.collaboratorCalls[i].when, filePath, symbolName)
+        checkNoCode(`${ownerLabel}.collaboratorCalls[${i}].onFailure`, behavior.collaboratorCalls[i].onFailure, filePath, symbolName)
+      }
+
+      if (requireCompleteBehavior) {
+        const missingParts: string[] = []
+        if (!behavior.purpose?.trim()) missingParts.push('purpose')
+        if (!behavior.behaviorSteps || behavior.behaviorSteps.length === 0) missingParts.push('behaviorSteps[]')
+        if (!behavior.implementsFeatures || behavior.implementsFeatures.length === 0) missingParts.push('implementsFeatures[]')
+        if (!behavior.sideEffects || behavior.sideEffects.length === 0) missingParts.push('sideEffects[]')
+        if (missingParts.length > 0) {
+          pushIssue({
+            code: 'INCOMPLETE_METHOD_BEHAVIOR',
+            severity: 'ERROR',
+            componentId: spec.componentId,
+            filePath,
+            symbolName,
+            message: `${ownerLabel} en "${filePath}" tiene comportamiento incompleto; faltan: ${missingParts.join(', ')}.`,
+            expected: 'purpose, behaviorSteps[], implementsFeatures[] y sideEffects[] no vacíos',
+            actual: `faltan: ${missingParts.join(', ')}`,
+            expectedImpact: 'El sub-agente carecerá de pasos deterministas, trazabilidad funcional o efectos secundarios claros.',
+          })
+        }
+      }
+
+      if ((behavior.validations?.length || 0) > 0 && (behavior.failureModes?.length || 0) === 0) {
+        pushIssue({
+          code: 'MISSING_FAILURE_SEMANTICS',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath,
+          symbolName,
+          message: `${ownerLabel} en "${filePath}" declara ${behavior.validations.length} validación(es) pero no declara failureModes[] (cómo y qué error emite al fallar).`,
+          expected: 'Al menos 1 entrada en failureModes[] con condition, mechanism y errorTypeOrCode',
+          actual: 'failureModes: []',
+          expectedImpact: 'Desajuste garantizado entre código fuente y tests sobre excepciones vs valores de retorno.',
+        })
+      }
+
+      for (const ue of behavior.usedDataEntities || []) {
+        const baseName = extractBaseEntityName(ue.entityName).toLowerCase()
+        if (!baseName) continue
+        if (!knownSymbolNamesLower.has(baseName) && !STANDARD_BUILTIN_TYPE_NAMES.has(baseName)) {
+          pushIssue({
+            code: 'UNDECLARED_USED_DATA_ENTITY',
+            severity: 'WARNING',
+            componentId: spec.componentId,
+            filePath,
+            symbolName,
+            message: `${ownerLabel} en "${filePath}" referencia la entidad "${ue.entityName}" (rol="${ue.role}") en usedDataEntities[], pero no figura en los exports locales ni en imports[] del fichero.`,
+            expected: 'Entidad exportada en el componente, importada en imports[] o tipo estándar',
+            actual: ue.entityName,
+            expectedImpact: 'Posible tipo fantasma o import faltante para el sub-agente de codificación.',
+          })
+        }
+      }
+    }
+
+    const coveredFeatureIdsLower = new Set<string>()
+    const knownComponentExportsLower = new Set<string>()
+    for (const f of spec.files) {
+      for (const e of f.exports) knownComponentExportsLower.add(e.name.trim().toLowerCase())
+    }
+
+    const fileKnownSymbolsLower = new Set<string>(knownComponentExportsLower)
+    for (const imp of file.imports) {
+      for (const sym of imp.symbols) {
+        fileKnownSymbolsLower.add(sym.name.trim().toLowerCase())
+        if (sym.alias) fileKnownSymbolsLower.add(sym.alias.trim().toLowerCase())
+      }
+    }
+
+    for (let cIdx = 0; cIdx < (file.businessConstants || []).length; cIdx++) {
+      checkNoCode(`businessConstants[${cIdx}].purpose`, file.businessConstants[cIdx].purpose, file.path)
+    }
+
     const seenExports = new Set<string>()
     for (const exp of file.exports) {
       if (seenExports.has(exp.name)) {
@@ -305,6 +592,49 @@ export function validateComponentSpecLevel1(
         })
       }
       seenExports.add(exp.name)
+
+      checkNoCode(`exports[${exp.name}].description`, exp.description, file.path, exp.name)
+      for (const fl of exp.fields || []) {
+        checkNoCode(`exports[${exp.name}].fields[${fl.name}].description`, fl.description, file.path, exp.name)
+        checkNoCode(`exports[${exp.name}].fields[${fl.name}].constraints`, fl.constraints, file.path, exp.name)
+      }
+      if (exp.storageContract) {
+        checkNoCode(`exports[${exp.name}].storageContract.emptyStateBehavior`, exp.storageContract.emptyStateBehavior, file.path, exp.name)
+        checkNoCode(`exports[${exp.name}].storageContract.serializationNote`, exp.storageContract.serializationNote, file.path, exp.name)
+      }
+      for (let tIdx = 0; tIdx < (exp.stateLifecycle?.transitions || []).length; tIdx++) {
+        checkNoCode(`exports[${exp.name}].stateLifecycle.transitions[${tIdx}]`, exp.stateLifecycle!.transitions[tIdx], file.path, exp.name)
+      }
+
+      if (file.kind !== 'barrel') {
+        if (DATA_ROLE_REQUIRED_KINDS.has(exp.kind) && !exp.dataRole) {
+          pushIssue({
+            code: 'MISSING_DATA_ROLE',
+            severity: 'ERROR',
+            componentId: spec.componentId,
+            filePath: file.path,
+            symbolName: exp.name,
+            message: `El símbolo "${exp.name}" (kind="${exp.kind}") en "${file.path}" debe declarar dataRole (domain_entity | value_object | persistence_entity | transport_dto | presentation_view_model | service_or_logic | error_type | config_or_constant).`,
+            expected: 'dataRole explícito',
+            actual: 'ausente',
+            expectedImpact: 'Sin rol de datos explícito el sub-agente confunde entidades de persistencia, transporte (DTO) y presentación.',
+          })
+        }
+
+        if (exp.dataRole === 'persistence_entity' && !exp.storageContract) {
+          pushIssue({
+            code: 'MISSING_PERSISTENCE_CONTRACT',
+            severity: 'WARNING',
+            componentId: spec.componentId,
+            filePath: file.path,
+            symbolName: exp.name,
+            message: `La entidad de persistencia "${exp.name}" en "${file.path}" no declara storageContract (storeKeyOrTable, primaryKey, emptyStateBehavior).`,
+            expected: 'storageContract con clave/tabla, PK y comportamiento ante estado vacío',
+            actual: 'ausente',
+            expectedImpact: 'El sub-agente podría inventar nombres de tablas/claves o manejar mal el arranque en vacío.',
+          })
+        }
+      }
 
       // B.4: Completitud estructural de contratos compuestos salvo `isMarker: true`
       // (en ficheros `barrel`, los símbolos son re-exportaciones validadas en su fichero origen)
@@ -326,6 +656,35 @@ export function validateComponentSpecLevel1(
           actual: 'fields: [], methods: [], isMarker: false',
           expectedImpact: 'Sin miembros explícitos, consumidores y sub-agentes inventan propiedades o métodos incompatibles.',
         })
+      }
+
+      // Validación semántica v2.0 de métodos y funciones exportadas
+      if (file.kind !== 'barrel') {
+        if (exp.methods && exp.methods.length > 0) {
+          const requireCompleteOnMethods = file.kind === 'source' && exp.kind === 'class'
+          for (const method of exp.methods) {
+            validateBehaviorBlock({
+              behavior: method,
+              ownerLabel: `Método "${exp.name}.${method.name}"`,
+              filePath: file.path,
+              symbolName: `${exp.name}.${method.name}`,
+              requireCompleteBehavior: requireCompleteOnMethods,
+              knownSymbolNamesLower: fileKnownSymbolsLower,
+              coveredFeatureIdsLower,
+            })
+          }
+        }
+        if (exp.kind === 'function') {
+          validateBehaviorBlock({
+            behavior: exp.functionBehavior,
+            ownerLabel: `Función "${exp.name}"`,
+            filePath: file.path,
+            symbolName: exp.name,
+            requireCompleteBehavior: file.kind === 'source',
+            knownSymbolNamesLower: fileKnownSymbolsLower,
+            coveredFeatureIdsLower,
+          })
+        }
       }
     }
 
@@ -625,8 +984,21 @@ export function validateComponentSpecLevel1(
     }
   }
 
-  // 3. Validar uiComponents[].filePath
+  // 3. Validar uiComponents[].filePath y cero código en dataBindings
   for (const ui of spec.uiComponents || []) {
+    for (let bIdx = 0; bIdx < (ui.dataBindings || []).length; bIdx++) {
+      if (SOURCE_CODE_SNIPPET_RE.test(ui.dataBindings[bIdx])) {
+        pushIssue({
+          code: 'FORBIDDEN_SOURCE_CODE_IN_SPEC',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: ui.filePath,
+          symbolName: ui.componentName,
+          message: `El campo uiComponents[${ui.componentName}].dataBindings[${bIdx}] contiene código fuente prohibido en Fase 2.`,
+          expectedImpact: 'Viola el guardrail de cero código fuente en especificaciones de Fase 2.',
+        })
+      }
+    }
     const uiMatch = resolveInternalSpecPath({
       rawTarget: ui.filePath,
       projectRootDir: rootDir,
@@ -643,6 +1015,40 @@ export function validateComponentSpecLevel1(
         message: `El componente UI "${ui.componentName}" referencia filePath "${ui.filePath}", ausente en files[].`,
         expectedImpact: 'El componente visual especificado nunca se implementaría en Fase 2.3.',
       })
+    }
+  }
+
+  // 3b. Validación de cobertura funcional 1:1 (Fase 1 -> Fase 2): todas las funcionalidades
+  // aprobadas en Fase 1 para este componente deben aparecer referenciadas en `implementsFeatures[]`.
+  if (ctx.expectedPhase1Features && ctx.expectedPhase1Features.length > 0) {
+    const allCoveredFeaturesLower = new Set<string>()
+    for (const file of spec.files) {
+      if (file.kind === 'test' || file.kind === 'barrel') continue
+      for (const exp of file.exports) {
+        for (const m of exp.methods || []) {
+          for (const fid of m.implementsFeatures || []) {
+            allCoveredFeaturesLower.add(fid.trim().toLowerCase())
+          }
+        }
+        for (const fid of exp.functionBehavior?.implementsFeatures || []) {
+          allCoveredFeaturesLower.add(fid.trim().toLowerCase())
+        }
+      }
+    }
+    for (const feat of ctx.expectedPhase1Features) {
+      const featIdClean = feat.id.trim()
+      if (!featIdClean) continue
+      if (!allCoveredFeaturesLower.has(featIdClean.toLowerCase())) {
+        pushIssue({
+          code: 'UNCOVERED_PHASE1_FEATURE',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          message: `La funcionalidad de Fase 1 "${featIdClean}" (${feat.name}) no está cubierta por ningún método o función en implementsFeatures[] de "${spec.componentId}".`,
+          expected: `Incluir "${featIdClean}" en implementsFeatures[] del método o función que la implementa`,
+          actual: `cubiertas: [${Array.from(allCoveredFeaturesLower).join(', ') || 'ninguna'}]`,
+          expectedImpact: 'Una funcionalidad aprobada por negocio en Fase 1 quedaría sin diseñar ni implementar.',
+        })
+      }
     }
   }
 
@@ -782,6 +1188,7 @@ export function validateGlobalSpecsCoherence(params: {
       sourceDir: ownerProject?.sourceDirectory,
       testDir: ownerProject?.testDirectory,
       codingRules,
+      expectedPhase1Features: comp?.functionalities,
     })
     issues.push(...l1Issues)
   }
@@ -1541,10 +1948,15 @@ export function compilePartialFileSpecJson(params: {
             name: resolvedExp.name,
             typeOnly: s.typeOnly || isPureTypeKind(resolvedExp.kind),
             kind: resolvedExp.kind,
+            ...(resolvedExp.dataRole ? { dataRole: resolvedExp.dataRole } : {}),
+            ...(resolvedExp.description ? { description: resolvedExp.description } : {}),
             signature: resolvedExp.signature,
             ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
             ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
             ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
+            ...(resolvedExp.functionBehavior ? { functionBehavior: resolvedExp.functionBehavior } : {}),
+            ...(resolvedExp.storageContract ? { storageContract: resolvedExp.storageContract } : {}),
+            ...(resolvedExp.stateLifecycle ? { stateLifecycle: resolvedExp.stateLifecycle } : {}),
           })
         }
         continue
@@ -1557,10 +1969,15 @@ export function compilePartialFileSpecJson(params: {
         ...(resolvedExp
           ? {
               kind: resolvedExp.kind,
+              ...(resolvedExp.dataRole ? { dataRole: resolvedExp.dataRole } : {}),
+              ...(resolvedExp.description ? { description: resolvedExp.description } : {}),
               signature: resolvedExp.signature,
               ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
               ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
               ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
+              ...(resolvedExp.functionBehavior ? { functionBehavior: resolvedExp.functionBehavior } : {}),
+              ...(resolvedExp.storageContract ? { storageContract: resolvedExp.storageContract } : {}),
+              ...(resolvedExp.stateLifecycle ? { stateLifecycle: resolvedExp.stateLifecycle } : {}),
             }
           : {}),
       })
@@ -1602,6 +2019,20 @@ export function compilePartialFileSpecJson(params: {
     .filter((pc) => normKey(pc.filePath) === normKey(file.path))
     .map((pc) => pc.symbolName)
 
+  const fileUiSpecs = (spec.uiComponents || []).filter(
+    (ui) => normKey(ui.filePath) === normKey(file.path),
+  )
+
+  // Punto 7: para ficheros `source` con `pairedTestPath`, inyectar los escenarios de su test emparejado
+  // para que el sub-agente de código conozca desde el origen todos los casos límite y de error esperados.
+  const pairedTestFile =
+    file.kind === 'source' && file.pairedTestPath
+      ? spec.files.find(
+          (sf) => sf.kind === 'test' && normKey(sf.path) === normKey(file.pairedTestPath!),
+        )
+      : undefined
+  const expectedTestScenarios = pairedTestFile?.testCases || []
+
   const partialJson: PartialFileSpecJson = {
     schemaVersion: SPEC_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
@@ -1620,11 +2051,14 @@ export function compilePartialFileSpecJson(params: {
       ]),
     ),
     exportsToDefine: file.exports,
+    businessConstants: file.businessConstants || [],
+    uiSpecs: fileUiSpecs,
     consumedContracts,
     externalImports,
     ...(file.sutPath ? { sutPath: file.sutPath } : {}),
     ...(file.pairedTestPath ? { pairedTestPath: file.pairedTestPath } : {}),
     testCases: file.testCases || [],
+    expectedTestScenarios,
     constraints: [...(file.constraints || []), ...(spec.summary.invariants || [])],
     ...(mode === 'fix' && (matchingPatch || extraErrorsToFix || extraRepairInstructions)
       ? {
@@ -1673,6 +2107,17 @@ export function compilePartialFileSpecJson(params: {
     depends_on_files: partialJson.dependsOnFiles,
     exports_to_define: file.exports,
     consumed_contracts: consumedContracts,
+    ...(file.businessConstants && file.businessConstants.length > 0
+      ? { business_constants: file.businessConstants }
+      : {}),
+    ...(fileUiSpecs.length > 0 ? { ui_specs: fileUiSpecs } : {}),
+    ...(expectedTestScenarios.length > 0
+      ? {
+          expected_test_scenarios: expectedTestScenarios.map(
+            (tc) => `[${tc.id}][${tc.category}] (${tc.targetSymbol}) ${tc.scenario} -> ${tc.expectedOutcome}`,
+          ),
+        }
+      : {}),
     importaciones: [
       ...consumedContracts.map((c) => ({
         from: c.relativeImportPath,
@@ -1911,22 +2356,74 @@ export function validateSpecAntiRegression(
     let totalExports = 0
     let totalImports = 0
     let totalDependsOn = 0
+    let totalBehaviorSteps = 0
+    let totalValidations = 0
+    let totalFailureModes = 0
     for (const f of sp.files) {
       totalExports += f.exports.length
       totalImports += f.imports.length
       totalDependsOn += f.dependsOnFiles.length
+      for (const exp of f.exports) {
+        for (const m of exp.methods || []) {
+          totalBehaviorSteps += m.behaviorSteps?.length || 0
+          totalValidations += m.validations?.length || 0
+          totalFailureModes += m.failureModes?.length || 0
+        }
+        if (exp.functionBehavior) {
+          totalBehaviorSteps += exp.functionBehavior.behaviorSteps?.length || 0
+          totalValidations += exp.functionBehavior.validations?.length || 0
+          totalFailureModes += exp.functionBehavior.failureModes?.length || 0
+        }
+      }
     }
     return {
       filesCount: sp.files.length,
       totalExports,
       totalImports,
       totalDependsOn,
+      totalBehaviorSteps,
+      totalValidations,
+      totalFailureModes,
       invariantsCount: sp.summary.invariants?.length || 0,
     }
   }
 
   const prev = summarize(previousSpec)
   const next = summarize(candidateSpec)
+
+  if (prev.totalBehaviorSteps > 0 && next.totalBehaviorSteps === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació behaviorSteps[] (antes: ${prev.totalBehaviorSteps}).`,
+      expected: 'Conservar los pasos comportamentales de los métodos y funciones',
+      actual: '0 behaviorSteps',
+      expectedImpact: 'El sub-agente perdería el flujo de negocio determinista.',
+    })
+  }
+  if (prev.totalValidations > 0 && next.totalValidations === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació validations[] (antes: ${prev.totalValidations}).`,
+      expected: 'Conservar las validaciones de negocio del contrato',
+      actual: '0 validations',
+      expectedImpact: 'Se perderían reglas de validación críticas en codificación y pruebas.',
+    })
+  }
+  if (prev.totalFailureModes > 0 && next.totalFailureModes === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació failureModes[] (antes: ${prev.totalFailureModes}).`,
+      expected: 'Conservar la semántica de errores de los métodos',
+      actual: '0 failureModes',
+      expectedImpact: 'Se perdería el contrato de errores esperado por consumidores y tests.',
+    })
+  }
 
   if (prev.filesCount > 0 && next.filesCount === 0) {
     pushIssue({

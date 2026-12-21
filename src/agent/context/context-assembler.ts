@@ -38,7 +38,7 @@ import type {
 
 export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP — GUARDRAILS ESTRICTOS SDLC]
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
-   - Fase 1 (Planificación de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente, definir contratos/interfaces, definir estructuras de datos o crear/definir carpetas de proyectos. Su alcance se limita exclusivamente a planificar las fases posteriores: proyectos (añadiendo su tecnología específica si aplica), módulos y componentes justificando para qué se define cada elemento, sus relaciones y el orden lógico de implementación (DAG Fin-Inicio en Mermaid \`graph TD\`). Su aprobación HITL es únicamente formal (coherencia y completitud), sin solicitar ejecuciones.
+   - Fase 1 (Planificación de Solución): TERMINANTEMENTE PROHIBIDO emitir código fuente, definir contratos/interfaces técnicas (OpenAPI/AsyncAPI/JSON Schema/firmas), definir tablas o estructuras de datos técnicas o crear/definir carpetas de proyectos. Su alcance es la planificación funcional y estructural para las fases posteriores: proyectos (añadiendo su tecnología específica si aplica), módulos y componentes con su **lista completa de funcionalidades** (descripción clara, validaciones y uso funcional de información: qué, cómo y por qué), sus relaciones con **justificación de cada dependencia** (por qué se usa y en qué casos) y el orden lógico de implementación (DAG Fin-Inicio en Mermaid \`graph TD\` + \`create_components_dag\`). Su aprobación HITL es únicamente formal (coherencia y completitud), sin solicitar ejecuciones.
    - Fase 1.5 (Scaffolding por Proyecto): Único responsable de materializar el scaffolding para los 1..N proyectos encargados por Fase 1. Tiene dependencia 100% de Tether CLI, crea una carpeta raíz por proyecto y ejecuta acotado a cada proyecto: (A) herramienta generadora oficial en modo no interactivo (o HITL si no existe/falla), (B) estructura adicional de carpetas sugerida en Fase 1 (si aplica, vía comandos del intérprete concreto o HITL), (C) build básico inicial mediante HITL obligatorio analizando la salida completa, y (D) análisis automático de los ficheros de configuración generados para congelar las reglas de codificación y pruebas del proyecto en \`[S5]\` (exclusivo para Fase 3). Aprende lecciones subsanables en Engram (scope \`scaffolding\`).
    - Fase 2 (Diseño, Coordinación Global e Implementación por Componente): Se ejecuta en 3 etapas estrictas respetando el orden DAG Fin-Inicio: (2.1) por cada componente se genera y persiste inmediatamente su especificación técnica (\`.localloop/[proyecto/]doc/fase-2-diseno-tecnico/<compId>.spec.md\`, o \`[file].fix.spec.md\` en remediaciones de Fase 5) dejando el componente en espera de aprobación; (2.2) un nodo de coordinación global analiza y actualiza todas las especificaciones frente a la arquitectura de solución, los requisitos de plataforma del scaffolding (Fase 1.5) y el rigor de contratos/integraciones/dependencias; (2.3) en el mismo orden DAG cada componente lee su \`.spec.md\` aprobado desde disco, genera y persiste \`[file].partial.spec.md\` por cada fichero (funcionalidad y prueba unitaria) antes de invocar \`sub_agent\` y sincronizar con \`sub_agent_working\`, registrando trazas de ejecución exclusivamente en \`[file].execution.logs.md\` sin contaminar los ficheros de especificaciones. TERMINANTEMENTE PROHIBIDO pegar código fuente en la conversación.
    - Fase 3 (QA Tester & Builder — Global tras toda la Fase 2): Resuelve e instala dependencias estándar modificando únicamente archivos de compilación/manifiestos vía Tether (ej. \`package.json\`, \`requirements.txt\`, \`pyproject.toml\`, \`go.mod\`), consigue un build limpio global y ejecuta todas las pruebas unitarias generando un Informe QA & Build para Fase 4. TERMINANTEMENTE PROHIBIDO modificar ficheros fuente de la aplicación o ficheros de pruebas unitarias para solucionar errores.
@@ -196,18 +196,47 @@ export function buildGlobalPhase1Anchor(params: {
     name: c.name,
     targetState: (c.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED') as 'DESIRED' | 'TRANSITION',
     dependsOn: [...(c.dependsOn || [])],
+    ...(c.functionalities && c.functionalities.length > 0
+      ? { functionalities: c.functionalities }
+      : {}),
+    ...(c.dependencyJustifications && c.dependencyJustifications.length > 0
+      ? { dependencyJustifications: c.dependencyJustifications }
+      : {}),
   }))
 
   const componentBlueprints: Record<string, string> = {}
   for (const c of sortedComps) {
     const design = technicalDesigns?.[c.id]?.[0]
     const contractNames = (design?.contracts || []).map((ct) => ct.name).filter(Boolean)
+    const funcsSummary =
+      c.functionalities && c.functionalities.length > 0
+        ? `Funcionalidades (${c.functionalities.length}): ` +
+          c.functionalities
+            .map((f) => {
+              const vals = f.validations?.length ? ` | Validaciones: ${f.validations.join('; ')}` : ''
+              const data = f.dataUsage?.length
+                ? ` | Info: ${f.dataUsage.map((d) => `${d.info} (cómo: ${d.howUsed}; por qué: ${d.whyRequired})`).join('; ')}`
+                : ''
+              return `[${f.id}] ${f.name}: ${f.description}${vals}${data}`
+            })
+            .join(' || ')
+        : ''
+    const depsJustSummary =
+      c.dependencyJustifications && c.dependencyJustifications.length > 0
+        ? `Justificación de dependencias: ` +
+          c.dependencyJustifications
+            .map((dj) => `${dj.targetComponentId} (por qué: ${dj.whyUsed}; casos: ${dj.whenUsedCases.join('; ')})`)
+            .join(' || ')
+        : c.dependsOn.length > 0
+          ? `Depende de (Fin-Inicio): ${c.dependsOn.join(', ')}`
+          : 'Componente raíz (sin dependencias)'
     const parts = [
       `${c.name} (${c.id}) -> ruta base: ${c.targetPath || `${scaffold.componentDirectory}/${c.id}.${scaffold.fileExtension || 'ts'}`}`,
       `Responsabilidad: ${c.description}`,
+      funcsSummary,
+      depsJustSummary,
       design?.approachName ? `Enfoque base: ${design.approachName}` : '',
       contractNames.length > 0 ? `Contratos previstos: ${contractNames.join(', ')}` : '',
-      c.dependsOn.length > 0 ? `Depende de (Fin-Inicio): ${c.dependsOn.join(', ')}` : 'Componente raíz (sin dependencias)',
     ].filter(Boolean)
     componentBlueprints[c.id] = parts.join(' | ')
   }

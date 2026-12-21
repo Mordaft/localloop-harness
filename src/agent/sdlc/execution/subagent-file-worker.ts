@@ -24,8 +24,10 @@ import type { LearnedGuardrail, ProjectCodingRulesProfile } from '../../context/
 import type { GeneratedComponentFile } from '../../sdlc-state'
 import type {
   ResolvedConsumedContract,
+  SpecBusinessConstant,
   SpecExport,
   SpecFileKind,
+  SpecUiComponent,
 } from '../contracts/technical-spec-schema'
 import {
   extractCleanSourceCode,
@@ -67,10 +69,16 @@ export interface SubagentFileTaskInput {
   interfaces_exportadas?: string | string[]
   metodos_publicos?: string | string[]
   interfaces_consumidas?: string | string[]
-  /** Contratos estructurados a exportar (con `fields`/`methods`/`isMarker`) para auditoría post-subagente. */
+  /** Contratos estructurados a exportar (con `fields`/`methods`/`isMarker`/semántica v2.0) para auditoría post-subagente. */
   exports_to_define?: SpecExport[]
   /** Contratos estructurados consumidos (con `fields`/`methods`) procedentes de `.partial.spec.json`. */
   consumed_contracts?: ResolvedConsumedContract[]
+  /** Constantes y límites de negocio del fichero compartidos con pruebas unitarias. */
+  business_constants?: SpecBusinessConstant[]
+  /** Especificaciones UI (ViewModel, bindings y selectores de test) asociadas a este fichero. */
+  ui_specs?: SpecUiComponent[]
+  /** Escenarios clave del test emparejado inyectados también en ficheros `source` para alinear casos borde y errores. */
+  expected_test_scenarios?: string[]
   /** Lista cerrada de paquetes externos permitidos (estrictamente Fase 1.5). */
   allowed_external_packages?: string[]
   responsabilidad_e_invariantes?: string
@@ -208,6 +216,15 @@ export const SubagentContractAuditResultSchema = z.object({
       }),
     )
     .default([]),
+  missingValidationsOrFailureModes: z
+    .array(
+      z.object({
+        targetMethod: z.string().trim().min(1),
+        missingCheckOrFailureMode: z.string().trim().min(1),
+        reason: z.string().trim().min(1),
+      }),
+    )
+    .default([]),
   summary: z.string().trim().optional(),
 })
 
@@ -282,6 +299,19 @@ const AUDIT_GENERATED_FILE_CONTRACT_TOOL_SPEC: OpenAiToolSpec = {
             required: ['packageName', 'reason'],
           },
         },
+        missingValidationsOrFailureModes: {
+          type: 'array',
+          description: 'Validaciones o failureModes obligatorios declarados en exportsToDefine (methods[] o functionBehavior) que fueron omitidos o cuyo mecanismo de error (throw/return_result/return_null/etc.) no coincide en el fichero source.',
+          items: {
+            type: 'object',
+            properties: {
+              targetMethod: { type: 'string' },
+              missingCheckOrFailureMode: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['targetMethod', 'missingCheckOrFailureMode', 'reason'],
+          },
+        },
         summary: { type: 'string' },
       },
       required: [
@@ -289,6 +319,7 @@ const AUDIT_GENERATED_FILE_CONTRACT_TOOL_SPEC: OpenAiToolSpec = {
         'missingOrDriftedExports',
         'invalidInternalImports',
         'disallowedExternalPackages',
+        'missingValidationsOrFailureModes',
       ],
     },
   },
@@ -337,6 +368,11 @@ function finalizeContractAuditResult(
   }
   for (const pkg of parsed.disallowedExternalPackages) {
     issues.push(`Paquete externo no permitido ("${pkg.packageName}"): ${pkg.reason}`)
+  }
+  for (const vm of parsed.missingValidationsOrFailureModes || []) {
+    issues.push(
+      `Validación/error contractual ausente en "${vm.targetMethod}" ("${vm.missingCheckOrFailureMode}"): ${vm.reason}`,
+    )
   }
   const effectiveVerdict: 'PASS' | 'FAIL' = issues.length > 0 ? 'FAIL' : parsed.verdict
   if (effectiveVerdict === 'FAIL' && issues.length === 0) {
@@ -391,6 +427,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
       missingOrDriftedExports: [],
       invalidInternalImports: [],
       disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [],
       issues: [],
       auditedBy: 'skipped',
       summary: 'Fichero kind="asset" exento de auditoría de símbolos.',
@@ -420,6 +457,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
       missingOrDriftedExports: [],
       invalidInternalImports: [],
       disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [],
       issues: [],
       auditedBy: 'skipped',
     }
@@ -436,6 +474,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
       missingOrDriftedExports: [],
       invalidInternalImports: [],
       disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [],
       issues: [],
       auditedBy: 'skipped',
     }
@@ -451,11 +490,12 @@ export async function auditGeneratedFileContractWithLlm(params: {
 
   const systemPrompt =
     'Eres un Auditor Determinista de Contratos de Ficheros (100% agnóstico a lenguaje). ' +
-    'NO reescribas código ni hagas recomendaciones de estilo. Evalúa EXCLUSIVAMENTE estos 3 criterios objetivos sobre la evidencia cerrada proporcionada e invoca obligatoriamente la herramienta `audit_generated_file_contract`:\n' +
+    'NO reescribas código ni hagas recomendaciones de estilo. Evalúa EXCLUSIVAMENTE estos 4 criterios objetivos sobre la evidencia cerrada proporcionada e invoca obligatoriamente la herramienta `audit_generated_file_contract`:\n' +
     '1. `missingOrDriftedExports`: si `exportsToDefine` no está vacío, comprueba que TODOS los símbolos declarados están realmente definidos y expuestos/exportados en el fichero generado. Para símbolos compuestos (`interface`, `class`, `struct`, `trait`, `protocol`, `record`) con `fields[]` o `methods[]` y sin `isMarker: true`, comprueba que cada `field` y `method` declarado existe en su definición (en el lenguaje correspondiente, incluyendo bloques `impl` o métodos con receptor cuando aplique).\n' +
     '2. `invalidInternalImports`: comprueba que TODO import interno del fichero (tanto en código fuente como en pruebas) apunta a un fichero real listado en `consumedContracts` o `resolvedDependencies` y que todos los símbolos importados existen en dicho módulo destino.\n' +
     '3. `disallowedExternalPackages`: si se proporciona `allowedExternalPackages`, comprueba que TODO paquete de terceros importado figura en dicha lista (los módulos de la biblioteca estándar / `stdlib` / `builtin` del lenguaje SIEMPRE están permitidos y NO deben marcarse como prohibidos).\n' +
-    'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 3 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
+    '4. `missingValidationsOrFailureModes`: si `fileKind === "source"` y `exportsToDefine` declara `validations[]` o `failureModes[]` en métodos o `functionBehavior`, comprueba que cada validación obligatoria está implementada y que el mecanismo de fallo (`throw`, `return_result`, `return_null`, `http_status`, `ui_error_state`) coincide con el contrato.\n' +
+    'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 4 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
 
   const userPrompt = JSON.stringify(
     {
@@ -523,6 +563,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
     missingOrDriftedExports: [],
     invalidInternalImports: [],
     disallowedExternalPackages: [],
+    missingValidationsOrFailureModes: [],
     issues: [],
     auditedBy: 'skipped',
   }
@@ -1191,6 +1232,15 @@ function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskI
     ...(task.consumed_contracts && task.consumed_contracts.length > 0
       ? { consumed_contracts: task.consumed_contracts }
       : {}),
+    ...(task.business_constants && task.business_constants.length > 0
+      ? { business_constants: task.business_constants }
+      : {}),
+    ...(task.ui_specs && task.ui_specs.length > 0
+      ? { ui_specs: task.ui_specs }
+      : {}),
+    ...(task.expected_test_scenarios && task.expected_test_scenarios.length > 0
+      ? { expected_test_scenarios: [...task.expected_test_scenarios] }
+      : {}),
     ...(task.allowed_external_packages
       ? { allowed_external_packages: [...task.allowed_external_packages] }
       : {}),
@@ -1299,7 +1349,7 @@ function buildSubagentPrompts(params: {
 
   const primaryTargetPath = sourcePath || testPath || ''
   const depCount = resolvedDependencies?.length || 0
-  const maxFieldChars = compactMode ? 2400 : 6000
+  const maxFieldChars = compactMode ? 3200 : 10000
   const maxExistingFileChars = compactMode
     ? 6000
     : depCount >= 5
@@ -1330,6 +1380,7 @@ function buildSubagentPrompts(params: {
 - NO añadas introducciones, resúmenes, bloques Markdown \`\`\` ni texto fuera de <<<FILE:...>>> ... <<<END_FILE>>>.
 - NO emitas llamadas a herramientas ni etiquetas internas (<tool_call>, <|"|>, etc.).
 - Respeta literalmente los nombres de tipos, constantes, propiedades, funciones, rutas de importación y valores exportados en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS]. NUNCA inventes propiedades, acciones, firmas ni enums inexistentes.
+- Implementa con fidelidad absoluta el contrato v2.0 del fichero: roles de datos (\`dataRole\`), \`storageContract\`, \`stateLifecycle\`, pasos ordenados (\`behaviorSteps\`), \`validations\`, \`failureModes\` exactos (mecanismo y tipo/código de error), \`sideEffects\`, \`mappingRules\` y \`collaboratorCalls\`.
 - Higiene estricta de declaraciones y dependencias: importa y declara ÚNICAMENTE símbolos (imports, variables locales, propiedades privadas o helpers internos) que realmente se lean o invoquen en el fichero. Si una firma, interfaz o callback exige un parámetro que no se utiliza en el cuerpo, aplica el mecanismo idiomático de descarte/ignorado del lenguaje objetivo.
 - Si se indica entorno Node puro para tests (sin jsdom/happy-dom), NO uses \`document\`, \`window\` ni \`DOMParser\` fuera de bloques \`describe.skipIf(typeof document === "undefined")\`; verifica el HTML mediante aserciones sobre la cadena.`,
     rulesBlock,
@@ -1431,6 +1482,34 @@ function buildSubagentPrompts(params: {
           .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
           .filter(Boolean)
       : []
+
+  if (task.business_constants && task.business_constants.length > 0) {
+    userParts.push(
+      `\n[CONSTANTES Y LÍMITES DE NEGOCIO DEL FICHERO]\n${task.business_constants.map((c) => `- ${c.name} = ${c.valueOrRule} (${c.purpose})`).join('\n')}`,
+    )
+  }
+
+  if (task.ui_specs && task.ui_specs.length > 0) {
+    const uiBlocks = task.ui_specs.map((ui) =>
+      [
+        `- Componente UI \`${ui.componentName}\`${ui.viewModelType ? ` (ViewModel: \`${ui.viewModelType}\`)` : ''}: ${ui.purpose}`,
+        ui.visualHierarchy ? `  Jerarquía: ${ui.visualHierarchy}` : '',
+        ui.states.length > 0 ? `  Estados: ${ui.states.join(', ')}` : '',
+        ui.events.length > 0 ? `  Eventos: ${ui.events.map((e) => `${e.name}(${e.payloadType})`).join(', ')}` : '',
+        ui.dataBindings.length > 0 ? `  Bindings y estados vacío/error: ${ui.dataBindings.join('; ')}` : '',
+        ui.testSelectors.length > 0 ? `  Selectores estables para tests: ${ui.testSelectors.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    )
+    userParts.push(`\n[ESPECIFICACIÓN UI (VIEWMODEL, BINDINGS Y SELECTORES)]\n${uiBlocks.join('\n')}`)
+  }
+
+  if (sourcePath && task.expected_test_scenarios && task.expected_test_scenarios.length > 0) {
+    userParts.push(
+      `\n[ESCENARIOS CLAVE Y CASOS BORDE QUE VERIFICARÁ LA SUITE UNITARIA]\nAsegúrate de que tu implementación cubre todos estos casos nominales, límite y de error:\n${task.expected_test_scenarios.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
+    )
+  }
 
   if (testPath && testCasesList.length > 0) {
     userParts.push(
@@ -3284,6 +3363,7 @@ export class ComponentSubagentPool {
             missingOrDriftedExports: [],
             invalidInternalImports: [],
             disallowedExternalPackages: [],
+            missingValidationsOrFailureModes: [],
             issues: [`Sin código fuente generado para "${targetPath}".`],
             auditedBy: 'skipped',
           },

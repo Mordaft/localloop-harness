@@ -289,10 +289,45 @@ export interface GeneratedComponentFile {
   description?: string
 }
 
+export interface ComponentDataUsageSpec {
+  /** Nombre funcional del dato o información requerida (lenguaje de negocio, sin tipos de código) */
+  info: string
+  /** Cómo se usa, valida o transforma esta información en la funcionalidad */
+  howUsed: string
+  /** Por qué es necesaria esta información para cumplir el objetivo funcional */
+  whyRequired: string
+}
+
+export interface ComponentFunctionalitySpec {
+  /** Identificador corto único dentro del componente (ej. "F1", "F2") */
+  id: string
+  /** Nombre breve e imperativo de la funcionalidad */
+  name: string
+  /** Descripción funcional clara: qué hace y qué resultado funcional produce */
+  description: string
+  /** Lista telegráfica de validaciones y reglas de negocio obligatorias */
+  validations: string[]
+  /** Información que requiere la funcionalidad, explicando cómo y por qué se usa */
+  dataUsage: ComponentDataUsageSpec[]
+}
+
+export interface ComponentDependencyJustification {
+  /** ID exacto del componente del DAG del que depende */
+  targetComponentId: string
+  /** Por qué se usa este componente (capacidad o responsabilidad delegada) */
+  whyUsed: string
+  /** En qué casos/escenarios concretos se invoca (referenciando IDs F1..Fn si aplica) */
+  whenUsedCases: string[]
+}
+
 export interface ComponentNode {
   id: string
   name: string
   description: string
+  /** Catálogo funcional completo definido en Fase 1 (funcionalidades, validaciones y uso de información) */
+  functionalities?: ComponentFunctionalitySpec[]
+  /** Justificación explícita de cada dependencia en `dependsOn` (por qué se usa y en qué casos) */
+  dependencyJustifications?: ComponentDependencyJustification[]
   /** Identificador de proyecto en entornos multi-proyecto (opcional en mono-proyecto) */
   projectId?: string
   /** Carpeta raíz del proyecto dentro del workspace para acotar la visibilidad de Fase 2 y Fase 3 */

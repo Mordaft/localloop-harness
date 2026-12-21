@@ -206,7 +206,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     function: {
       name: 'create_components_dag',
       description:
-        'Genera el grafo de dependencias Fin-Inicio (DAG) entre los componentes de la solución. Cada componente debe tener un identificador único compuesto en PascalCase con separador "." para espacios de nombres (sin duplicados y sin incluir el proyecto contenedor como componente).',
+        'Genera el grafo de dependencias Fin-Inicio (DAG) entre los componentes de la solución, incluyendo obligatoriamente por cada componente su catálogo completo de funcionalidades (descripción, validaciones y uso de información: qué, cómo y por qué) y la justificación de cada dependencia (por qué se usa y en qué casos). Cada componente debe tener un identificador único compuesto en PascalCase con separador "." para espacios de nombres (sin duplicados y sin incluir el proyecto contenedor como componente).',
       parameters: {
         type: 'object',
         properties: {
@@ -221,7 +221,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
                     'Identificador único del componente en PascalCase con separador "." para espacios de nombres (ej. "Workboard.Core", "Workboard.Ui"). No se admiten duplicados.',
                 },
                 name: { type: 'string', description: 'Nombre descriptivo del componente.' },
-                description: { type: 'string', description: 'Responsabilidad arquitectónica del componente.' },
+                description: { type: 'string', description: 'Responsabilidad arquitectónica y propósito del componente.' },
                 projectId: { type: 'string', description: 'Identificador del proyecto al que pertenece el componente.' },
                 dependsOn: {
                   type: 'array',
@@ -229,8 +229,58 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
                   description:
                     'Lista de IDs exactos de otros componentes declarados en este mismo DAG de los que depende (Fin-Inicio).',
                 },
+                functionalities: {
+                  type: 'array',
+                  description:
+                    'Lista completa de funcionalidades del componente (mínimo 1). Lenguaje funcional/negocio (0 código, 0 tipos técnicos).',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string', description: 'ID corto único dentro del componente (ej. "F1", "F2").' },
+                      name: { type: 'string', description: 'Nombre breve e imperativo de la funcionalidad.' },
+                      description: { type: 'string', description: 'Descripción funcional clara de qué hace y qué resultado produce.' },
+                      validations: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Lista telegráfica de validaciones y reglas de negocio obligatorias.',
+                      },
+                      dataUsage: {
+                        type: 'array',
+                        description: 'Información que requiere la funcionalidad, explicando cómo y por qué se usa (sin tipos ni tablas técnicas).',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            info: { type: 'string', description: 'Nombre funcional de la información/dato requerido.' },
+                            howUsed: { type: 'string', description: 'Cómo se consume, valida o transforma.' },
+                            whyRequired: { type: 'string', description: 'Por qué es necesaria para la funcionalidad.' },
+                          },
+                          required: ['info', 'howUsed', 'whyRequired'],
+                        },
+                      },
+                    },
+                    required: ['id', 'name', 'description', 'validations', 'dataUsage'],
+                  },
+                },
+                dependencyJustifications: {
+                  type: 'array',
+                  description:
+                    'Obligatorio si dependsOn no está vacío: 1 entrada por cada componente en dependsOn explicando por qué se usa y en qué casos concretos.',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      targetComponentId: { type: 'string', description: 'ID exacto del componente dependiente (debe existir en dependsOn).' },
+                      whyUsed: { type: 'string', description: 'Por qué se depende de este componente y qué responsabilidad delega en él.' },
+                      whenUsedCases: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'Casos o escenarios concretos en los que se invoca (referenciando F1..Fn cuando aplique).',
+                      },
+                    },
+                    required: ['targetComponentId', 'whyUsed', 'whenUsedCases'],
+                  },
+                },
               },
-              required: ['id', 'name', 'dependsOn'],
+              required: ['id', 'name', 'description', 'dependsOn', 'functionalities'],
             },
           },
         },

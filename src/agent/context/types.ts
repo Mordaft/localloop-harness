@@ -1,4 +1,8 @@
-import type { SdlcPhase } from '../sdlc-state'
+import type {
+  ComponentDependencyJustification,
+  ComponentFunctionalitySpec,
+  SdlcPhase,
+} from '../sdlc-state'
 
 export const ENGRAM_GLOBAL_PROJECT = 'localloop-global'
 export const ENGRAM_GLOBAL_LESSONS_SCOPE = 'global_lessons'
@@ -84,6 +88,8 @@ export interface GlobalPhase1DesignAnchor {
     name: string
     targetState: 'DESIRED' | 'TRANSITION'
     dependsOn: string[]
+    functionalities?: ComponentFunctionalitySpec[]
+    dependencyJustifications?: ComponentDependencyJustification[]
   }>
   /** Directrices explícitas aprobadas/ajustadas por el usuario en HITL Fase 1 */
   userHitlDirectives: string

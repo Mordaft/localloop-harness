@@ -161,6 +161,20 @@ export class UniqueComponentRegistry {
       if (!existing.projectId && node.projectId) {
         existing.projectId = node.projectId
       }
+      if (
+        (!existing.functionalities || existing.functionalities.length === 0) &&
+        node.functionalities &&
+        node.functionalities.length > 0
+      ) {
+        existing.functionalities = node.functionalities
+      }
+      if (
+        (!existing.dependencyJustifications || existing.dependencyJustifications.length === 0) &&
+        node.dependencyJustifications &&
+        node.dependencyJustifications.length > 0
+      ) {
+        existing.dependencyJustifications = node.dependencyJustifications
+      }
       return false
     }
 
@@ -170,6 +184,12 @@ export class UniqueComponentRegistry {
       id: cid,
       name: (node.name || cid).trim(),
       description: (node.description || '').trim(),
+      ...(node.functionalities && node.functionalities.length > 0
+        ? { functionalities: node.functionalities }
+        : {}),
+      ...(node.dependencyJustifications && node.dependencyJustifications.length > 0
+        ? { dependencyJustifications: node.dependencyJustifications }
+        : {}),
       dependsOn: Array.isArray(node.dependsOn)
         ? Array.from(new Set(node.dependsOn.map((d) => String(d).trim()).filter(Boolean)))
         : [],
@@ -211,9 +231,22 @@ export class UniqueComponentRegistry {
         seenDeps.add(resolvedDep)
         validDeps.push(resolvedDep)
       }
+      const validDepSet = new Set(validDeps)
+      const validJustifications = Array.isArray(node.dependencyJustifications)
+        ? node.dependencyJustifications
+            .map((j) => {
+              const resolvedTarget = this.resolveExistingId(j.targetComponentId)
+              if (!resolvedTarget || !validDepSet.has(resolvedTarget)) return null
+              return { ...j, targetComponentId: resolvedTarget }
+            })
+            .filter((j): j is NonNullable<typeof j> => Boolean(j))
+        : undefined
       result.push({
         ...node,
         dependsOn: validDeps,
+        ...(validJustifications && validJustifications.length > 0
+          ? { dependencyJustifications: validJustifications }
+          : {}),
         status: validDeps.length > 0 ? 'BLOCKED' : 'READY',
       })
     }

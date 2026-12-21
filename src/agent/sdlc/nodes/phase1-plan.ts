@@ -13,6 +13,9 @@ import {
   buildGlobalPhase1Anchor,
 } from '../../context/context-assembler'
 import type {
+  ComponentDataUsageSpec,
+  ComponentDependencyJustification,
+  ComponentFunctionalitySpec,
   ComponentNode,
   GatekeeperDecision,
   ProjectFrameworkConfig,
@@ -79,6 +82,108 @@ function replaceComponentsGraphWithPhase1Authority(params: {
   for (const comp of authoritativeList) {
     params.componentsGraph[comp.id] = comp
   }
+}
+
+function parseComponentFunctionalities(raw: unknown): ComponentFunctionalitySpec[] {
+  if (!Array.isArray(raw)) return []
+  const result: ComponentFunctionalitySpec[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as Record<string, unknown> | null
+    if (!item || typeof item !== 'object') continue
+    const id = String(item.id || `F${i + 1}`).trim()
+    const name = String(item.name || '').trim()
+    const description = String(item.description || '').trim()
+    if (!name && !description) continue
+    const validations = Array.isArray(item.validations)
+      ? item.validations.map((v) => String(v || '').trim()).filter(Boolean)
+      : []
+    const dataUsage: ComponentDataUsageSpec[] = Array.isArray(item.dataUsage)
+      ? item.dataUsage
+          .map((du) => {
+            if (!du || typeof du !== 'object') return null
+            const rec = du as Record<string, unknown>
+            const info = String(rec.info || '').trim()
+            const howUsed = String(rec.howUsed || '').trim()
+            const whyRequired = String(rec.whyRequired || '').trim()
+            if (!info) return null
+            return {
+              info,
+              howUsed: howUsed || 'Consumido durante el flujo funcional.',
+              whyRequired: whyRequired || 'Necesario para completar la funcionalidad.',
+            }
+          })
+          .filter((d): d is ComponentDataUsageSpec => Boolean(d))
+      : []
+    result.push({
+      id: id || `F${i + 1}`,
+      name: name || id || `Funcionalidad ${i + 1}`,
+      description: description || name,
+      validations,
+      dataUsage,
+    })
+  }
+  return result
+}
+
+function parseComponentDependencyJustifications(
+  raw: unknown,
+  dependsOn: string[],
+): ComponentDependencyJustification[] {
+  if (!Array.isArray(raw)) return []
+  const depSetLower = new Set(dependsOn.map((d) => d.trim().toLowerCase()))
+  const result: ComponentDependencyJustification[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const targetComponentId = String(rec.targetComponentId || '').trim()
+    const whyUsed = String(rec.whyUsed || '').trim()
+    const whenUsedCases = Array.isArray(rec.whenUsedCases)
+      ? rec.whenUsedCases.map((c) => String(c || '').trim()).filter(Boolean)
+      : typeof rec.whenUsedCases === 'string' && rec.whenUsedCases.trim()
+        ? [rec.whenUsedCases.trim()]
+        : []
+    if (!targetComponentId || !whyUsed) continue
+    if (depSetLower.size > 0 && !depSetLower.has(targetComponentId.toLowerCase())) continue
+    result.push({
+      targetComponentId,
+      whyUsed,
+      whenUsedCases: whenUsedCases.length > 0 ? whenUsedCases : ['Durante la ejecución del flujo principal del componente.'],
+    })
+  }
+  return result
+}
+
+export function validatePhase1ComponentsCompleteness(
+  components: Record<string, ComponentNode>,
+): string[] {
+  const issues: string[] = []
+  for (const comp of Object.values(components)) {
+    const funcs = comp.functionalities || []
+    if (funcs.length === 0) {
+      issues.push(
+        `El componente "${comp.id}" no declara \`functionalities[]\` (debe incluir lista completa de funcionalidades con descripción, validaciones y uso de información).`,
+      )
+    } else {
+      for (const f of funcs) {
+        if (!f.description?.trim()) {
+          issues.push(`La funcionalidad "${f.id}" de "${comp.id}" carece de descripción clara.`)
+        }
+      }
+    }
+    if (comp.dependsOn.length > 0) {
+      const justifiedTargets = new Set(
+        (comp.dependencyJustifications || []).map((j) => j.targetComponentId.trim().toLowerCase()),
+      )
+      for (const depId of comp.dependsOn) {
+        if (!justifiedTargets.has(depId.trim().toLowerCase())) {
+          issues.push(
+            `El componente "${comp.id}" depende de "${depId}" pero no justifica en \`dependencyJustifications[]\` por qué se usa y en qué casos concretos.`,
+          )
+        }
+      }
+    }
+  }
+  return issues
 }
 
 function parseDeclaredSolutionProjects(
@@ -435,10 +540,37 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
           c.dependsOn.length > 0
             ? c.dependsOn.map((d) => `\`${d}\``).join(', ')
             : 'Ninguno (Elemento raíz)'
+        const funcsMd =
+          c.functionalities && c.functionalities.length > 0
+            ? `\n  > *Funcionalidades:*\n` +
+              c.functionalities
+                .map((f) => {
+                  const vals =
+                    f.validations.length > 0
+                      ? `\n      - *Validaciones:* ${f.validations.join('; ')}`
+                      : ''
+                  const data =
+                    f.dataUsage.length > 0
+                      ? `\n      - *Uso de información:* ${f.dataUsage.map((d) => `**${d.info}** (cómo: ${d.howUsed}; por qué: ${d.whyRequired})`).join(' | ')}`
+                      : ''
+                  return `    - **${f.id} — ${f.name}:** ${f.description}${vals}${data}`
+                })
+                .join('\n')
+            : ''
+        const depsJustMd =
+          c.dependencyJustifications && c.dependencyJustifications.length > 0
+            ? `\n  > *Justificación de dependencias:*\n` +
+              c.dependencyJustifications
+                .map(
+                  (dj) =>
+                    `    - \`${dj.targetComponentId}\`: *por qué:* ${dj.whyUsed} — *en qué casos:* ${dj.whenUsedCases.join('; ')}`,
+                )
+                .join('\n')
+            : ''
         return (
           `* **\`${c.id}\`** — **${c.name}**\n` +
           `  > *Para qué se define:* ${c.description || 'Responsabilidad modular dentro de la solución planificada.'}\n` +
-          `  > *Relaciones / Depende de:* ${depsText}`
+          `  > *Relaciones / Depende de:* ${depsText}${funcsMd}${depsJustMd}`
         )
       })
       .join('\n')
@@ -475,33 +607,139 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
 
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
 
-  const phase1Assembled = assemblePhaseContext({
-    state,
-    sdlcPhase: '1_STRATEGY_AND_PLAN',
-    roleId: 'GovernanceProject_Planner',
-    rolePrologue: resolvedSkill.rolePrologue,
-    roleAddendum:
-      `GUARDRAIL ESTRICTO FASE 1 (ALCANCE LIMITADO A PLANIFICACIÓN DE FASES POSTERIORES): Limita tu entrega estrictamente a lo necesario para planificar todas las fases posteriores: Proyectos (añadiendo la tecnología específica de cada proyecto si aplica), Módulos y Componentes (justificando claramente para qué se define cada elemento), sus Relaciones y el Orden Lógico de Implementación (DAG Fin-Inicio). ` +
-      `ESTÁ TERMINANTEMENTE PROHIBIDO en Fase 1: (1) definir contratos o interfaces detalladas (OpenAPI, AsyncAPI, JSON Schema, bloques YAML/JSON de contratos), (2) definir estructuras de datos, modelos o tablas de datos, (3) escribir código fuente o pseudocódigo, (4) crear o diseñar árboles de carpetas de proyectos o scripts de scaffolding, y (5) pedir al usuario cualquier ejecución de comandos. ` +
-      `NUNCA sustituyas la redacción de la planificación por llamadas a herramientas. ` +
-      `REGLA DE IDENTIFICADORES DE COMPONENTES Y PROYECTOS (SIN DUPLICADOS): Para cada componente de cada proyecto define un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`PersonalWorkboard.Core\`, \`PersonalWorkboard.Tasks\`, \`PersonalWorkboard.Ui\`). El identificador/nombre lógico del proyecto en \`declare_solution_projects\` DEBE derivarse de ese mismo namespace raíz PascalCase adaptado a minúsculas con separador "-" (ej. \`PersonalWorkboard\` -> \`personal-workboard\`, \`Workboard\` -> \`workboard\`); NO uses alias genéricos como \`web\`, \`app\` o \`api\` cuando el proyecto tiene namespace propio. Está PROHIBIDO duplicar componentes (ni por ID ni con alias diferentes) y el proyecto contenedor (\`declare_solution_projects\`) NO debe listarse como un componente más del DAG. Usa exactamente esos mismos identificadores en el listado de componentes, en el diagrama Mermaid \`graph TD\` y en \`create_components_dag\`.`,
-    validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-    allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
-    ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
+  const buildPhase1Context = (repairDirective = '') =>
+    assemblePhaseContext({
+      state,
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      rolePrologue: resolvedSkill.rolePrologue,
+      roleAddendum:
+        `GUARDRAIL ESTRICTO FASE 1 (PLANIFICACIÓN FUNCIONAL Y ESTRUCTURAL — 0 CÓDIGO): Define con máxima claridad funcional todo lo necesario para planificar las fases posteriores: Proyectos (añadiendo la tecnología específica de cada proyecto si aplica), Módulos y Componentes (con su **lista completa de funcionalidades \`F1..Fn\`**, descripción clara, **validaciones** y **uso funcional de la información** explicando qué dato requiere, cómo y por qué se usa), sus Relaciones (indicando **por qué se usa cada dependencia y en qué casos concretos**) y el Orden Lógico de Implementación (DAG Fin-Inicio). ` +
+        `ESTÁ TERMINANTEMENTE PROHIBIDO en Fase 1: (1) definir contratos o interfaces técnicas (OpenAPI, AsyncAPI, JSON Schema, bloques YAML/JSON de contratos o firmas de código), (2) definir estructuras de datos técnicas, tipos de lenguaje o tablas de base de datos, (3) escribir código fuente o pseudocódigo, (4) crear o diseñar árboles de carpetas de proyectos o scripts de scaffolding, y (5) pedir al usuario cualquier ejecución de comandos. ` +
+        `NUNCA sustituyas la redacción de la planificación por llamadas a herramientas: debes redactar la planificación en Markdown Y formalizarla con \`declare_solution_projects\` y \`create_components_dag\` (incluyendo \`functionalities[]\` y \`dependencyJustifications[]\` en cada componente). ` +
+        `REGLA DE IDENTIFICADORES DE COMPONENTES Y PROYECTOS (SIN DUPLICADOS): Para cada componente de cada proyecto define un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`PersonalWorkboard.Core\`, \`PersonalWorkboard.Tasks\`, \`PersonalWorkboard.Ui\`). El identificador/nombre lógico del proyecto en \`declare_solution_projects\` DEBE derivarse de ese mismo namespace raíz PascalCase adaptado a minúsculas con separador "-" (ej. \`PersonalWorkboard\` -> \`personal-workboard\`, \`Workboard\` -> \`workboard\`); NO uses alias genéricos como \`web\`, \`app\` o \`api\` cuando el proyecto tiene namespace propio. Está PROHIBIDO duplicar componentes (ni por ID ni con alias diferentes) y el proyecto contenedor (\`declare_solution_projects\`) NO debe listarse como un componente más del DAG. Usa exactamente esos mismos identificadores en el listado de componentes, en el diagrama Mermaid \`graph TD\` y en \`create_components_dag\`.`,
+      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
+      allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+      ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
 ${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo únicamente para identificar qué proyectos, módulos o componentes visuales deben planificarse.\n` : ''}
-Redacta la **Planificación de Solución de Fase 1** en Markdown acotada estrictamente a lo necesario para planificar las fases posteriores:
+Redacta la **Planificación de Solución de Fase 1** en Markdown con detalle funcional completo (0 código, 0 contratos técnicos, 0 tablas de datos):
 1. **Proyectos de la Solución:** enumera los 1..N proyectos (formalizados con \`declare_solution_projects\`), justificando el propósito de cada proyecto y añadiendo el detalle de su **tecnología específica** cuando aplique. El identificador de cada proyecto debe derivar directamente del **namespace raíz PascalCase** de sus componentes convertido a **minúsculas con separador \`-\`** (ej. componentes \`PersonalWorkboard.*\` → proyecto \`personal-workboard\`; \`Workboard.*\` → \`workboard\`; NO usar alias genéricos como \`web\` o \`app\`). NO definas ni crees estructuras de carpetas ni comandos de scaffolding.
-2. **Módulos y Componentes (Justificación):** organiza cada proyecto en sus módulos y componentes con identificador único compuesto en \`PascalCase\` con separador \`.\` (ej. \`Proyecto.Core\`, \`Proyecto.Feature\`, \`Proyecto.Ui\`), alineados estrictamente con el nivel de simplicidad o rigor arquitectónico definido en Fase 0 (\`[S3]\`), **justificando explícitamente para qué se define cada elemento** (su responsabilidad y por qué existe en la solución). No dupliques componentes ni incluyas el proyecto contenedor como componente del DAG.
-3. **Relaciones y Orden Lógico de Implementación (DAG Fin-Inicio):** explica las relaciones entre proyectos, módulos y componentes, incluye un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` con la secuencia lógica de implementación usando **exactamente los mismos identificadores únicos \`Namespace.Component\`** de la sección 2, y formalízalo con \`create_components_dag\`.
+2. **Módulos, Componentes y Catálogo Completo de Funcionalidades:** organiza cada proyecto en sus módulos y componentes con identificador único compuesto en \`PascalCase\` con separador \`.\` (ej. \`Proyecto.Core\`, \`Proyecto.Feature\`, \`Proyecto.Ui\`), alineados estrictamente con el nivel de simplicidad o rigor arquitectónico definido en Fase 0 (\`[S3]\`). Para **CADA componente**, detalla obligatoriamente:
+   - **Propósito:** para qué se define el componente y qué responsabilidad cubre.
+   - **Lista completa de funcionalidades (\`F1\`, \`F2\`, ...):** para cada funcionalidad describe con claridad:
+     * Qué hace y qué resultado funcional logra.
+     * **Validaciones y reglas de negocio** obligatorias.
+     * **Información requerida (qué, cómo y por qué):** qué datos funcionales necesita, cómo los consume/valida/transforma y por qué son necesarios (en lenguaje funcional, sin tipos técnicos ni tablas).
+   No dupliques componentes ni incluyas el proyecto contenedor como componente del DAG.
+3. **Relaciones, Justificación de Dependencias y Orden Lógico (DAG Fin-Inicio):** para cada componente que dependa de otros, explica explícitamente **por qué usa cada componente dependiente y en qué casos/funcionalidades concretas lo invoca**. Incluye un diagrama \`\`\`mermaid\ngraph TD\n...\`\`\` con la secuencia lógica usando **exactamente los mismos identificadores únicos \`Namespace.Component\`** de la sección 2, y formalízalo llamando a \`create_components_dag\` con \`functionalities[]\` y \`dependencyJustifications[]\` completos por componente.
 4. **Aprobación Formal (HITL Fase 1):** solicita únicamente la **aprobación formal** del usuario confirmando que la solución planificada es **coherente y completa** (sin pedir ejecuciones ni comandos).
 
-IMPORTANTE: NO incluyas contratos/interfaces (ni YAML/JSON), NO incluyas estructuras de datos ni tablas, NO incluyas diagramas de secuencia ni árboles de carpetas, y NO escribas código.`,
-  })
+IMPORTANTE: NO incluyas contratos/interfaces técnicas (ni YAML/JSON de contratos), NO incluyas tipos de programación ni tablas SQL/datos, NO incluyas diagramas de secuencia ni árboles de carpetas, y NO escribas código fuente ni pseudocódigo.${repairDirective}`,
+    })
 
-  const llmPlan = await streamLlmPhase({
+  const applyPhase1ToolCalls = (
+    toolCalls: Array<{ name: string; args: Record<string, unknown> }>,
+    targetDeclaredProjects: ProjectWorkspaceSpec[],
+  ): ProjectWorkspaceSpec[] => {
+    let nextProjects = targetDeclaredProjects
+    for (const tc of toolCalls) {
+      if (tc.name === 'declare_project_dependencies') {
+        if (tc.args.dependencies && typeof tc.args.dependencies === 'object') {
+          declaredDependencies = {
+            ...declaredDependencies,
+            ...(tc.args.dependencies as Record<string, string>),
+          }
+        }
+        if (tc.args.devDependencies && typeof tc.args.devDependencies === 'object') {
+          declaredDevDependencies = {
+            ...declaredDevDependencies,
+            ...(tc.args.devDependencies as Record<string, string>),
+          }
+        }
+      } else if (tc.name === 'declare_solution_projects' && Array.isArray(tc.args.projects)) {
+        nextProjects = parseDeclaredSolutionProjects(tc.args.projects, componentsGraph)
+      } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
+        const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
+        if (validComps.length > 0) {
+          const incomingNodes: ComponentNode[] = []
+          for (const rawComp of validComps) {
+            const rc = rawComp as Record<string, unknown>
+            const cid = String(rc.id || '').trim()
+            if (!cid) continue
+            const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
+            const functionalities = parseComponentFunctionalities(rc.functionalities)
+            const dependencyJustifications = parseComponentDependencyJustifications(
+              rc.dependencyJustifications,
+              deps,
+            )
+            incomingNodes.push({
+              id: cid,
+              name: String(rc.name || componentsGraph[cid]?.name || cid),
+              description: String(rc.description || componentsGraph[cid]?.description || ''),
+              ...(functionalities.length > 0
+                ? { functionalities }
+                : componentsGraph[cid]?.functionalities
+                  ? { functionalities: componentsGraph[cid].functionalities }
+                  : {}),
+              ...(dependencyJustifications.length > 0
+                ? { dependencyJustifications }
+                : componentsGraph[cid]?.dependencyJustifications
+                  ? { dependencyJustifications: componentsGraph[cid].dependencyJustifications }
+                  : {}),
+              ...(typeof rc.projectId === 'string' && rc.projectId.trim()
+                ? { projectId: rc.projectId.trim() }
+                : componentsGraph[cid]?.projectId
+                  ? { projectId: componentsGraph[cid].projectId }
+                  : {}),
+              targetState: componentsGraph[cid]?.targetState || 'DESIRED',
+              dependsOn: deps,
+              status: deps.length > 0 ? 'BLOCKED' : 'READY',
+            })
+          }
+          replaceComponentsGraphWithPhase1Authority({
+            componentsGraph,
+            incomingComponents: incomingNodes,
+            initialTechnicalDesigns,
+            initialGatekeeperDecisions,
+            marketArchStandard: state.marketArchStandard,
+          })
+        }
+      } else if (tc.name === 'propose_design_options' && Array.isArray(tc.args.approaches)) {
+        const targetCompId = String(
+          tc.args.componentId || Object.keys(componentsGraph)[0] || '',
+        ).trim()
+        if (targetCompId && componentsGraph[targetCompId] && tc.args.approaches.length > 0) {
+          const firstApp = tc.args.approaches[0] as Record<string, unknown>
+          const baseGen = generateComponentDesign(
+            componentsGraph[targetCompId],
+            state.marketArchStandard,
+          )
+          initialTechnicalDesigns[targetCompId] = [
+            {
+              componentId: targetCompId,
+              approachName: String(firstApp.approachName || baseGen.approachName),
+              isChosen: true,
+              description: String(firstApp.description || baseGen.description),
+              contracts: baseGen.contracts,
+              dependencies: componentsGraph[targetCompId].dependsOn || [],
+              tradeOffAnalysis: String(firstApp.tradeOffs || baseGen.tradeOffAnalysis),
+            },
+          ]
+        }
+      }
+    }
+    return nextProjects
+  }
+
+  let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
+  let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
+  let declaredProjects: ProjectWorkspaceSpec[] = []
+
+  const phase1Assembled = buildPhase1Context()
+  let llmPlan = await streamLlmPhase({
     sessionId: state.sessionId,
-    phaseName: `Fase 1: Planificación de Solución y DAG —[Skill: ${ resolvedSkill.skill.name }]`,
+    phaseName: `Fase 1: Planificación de Solución y DAG —[Skill: ${resolvedSkill.skill.name}]`,
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     maxToolIterations: 5,
@@ -513,82 +751,7 @@ IMPORTANTE: NO incluyas contratos/interfaces (ni YAML/JSON), NO incluyas estruct
     defaultFallback: fallbackPlan,
   })
 
-  // Procesar herramientas invocadas por el LLM
-  let declaredDependencies: Record<string, string> = { ...(state.declaredDependencies || {}) }
-  let declaredDevDependencies: Record<string, string> = { ...(state.declaredDevDependencies || {}) }
-  let declaredProjects: ProjectWorkspaceSpec[] = []
-
-  for (const tc of llmPlan.toolCalls) {
-    if (tc.name === 'declare_project_dependencies') {
-      if (tc.args.dependencies && typeof tc.args.dependencies === 'object') {
-        declaredDependencies = {
-          ...declaredDependencies,
-          ...(tc.args.dependencies as Record<string, string>),
-        }
-      }
-      if (tc.args.devDependencies && typeof tc.args.devDependencies === 'object') {
-        declaredDevDependencies = {
-          ...declaredDevDependencies,
-          ...(tc.args.devDependencies as Record<string, string>),
-        }
-      }
-    } else if (tc.name === 'declare_solution_projects' && Array.isArray(tc.args.projects)) {
-      declaredProjects = parseDeclaredSolutionProjects(tc.args.projects, componentsGraph)
-    } else if (tc.name === 'create_components_dag' && Array.isArray(tc.args.components)) {
-      const validComps = tc.args.components.filter((c: any) => c && typeof c === 'object' && c.id)
-      if (validComps.length > 0) {
-        const incomingNodes: ComponentNode[] = []
-        for (const rawComp of validComps) {
-          const rc = rawComp as Record<string, unknown>
-          const cid = String(rc.id || '').trim()
-          if (!cid) continue
-          const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
-          incomingNodes.push({
-            id: cid,
-            name: String(rc.name || componentsGraph[cid]?.name || cid),
-            description: String(rc.description || componentsGraph[cid]?.description || ''),
-            ...(typeof rc.projectId === 'string' && rc.projectId.trim()
-              ? { projectId: rc.projectId.trim() }
-              : componentsGraph[cid]?.projectId
-                ? { projectId: componentsGraph[cid].projectId }
-                : {}),
-            targetState: componentsGraph[cid]?.targetState || 'DESIRED',
-            dependsOn: deps,
-            status: deps.length > 0 ? 'BLOCKED' : 'READY',
-          })
-        }
-        replaceComponentsGraphWithPhase1Authority({
-          componentsGraph,
-          incomingComponents: incomingNodes,
-          initialTechnicalDesigns,
-          initialGatekeeperDecisions,
-          marketArchStandard: state.marketArchStandard,
-        })
-      }
-    } else if (tc.name === 'propose_design_options' && Array.isArray(tc.args.approaches)) {
-      const targetCompId = String(
-        tc.args.componentId || Object.keys(componentsGraph)[0] || '',
-      ).trim()
-      if (targetCompId && componentsGraph[targetCompId] && tc.args.approaches.length > 0) {
-        const firstApp = tc.args.approaches[0] as Record<string, unknown>
-        const baseGen = generateComponentDesign(
-          componentsGraph[targetCompId],
-          state.marketArchStandard,
-        )
-        initialTechnicalDesigns[targetCompId] = [
-          {
-            componentId: targetCompId,
-            approachName: String(firstApp.approachName || baseGen.approachName),
-            isChosen: true,
-            description: String(firstApp.description || baseGen.description),
-            contracts: baseGen.contracts,
-            dependencies: componentsGraph[targetCompId].dependsOn || [],
-            tradeOffAnalysis: String(firstApp.tradeOffs || baseGen.tradeOffAnalysis),
-          },
-        ]
-      }
-    }
-  }
+  declaredProjects = applyPhase1ToolCalls(llmPlan.toolCalls, declaredProjects)
 
   // Respaldo de componentes: si el LLM no ejecutó create_components_dag pero detalló el DAG en Mermaid o texto
   const calledCreateDag = llmPlan.toolCalls.some(
@@ -604,6 +767,41 @@ IMPORTANTE: NO incluyas contratos/interfaces (ni YAML/JSON), NO incluyas estruct
         initialGatekeeperDecisions,
         marketArchStandard: state.marketArchStandard,
       })
+    }
+  }
+
+  // Validación de completitud funcional de Fase 1 (1 reintento correctivo automático si el LLM en vivo
+  // omitió `functionalities[]` o `dependencyJustifications[]` al invocar `create_components_dag`).
+  if (!llmPlan.usedFallback && calledCreateDag) {
+    const completenessIssues = validatePhase1ComponentsCompleteness(componentsGraph)
+    if (completenessIssues.length > 0) {
+      trace('phase1.completeness_retry', {
+        issuesCount: completenessIssues.length,
+        issues: completenessIssues,
+      })
+      const repairDirective =
+        `\n\n⛔ CORRECCIÓN OBLIGATORIA FASE 1 (Completitud Funcional): Tu llamada anterior a \`create_components_dag\` está incompleta. Corrige TODOS estos puntos conservando los mismos proyectos y componentes y vuelve a invocar \`create_components_dag\` (y redacta el documento completo sin código fuente):\n` +
+        completenessIssues.map((i) => `- ${i}`).join('\n')
+      const retryAssembled = buildPhase1Context(repairDirective)
+      const retryPlan = await streamLlmPhase({
+        sessionId: state.sessionId,
+        phaseName: `Fase 1: Completitud Funcional y Dependencias (Ajuste #1)`,
+        sdlcPhase: '1_STRATEGY_AND_PLAN',
+        roleId: 'GovernanceProject_Planner',
+        maxToolIterations: 3,
+        images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
+        assembledContext: retryAssembled,
+        systemPrompt: retryAssembled.systemPrompt,
+        userPrompt: retryAssembled.userPrompt,
+        tools: resolvedSkill.tools,
+        defaultFallback: () => ({ content: llmPlan.content, thought: llmPlan.thought }),
+      })
+      if (!retryPlan.usedFallback) {
+        declaredProjects = applyPhase1ToolCalls(retryPlan.toolCalls, declaredProjects)
+        if (retryPlan.content && retryPlan.content.trim().length >= 120) {
+          llmPlan = retryPlan
+        }
+      }
     }
   }
 
@@ -849,10 +1047,25 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
           const cid = String(rc.id || '').trim()
           if (!cid) continue
           const deps = Array.isArray(rc.dependsOn) ? rc.dependsOn.map(String) : []
+          const functionalities = parseComponentFunctionalities(rc.functionalities)
+          const dependencyJustifications = parseComponentDependencyJustifications(
+            rc.dependencyJustifications,
+            deps,
+          )
           incomingNodes.push({
             id: cid,
             name: String(rc.name || updatedComponents[cid]?.name || cid),
             description: String(rc.description || updatedComponents[cid]?.description || ''),
+            ...(functionalities.length > 0
+              ? { functionalities }
+              : updatedComponents[cid]?.functionalities
+                ? { functionalities: updatedComponents[cid].functionalities }
+                : {}),
+            ...(dependencyJustifications.length > 0
+              ? { dependencyJustifications }
+              : updatedComponents[cid]?.dependencyJustifications
+                ? { dependencyJustifications: updatedComponents[cid].dependencyJustifications }
+                : {}),
             ...(typeof rc.projectId === 'string' && rc.projectId.trim()
               ? { projectId: rc.projectId.trim() }
               : updatedComponents[cid]?.projectId

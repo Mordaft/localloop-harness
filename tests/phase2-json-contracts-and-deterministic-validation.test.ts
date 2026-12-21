@@ -21,6 +21,7 @@ import {
   validateSpecAntiRegression,
   type ComponentTechnicalSpec,
 } from '../src/agent/sdlc'
+import { validatePhase1ComponentsCompleteness } from '../src/agent/sdlc/nodes/phase1-plan'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { setRequireLiveLlm } from '../src/agent/sdlc/execution/llm-phase-streamer'
 import {
@@ -192,7 +193,7 @@ async function runTests(): Promise<void> {
   // ---------------------------------------------------------------------------
   {
     const brokenSpec: ComponentTechnicalSpec = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
       componentId: 'Billing.Core',
       projectId: 'billing-app',
       projectRootDir: 'billing-app',
@@ -216,6 +217,7 @@ async function runTests(): Promise<void> {
             { name: 'calc', kind: 'function', signature: '(x: number) => number' },
             { name: 'calc', kind: 'function', signature: '(x: number) => number' },
           ],
+          businessConstants: [],
           // falta pairedTestPath
         },
         {
@@ -226,6 +228,7 @@ async function runTests(): Promise<void> {
           dependsOnFiles: ['other-project/src/noext'],
           imports: [],
           exports: [],
+          businessConstants: [],
           sutPath: 'other-project/src/noext',
           testCases: [
             {
@@ -614,6 +617,7 @@ async function runTests(): Promise<void> {
         dependsOnFiles: ['app/src/b.ts'],
         imports: [],
         exports: [],
+        businessConstants: [],
         sutPath: 'app/src/b.ts',
       },
       {
@@ -624,6 +628,7 @@ async function runTests(): Promise<void> {
         dependsOnFiles: ['app/src/a.ts'],
         imports: [],
         exports: [],
+        businessConstants: [],
         pairedTestPath: 'app/tests/b.test.ts',
       },
       {
@@ -633,7 +638,8 @@ async function runTests(): Promise<void> {
         responsibility: 'Types A',
         dependsOnFiles: [],
         imports: [],
-        exports: [{ name: 'A', kind: 'interface', signature: 'interface A { id: string }' }],
+        exports: [{ name: 'A', kind: 'interface', dataRole: 'domain_entity', signature: 'interface A { id: string }' }],
+        businessConstants: [],
       },
     ])
     assert.deepEqual(
@@ -642,7 +648,7 @@ async function runTests(): Promise<void> {
     )
     const { partialJson } = compilePartialFileSpecJson({
       spec: {
-        schemaVersion: '1.0',
+        schemaVersion: '2.0',
         componentId: 'App.Mod',
         projectId: 'app',
         projectRootDir: 'app',
@@ -734,7 +740,7 @@ async function runTests(): Promise<void> {
     // 7a. Proyecto Python (con barrel __init__.py declarado como kind="barrel",
     //     rutas relativas ../../, ./, hermanas sin ./ y referencia sin extensión)
     const rawPyUtilsSpec = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
       componentId: 'Inventory.Utils',
       projectId: 'inventory',
       projectRootDir: 'inventory',
@@ -756,8 +762,25 @@ async function runTests(): Promise<void> {
           responsibility: 'Generación de IDs deterministas.',
           dependsOnFiles: [],
           imports: [],
+          businessConstants: [],
           exports: [
-            { name: 'create_id', kind: 'function', signature: 'def create_id(prefix: str = "id") -> str' },
+            {
+              name: 'create_id',
+              kind: 'function',
+              description: 'Crea un identificador único prefijado.',
+              signature: 'def create_id(prefix: str = "id") -> str',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Genera un ID único con prefijo normalizado.',
+                behaviorSteps: ['1. Normalizar prefix', '2. Concatenar sufijo único'],
+                usedDataEntities: [],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
           ],
           pairedTestPath: 'inventory/tests/utils/test_ids.py',
         },
@@ -776,6 +799,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
           sutPath: 'inventory/src/utils/ids.py',
           testCases: [
             {
@@ -801,17 +825,36 @@ async function runTests(): Promise<void> {
               symbols: [{ name: 'create_id', typeOnly: false }],
             },
           ],
+          businessConstants: [],
           exports: [
             {
               name: 'OrderedItem',
               kind: 'interface',
+              dataRole: 'value_object',
+              description: 'Elemento ordenable por prioridad entera.',
               signature: 'class OrderedItem(Protocol): id: str; order: int',
               fields: [
-                { name: 'id', type: 'str', required: true },
-                { name: 'order', type: 'int', required: true },
+                { name: 'id', type: 'str', required: true, description: 'ID del elemento' },
+                { name: 'order', type: 'int', required: true, description: 'Posición de ordenación' },
               ],
             },
-            { name: 'sort_by_order', kind: 'function', signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]' },
+            {
+              name: 'sort_by_order',
+              kind: 'function',
+              description: 'Ordena elementos de forma estable ascendente.',
+              signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]',
+              functionBehavior: {
+                implementsFeatures: ['F2'],
+                purpose: 'Devuelve nueva lista ordenada por campo order.',
+                behaviorSteps: ['1. Copiar lista', '2. Ordenar establemente por order ascendente'],
+                usedDataEntities: [{ entityName: 'OrderedItem', role: 'value_object', usage: 'read' }],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
           ],
           pairedTestPath: 'inventory/tests/utils/test_ordering.py',
         },
@@ -833,6 +876,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
           sutPath: 'inventory/src/utils/ordering.py',
           testCases: [
             {
@@ -868,6 +912,7 @@ async function runTests(): Promise<void> {
             { name: 'create_id', kind: 'function', signature: 'def create_id(prefix: str = "id") -> str' },
             { name: 'sort_by_order', kind: 'function', signature: 'def sort_by_order(items: list[OrderedItem]) -> list[OrderedItem]' },
           ],
+          businessConstants: [],
         },
       ],
     }
@@ -901,7 +946,7 @@ async function runTests(): Promise<void> {
     //     barrels de contrato arbitrarios (DomainExports.cs) y rutas relativas a projectRootDir.
     const unparsedPyUtils = structuredClone(rawPyUtilsSpec) as unknown as ComponentTechnicalSpec
     const unparsedPyService: ComponentTechnicalSpec = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
       componentId: 'Inventory.Service',
       projectId: 'inventory',
       projectRootDir: 'inventory',
@@ -921,12 +966,15 @@ async function runTests(): Promise<void> {
           responsibility: 'Tipos del servicio.',
           dependsOnFiles: [],
           imports: [],
+          businessConstants: [],
           exports: [
             {
               name: 'ServiceState',
               kind: 'interface',
+              dataRole: 'transport_dto',
+              description: 'Estado serializable del servicio.',
               signature: 'class ServiceState(TypedDict): status: str',
-              fields: [{ name: 'status', type: 'str', required: true }],
+              fields: [{ name: 'status', type: 'str', required: true, description: 'Estado actual' }],
             },
           ],
         },
@@ -950,7 +998,26 @@ async function runTests(): Promise<void> {
               symbols: [{ name: 'create_id', typeOnly: false }],
             },
           ],
-          exports: [{ name: 'handle_command', kind: 'function', signature: 'def handle_command(cmd: str) -> str' }],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'handle_command',
+              kind: 'function',
+              description: 'Procesa un comando de inventario.',
+              signature: 'def handle_command(cmd: str) -> str',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Despacha el comando generando ID vía create_id.',
+                behaviorSteps: ['1. Invocar create_id', '2. Devolver confirmación'],
+                usedDataEntities: [{ entityName: 'ServiceState', role: 'transport_dto', usage: 'read' }],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [{ target: 'create_id', when: 'Paso 1' }],
+              },
+            },
+          ],
           pairedTestPath: 'inventory/tests/service/test_handler.py',
         },
         {
@@ -968,6 +1035,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
           sutPath: 'inventory/src/service/handler.py',
           testCases: [
             {
@@ -984,7 +1052,7 @@ async function runTests(): Promise<void> {
 
     const goAndCsharpSpecs: Record<string, ComponentTechnicalSpec> = {
       'Ledger.Go': {
-        schemaVersion: '1.0',
+        schemaVersion: '2.0',
         componentId: 'Ledger.Go',
         projectId: 'ledger',
         projectRootDir: 'ledger',
@@ -1004,7 +1072,26 @@ async function runTests(): Promise<void> {
             responsibility: 'Modelo de asiento.',
             dependsOnFiles: [],
             imports: [],
-            exports: [{ name: 'NewEntry', kind: 'function', signature: 'func NewEntry(id string) Entry' }],
+            businessConstants: [],
+            exports: [
+              {
+                name: 'NewEntry',
+                kind: 'function',
+                description: 'Construye un asiento contable.',
+                signature: 'func NewEntry(id string) Entry',
+                functionBehavior: {
+                  implementsFeatures: ['F1'],
+                  purpose: 'Inicializa un asiento válido con ID.',
+                  behaviorSteps: ['1. Asignar id al asiento', '2. Devolver Entry'],
+                  usedDataEntities: [],
+                  validations: [],
+                  failureModes: [],
+                  sideEffects: ['pure'],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+              },
+            ],
             pairedTestPath: 'ledger/pkg/entry/model_test.go',
           },
           {
@@ -1022,6 +1109,7 @@ async function runTests(): Promise<void> {
               },
             ],
             exports: [],
+            businessConstants: [],
             sutPath: './model.go',
             testCases: [
               {
@@ -1036,7 +1124,7 @@ async function runTests(): Promise<void> {
         ],
       },
       'Orders.CSharp': {
-        schemaVersion: '1.0',
+        schemaVersion: '2.0',
         componentId: 'Orders.CSharp',
         projectId: 'orders-cs',
         projectRootDir: 'orders-cs',
@@ -1056,10 +1144,13 @@ async function runTests(): Promise<void> {
             responsibility: 'Servicio de pedidos.',
             dependsOnFiles: [],
             imports: [],
+            businessConstants: [],
             exports: [
               {
                 name: 'OrderService',
                 kind: 'class',
+                dataRole: 'service_or_logic',
+                description: 'Servicio de creación de pedidos.',
                 signature: 'public class OrderService',
                 methods: [
                   {
@@ -1067,6 +1158,17 @@ async function runTests(): Promise<void> {
                     params: [{ name: 'sku', type: 'string', optional: false }],
                     returnType: 'string',
                     async: false,
+                    implementsFeatures: ['F1'],
+                    purpose: 'Crea un pedido a partir del SKU.',
+                    behaviorSteps: ['1. Validar SKU no vacío', '2. Devolver identificador de pedido'],
+                    usedDataEntities: [],
+                    validations: ['sku debe ser no vacío'],
+                    failureModes: [
+                      { condition: 'sku vacío', mechanism: 'throw', errorTypeOrCode: 'ArgumentException' },
+                    ],
+                    sideEffects: ['pure'],
+                    mappingRules: [],
+                    collaboratorCalls: [],
                   },
                 ],
               },
@@ -1088,6 +1190,7 @@ async function runTests(): Promise<void> {
               },
             ],
             exports: [{ name: 'OrderService', kind: 'class', signature: 'public class OrderService' }],
+            businessConstants: [],
           },
           {
             path: 'orders-cs/MyApp.Tests/OrderServiceTests.cs',
@@ -1104,6 +1207,7 @@ async function runTests(): Promise<void> {
               },
             ],
             exports: [],
+            businessConstants: [],
             sutPath: '../MyApp.Domain/order.service.cs',
             testCases: [
               {
@@ -1437,7 +1541,7 @@ async function runTests(): Promise<void> {
     // 8b. Validación Nivel 1 + Nivel 2: compound exports, isMarker, qualified targetSymbol,
     //     stdlib permitido vs external_package no permitido en Fase 1.5, ownerComponentId, cross-project
     const rustSpec: ComponentTechnicalSpec = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
       componentId: 'Core.Model',
       projectId: 'rust-svc',
       projectRootDir: 'rust-svc',
@@ -1458,17 +1562,37 @@ async function runTests(): Promise<void> {
             { from: 'std::fmt', sourceType: 'stdlib', symbols: [{ name: 'Display', typeOnly: false }] },
             { from: 'serde', sourceType: 'external_package', symbols: [{ name: 'Serialize', typeOnly: false }] },
           ],
+          businessConstants: [],
           exports: [
             {
               name: 'Order',
               kind: 'struct',
+              dataRole: 'domain_entity',
+              description: 'Entidad de pedido de dominio.',
               signature: 'pub struct Order { pub id: String }',
-              fields: [{ name: 'id', type: 'String', required: true }],
-              methods: [{ name: 'validate', params: [], returnType: 'bool', async: false }],
+              fields: [{ name: 'id', type: 'String', required: true, description: 'ID del pedido' }],
+              methods: [
+                {
+                  name: 'validate',
+                  params: [],
+                  returnType: 'bool',
+                  async: false,
+                  implementsFeatures: ['F1'],
+                  purpose: 'Verifica que el pedido tenga ID no vacío.',
+                  behaviorSteps: ['1. Comprobar que id no sea vacío'],
+                  usedDataEntities: [{ entityName: 'Order', role: 'domain_entity', usage: 'validate' }],
+                  validations: ['id no vacío'],
+                  failureModes: [{ condition: 'id vacío', mechanism: 'return_result', errorTypeOrCode: 'false' }],
+                  sideEffects: ['pure'],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+              ],
             },
             {
               name: 'DomainMarker',
               kind: 'trait',
+              description: 'Trait marcador de dominio.',
               signature: 'pub trait DomainMarker {}',
               isMarker: true,
             },
@@ -1489,6 +1613,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
         },
         {
           path: 'rust-svc/tests/model_test.rs',
@@ -1505,6 +1630,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
           sutPath: 'rust-svc/src/model.rs',
           testCases: [
             {
@@ -1578,7 +1704,7 @@ async function runTests(): Promise<void> {
     //     empty exports, empty barrel, ownerComponentId incorrecto, cross-project internal_file,
     //     invariants vacío como WARNING y missing component in dependsOnComponents
     const brokenExternalSpec: ComponentTechnicalSpec = {
-      schemaVersion: '1.0',
+      schemaVersion: '2.0',
       componentId: 'Web.Ui',
       projectId: 'web-app',
       projectRootDir: 'web-app',
@@ -1605,6 +1731,7 @@ async function runTests(): Promise<void> {
             },
           ],
           exports: [],
+          businessConstants: [],
         },
         {
           path: 'web-app/src/index.ts',
@@ -1614,6 +1741,7 @@ async function runTests(): Promise<void> {
           dependsOnFiles: [],
           imports: [],
           exports: [],
+          businessConstants: [],
         },
       ],
     }
@@ -1896,6 +2024,200 @@ async function runTests(): Promise<void> {
       setPhase2IncrementalCheckRunnerOverride(null)
     }
     console.log('✓ 11. Auditor contractual agnóstico simétrico + checkCommand incremental en Fase 2.3 verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 12. Contratos v2.0 (Calidad Exponencial de Diseños Fase 1 + Fase 2 + Fase 2.3):
+  //     - Completitud funcional Fase 1 (functionalities + dependencyJustifications)
+  //     - Reglas 0-LLM v2.0: MISSING_DATA_ROLE, INCOMPLETE_METHOD_BEHAVIOR,
+  //       MISSING_FAILURE_SEMANTICS, UNCOVERED_PHASE1_FEATURE, UNDECLARED_USED_DATA_ENTITY,
+  //       MISSING_PERSISTENCE_CONTRACT y FORBIDDEN_SOURCE_CODE_IN_SPEC en campos v2.0
+  //     - Proyección de expectedTestScenarios + businessConstants + uiSpecs en parcial `source`
+  // ---------------------------------------------------------------------------
+  {
+    // 12a. Validación de completitud funcional en Fase 1
+    const phase1Issues = validatePhase1ComponentsCompleteness({
+      'Tasks.Core': {
+        id: 'Tasks.Core',
+        name: 'Core de Tareas',
+        description: 'Dominio de tareas',
+        dependsOn: [],
+        status: 'READY',
+        functionalities: [],
+      },
+      'Tasks.Service': {
+        id: 'Tasks.Service',
+        name: 'Servicio de Tareas',
+        description: 'Casos de uso',
+        dependsOn: ['Tasks.Core'],
+        status: 'BLOCKED',
+        functionalities: [
+          {
+            id: 'F1',
+            name: 'Crear tarea',
+            description: 'Valida y crea una nueva tarea.',
+            validations: ['Título no vacío'],
+            dataUsage: [
+              { info: 'Título', howUsed: 'Se recorta y valida longitud', whyRequired: 'Identifica la tarea' },
+            ],
+          },
+        ],
+        dependencyJustifications: [],
+      },
+    })
+    assert.equal(phase1Issues.length, 2, 'Debe detectar funcionalidades ausentes y dependencia sin justificar')
+    assert.ok(phase1Issues.some((m) => m.includes('Tasks.Core') && m.includes('functionalities')))
+    assert.ok(phase1Issues.some((m) => m.includes('Tasks.Service') && m.includes('dependencyJustifications')))
+
+    // 12b. Validación determinista v2.0 en Fase 2.1 / 2.2
+    const phase1Features = [
+      {
+        id: 'F1',
+        name: 'Crear tarea',
+        description: 'Valida y persiste tarea.',
+        validations: ['Título 1..120 chars'],
+        dataUsage: [{ info: 'Título', howUsed: 'trim + validar', whyRequired: 'Nombre visible' }],
+      },
+      {
+        id: 'F2',
+        name: 'Archivar tarea',
+        description: 'Cambia estado a ARCHIVED.',
+        validations: ['Solo si existe'],
+        dataUsage: [{ info: 'ID', howUsed: 'Búsqueda', whyRequired: 'Localizar registro' }],
+      },
+    ]
+
+    const incompleteV2Spec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Tasks.Service',
+      projectId: 'tasks-app',
+      projectRootDir: 'tasks-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: { purpose: 'Gestión de tareas', approachName: 'Modular', invariants: ['Título no vacío'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'tasks-app/src/tasks.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Servicios de tareas',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [{ name: 'MAX_TITLE', valueOrRule: '120', purpose: 'Límite de título' }],
+          exports: [
+            {
+              name: 'TaskRecord',
+              kind: 'interface',
+              dataRole: 'persistence_entity', // Sin storageContract -> WARNING MISSING_PERSISTENCE_CONTRACT
+              signature: 'interface TaskRecord { id: string }',
+              fields: [{ name: 'id', type: 'string', required: true, description: 'ID' }],
+            },
+            {
+              name: 'TaskDto',
+              kind: 'interface',
+              // Sin dataRole -> ERROR MISSING_DATA_ROLE
+              signature: 'interface TaskDto { id: string }',
+              fields: [{ name: 'id', type: 'string', required: true, description: 'ID' }],
+            },
+            {
+              name: 'TaskService',
+              kind: 'class',
+              dataRole: 'service_or_logic',
+              signature: 'class TaskService',
+              methods: [
+                {
+                  name: 'createTask',
+                  params: [{ name: 'title', type: 'string', optional: false }],
+                  returnType: 'TaskDto',
+                  async: false,
+                  implementsFeatures: ['F1'], // F2 queda sin cubrir -> ERROR UNCOVERED_PHASE1_FEATURE
+                  purpose: 'Crea una tarea',
+                  behaviorSteps: ['export const leak = 1'], // Código prohibido -> ERROR FORBIDDEN_SOURCE_CODE_IN_SPEC
+                  usedDataEntities: [{ entityName: 'GhostEntity', role: 'transport_dto', usage: 'read' }], // WARNING UNDECLARED_USED_DATA_ENTITY
+                  validations: ['Título no vacío'],
+                  failureModes: [], // Validations sin failureModes -> ERROR MISSING_FAILURE_SEMANTICS
+                  sideEffects: ['pure'],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+                {
+                  name: 'helper',
+                  params: [],
+                  returnType: 'void',
+                  async: false,
+                  implementsFeatures: [],
+                  behaviorSteps: [], // Falta purpose/steps/features/sideEffects -> ERROR INCOMPLETE_METHOD_BEHAVIOR
+                  usedDataEntities: [],
+                  validations: [],
+                  failureModes: [],
+                  sideEffects: [],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+              ],
+            },
+          ],
+          pairedTestPath: 'tasks-app/tests/tasks.test.ts',
+        },
+        {
+          path: 'tasks-app/tests/tasks.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de TaskService',
+          dependsOnFiles: ['tasks-app/src/tasks.ts'],
+          imports: [
+            {
+              from: 'tasks-app/src/tasks.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Tasks.Service',
+              symbols: [{ name: 'TaskService', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          sutPath: 'tasks-app/src/tasks.ts',
+          testCases: [
+            {
+              id: 'TC-T1',
+              targetSymbol: 'TaskService.createTask',
+              scenario: 'Rechaza título vacío',
+              expectedOutcome: 'Lanza TaskValidationError',
+              category: 'error',
+            },
+          ],
+        },
+      ],
+    }
+
+    const v2Issues = validateComponentSpecLevel1(incompleteV2Spec, {
+      projectRootDir: 'tasks-app',
+      expectedPhase1Features: phase1Features,
+    })
+    const v2Codes = new Set(v2Issues.map((i) => i.code))
+    assert.ok(v2Codes.has('MISSING_DATA_ROLE'), 'Debe exigir dataRole en tipos compuestos')
+    assert.ok(v2Codes.has('INCOMPLETE_METHOD_BEHAVIOR'), 'Debe exigir purpose/behaviorSteps/implementsFeatures/sideEffects')
+    assert.ok(v2Codes.has('MISSING_FAILURE_SEMANTICS'), 'Debe exigir failureModes si hay validations')
+    assert.ok(v2Codes.has('UNCOVERED_PHASE1_FEATURE'), 'Debe exigir cobertura 1:1 de funcionalidades Fase 1 (F2)')
+    assert.ok(v2Codes.has('FORBIDDEN_SOURCE_CODE_IN_SPEC'), 'Debe detectar código fuente en behaviorSteps')
+    assert.ok(v2Codes.has('UNDECLARED_USED_DATA_ENTITY'), 'Debe avisar si usedDataEntities referencia tipo no declarado')
+    assert.ok(v2Codes.has('MISSING_PERSISTENCE_CONTRACT'), 'Debe avisar si persistence_entity carece de storageContract')
+
+    // 12c. Proyección de expectedTestScenarios y businessConstants en parcial `source`
+    const { partialJson: srcPartial, subagentTask: srcTask } = compilePartialFileSpecJson({
+      spec: incompleteV2Spec,
+      file: incompleteV2Spec.files[0],
+      mode: 'create',
+    })
+    assert.equal(srcPartial.expectedTestScenarios.length, 1, 'El parcial source debe recibir escenarios del test emparejado')
+    assert.equal(srcPartial.expectedTestScenarios[0].id, 'TC-T1')
+    assert.equal(srcPartial.businessConstants.length, 1)
+    assert.equal(srcTask.business_constants?.[0]?.name, 'MAX_TITLE')
+    assert.ok(
+      srcTask.expected_test_scenarios?.[0]?.includes('Rechaza título vacío'),
+      'SubagentFileTaskInput para source debe recibir expected_test_scenarios',
+    )
+    console.log('✓ 12. Contratos v2.0 (Fase 1 funcional + reglas 0-LLM Fase 2.2 + proyección source Fase 2.3) verificados.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
