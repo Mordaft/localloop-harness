@@ -1,4 +1,4 @@
-const SW_VERSION = '1797319985264'
+const SW_VERSION = '1797841441358'
 const CACHE_NAME = `localloop-shell-${SW_VERSION}`
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './favicon.svg']
 
@@ -70,13 +70,16 @@ function isStaticRequest(request) {
 
   const pathname = url.pathname.toLowerCase()
 
-  // Excluir explícitamente llamadas a APIs LLM, servidores MCP y servicios dinámicos
+  // Excluir explícitamente llamadas a APIs LLM (locales y cloud), servidores MCP y servicios dinámicos
   if (
     url.hostname === 'api.github.com' ||
     url.hostname === 'api.openai.com' ||
     pathname.includes('/api/') ||
     pathname.includes('/v1/') ||
+    pathname.includes('/v1beta/') ||
     pathname.includes('/v4/') ||
+    pathname.endsWith('/models') ||
+    pathname.includes('/chat/completions') ||
     pathname.includes('/mcp') ||
     pathname.includes('/sse') ||
     pathname.includes('/graphql')

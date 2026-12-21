@@ -1,6 +1,6 @@
-import{g as e,h as t,y as n}from"./index-CPRNcYLe.js";import{ct as r,dt as i,ft as a,gt as o}from"./core-mcp-llm-C0R27E1d.js";import{a as s,n as c,r as l,t as u}from"./shared-Dt5M5ci5.js";var d=``;async function f(f,p){let m=e(),h=await o().catch(()=>i()),g=a(),_=r(),v=[],y=d.trim().toLowerCase();if(y){try{v=await h.search({query:d,limit:60})}catch{v=[]}if(v.length===0)try{v=(await g.listHeaders()).filter(e=>e.title.toLowerCase().includes(y)||e.type.toLowerCase().includes(y)||e.project.toLowerCase().includes(y)||e.tags.some(e=>e.toLowerCase().includes(y))).slice(0,60).map(e=>({header:e,score:1}))}catch{}}else try{v=(await g.listHeaders()).slice(0,60).map(e=>({header:e,score:0}))}catch{v=await h.search({query:``,limit:60}).catch(()=>[])}let b=await _.listAllSummaries().catch(()=>[]);f.innerHTML=`
+import{g as e,h as t,y as n}from"./index-RN7odusm.js";import{_t as r,ft as i,lt as a,pt as o}from"./core-mcp-llm-CI8rgql5.js";import{i as s,n as c,o as l,t as u}from"./shared-CyVNhzq6.js";var d=``;async function f(f,p){let m=e(),h=await r().catch(()=>i()),g=o(),_=a(),v=[],y=d.trim().toLowerCase();if(y){try{v=await h.search({query:d,limit:60})}catch{v=[]}if(v.length===0)try{v=(await g.listHeaders()).filter(e=>e.title.toLowerCase().includes(y)||e.type.toLowerCase().includes(y)||e.project.toLowerCase().includes(y)||e.tags.some(e=>e.toLowerCase().includes(y))).slice(0,60).map(e=>({header:e,score:1}))}catch{}}else try{v=(await g.listHeaders()).slice(0,60).map(e=>({header:e,score:0}))}catch{v=await h.search({query:``,limit:60}).catch(()=>[])}let b=await _.listAllSummaries().catch(()=>[]);f.innerHTML=`
     <div class="flex min-h-screen bg-bg-app text-text-primary">
-      ${l(`memory`)}
+      ${s(`memory`)}
 
       <div class="flex flex-1 flex-col">
         <header class="flex items-center justify-between border-b border-border-default bg-bg-app/85 px-8 py-5 backdrop-blur">
@@ -131,4 +131,4 @@ import{g as e,h as t,y as n}from"./index-CPRNcYLe.js";import{ct as r,dt as i,ft 
         </main>
       </div>
     </div>
-  `,u(p),f.querySelector(`#theme-toggle`)?.addEventListener(`click`,s),f.querySelector(`#refresh-memory-btn`)?.addEventListener(`click`,()=>{p()});let x=f.querySelector(`#memory-search-input`);x?.addEventListener(`change`,()=>{d=x.value.trim(),p()}),x?.addEventListener(`search`,()=>{d=x.value.trim(),p()}),x?.addEventListener(`keydown`,e=>{e.key===`Enter`&&(d=x.value.trim(),p())})}export{f as renderMemoryExplorer};
+  `,u(p),f.querySelector(`#theme-toggle`)?.addEventListener(`click`,l),f.querySelector(`#refresh-memory-btn`)?.addEventListener(`click`,()=>{p()});let x=f.querySelector(`#memory-search-input`);x?.addEventListener(`change`,()=>{d=x.value.trim(),p()}),x?.addEventListener(`search`,()=>{d=x.value.trim(),p()}),x?.addEventListener(`keydown`,e=>{e.key===`Enter`&&(d=x.value.trim(),p())})}export{f as renderMemoryExplorer};
