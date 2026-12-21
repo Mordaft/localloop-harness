@@ -666,10 +666,11 @@ export async function streamChatCompletion(params: {
 
     resetInactivityTimer()
 
-    // No enviar `max_tokens` ni `max_completion_tokens`: los límites de tokens aplican
-    // únicamente a la entrada para evitar truncar código o respuestas válidas del modelo.
-    // Para APIs cloud HTTPS se envían únicamente campos estándar OpenAI Chat Completions,
-    // omitiendo extensiones locales (llama.cpp/vLLM) que provocan HTTP 400 en proveedores cloud.
+    // Para el modelo principal/razonamiento local (`primary` y `!isCloudApi`) se envía
+    // `max_tokens: -1` para solicitar el tamaño máximo de salida soportado por el runtime.
+    // Los límites de tokens configurados aplican únicamente a la entrada, nunca se envía
+    // `max_completion_tokens`, y para APIs cloud HTTPS se envían únicamente campos estándar
+    // OpenAI Chat Completions, omitiendo extensiones locales (llama.cpp/vLLM) que provocan HTTP 400.
     const buildRequestBody = (msgs: ChatMessage[]): Record<string, unknown> => {
       const body: Record<string, unknown> = {
         model: config.model,
@@ -679,6 +680,7 @@ export async function streamChatCompletion(params: {
         stream: true,
         ...(!config.isCloudApi
           ? {
+              ...(config.profile === 'primary' ? { max_tokens: -1 } : {}),
               cache_prompt: true,
               ...(params.promptCacheKey ? { prompt_cache_key: params.promptCacheKey } : {}),
               chat_template_kwargs: {

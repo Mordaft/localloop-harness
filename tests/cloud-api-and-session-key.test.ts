@@ -281,8 +281,18 @@ async function runTests() {
         false,
         'Las APIs cloud HTTPS no deben recibir prompt_cache_key no estándar',
       )
+      assert.strictEqual(
+        'max_tokens' in cloudReq.body,
+        false,
+        'Las APIs cloud HTTPS no deben recibir max_tokens: -1 (extensión local no estándar)',
+      )
 
       assert.strictEqual(codingReq.url, 'http://coder.local:1234/v1/chat/completions')
+      assert.strictEqual(
+        'max_tokens' in codingReq.body,
+        false,
+        'El modelo dedicado de programación no debe enviar max_tokens',
+      )
       assert.strictEqual(
         codingReq.headers['authorization'],
         undefined,

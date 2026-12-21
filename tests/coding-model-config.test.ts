@@ -202,6 +202,8 @@ async function runTests() {
       enableThinking?: boolean
       hasTemperature: boolean
       temperature?: number
+      hasMaxTokens: boolean
+      maxTokens?: number
     }> = []
     let activePrimary = 0
     let maxPrimary = 0
@@ -214,6 +216,7 @@ async function runTests() {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
         model?: string
         temperature?: number
+        max_tokens?: number
         chat_template_kwargs?: { enable_thinking?: boolean }
       }
       recordedCalls.push({
@@ -222,6 +225,8 @@ async function runTests() {
         enableThinking: body.chat_template_kwargs?.enable_thinking,
         hasTemperature: Object.prototype.hasOwnProperty.call(body, 'temperature'),
         temperature: body.temperature,
+        hasMaxTokens: Object.prototype.hasOwnProperty.call(body, 'max_tokens'),
+        maxTokens: body.max_tokens,
       })
 
       const isCoding = url.includes('coder.local')
@@ -289,9 +294,11 @@ async function runTests() {
       assert.ok(primaryCalls.every((c) => c.model === 'primary-architect'))
       assert.ok(primaryCalls.every((c) => c.enableThinking === true), 'El modelo principal debe enviar enable_thinking: true')
       assert.ok(primaryCalls.every((c) => c.temperature === 0.7), 'El modelo principal debe enviar su temperatura independiente (0.7)')
+      assert.ok(primaryCalls.every((c) => c.maxTokens === -1), 'El modelo de razonamiento local debe enviar max_tokens: -1')
       assert.ok(codingCalls.every((c) => c.model === 'local-coder-slm'))
       assert.ok(codingCalls.every((c) => c.enableThinking === false), 'El modelo de programación debe enviar enable_thinking: false por defecto')
       assert.ok(codingCalls.every((c) => c.temperature === 0.15), 'El modelo de programación debe enviar su temperatura independiente (0.15)')
+      assert.ok(codingCalls.every((c) => c.hasMaxTokens === false), 'El modelo dedicado de programación no debe enviar max_tokens')
 
       // Delegación al preset del runtime local (temperature: undefined -> omitir clave en el payload)
       saveLlmConfig({
@@ -381,6 +388,7 @@ async function runTests() {
       assert.ok(recordedCalls[0].url.includes('primary.local'))
       assert.strictEqual(recordedCalls[0].model, 'primary-architect')
       assert.strictEqual(recordedCalls[0].temperature, 0.7)
+      assert.strictEqual(recordedCalls[0].maxTokens, -1)
     } finally {
       globalThis.fetch = originalFetch
     }

@@ -176,7 +176,11 @@ async function runTests() {
           { role: 'user', content: hugeUserContent },
         ],
       })
-      assert.equal('max_tokens' in capturedBody, false, 'No se debe enviar max_tokens al LLM')
+      assert.equal(
+        capturedBody.max_tokens,
+        -1,
+        'El modelo principal/razonamiento local debe enviar max_tokens: -1 para usar el tamaño máximo de salida soportado',
+      )
       assert.equal('max_completion_tokens' in capturedBody, false, 'No se debe enviar max_completion_tokens al LLM')
       const sentMsgs = capturedBody.messages as Array<{ role: string; content: string }>
       assert.ok(sentMsgs[1].content.length < hugeUserContent.length, 'La entrada debe haberse acotado al límite configurado')
