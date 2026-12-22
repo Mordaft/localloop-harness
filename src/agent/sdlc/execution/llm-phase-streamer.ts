@@ -66,6 +66,11 @@ import {
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
 } from '../contracts/technical-spec-schema'
+import {
+  SUBMIT_PHASE1_PLAN_TOOL_NAME,
+  parsePhase1SolutionPlan,
+  validatePhase1SolutionPlan,
+} from '../contracts/phase1-plan-schema'
 
 export const ITERATIVE_QUERY_TOOLS = new Set([
   'search_web_guidance',
@@ -808,6 +813,40 @@ export async function streamLlmPhase(params: {
               results: snapshot.summaryLines,
               message: snapshot.message,
             })
+          } else if (tc.name === SUBMIT_PHASE1_PLAN_TOOL_NAME) {
+            const parsed = parsePhase1SolutionPlan(tc.args)
+            if (!parsed.ok) {
+              toolResultOutput = JSON.stringify({
+                status: 'validation_error',
+                tool: tc.name,
+                errors: parsed.errors,
+                instruction:
+                  'El contrato JSON de Fase 1 incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_phase1_plan.',
+              })
+            } else {
+              const planErrors = validatePhase1SolutionPlan(parsed.data)
+                .filter((i) => i.severity === 'ERROR')
+                .map((i) => `[${i.code}]${i.componentId ? ` (${i.componentId})` : ''} ${i.message}`)
+              toolResultOutput =
+                planErrors.length === 0
+                  ? JSON.stringify({
+                      status: 'accepted',
+                      tool: tc.name,
+                      projectsCount: parsed.data.projects.length,
+                      componentsCount: parsed.data.components.length,
+                      featuresCount: parsed.data.components.reduce(
+                        (acc, c) => acc + c.functionalities.length,
+                        0,
+                      ),
+                    })
+                  : JSON.stringify({
+                      status: 'validation_error',
+                      tool: tc.name,
+                      errors: planErrors,
+                      instruction:
+                        'El contrato JSON de Fase 1 tiene errores de completitud o DAG. Corrige todos los puntos indicados y vuelve a invocar submit_phase1_plan.',
+                    })
+            }
           } else if (tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
             const parsed = parseComponentTechnicalSpec(tc.args)
             toolResultOutput = parsed.ok

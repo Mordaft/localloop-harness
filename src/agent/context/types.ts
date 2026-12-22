@@ -3,6 +3,7 @@ import type {
   ComponentFunctionalitySpec,
   SdlcPhase,
 } from '../sdlc-state'
+import type { Phase1SolutionPlan } from '../sdlc/contracts/phase1-plan-schema'
 
 export const ENGRAM_GLOBAL_PROJECT = 'localloop-global'
 export const ENGRAM_GLOBAL_LESSONS_SCOPE = 'global_lessons'
@@ -59,7 +60,11 @@ export interface GlobalPhase0Anchor {
 
 export interface GlobalPhase1DesignAnchor {
   frozenAt: string
-  /** Secciones estructuradas: hoy se serializan enteras; preparadas para futuro particionado */
+  /** Resumen ejecutivo conciso (2-4 frases) para el bloque cacheado [S4] — nunca prosa extensa */
+  architectureSummary?: string
+  /** Contrato JSON determinista completo de Fase 1 (fuente autoritativa para slices [U3] por componente) */
+  phase1PlanJson?: Phase1SolutionPlan
+  /** Secciones estructuradas de archivo (ya NO se vuelca completa en [S4] para evitar ruido en Fase 2.1) */
   architectureOverview: string
   stackAndConventions: {
     framework: string
@@ -86,6 +91,8 @@ export interface GlobalPhase1DesignAnchor {
   dagSummary: Array<{
     id: string
     name: string
+    module?: string
+    purpose?: string
     targetState: 'DESIRED' | 'TRANSITION'
     dependsOn: string[]
     functionalities?: ComponentFunctionalitySpec[]

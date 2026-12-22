@@ -23,6 +23,10 @@ import {
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
 } from '../sdlc/contracts/technical-spec-schema'
+import {
+  getPhase1PlanToolSpecs,
+  SUBMIT_PHASE1_PLAN_TOOL_NAME,
+} from '../sdlc/contracts/phase1-plan-schema'
 import type { SDLCStateType } from '../sdlc-state'
 import { getSkillDefinition } from './skills-tree'
 import type { EngramContextFilter, SkillDefinition } from './types'
@@ -42,6 +46,7 @@ export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
   read_web_guidance_doc: 'COMMON',
 
   // Planificación (Fase 1)
+  [SUBMIT_PHASE1_PLAN_TOOL_NAME]: 'PLANNING',
   declare_solution_projects: 'PLANNING',
   create_components_dag: 'PLANNING',
 
@@ -169,8 +174,9 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     map.set(subSpec.function.name, subSpec)
   }
 
-  // Herramientas de Contratos JSON Deterministas (Fase 2.1 Diseño Técnico y Fase 2.2 Coordinación)
+  // Herramientas de Contratos JSON Deterministas (Fase 1 Planificación, Fase 2.1 Diseño Técnico y Fase 2.2 Coordinación)
   for (const specTool of [
+    ...getPhase1PlanToolSpecs(),
     ...getPhase2DesignToolSpecs(false),
     ...getPhase2DesignToolSpecs(true),
     ...getPhase2CoordinatorToolSpecs(),

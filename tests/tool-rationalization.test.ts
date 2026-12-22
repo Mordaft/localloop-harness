@@ -49,7 +49,7 @@ async function runToolRationalizationTests(): Promise<void> {
   // 1. Catálogo maestro SDLC purgado y 100% categorizado
   const masterSpecs = getAllMasterToolSpecs()
   const masterNames = Array.from(masterSpecs.keys()).sort()
-  assert.equal(masterNames.length, 18, `Se esperaban 18 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
+  assert.equal(masterNames.length, 19, `Se esperaban 19 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
 
   for (const name of masterNames) {
     assert.ok(
@@ -222,7 +222,7 @@ async function runToolRationalizationTests(): Promise<void> {
 
   // Fase 1: Planificación + Context7 + EA, CERO Tether CLI, CERO web_guidance, CERO fs_*
   const f1 = toolsFor('GovernanceProject_Planner', webReactState)
-  assert.ok(f1.includes('declare_solution_projects') && f1.includes('create_components_dag') && f1.includes('engram_search'))
+  assert.ok(f1.includes('submit_phase1_plan') && f1.includes('declare_solution_projects') && f1.includes('create_components_dag') && f1.includes('engram_search'))
   assert.ok(f1.includes('mcp_context7_query_docs') && f1.includes('mcp_ea_catalog_get_landscape_services'))
   assert.ok(!f1.includes('mcp_tether_session_exec'), 'Fase 1 NO debe recibir Tether CLI')
   assert.ok(!f1.includes('search_web_guidance') && !f1.includes('fs_write_file'), 'Fase 1 NO debe recibir web_guidance ni fs_write_file')

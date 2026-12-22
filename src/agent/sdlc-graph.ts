@@ -134,8 +134,13 @@ const workflow = new StateGraph(SDLCState)
     return END
   })
 
-  // Fase 2.1 Especificación, 2.2 Coordinación Determinista (+ HITL si hay violaciones sin resolver) y 2.3 Construcción
-  .addEdge('phase2_design_component', 'component_scheduler')
+  // Fase 2.1 Especificación (+ pausa HITL si agota validación en modo LLM en vivo), 2.2 Coordinación Determinista y 2.3 Construcción
+  .addConditionalEdges('phase2_design_component', (state) => {
+    if (state.pendingPhase2GatekeeperHitl) {
+      return 'phase2_coordination_hitl'
+    }
+    return 'component_scheduler'
+  })
   .addConditionalEdges('phase2_coordinate_designs', (state) => {
     if (state.pendingPhase2GatekeeperHitl) {
       return 'phase2_coordination_hitl'

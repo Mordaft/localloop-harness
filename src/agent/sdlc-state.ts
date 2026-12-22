@@ -324,6 +324,8 @@ export interface ComponentNode {
   id: string
   name: string
   description: string
+  /** Módulo lógico asignado en Fase 1 (ej. "Módulo B · Capacidad de organización") */
+  module?: string
   /** Catálogo funcional completo definido en Fase 1 (funcionalidades, validaciones y uso de información) */
   functionalities?: ComponentFunctionalitySpec[]
   /** Justificación explícita de cada dependencia en `dependsOn` (por qué se usa y en qué casos) */

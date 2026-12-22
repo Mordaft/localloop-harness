@@ -35,6 +35,7 @@ import type {
   ProjectCodingRulesProfile,
   VerificationRoutingContext,
 } from './types'
+import type { Phase1SolutionPlan } from '../sdlc/contracts/phase1-plan-schema'
 
 export const HARNESS_FIXED_GLOBAL_RULES = `[REGLAS GLOBALES DEL HARNESS LOCALLOOP — GUARDRAILS ESTRICTOS SDLC]
 1. Separación Estricta de Responsabilidades (Cero Código Fuera de Desarrollo):
@@ -170,6 +171,7 @@ export function buildGlobalPhase0Anchor(state: Partial<SDLCStateType>): GlobalPh
  */
 export function buildGlobalPhase1Anchor(params: {
   proposalDraft?: string | null
+  phase1PlanJson?: Phase1SolutionPlan | null
   userHitlDirectives: string
   frameworkConfig: ProjectFrameworkConfig
   scaffold: UniversalProjectScaffold
@@ -180,6 +182,7 @@ export function buildGlobalPhase1Anchor(params: {
 }): GlobalPhase1DesignAnchor {
   const {
     proposalDraft,
+    phase1PlanJson,
     userHitlDirectives,
     frameworkConfig,
     scaffold,
@@ -190,19 +193,32 @@ export function buildGlobalPhase1Anchor(params: {
   } = params
 
   const sortedComps = Object.values(componentsGraph).sort((a, b) => a.id.localeCompare(b.id))
+  const planCompByLower = new Map(
+    (phase1PlanJson?.components || []).map((c) => [c.id.toLowerCase(), c]),
+  )
 
-  const dagSummary = sortedComps.map((c) => ({
-    id: c.id,
-    name: c.name,
-    targetState: (c.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED') as 'DESIRED' | 'TRANSITION',
-    dependsOn: [...(c.dependsOn || [])],
-    ...(c.functionalities && c.functionalities.length > 0
-      ? { functionalities: c.functionalities }
-      : {}),
-    ...(c.dependencyJustifications && c.dependencyJustifications.length > 0
-      ? { dependencyJustifications: c.dependencyJustifications }
-      : {}),
-  }))
+  const dagSummary = sortedComps.map((c) => {
+    const planComp = planCompByLower.get(c.id.toLowerCase())
+    const purpose = (planComp?.purpose || c.description || '').trim()
+    const funcs =
+      planComp?.functionalities && planComp.functionalities.length > 0
+        ? planComp.functionalities
+        : c.functionalities
+    const justs =
+      planComp?.dependencyJustifications && planComp.dependencyJustifications.length > 0
+        ? planComp.dependencyJustifications
+        : c.dependencyJustifications
+    return {
+      id: c.id,
+      name: planComp?.name || c.name,
+      ...(planComp?.module || c.module ? { module: planComp?.module || c.module } : {}),
+      ...(purpose ? { purpose } : {}),
+      targetState: (c.targetState === 'TRANSITION' ? 'TRANSITION' : 'DESIRED') as 'DESIRED' | 'TRANSITION',
+      dependsOn: [...(c.dependsOn || [])],
+      ...(funcs && funcs.length > 0 ? { functionalities: funcs } : {}),
+      ...(justs && justs.length > 0 ? { dependencyJustifications: justs } : {}),
+    }
+  })
 
   const componentBlueprints: Record<string, string> = {}
   for (const c of sortedComps) {
@@ -246,12 +262,21 @@ export function buildGlobalPhase1Anchor(params: {
     .replace(/>\s*⚙️\s*\*\*Pausa de Fase 1[\s\S]*$/i, '')
     .trim()
 
-  const architectureOverview =
-    cleanedDraft ||
+  const fallbackSummary =
     `Solución técnica modular sobre ${frameworkConfig.framework} (${scaffold.runtime}/${scaffold.archetype}) con ${sortedComps.length} componente(s) orquestados mediante DAG Fin-Inicio.`
+
+  const architectureSummary =
+    phase1PlanJson?.architectureSummary?.trim() ||
+    (cleanedDraft && cleanedDraft.length <= 420
+      ? cleanedDraft
+      : fallbackSummary)
+
+  const architectureOverview = cleanedDraft || fallbackSummary
 
   return {
     frozenAt: new Date().toISOString(),
+    architectureSummary,
+    ...(phase1PlanJson ? { phase1PlanJson } : {}),
     architectureOverview,
     stackAndConventions: {
       framework: frameworkConfig.framework || scaffold.frameworkTitle,
@@ -484,8 +509,19 @@ function renderPhase1AnchorSection(anchor: GlobalPhase1DesignAnchor): string {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}@${v}`)
 
+  // Resumen ejecutivo compacto (NUNCA inyectar el Markdown completo de Fase 1 ni las 88 funcionalidades
+  // de todos los componentes en [S4]: el contrato JSON completo del componente activo se inyecta en [U3]).
+  const conciseSummary = (
+    anchor.architectureSummary ||
+    anchor.phase1PlanJson?.architectureSummary ||
+    (anchor.architectureOverview.length <= 420
+      ? anchor.architectureOverview
+      : `${anchor.architectureOverview.slice(0, 380).trim()}...`)
+  ).trim()
+
   const parts: string[] = [
     `[S4: DISEÑO DETALLADO DE ALTO NIVEL APROBADO (FASE 1)]`,
+    `- Resumen Arquitectónico: ${conciseSummary}`,
     `- Marco Tecnológico: ${s.framework} (Runtime: ${s.runtime}, Arquetipo: ${s.archetype}, UI: ${s.hasUI ? 'Sí' : 'No'})`,
     `- Herramientas: Gestor=${s.packageManager || 'nativo'} | Bundler=${s.bundler || 'none'} | TestRunner=${s.testRunner || 'estándar'}`,
     `- Directorios Canónicos: componentes=\`${s.directories.components}/\`, servicios=\`${s.directories.services}/\`, tests=\`${s.directories.tests}/\``,
@@ -494,17 +530,18 @@ function renderPhase1AnchorSection(anchor: GlobalPhase1DesignAnchor): string {
     ...(runtimeDeps.length > 0 ? [`- Dependencias Runtime: ${runtimeDeps.join(', ')}`] : []),
     ...(devDeps.length > 0 ? [`- Dependencias Dev/Test: ${devDeps.join(', ')}`] : []),
     `- Directrices HITL Aprobadas por el Usuario: ${anchor.userHitlDirectives}`,
-    `Topología DAG Fin-Inicio:\n${anchor.dagSummary
-      .map(
-        (d) =>
-          `  - \`${d.id}\` (${d.name}) [${d.targetState}] | dependsOn: ${d.dependsOn.length > 0 ? d.dependsOn.join(', ') : 'ninguno'}`,
-      )
+    `Mapa Global Compacto del DAG Fin-Inicio (el contrato funcional JSON detallado del componente activo se entrega en [U3]):\n${anchor.dagSummary
+      .map((d) => {
+        const purposeText = d.purpose
+          ? ` | Propósito: ${d.purpose.length > 140 ? `${d.purpose.slice(0, 137)}...` : d.purpose}`
+          : ''
+        const featSummary =
+          d.functionalities && d.functionalities.length > 0
+            ? ` | Funcionalidades: ${d.functionalities.map((f) => f.id).join(', ')} (${d.functionalities.length})`
+            : ''
+        return `  - \`${d.id}\` (${d.name}) [${d.targetState}] | dependsOn: ${d.dependsOn.length > 0 ? d.dependsOn.join(', ') : 'ninguno'}${purposeText}${featSummary}`
+      })
       .join('\n')}`,
-    `Blueprints de Componentes:\n${Object.keys(anchor.componentBlueprints)
-      .sort()
-      .map((id) => `  - ${anchor.componentBlueprints[id]}`)
-      .join('\n')}`,
-    `Diseño de Alto Nivel Aprobado:\n${anchor.architectureOverview}`,
   ]
 
   return parts.join('\n')

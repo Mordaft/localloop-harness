@@ -43,14 +43,18 @@ import {
   type SubagentFileTaskInput,
 } from '../execution/subagent-file-worker'
 import {
+  PHASE1_PLAN_JSON_RELATIVE_PATH,
   autoCorrectTestToCodeSpecPaths,
   buildDefaultComponentFixSpec,
   buildDefaultComponentTechnicalSpec,
+  buildPhase1ComponentTaskSlice,
   compilePartialFileSpecJson,
   deriveFileInventoryFromSpec,
+  formatPhase1ComponentTaskSliceMarkdown,
   getPhase2DesignToolSpecs,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
+  parsePhase1SolutionPlan,
   renderComponentSpecToMarkdown,
   renderCoordinationReportToMarkdown,
   renderFixSpecToMarkdown,
@@ -64,6 +68,7 @@ import {
   type ComponentFixSpec,
   type ComponentTechnicalSpec,
   type DesignCoordinationReportJson,
+  type Phase1SolutionPlan,
 } from '../contracts'
 import { resolveLocalloopDocPath } from '../guardrails'
 import {
@@ -797,36 +802,77 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     ? ` VISIBILIDAD ACOTADA AL PROYECTO: este componente pertenece exclusivamente al proyecto "${ownerProject?.name || comp.projectId || scopedProjectRoot}" ubicado en \`${scopedProjectRoot}/\`. Todas las rutas de ficheros de código fuente (\`${baseDir}/\`) y de pruebas unitarias (\`${testDir}/\`) que diseñes DEBEN quedar acotadas dentro de \`${scopedProjectRoot}/\` e incluir explícitamente la extensión adecuada para cada fichero según su tecnología/rol, sin mezclar desarrollos de otros proyectos.`
     : ''
 
-  const phase1FunctionalContractMd =
-    (comp.functionalities && comp.functionalities.length > 0) ||
-    (comp.dependencyJustifications && comp.dependencyJustifications.length > 0)
-      ? [
-          `[CONTRATO FUNCIONAL DE FASE 1 PARA \`${compId}\` — TRADUCCIÓN OBLIGATORIA 1:1 EN FASE 2.1]`,
-          ...(comp.functionalities && comp.functionalities.length > 0
-            ? [
-                `Funcionalidades obligatorias (TODAS deben quedar cubiertas en \`implementsFeatures[]\`):`,
-                ...comp.functionalities.map((f) => {
-                  const vals = f.validations?.length ? ` | Validaciones: ${f.validations.join('; ')}` : ''
-                  const data = f.dataUsage?.length
-                    ? ` | Uso de info: ${f.dataUsage.map((d) => `${d.info} (cómo: ${d.howUsed}; por qué: ${d.whyRequired})`).join('; ')}`
-                    : ''
-                  return `- **${f.id} (${f.name}):** ${f.description}${vals}${data}`
-                }),
-              ]
-            : []),
-          ...(comp.dependencyJustifications && comp.dependencyJustifications.length > 0
-            ? [
-                `Dependencias justificadas en Fase 1 (traducir a \`imports[]\` y \`collaboratorCalls[]\`):`,
-                ...comp.dependencyJustifications.map(
-                  (dj) => `- \`${dj.targetComponentId}\`: por qué=${dj.whyUsed} | casos=${dj.whenUsedCases.join('; ')}`,
-                ),
-              ]
-            : []),
-        ].join('\n')
-      : ''
+  // Resolver el contrato JSON de Fase 1 (desde GlobalPhase1Anchor o disco) y extraer el slice
+  // quirúrgico ÚNICAMENTE para el componente activo `compId` (evitando saturar [S4] con otros componentes).
+  let resolvedPhase1Plan: Phase1SolutionPlan | null = state.globalPhase1Anchor?.phase1PlanJson || null
+  if (!resolvedPhase1Plan) {
+    try {
+      const rawDiskPlan = await readWorkspaceFile(resolveLocalloopDocPath(PHASE1_PLAN_JSON_RELATIVE_PATH))
+      const parsedDiskPlan = parsePhase1SolutionPlan(rawDiskPlan.content)
+      if (parsedDiskPlan.ok) {
+        resolvedPhase1Plan = parsedDiskPlan.data
+      }
+    } catch {
+      // Sin fichero plan-solucion.json en disco (pruebas unitarias o sesiones legacy)
+    }
+  }
+
+  const phase1TaskSlice = buildPhase1ComponentTaskSlice({
+    comp,
+    allComponents: state.componentsGraph || {},
+    phase1Plan: resolvedPhase1Plan,
+  })
+  const expectedPhase1Features =
+    phase1TaskSlice && phase1TaskSlice.functionalities.length > 0
+      ? phase1TaskSlice.functionalities
+      : comp.functionalities
+  const phase1FunctionalContractMd = formatPhase1ComponentTaskSliceMarkdown(phase1TaskSlice)
+
+  const phase21HitlFeedback = ephemeral.phase2DesignHitlFeedback as
+    | {
+        componentId?: string
+        instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
+        generalNotes?: string
+        previousErrors?: string[]
+        previousDraftSpec?: ComponentTechnicalSpec | null
+      }
+    | undefined
+  const activePhase21HitlFeedback =
+    phase21HitlFeedback && phase21HitlFeedback.componentId === compId ? phase21HitlFeedback : undefined
+  const phase21HitlFeedbackMd = activePhase21HitlFeedback
+    ? [
+        `[INSTRUCCIONES HITL FASE 2.1 PARA \`${compId}\` — REINTENTO TRAS ERRORES DE VALIDACIÓN]`,
+        ...(activePhase21HitlFeedback.previousErrors?.length
+          ? [
+              `Errores previos que impidieron validar el contrato:`,
+              ...activePhase21HitlFeedback.previousErrors.map((e) => `- ${e}`),
+            ]
+          : []),
+        ...(activePhase21HitlFeedback.instructionsByConflict?.length
+          ? [
+              `Instrucciones humanas por conflicto:`,
+              ...activePhase21HitlFeedback.instructionsByConflict.map(
+                (h) => `- [${h.conflictId}] (${h.point}): ${h.instruction}`,
+              ),
+            ]
+          : []),
+        ...(activePhase21HitlFeedback.generalNotes
+          ? [`Notas generales HITL: ${activePhase21HitlFeedback.generalNotes}`]
+          : []),
+        ...(activePhase21HitlFeedback.previousDraftSpec
+          ? [
+              `Borrador JSON previo del componente (corrígelo preservando el diseño real):`,
+              '```json',
+              JSON.stringify(activePhase21HitlFeedback.previousDraftSpec),
+              '```',
+            ]
+          : []),
+      ].join('\n\n')
+    : ''
 
   const engramSliceParts = [
     phase1FunctionalContractMd,
+    phase21HitlFeedbackMd,
     isCrossComponentRemediation
       ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
       : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests),
@@ -902,6 +948,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 
   const MAX_SPEC_REPAIR_ATTEMPTS = 2
   let validatedSpecJson: ComponentTechnicalSpec | null = null
+  let lastZodValidSpecJson: ComponentTechnicalSpec | null = null
   let validatedFixSpecJson: ComponentFixSpec | null = null
   let lastValidationErrors: string[] = []
   let lastLlmDesignResult: Awaited<ReturnType<typeof streamLlmPhase>> | null = null
@@ -1021,12 +1068,13 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
         lastValidationErrors = parsedSpec.errors
         continue
       }
+      lastZodValidSpecJson = parsedSpec.data
       const l1Issues = validateComponentSpecLevel1(parsedSpec.data, {
         projectRootDir: scopedProjectRoot || '.',
         sourceDir: baseDir,
         testDir,
         codingRules: ownerCodingRules,
-        expectedPhase1Features: comp.functionalities,
+        expectedPhase1Features,
       })
       const regressionIssues = existingLoadedSpec?.specJson
         ? validateSpecAntiRegression(existingLoadedSpec.specJson, parsedSpec.data)
@@ -1042,6 +1090,98 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
   }
 
   const llmDesign = lastLlmDesignResult!
+
+  // GUARDRAIL ANTI-STUB SILENCIOSO (Fase 2.1 modo LLM en vivo):
+  // Si el LLM en vivo ejecutó (`!llmDesign.usedFallback`) y agotó todos los intentos sin producir
+  // un contrato JSON válido (`!validatedSpecJson` / `!validatedFixSpecJson`), NUNCA sustituir
+  // silenciosamente por `defaultSpecJson` (`execute(input: string)`): exponer los errores exactos
+  // y pausar en HITL (`phase2_coordination_hitl`) manteniendo el componente en `IN_DESIGN`.
+  const liveSpecValidationExhausted =
+    !llmDesign.usedFallback &&
+    (isPhase5Remediation
+      ? !validatedFixSpecJson
+      : !validatedSpecJson && !existingLoadedSpec?.specJson)
+
+  if (liveSpecValidationExhausted) {
+    const errorsList =
+      lastValidationErrors.length > 0
+        ? lastValidationErrors
+        : [`El modelo no invocó \`${requiredToolName}\` con un contrato JSON válido tras ${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s).`]
+    trace('phase2.design.validation_exhausted', {
+      componentId: compId,
+      attemptsUsed: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+      hasZodDraft: Boolean(lastZodValidSpecJson),
+      errors: errorsList,
+    })
+
+    const conflicts: Phase2GatekeeperConflictItem[] = errorsList.slice(0, 12).map((errText, idx) => ({
+      id: `SPEC-L1-${idx + 1}`,
+      point: errText,
+      expectedImpact:
+        'Impide persistir un contrato técnico determinista fiable; se bloquea el fallback genérico para no perder el diseño funcional de Fase 1.',
+    }))
+
+    const pendingDesignHitl: PendingPhase2GatekeeperHitl = {
+      componentId: compId,
+      componentName: comp.name,
+      attemptsUsed: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+      conflicts,
+      summary:
+        `Fase 2.1 agotó ${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s) para \`${compId}\` sin superar la validación determinista (Zod / Nivel 1). ` +
+        `No se ha guardado ningún stub genérico. Revisa los errores, proporciona indicaciones o reintenta Fase 2.1.`,
+      createdAt: new Date().toISOString(),
+    }
+
+    const hitlAlertMsg = {
+      role: 'assistant' as const,
+      content:
+        `### ⚠️ Fase 2.1 (Pausa HITL): Contrato JSON de \`${compId}\` no superó la validación determinista\n\n` +
+        `Se agotaron **${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s)** de \`${requiredToolName}\` sin cumplir las reglas de esquema/Nivel 1. **No se ha sustituido silenciosamente por un stub genérico**.\n\n` +
+        `**Errores detectados (${errorsList.length}):**\n` +
+        errorsList.map((e) => `- ${e}`).join('\n') +
+        `\n\n> ⚙️ **Pausa HITL (Fase 2.1):** Puedes **(1) Reintentar Fase 2.1**, **(2) Dar instrucciones concretas** para corregir estos errores` +
+        (lastZodValidSpecJson
+          ? `, o **(3) Aceptar con deuda técnica** el último borrador real del LLM (se conservará su diseño en lugar de un stub).`
+          : `.`),
+      thought: llmDesign.thought,
+    }
+
+    await emitSDLCProgress(
+      state.sessionId,
+      hitlAlertMsg,
+      `Fase 2.1 pausada (HITL): validación fallida en ${compId} (${errorsList.length} error(es))`,
+      '2_TECHNICAL_DESIGN_GATE',
+      llmDesign.tokenUsage,
+      `${designPhaseLabel} — Pausa HITL`,
+    )
+
+    const updatedComponentsGraph = {
+      ...state.componentsGraph,
+      [compId]: {
+        ...comp,
+        status: 'IN_DESIGN' as const,
+      },
+    }
+
+    return {
+      componentsGraph: updatedComponentsGraph,
+      activeComponentId: compId,
+      phase2CoordinationPending: false,
+      pendingPhase2GatekeeperHitl: pendingDesignHitl,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {
+        ...ephemeral,
+        phase2DesignHitlComponentId: compId,
+        phase2DesignLastErrors: errorsList,
+        phase2DesignLastDraftSpec: lastZodValidSpecJson,
+        phase2DesignSpecFilePath: specFilePath,
+      },
+      messages: [...state.messages, hitlAlertMsg],
+    }
+  }
+
   const effectiveSpecJson: ComponentTechnicalSpec =
     validatedSpecJson || existingLoadedSpec?.specJson || defaultSpecJson
   const effectiveFixSpecJson: ComponentFixSpec | undefined = isPhase5Remediation
@@ -1812,6 +1952,133 @@ export async function node_phase2_coordination_hitl(state: SDLCStateType): Promi
   }
 
   const graph = { ...(state.componentsGraph || {}) }
+  const ephemeral = (state.phaseEphemeralContext as Record<string, any> | undefined) || {}
+  const targetDesignComp = graph[pendingHitl.componentId]
+  const isPhase21DesignHitl =
+    targetDesignComp?.status === 'IN_DESIGN' ||
+    ephemeral.phase2DesignHitlComponentId === pendingHitl.componentId
+
+  if (isPhase21DesignHitl && targetDesignComp) {
+    const compId = targetDesignComp.id
+    const lastDraftSpec = ephemeral.phase2DesignLastDraftSpec as ComponentTechnicalSpec | null | undefined
+    const lastErrors = (ephemeral.phase2DesignLastErrors as string[] | undefined) || []
+
+    if (response.decision === 'accept_with_debt' && lastDraftSpec) {
+      const targetSpecPath =
+        (ephemeral.phase2DesignSpecFilePath as string | undefined) ||
+        resolveComponentSpecFilePath(targetDesignComp, state)
+      try {
+        await writeWorkspaceFileDirect(targetSpecPath, JSON.stringify(lastDraftSpec, null, 2))
+      } catch {
+        // ignore
+      }
+      const debtRecord: TechnicalDebtRecord = {
+        id: `DEBT-SPEC-${Date.now().toString(36).slice(-5).toUpperCase()}`,
+        componentId: compId,
+        title: `Deuda Técnica Aceptada en Contrato Fase 2.1 (${compId})`,
+        description:
+          pendingHitl.conflicts.map((c) => `[${c.id}] ${c.point}`).join('; ') || pendingHitl.summary,
+        riskLevel: 'ALTO',
+        mitigationPlan:
+          response.generalNotes?.trim() ||
+          'Resolver los avisos de validación Nivel 1 en Fase 2.2 o Fase 3.',
+        syncedToMcp: Boolean(state.mcpServerConfig?.connected),
+        createdAt: new Date().toISOString(),
+      }
+      const projectedMd = renderComponentSpecToMarkdown(lastDraftSpec, targetSpecPath)
+      const derivedInventory = deriveFileInventoryFromSpec(lastDraftSpec)
+      graph[compId] = {
+        ...targetDesignComp,
+        status: 'DESIGN_PENDING_APPROVAL',
+        specFilePath: targetSpecPath,
+        fileInventory: derivedInventory,
+      }
+      const acceptMsg = {
+        role: 'assistant' as const,
+        content:
+          `### ✅ Fase 2.1 (HITL): Borrador Real del LLM Aceptado con Deuda Técnica (\`${compId}\`)\n\n` +
+          `- **ID Deuda Técnica:** \`${debtRecord.id}\`\n` +
+          `- **Contrato persistido:** \`${targetSpecPath}\` (${lastDraftSpec.files.length} fichero(s))\n` +
+          `- Continúa hacia el siguiente componente / Fase 2.2.`,
+      }
+      await emitSDLCProgress(
+        state.sessionId,
+        acceptMsg,
+        `Contrato real de ${compId} aceptado con deuda técnica (HITL Fase 2.1)`,
+        '2_TECHNICAL_DESIGN_GATE',
+        undefined,
+        `Fase 2.1: Aceptado con Deuda (${compId})`,
+      )
+      return {
+        componentsGraph: graph,
+        technicalSpecArtifacts: {
+          ...(state.technicalSpecArtifacts || {}),
+          [compId]: {
+            ...(state.technicalSpecArtifacts?.[compId] || {}),
+            componentId: compId,
+            projectId: targetDesignComp.projectId,
+            specFilePath: targetSpecPath,
+            specJson: lastDraftSpec,
+            specMarkdown: projectedMd,
+            fileInventory: derivedInventory,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+        technicalDebtList: [...state.technicalDebtList, debtRecord],
+        activeComponentId: null,
+        phase2CoordinationPending: false,
+        pendingPhase2GatekeeperHitl: null,
+        phase2GatekeeperHitlResponse: null,
+        activeSkill: 'ComponentTechnical_Designer',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        phaseEphemeralContext: {},
+        messages: [...state.messages, acceptMsg],
+      }
+    }
+
+    // Revalidar o proveer instrucciones -> relanzar Fase 2.1 para `compId` con las indicaciones del usuario
+    const retryMsg = {
+      role: 'assistant' as const,
+      content:
+        `### 🔁 Fase 2.1 (HITL): Reintentando Contrato JSON de \`${compId}\`\n\n` +
+        (response.instructionsByConflict?.length
+          ? response.instructionsByConflict
+              .map((h) => `- **${h.conflictId}:** ${h.instruction}`)
+              .join('\n')
+          : response.generalNotes
+            ? `- **Directriz:** ${response.generalNotes}`
+            : `Re-ejecutando Fase 2.1 para \`${compId}\` con los errores previos como guía de corrección.`),
+    }
+    await emitSDLCProgress(
+      state.sessionId,
+      retryMsg,
+      `Relanzando Fase 2.1 para ${compId} (HITL)`,
+      '2_TECHNICAL_DESIGN_GATE',
+      undefined,
+      `Fase 2.1: Reintento HITL (${compId})`,
+    )
+    graph[compId] = { ...targetDesignComp, status: 'IN_DESIGN' }
+    return {
+      componentsGraph: graph,
+      activeComponentId: compId,
+      phase2CoordinationPending: false,
+      pendingPhase2GatekeeperHitl: null,
+      phase2GatekeeperHitlResponse: null,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {
+        phase2DesignHitlFeedback: {
+          componentId: compId,
+          instructionsByConflict: response.instructionsByConflict,
+          generalNotes: response.generalNotes,
+          previousErrors: lastErrors,
+          previousDraftSpec: lastDraftSpec || null,
+        },
+      },
+      messages: [...state.messages, retryMsg],
+    }
+  }
+
   const pendingComps = Object.values(graph).filter((c) => c.status === 'DESIGN_PENDING_APPROVAL')
 
   if (response.decision === 'revalidate') {

@@ -424,15 +424,41 @@ function applyDagEdgesFromMermaid(
   if (!targetBlock) return
 
   // 1. Etiquetas de nodos en el bloque DAG:
-  //    - Si allowNodeInference=false (modo catálogo autoritativo), solo enriquece nombres existentes (NO infiere nodos).
+  //    - Si allowNodeInference=false (modo catálogo autoritativo), mapea alias cortos Mermaid
+  //      como `Boards["WorkBoardApp.Boards"]` hacia su ID canónico del catálogo sin inferir nodos nuevos.
   //    - Si allowNodeInference=true (fallback legacy sin catálogo con '.'), registra nodos del bloque DAG.
+  const aliasToCanonicalId = new Map<string, string>()
+  const resolveMermaidNodeId = (rawToken: string): string => {
+    const clean = rawToken.trim()
+    return aliasToCanonicalId.get(clean.toLowerCase()) || clean
+  }
+
   nodeDefRegex.lastIndex = 0
   let nodeMatch: RegExpExecArray | null
   while ((nodeMatch = nodeDefRegex.exec(targetBlock)) !== null) {
     const cid = nodeMatch[1].trim()
     const label = (nodeMatch[2] || nodeMatch[3] || cid).trim()
     if (MERMAID_RESERVED_KEYWORDS.has(cid)) continue
-    if (!allowNodeInference && !registry.has(cid)) continue
+    if (!allowNodeInference) {
+      const existingById = registry.resolveExistingId(cid)
+      if (existingById) {
+        aliasToCanonicalId.set(cid.toLowerCase(), existingById)
+        registry.add({
+          id: existingById,
+          name: label,
+          description: label,
+          targetState: 'DESIRED',
+          dependsOn: [],
+          status: 'READY',
+        })
+        continue
+      }
+      const existingByLabel = registry.resolveExistingId(label)
+      if (existingByLabel) {
+        aliasToCanonicalId.set(cid.toLowerCase(), existingByLabel)
+      }
+      continue
+    }
     registry.add({
       id: cid,
       name: label,
@@ -447,8 +473,8 @@ function applyDagEdgesFromMermaid(
   edgeRegex.lastIndex = 0
   let edgeMatch: RegExpExecArray | null
   while ((edgeMatch = edgeRegex.exec(targetBlock)) !== null) {
-    const source = edgeMatch[1].trim()
-    const target = edgeMatch[2].trim()
+    const source = resolveMermaidNodeId(edgeMatch[1].trim())
+    const target = resolveMermaidNodeId(edgeMatch[2].trim())
     if (MERMAID_RESERVED_KEYWORDS.has(source) || MERMAID_RESERVED_KEYWORDS.has(target)) {
       continue
     }
