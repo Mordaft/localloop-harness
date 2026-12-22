@@ -823,7 +823,7 @@ export function buildPhase1ComponentTaskSlice(params: {
   comp: ComponentNode
   allComponents?: Record<string, ComponentNode>
   phase1Plan?: Phase1SolutionPlan | null
-}): Phase1ComponentTaskSlice | null {
+}): Phase1ComponentTaskSlice {
   const { comp, allComponents = {}, phase1Plan } = params
   const planComp = phase1Plan?.components.find(
     (c) => c.id.toLowerCase() === comp.id.toLowerCase(),
@@ -845,10 +845,6 @@ export function buildPhase1ComponentTaskSlice(params: {
     planComp?.purpose ||
     comp.description ||
     `Componente ${comp.name}`
-
-  if (functionalities.length === 0 && dependencyJustifications.length === 0 && !planComp) {
-    return null
-  }
 
   const directDependencySummaries = dependsOn.map((depId) => {
     const depPlan = phase1Plan?.components.find((c) => c.id.toLowerCase() === depId.toLowerCase())
@@ -879,7 +875,7 @@ export function formatPhase1ComponentTaskSliceMarkdown(
 ): string {
   if (!slice) return ''
   return [
-    `[CONTRATO JSON DE FASE 1 PARA \`${slice.componentId}\` — TRADUCCIÓN OBLIGATORIA 1:1 EN FASE 2.1]`,
+    `[CONTRATO JSON DE FASE 1 PARA \`${slice.componentId}\` (PRE-CARGADO DESDE \`.localloop/${PHASE1_PLAN_JSON_RELATIVE_PATH}\` — NO NECESITAS RELEERLO CON \`fs_read_file\`)]`,
     `Traduce el 100% de las funcionalidades (\`F1..Fn\`), validaciones, uso de información y dependencias justificadas de este contrato JSON en \`submit_component_spec\`:`,
     '```json',
     JSON.stringify(slice, null, 2),

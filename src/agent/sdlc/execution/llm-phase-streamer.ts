@@ -97,6 +97,7 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
 export const TERMINAL_DECISION_TOOLS = new Set([
   'approve_design',
   'reject_with_redesign',
+  SUBMIT_PHASE1_PLAN_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
 ])
@@ -288,6 +289,13 @@ export async function streamLlmPhase(params: {
   unlimitedSubagentIterations?: boolean
   /** Exige que se ejecute al menos un `sub_agent` antes de cerrar el turno; inyecta recordatorio automático si el modelo agota lecturas o cierra solo con prosa. */
   requireSubagentExecution?: boolean
+  /**
+   * Herramienta terminal obligatoria de contrato JSON (ej. `submit_component_spec` o `submit_fix_spec`).
+   * Permite usar herramientas de consulta/investigación durante `maxToolIterations` (Context7, web_guidance,
+   * engram_search, fs_read_file) y, si se agotan sin invocar esta herramienta, ejecuta automáticamente
+   * 1 ronda final acotada exclusivamente a dicha herramienta en lugar de caer a `_final_synth` en Markdown.
+   */
+  requiredTerminalToolName?: string
   /** Contexto de enriquecimiento automático que la tool `sub_agent` inyecta (reglas [S5], lecciones aprendidas, projectRootDir, timeout). */
   subagentEnrichment?: SubagentEnrichmentContext
   requireLiveLlm?: boolean
@@ -1308,6 +1316,56 @@ export async function streamLlmPhase(params: {
       }
     }
 
+    // Transición determinista de exploración -> entrega de contrato JSON obligatorio:
+    // Si el llamante exigió una herramienta terminal de contrato (ej. `submit_component_spec` / `submit_fix_spec`)
+    // y el modelo consumió las rondas de apoyo (Context7, web_guidance, engram_search, fs_read_file)
+    // sin llegar a invocarla, lanzamos 1 ronda final dedicada exclusivamente a esa herramienta
+    // (en lugar de caer a `_final_synth` en Markdown con toolChoice: 'none').
+    const requiredTerminalToolName = params.requiredTerminalToolName
+    if (
+      requiredTerminalToolName &&
+      !allExecutedToolCalls.some((tc) => tc.name === requiredTerminalToolName)
+    ) {
+      const requiredToolSpec = publishedTools.find(
+        (t) => t.function.name === requiredTerminalToolName,
+      )
+      if (requiredToolSpec) {
+        trace('llm.phase.transition_to_required_contract_tool', {
+          phaseName,
+          requiredTerminalToolName,
+          priorToolCallsCount: allExecutedToolCalls.length,
+        })
+        conversationMessages.push({
+          role: 'user',
+          content: `Has completado las rondas de consulta previa (lectura de ficheros / documentación / memoria). NO realices más búsquedas ni lecturas. Con la información ya recopilada y el contrato pre-cargado en \`[U3]\`, invoca AHORA obligatoriamente \`${requiredTerminalToolName}\` entregando el contrato JSON completo y válido.`,
+        })
+        const contractToolsForFinalTurn = useStableToolCatalog
+          ? publishedTools
+          : [requiredToolSpec]
+        const contractResp = await streamChatCompletion({
+          scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_contract_submit`,
+          modelProfile: requestedModelProfile,
+          promptCacheKey,
+          messages: conversationMessages,
+          tools: contractToolsForFinalTurn,
+          toolChoice: 'auto',
+          signal: callbacks?.signal,
+          requestTimeoutMs: phaseRequestTimeoutMs,
+        })
+        totalPhasePromptTokens += contractResp.promptTokens || 0
+        totalPhaseCompletionTokens += contractResp.completionTokens || 0
+        appendAccumulatedThought(contractResp.thoughtBuffer)
+        if (contractResp.contentBuffer.trim()) {
+          accumulatedContent = contractResp.contentBuffer.trim()
+        }
+        for (const tc of contractResp.toolCalls) {
+          if (tc.name === requiredTerminalToolName) {
+            allExecutedToolCalls.push(tc)
+          }
+        }
+      }
+    }
+
     // Si el LLM agotó las iteraciones llamando a herramientas (ej. Tether, Context7, search_web_guidance,
     // create_components_dag) sin emitir todavía su respuesta final sin tools (solo textos breves de transición
     // tipo "Iniciaré la Fase 1 verificando..."), forzamos una llamada final de síntesis con tools=[] para que
@@ -1322,6 +1380,9 @@ export async function streamLlmPhase(params: {
     const hasTerminalDecisionTool = allExecutedToolCalls.some((tc) =>
       TERMINAL_DECISION_TOOLS.has(tc.name),
     )
+    const isSingleTerminalContractTurn =
+      Boolean(requiredTerminalToolName) ||
+      (publishedTools.length === 1 && TERMINAL_DECISION_TOOLS.has(publishedTools[0].function.name))
     const isBriefValidatorRole = effectiveRoleId === 'EnterpriseArch_Gatekeeper'
     const hasStructuredDocument = isBriefValidatorRole
       ? accumulatedContent.trim().length >= 30
@@ -1334,7 +1395,8 @@ export async function streamLlmPhase(params: {
       (accumulatedContent.trim().length === 0 || exhaustedOnToolsWithoutReport) &&
       allExecutedToolCalls.length > 0 &&
       (!hasWrittenFile || effectiveRoleId === 'Design_Coordinator') &&
-      !hasTerminalDecisionTool
+      !hasTerminalDecisionTool &&
+      !isSingleTerminalContractTurn
     ) {
       conversationMessages.push({
         role: 'user',

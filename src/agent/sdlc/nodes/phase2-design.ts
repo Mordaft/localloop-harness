@@ -886,14 +886,19 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         : '',
   ].filter(Boolean)
 
-  // En Fase 2.1 (solo especificación JSON determinista) NO se exponen herramientas de codificación ni sub-agentes.
-  // Se expone OBLIGATORIAMENTE la tool estructurada `submit_component_spec` (o `submit_fix_spec` en remediación Fase 5).
+  // En Fase 2.1 (diseño técnico de bajo nivel en JSON determinista) conservamos las herramientas
+  // de apoyo de lectura y consulta (`engram_search`, `fs_read_file`, `fs_list_dir`, `search_web_guidance`,
+  // `read_web_guidance_doc` y MCPs del rol como Context7) para resolver dudas reales de APIs, scaffold
+  // o diseños ya persistidos de dependencias sin inventar contratos, junto con la tool obligatoria
+  // `submit_component_spec` (o `submit_fix_spec` en remediación Fase 5). Quedan excluidos sub-agentes,
+  // escritura de código (`fs_write_file`) y `propose_design_options`.
   const specSubmissionTools = getPhase2DesignToolSpecs(isPhase5Remediation)
   const designOnlyTools = resolvedSkill.tools.filter(
     (t) =>
       t.function.name !== SUB_AGENT_TOOL_NAME &&
       t.function.name !== SUB_AGENT_WORKING_TOOL_NAME &&
       t.function.name !== 'fs_write_file' &&
+      t.function.name !== 'propose_design_options' &&
       t.function.name !== SUBMIT_COMPONENT_SPEC_TOOL_NAME &&
       t.function.name !== SUBMIT_FIX_SPEC_TOOL_NAME,
   )
@@ -966,10 +971,10 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       rolePrologue: resolvedSkill.rolePrologue,
       roleAddendum: isPhase5Remediation
         ? `MODO FASE 2.1 — CONTRATO JSON DETERMINISTA DE REMEDIACIÓN (TOOL CALLING OBLIGATORIO):
-1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). NO redactes prosa Markdown extensa ni código fuente.
+1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). El slice JSON de Fase 1 del componente (ruta real en disco: \`.localloop/doc/fase-1-arquitectura/plan-solucion.json\`), el contrato actual en disco y los defectos a remediar YA están pre-cargados en \`[U3]\`. Usa \`fs_read_file\`, \`engram_search\`, \`web_guidance\` o Context7 SOLO si necesitas contrastar un fichero real del scaffold, una API de librería o un contrato no incluido en \`[U3]\`. NO redactes prosa Markdown extensa ni código fuente.
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` entregando el contrato estructurado JSON (\`ComponentFixSpec\`) para los ficheros objetivo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`), preservando todos los contratos y símbolos consumidos.${projectScopeInstruction}`
         : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON v2.0 (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
-1. El usuario YA aprobó el alcance funcional y el DAG en Fase 1. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
+1. El slice JSON completo de Fase 1 para \`${compId}\` (guardado en \`.localloop/doc/fase-1-arquitectura/plan-solucion.json\`), las reglas/scaffolding de Fase 1.5 y los contratos \`.spec.json\` de sus dependencias directas YA están pre-cargados arriba en \`[U3]\` (no hace falta releerlos ni buscar \`phase1_plan.json\`). Utiliza \`engram_search\`, \`search_web_guidance\` / \`read_web_guidance_doc\`, Context7 o \`fs_read_file\` / \`fs_list_dir\` **únicamente** cuando necesites contrastar APIs reales de librerías, ficheros existentes del scaffold o detalles concretos de otros diseños en disco que no aparezcan en \`[U3]\`. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
 2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` traduciendo al 100% las funcionalidades (\`F1..Fn\`), validaciones, uso de información y dependencias justificadas de Fase 1 en un contrato JSON v2.0 completo, telegráfico y verificable:
    - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel" | "entrypoint" | "asset"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`. Usa \`"entrypoint"\` para puntos de entrada raíz sin exports obligatorios y \`"asset"\` para ficheros declarativos/estáticos sin exports. Todo \`source\`/\`types\`/\`barrel\` DEBE declarar \`exports.length > 0\`. Declara \`businessConstants[]\` si el fichero define límites o constantes compartidas con los tests.
    - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` incluido en \`dependsOnFiles[]\` e importado (directamente o vía \`barrel\`) en \`imports[]\`, además de \`testCases[]\` apuntando a \`targetSymbol\` reales (o \`ExportName.methodName\`) de los ficheros importados.
@@ -1021,7 +1026,9 @@ Invoca \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` entregando el contrato técnico JS
       systemPrompt: phase2DesignAssembled.systemPrompt,
       userPrompt: phase2DesignAssembled.userPrompt,
       tools: designOnlyTools,
-      maxToolIterations: 6,
+      includeRoleMcp: true,
+      maxToolIterations: 4,
+      requiredTerminalToolName: requiredToolName,
       unlimitedSubagentIterations: false,
       requireSubagentExecution: false,
       defaultFallback: () => ({

@@ -627,13 +627,18 @@ graph TD
 
     const originalFetch = globalThis.fetch
     let liveCalls = 0
-    globalThis.fetch = (async () => {
+    const phase21PublishedToolLists: string[][] = []
+    const phase21UserPrompts: string[] = []
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       liveCalls++
-      // En cada ronda de tool calling: 1ª llamada emite submit_component_spec, 2ª cierra el turno
-      if (liveCalls % 2 === 1) {
-        return createSseToolCallResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, partialRealLlmSpec)
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ function: { name: string } }>
+        messages?: Array<{ role: string; content: string }>
       }
-      return createSseTextResponse('Contrato emitido.')
+      phase21PublishedToolLists.push((body.tools || []).map((t) => t.function.name))
+      const userMsg = (body.messages || []).find((m) => m.role === 'user')
+      if (userMsg) phase21UserPrompts.push(String(userMsg.content || ''))
+      return createSseToolCallResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, partialRealLlmSpec)
     }) as typeof fetch
 
     try {
@@ -697,6 +702,22 @@ graph TD
       } as unknown as SDLCStateType
 
       const res = await node_phase2_design_component(phase2State)
+
+      // Verificar que Fase 2.1 conserva herramientas de apoyo (fs_read_file, fs_list_dir, engram_search, web_guidance)
+      // junto a submit_component_spec, excluyendo sub_agent/fs_write_file/propose_design_options, e inyecta el slice JSON en [U3]
+      assert.equal(liveCalls, 3, `Cada intento con submit_component_spec directo debe ejecutar 1 sola llamada sin _final_synth (obtenidas: ${liveCalls})`)
+      for (const toolList of phase21PublishedToolLists) {
+        assert.ok(toolList.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME), 'Fase 2.1 debe exponer submit_component_spec')
+        assert.ok(toolList.includes('fs_read_file'), 'Fase 2.1 debe conservar fs_read_file para leer scaffold o diseños en disco')
+        assert.ok(toolList.includes('engram_search'), 'Fase 2.1 debe conservar engram_search')
+        assert.ok(!toolList.includes('fs_write_file') && !toolList.includes('sub_agent') && !toolList.includes('propose_design_options'), 'Fase 2.1 no debe exponer escritura ni sub-agentes')
+      }
+      assert.ok(
+        phase21UserPrompts[0]?.includes('Crear y renombrar tablero') &&
+          phase21UserPrompts[0]?.includes('Mover y reordenar tarjetas') &&
+          phase21UserPrompts[0]?.includes('.localloop/doc/fase-1-arquitectura/plan-solucion.json'),
+        'El prompt [U3] de Fase 2.1 debe inyectar inline el contrato JSON completo de Fase 1 e indicar la ruta exacta precargada',
+      )
 
       assert.ok(res.pendingPhase2GatekeeperHitl, 'Debe pausar en HITL en lugar de sustituir silenciosamente por defaultSpecJson')
       assert.equal(
@@ -765,6 +786,218 @@ graph TD
       assert.ok(!savedDraft.content.includes('WorkBoardAppBoardsService'), 'NUNCA debe persistir el stub genérico')
 
       console.log('✓ Test 5: Anti-fallback silencioso en Fase 2.1 modo LLM en vivo y recuperación HITL verificados.')
+    } finally {
+      globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
+  // 6. Transición determinista exploración -> entrega de contrato JSON tras agotar rondas de lectura (regresión captura fs_read_file 6/6)
+  {
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'reasoning-model',
+    })
+
+    const samplePlan = makeSampleWorkBoardPlan()
+    const { componentsGraph, projects } = phase1PlanToComponentsAndProjects(samplePlan)
+    componentsGraph['WorkBoardApp.Shared'].status = 'IN_DESIGN'
+
+    const validSharedSpec = {
+      schemaVersion: '2.0',
+      componentId: 'WorkBoardApp.Shared',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'COMPONENT_DRIVEN_UI',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Utilidades de IDs únicos y normalización de texto.',
+        approachName: 'Shared Helpers',
+        invariants: ['Nunca se reutiliza un ID emitido.'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/shared/helpers.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Generación de IDs únicos y normalización de texto.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'createUniqueId',
+              kind: 'function',
+              signature: 'function createUniqueId(prefix: string, knownIds: Set<string>): string',
+              description: 'Genera un identificador único evitando colisiones.',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Genera ID irrepetible para cualquier entidad.',
+                behaviorSteps: ['1. Validar prefijo', '2. Generar candidato único', '3. Verificar ausencia en knownIds'],
+                usedDataEntities: [],
+                validations: ['El prefijo no puede estar vacío'],
+                failureModes: [{ condition: 'Prefijo vacío', mechanism: 'throw', errorTypeOrCode: 'Error("EMPTY_PREFIX")' }],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+            {
+              name: 'normalizeText',
+              kind: 'function',
+              signature: 'function normalizeText(raw: string): string',
+              description: 'Recorta espacios y elimina acentos para búsquedas.',
+              functionBehavior: {
+                implementsFeatures: ['F2'],
+                purpose: 'Normaliza texto para comparaciones sin distinción de acentos/mayúsculas.',
+                behaviorSteps: ['1. Recortar espacios', '2. Colapsar espacios internos', '3. Eliminar diacríticos y pasar a minúsculas'],
+                usedDataEntities: [],
+                validations: ['Texto obligatorio tras limpiar'],
+                failureModes: [{ condition: 'Texto vacío tras limpiar', mechanism: 'throw', errorTypeOrCode: 'Error("EMPTY_TEXT")' }],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'work-board-app/tests/shared/helpers.test.ts',
+        },
+        {
+          path: 'work-board-app/tests/shared/helpers.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas unitarias para helpers compartidos.',
+          dependsOnFiles: ['work-board-app/src/shared/helpers.ts'],
+          imports: [
+            {
+              from: 'work-board-app/src/shared/helpers.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Shared',
+              symbols: [
+                { name: 'createUniqueId', typeOnly: false },
+                { name: 'normalizeText', typeOnly: false },
+              ],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          sutPath: 'work-board-app/src/shared/helpers.ts',
+          testCases: [
+            {
+              id: 'TC-1',
+              targetSymbol: 'createUniqueId',
+              scenario: 'Genera ID único sin colisionar',
+              expectedOutcome: 'Devuelve ID con prefijo y no presente en knownIds',
+              category: 'nominal',
+            },
+            {
+              id: 'TC-2',
+              targetSymbol: 'normalizeText',
+              scenario: 'Normaliza acentos y mayúsculas',
+              expectedOutcome: 'Devuelve texto en minúsculas sin acentos',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const originalFetch = globalThis.fetch
+    let callIdx = 0
+    const seenToolsPerCall: string[][] = []
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callIdx++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ function: { name: string } }>
+      }
+      seenToolsPerCall.push((body.tools || []).map((t) => t.function.name))
+      // Rondas 1..4: el modelo agota todas las iteraciones de consulta leyendo ficheros/memoria
+      if (callIdx <= 4) {
+        return createSseToolCallResponse('fs_read_file', { path: 'work-board-app/tsconfig.json' })
+      }
+      // Ronda 5 (transición forzada a entrega de contrato): solo recibe submit_component_spec y lo invoca
+      return createSseToolCallResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, validSharedSpec)
+    }) as typeof fetch
+
+    try {
+      const state = {
+        sessionId: undefined,
+        threadId: 'test-phase21-transition',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        activeSkill: 'ComponentTechnical_Designer',
+        activeComponentId: 'WorkBoardApp.Shared',
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
+        projects,
+        globalPhase1Anchor: buildGlobalPhase1Anchor({
+          phase1PlanJson: samplePlan,
+          userHitlDirectives: 'Aprobado',
+          frameworkConfig: {
+            framework: 'Vanilla TypeScript + Vite',
+            projectStructureSummary: 'work-board-app',
+            setupScriptsGenerated: true,
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            hasUI: true,
+          },
+          scaffold: {
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            frameworkTitle: 'Vanilla TypeScript + Vite',
+            hasUI: true,
+            componentDirectory: 'work-board-app/src',
+            serviceDirectory: 'work-board-app/src',
+            testDirectory: 'work-board-app/tests',
+            fileExtension: 'ts',
+            manifestFiles: [],
+            configFiles: [],
+            skeletonFiles: [],
+            dependencies: { runtime: {}, devOrTest: {} },
+            testing: { unitTestRunner: 'vitest', unitTestDir: 'work-board-app/tests', e2eTestRunner: 'playwright', e2eTestDir: 'e2e' },
+            lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+          },
+          componentsGraph,
+        }),
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph,
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res = await node_phase2_design_component(state)
+      assert.equal(callIdx, 5, 'Tras 4 rondas de consulta debe ejecutar exactamente 1 ronda final de entrega de contrato')
+      assert.deepEqual(
+        seenToolsPerCall[4],
+        [SUBMIT_COMPONENT_SPEC_TOOL_NAME],
+        'La ronda de transición final solo debe exponer submit_component_spec (sin más fs_read_file ni _final_synth Markdown)',
+      )
+      assert.equal(res.pendingPhase2GatekeeperHitl, undefined, 'Al entregar el contrato válido en la transición no debe pausar en HITL')
+      assert.equal(res.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
+      const specPath = resolveLocalloopDocPath(
+        'doc/fase-2-diseno-tecnico/WorkBoardApp.Shared.spec.json',
+        'work-board-app',
+      )
+      const persisted = await readWorkspaceFile(specPath)
+      assert.ok(persisted.content.includes('createUniqueId') && persisted.content.includes('normalizeText'))
+      console.log('✓ Test 6: Transición determinista exploración -> submit_component_spec verificada.')
     } finally {
       globalThis.fetch = originalFetch
       clearVirtualFiles()
