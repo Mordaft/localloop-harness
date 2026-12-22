@@ -1,4 +1,4 @@
-import{_ as e,b as t,g as n,x as r,y as i}from"./index-RN7odusm.js";import{Ut as a,kt as o}from"./core-mcp-llm-CI8rgql5.js";import{S as s}from"./sdlc-nodes-DNTnelEB.js";function c(){let e=document.documentElement.classList.toggle(`dark`);localStorage.setItem(`theme`,e?`dark`:`light`),t(),s(e)}function l(){let e=n();return`
+import{_ as e,b as t,g as n,x as r,y as i}from"./index-CRCWgdTM.js";import{Ut as a,kt as o}from"./core-mcp-llm-BGrkD0vL.js";import{Gt as s}from"./sdlc-execution-CXCnLbv3.js";function c(){let e=document.documentElement.classList.toggle(`dark`);localStorage.setItem(`theme`,e?`dark`:`light`),t(),s(e)}function l(){let e=n();return`
     <button id="lang-toggle" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-card px-2.5 py-2 text-xs font-semibold text-text-secondary transition hover:bg-bg-elevated hover:text-text-primary" title="${e.common.toggleLang}">
       ${i(`globe-alt`,`h-4 w-4 text-primary`)}
       <span>${e.common.langCode}</span>
