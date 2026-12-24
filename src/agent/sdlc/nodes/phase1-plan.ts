@@ -39,6 +39,7 @@ import {
   parsePhase1SolutionPlan,
   phase1PlanToComponentsAndProjects,
   renderPhase1PlanToMarkdown,
+  sanitizeRecoverablePhase1Plan,
   validatePhase1SolutionPlan,
   type Phase1SolutionPlan,
 } from '../contracts'
@@ -645,6 +646,7 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
     })
 
   let validatedPhase1Plan: Phase1SolutionPlan | null = null
+  let lastParsedPhase1Plan: Phase1SolutionPlan | null = null
   let lastPhase1PlanErrors: string[] = []
 
   const applyPhase1ToolCalls = (
@@ -659,6 +661,7 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
           archStandard: state.marketArchStandard,
         })
         if (parsedPlan.ok) {
+          lastParsedPhase1Plan = parsedPlan.data
           const planIssues = validatePhase1SolutionPlan(parsedPlan.data).filter(
             (i) => i.severity === 'ERROR',
           )
@@ -781,6 +784,7 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
     sdlcPhase: '1_STRATEGY_AND_PLAN',
     roleId: 'GovernanceProject_Planner',
     maxToolIterations: 5,
+    requiredTerminalToolName: SUBMIT_PHASE1_PLAN_TOOL_NAME,
     images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
     assembledContext: phase1Assembled,
     systemPrompt: phase1Assembled.systemPrompt,
@@ -837,14 +841,19 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
   // Se ejecuta SIEMPRE en modo LLM en vivo (nunca se omite aunque el modelo no haya llamado a `create_components_dag`),
   // usando exclusivamente herramientas de formalización (sin MCP de investigación) para evitar agotar iteraciones.
   if (!llmPlan.usedFallback && !validatedPhase1Plan) {
-    const completenessIssues = [
-      ...lastPhase1PlanErrors,
-      ...validatePhase1ComponentsCompleteness(componentsGraph),
-    ]
+    // Si ya tenemos un borrador Zod-válido (`lastParsedPhase1Plan`), reportar SOLO sus errores reales
+    // (sin mezclar los errores del componente semilla de Fase 0 en `componentsGraph`).
+    const completenessIssues = lastParsedPhase1Plan
+      ? [...lastPhase1PlanErrors]
+      : [
+          ...lastPhase1PlanErrors,
+          ...validatePhase1ComponentsCompleteness(componentsGraph),
+        ]
     const shouldRetryForContract = completenessIssues.length > 0
     if (shouldRetryForContract) {
       trace('phase1.completeness_retry', {
         issuesCount: completenessIssues.length,
+        hasDraftPlan: Boolean(lastParsedPhase1Plan),
         issues: completenessIssues,
       })
       const formalizationToolNames = new Set([
@@ -855,12 +864,13 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
       const retryTools = resolvedSkill.tools.filter((t) =>
         formalizationToolNames.has(t.function.name),
       )
-      const draftExcerpt =
-        llmPlan.content && llmPlan.content.trim().length > 80
+      const draftExcerpt = lastParsedPhase1Plan
+        ? `\n\nBorrador JSON de Fase 1 que ya emitiste (consérvalo íntegro y corrige únicamente los puntos indicados arriba antes de volver a invocar \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\`):\n\`\`\`json\n${JSON.stringify(lastParsedPhase1Plan).slice(0, 18000)}\n\`\`\``
+        : llmPlan.content && llmPlan.content.trim().length > 80
           ? `\n\nPlanificación en borrador que ya redactaste (formalízala íntegra en \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\` sin perder ninguna funcionalidad ni dependencia):\n${llmPlan.content.slice(0, 14000)}`
           : ''
       const repairDirective =
-        `\n\n⛔ FORMALIZACIÓN OBLIGATORIA FASE 1 (Contrato JSON Determinista): Tu turno anterior no formalizó un contrato JSON completo y válido. Corrige TODOS estos puntos e invoca AHORA \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\` (o \`create_components_dag\` completo):\n` +
+        `\n\n⛔ FORMALIZACIÓN OBLIGATORIA FASE 1 (Contrato JSON Determinista): Tu turno anterior no superó todas las validaciones del contrato JSON. Corrige TODOS estos puntos e invoca AHORA \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\`:\n` +
         completenessIssues.map((i) => `- ${i}`).join('\n') +
         draftExcerpt
       const retryAssembled = buildPhase1Context(repairDirective)
@@ -870,6 +880,7 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
         sdlcPhase: '1_STRATEGY_AND_PLAN',
         roleId: 'GovernanceProject_Planner',
         maxToolIterations: 3,
+        requiredTerminalToolName: SUBMIT_PHASE1_PLAN_TOOL_NAME,
         images: designDoc?.dataUrl ? [{ dataUrl: designDoc.dataUrl, mimeType: designDoc.mimeType }] : undefined,
         assembledContext: retryAssembled,
         systemPrompt: retryAssembled.systemPrompt,
@@ -885,25 +896,60 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
             initiativeTitle,
             archStandard: state.marketArchStandard,
           })
-          if (
-            parsedRetryText.ok &&
-            validatePhase1SolutionPlan(parsedRetryText.data).filter((i) => i.severity === 'ERROR').length === 0
-          ) {
-            validatedPhase1Plan = parsedRetryText.data
-            const converted = phase1PlanToComponentsAndProjects(parsedRetryText.data, componentsGraph)
-            replaceComponentsGraphWithPhase1Authority({
-              componentsGraph,
-              incomingComponents: Object.values(converted.componentsGraph),
-              initialTechnicalDesigns,
-              initialGatekeeperDecisions,
-              marketArchStandard: state.marketArchStandard,
-            })
-            declaredProjects = converted.projects
+          if (parsedRetryText.ok) {
+            lastParsedPhase1Plan = parsedRetryText.data
+            if (
+              validatePhase1SolutionPlan(parsedRetryText.data).filter((i) => i.severity === 'ERROR').length === 0
+            ) {
+              validatedPhase1Plan = parsedRetryText.data
+              const converted = phase1PlanToComponentsAndProjects(parsedRetryText.data, componentsGraph)
+              replaceComponentsGraphWithPhase1Authority({
+                componentsGraph,
+                incomingComponents: Object.values(converted.componentsGraph),
+                initialTechnicalDesigns,
+                initialGatekeeperDecisions,
+                marketArchStandard: state.marketArchStandard,
+              })
+              declaredProjects = converted.projects
+            }
           }
         }
-        if (retryPlan.content && retryPlan.content.trim().length >= 120) {
+        // Solo sustituir `llmPlan` por la prosa de `retryPlan` si realmente es un documento estructurado
+        // (evita que frases breves de transición como "Voy a recongelar el contrato..." sobrescriban ARQUITECTURA_SOLUCION.md)
+        const retryHasStructuredMd =
+          retryPlan.content &&
+          /^#{1,4}\s+/m.test(retryPlan.content) &&
+          retryPlan.content.trim().length >= 400
+        if (retryHasStructuredMd) {
           llmPlan = retryPlan
         }
+      }
+    }
+  }
+
+  // Recuperación segura no destructiva: si el modelo emitió un contrato Zod-válido completo
+  // (`lastParsedPhase1Plan`) pero aún faltaba alguna justificación de dependencia tras los reintentos,
+  // saneamos y conservamos su plan real completo (NUNCA descartarlo para caer al componente semilla de Fase 0).
+  let recoveredPlanNote = ''
+  if (!validatedPhase1Plan && lastParsedPhase1Plan) {
+    const recovered = sanitizeRecoverablePhase1Plan(lastParsedPhase1Plan)
+    const remainingErrors = validatePhase1SolutionPlan(recovered.plan).filter(
+      (i) => i.severity === 'ERROR',
+    )
+    if (remainingErrors.length === 0) {
+      validatedPhase1Plan = recovered.plan
+      const converted = phase1PlanToComponentsAndProjects(recovered.plan, componentsGraph)
+      replaceComponentsGraphWithPhase1Authority({
+        componentsGraph,
+        incomingComponents: Object.values(converted.componentsGraph),
+        initialTechnicalDesigns,
+        initialGatekeeperDecisions,
+        marketArchStandard: state.marketArchStandard,
+      })
+      declaredProjects = converted.projects
+      if (recovered.autoCompletedJustifications > 0) {
+        recoveredPlanNote =
+          `\n\n> ℹ️ **Nota determinista (Fase 1):** Se conservaron íntegros todos los componentes y funcionalidades del contrato JSON y se completaron automáticamente ${recovered.autoCompletedJustifications} justificación(es) de dependencia faltante(s).`
       }
     }
   }
@@ -962,10 +1008,10 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
   // determinísticamente `ARQUITECTURA_SOLUCION.md` desde el JSON (garantizando 100% coherencia
   // entre lo que revisa el usuario en HITL y el contrato que recibirá Fase 2.1).
   const effectiveProposalContent = validatedPhase1Plan
-    ? renderPhase1PlanToMarkdown(validatedPhase1Plan, {
+    ? `${renderPhase1PlanToMarkdown(validatedPhase1Plan, {
         planJsonPath,
         capturedNeedsMd,
-      })
+      })}${recoveredPlanNote}`
     : draftProposalContent
 
   const combinedThought = llmPlan.thought?.trim() || undefined

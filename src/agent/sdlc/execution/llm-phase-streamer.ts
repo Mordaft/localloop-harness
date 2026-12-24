@@ -476,6 +476,7 @@ export async function streamLlmPhase(params: {
   let totalPhasePromptTokens = 0
   let totalPhaseCompletionTokens = 0
   const allExecutedToolCalls: ParsedToolCall[] = []
+  const acceptedTerminalTools = new Set<string>()
   const subagentDeliverables: SubagentComponentDeliverable[] = []
   const collectedSubagentSummaryLines: string[] = []
   let subagentPool: ComponentSubagentPool | null = null
@@ -824,6 +825,7 @@ export async function streamLlmPhase(params: {
           } else if (tc.name === SUBMIT_PHASE1_PLAN_TOOL_NAME) {
             const parsed = parsePhase1SolutionPlan(tc.args)
             if (!parsed.ok) {
+              hasIterativeQueryTool = true
               toolResultOutput = JSON.stringify({
                 status: 'validation_error',
                 tool: tc.name,
@@ -835,58 +837,69 @@ export async function streamLlmPhase(params: {
               const planErrors = validatePhase1SolutionPlan(parsed.data)
                 .filter((i) => i.severity === 'ERROR')
                 .map((i) => `[${i.code}]${i.componentId ? ` (${i.componentId})` : ''} ${i.message}`)
-              toolResultOutput =
-                planErrors.length === 0
-                  ? JSON.stringify({
-                      status: 'accepted',
-                      tool: tc.name,
-                      projectsCount: parsed.data.projects.length,
-                      componentsCount: parsed.data.components.length,
-                      featuresCount: parsed.data.components.reduce(
-                        (acc, c) => acc + c.functionalities.length,
-                        0,
-                      ),
-                    })
-                  : JSON.stringify({
-                      status: 'validation_error',
-                      tool: tc.name,
-                      errors: planErrors,
-                      instruction:
-                        'El contrato JSON de Fase 1 tiene errores de completitud o DAG. Corrige todos los puntos indicados y vuelve a invocar submit_phase1_plan.',
-                    })
+              if (planErrors.length === 0) {
+                acceptedTerminalTools.add(tc.name)
+                toolResultOutput = JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  projectsCount: parsed.data.projects.length,
+                  componentsCount: parsed.data.components.length,
+                  featuresCount: parsed.data.components.reduce(
+                    (acc, c) => acc + c.functionalities.length,
+                    0,
+                  ),
+                })
+              } else {
+                hasIterativeQueryTool = true
+                toolResultOutput = JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: planErrors,
+                  instruction:
+                    'El contrato JSON de Fase 1 tiene errores de completitud o DAG. Corrige todos los puntos indicados y vuelve a invocar submit_phase1_plan.',
+                })
+              }
             }
           } else if (tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
             const parsed = parseComponentTechnicalSpec(tc.args)
-            toolResultOutput = parsed.ok
-              ? JSON.stringify({
-                  status: 'accepted',
-                  tool: tc.name,
-                  componentId: parsed.data.componentId,
-                  filesCount: parsed.data.files.length,
-                })
-              : JSON.stringify({
-                  status: 'validation_error',
-                  tool: tc.name,
-                  errors: parsed.errors,
-                  instruction:
-                    'El contrato JSON incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_component_spec.',
-                })
+            if (parsed.ok) {
+              acceptedTerminalTools.add(tc.name)
+              toolResultOutput = JSON.stringify({
+                status: 'accepted',
+                tool: tc.name,
+                componentId: parsed.data.componentId,
+                filesCount: parsed.data.files.length,
+              })
+            } else {
+              hasIterativeQueryTool = true
+              toolResultOutput = JSON.stringify({
+                status: 'validation_error',
+                tool: tc.name,
+                errors: parsed.errors,
+                instruction:
+                  'El contrato JSON incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_component_spec.',
+              })
+            }
           } else if (tc.name === SUBMIT_FIX_SPEC_TOOL_NAME) {
             const parsed = parseComponentFixSpec(tc.args)
-            toolResultOutput = parsed.ok
-              ? JSON.stringify({
-                  status: 'accepted',
-                  tool: tc.name,
-                  componentId: parsed.data.componentId,
-                  targetFilesCount: parsed.data.targetFiles.length,
-                })
-              : JSON.stringify({
-                  status: 'validation_error',
-                  tool: tc.name,
-                  errors: parsed.errors,
-                  instruction:
-                    'El contrato JSON de remediación incumple el esquema Zod. Corrige los errores y vuelve a invocar submit_fix_spec.',
-                })
+            if (parsed.ok) {
+              acceptedTerminalTools.add(tc.name)
+              toolResultOutput = JSON.stringify({
+                status: 'accepted',
+                tool: tc.name,
+                componentId: parsed.data.componentId,
+                targetFilesCount: parsed.data.targetFiles.length,
+              })
+            } else {
+              hasIterativeQueryTool = true
+              toolResultOutput = JSON.stringify({
+                status: 'validation_error',
+                tool: tc.name,
+                errors: parsed.errors,
+                instruction:
+                  'El contrato JSON de remediación incumple el esquema Zod. Corrige los errores y vuelve a invocar submit_fix_spec.',
+              })
+            }
           } else if (tc.name === PATCH_COMPONENT_SPEC_TOOL_NAME) {
             const targetCompId = String(tc.args.componentId || '').trim()
             const parsed = parseComponentTechnicalSpec(tc.args.spec ?? tc.args, {
@@ -1093,6 +1106,9 @@ export async function streamLlmPhase(params: {
             const mcpTool = mcpReport.registry.get(tc.name)!
             toolResultOutput = await callMcpTool(mcpTool, tc.args, mcpAuthContext)
           } else {
+            if (tc.name === 'approve_design' || tc.name === 'reject_with_redesign') {
+              acceptedTerminalTools.add(tc.name)
+            }
             toolResultOutput = JSON.stringify({ status: 'ok', tool: tc.name, args: tc.args })
           }
 
@@ -1324,7 +1340,7 @@ export async function streamLlmPhase(params: {
     const requiredTerminalToolName = params.requiredTerminalToolName
     if (
       requiredTerminalToolName &&
-      !allExecutedToolCalls.some((tc) => tc.name === requiredTerminalToolName)
+      !acceptedTerminalTools.has(requiredTerminalToolName)
     ) {
       const requiredToolSpec = publishedTools.find(
         (t) => t.function.name === requiredTerminalToolName,
@@ -1361,6 +1377,7 @@ export async function streamLlmPhase(params: {
         for (const tc of contractResp.toolCalls) {
           if (tc.name === requiredTerminalToolName) {
             allExecutedToolCalls.push(tc)
+            acceptedTerminalTools.add(tc.name)
           }
         }
       }
@@ -1377,9 +1394,7 @@ export async function streamLlmPhase(params: {
       allExecutedToolCalls.some((tc) => tc.name === 'fs_write_file') ||
       subagentDeliverables.length > 0 ||
       subagentFiles.length > 0
-    const hasTerminalDecisionTool = allExecutedToolCalls.some((tc) =>
-      TERMINAL_DECISION_TOOLS.has(tc.name),
-    )
+    const hasTerminalDecisionTool = acceptedTerminalTools.size > 0
     const isSingleTerminalContractTurn =
       Boolean(requiredTerminalToolName) ||
       (publishedTools.length === 1 && TERMINAL_DECISION_TOOLS.has(publishedTools[0].function.name))

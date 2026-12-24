@@ -77,6 +77,7 @@ export {
   Phase1ComponentSpecSchema,
   Phase1SolutionPlanSchema,
   parsePhase1SolutionPlan,
+  sanitizeRecoverablePhase1Plan,
   validatePhase1SolutionPlan,
   phase1PlanToComponentsAndProjects,
   buildPhase1SolutionPlanFromState,

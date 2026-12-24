@@ -205,15 +205,22 @@ function normalizeRawPhase1PlanInput(
     const normalizedJusts = rawJusts.map((j) => {
       if (!j || typeof j !== 'object' || Array.isArray(j)) return j
       const jRec = j as Record<string, unknown>
-      const rawCases = Array.isArray(jRec.whenUsedCases)
-        ? jRec.whenUsedCases.map((c) => String(c || '').trim()).filter(Boolean)
-        : typeof jRec.whenUsedCases === 'string' && jRec.whenUsedCases.trim()
-          ? [jRec.whenUsedCases.trim()]
+      const rawCasesField = jRec.whenUsedCases ?? jRec.cases ?? jRec.when ?? jRec.scenarios
+      const rawCases = Array.isArray(rawCasesField)
+        ? rawCasesField.map((c) => String(c || '').trim()).filter(Boolean)
+        : typeof rawCasesField === 'string' && rawCasesField.trim()
+          ? [rawCasesField.trim()]
           : []
+      const targetId = String(
+        jRec.targetComponentId ?? jRec.componentId ?? jRec.target ?? jRec.dependency ?? jRec.id ?? '',
+      ).trim()
+      const whyUsed = String(
+        jRec.whyUsed ?? jRec.reason ?? jRec.why ?? jRec.justification ?? '',
+      ).trim()
       return {
         ...jRec,
-        targetComponentId: String(jRec.targetComponentId || '').trim(),
-        whyUsed: String(jRec.whyUsed || '').trim(),
+        targetComponentId: targetId,
+        whyUsed: whyUsed || (targetId ? `Consume capacidades base de ${targetId}.` : ''),
         whenUsedCases: rawCases.length > 0 ? rawCases : ['Durante el flujo principal del componente.'],
       }
     })
@@ -256,13 +263,87 @@ function normalizeRawPhase1PlanInput(
     }
   })
 
+  const rawSummary =
+    typeof unwrapped.architectureSummary === 'string' && unwrapped.architectureSummary.trim().length >= 5
+      ? unwrapped.architectureSummary.trim()
+      : `Planificación modular de ${normalizedProjects.length || 1} proyecto(s) y ${normalizedComponents.length} componente(s) bajo ${defaults?.archStandard || 'MODULAR_SOLUTION'}.`
+
   return {
     ...(defaults?.initiativeTitle ? { initiativeTitle: defaults.initiativeTitle } : {}),
     ...(defaults?.archStandard ? { archStandard: defaults.archStandard } : {}),
     ...unwrapped,
+    architectureSummary: rawSummary,
     schemaVersion: PHASE1_PLAN_SCHEMA_VERSION,
     projects: normalizedProjects,
     components: normalizedComponents,
+  }
+}
+
+/**
+ * Red de seguridad no destructiva: si un `Phase1SolutionPlan` ya superó Zod con sus proyectos,
+ * componentes y funcionalidades reales pero tras los reintentos aún le falta alguna entrada en
+ * `dependencyJustifications[]` o arrastra alguna dependencia desconocida/auto-referencial,
+ * sanea las referencias y completa únicamente las justificaciones faltantes sin perder el plan real.
+ */
+export function sanitizeRecoverablePhase1Plan(plan: Phase1SolutionPlan): {
+  plan: Phase1SolutionPlan
+  autoCompletedJustifications: number
+} {
+  const canonicalIdByLower = new Map<string, string>()
+  const uniqueComponents: Phase1ComponentSpec[] = []
+  for (const c of plan.components) {
+    const key = c.id.toLowerCase()
+    if (canonicalIdByLower.has(key)) continue
+    canonicalIdByLower.set(key, c.id)
+    uniqueComponents.push(c)
+  }
+
+  let autoCompletedJustifications = 0
+  const cleanedComponents: Phase1ComponentSpec[] = uniqueComponents.map((c) => {
+    const validDeps = Array.from(
+      new Set(
+        c.dependsOn
+          .map((d) => canonicalIdByLower.get(d.toLowerCase()))
+          .filter((d): d is string => typeof d === 'string' && d.toLowerCase() !== c.id.toLowerCase()),
+      ),
+    )
+    const justByTargetLower = new Map<string, Phase1DependencyJustification>()
+    for (const j of c.dependencyJustifications || []) {
+      const canonical = canonicalIdByLower.get(j.targetComponentId.toLowerCase())
+      if (canonical && validDeps.includes(canonical)) {
+        justByTargetLower.set(canonical.toLowerCase(), {
+          ...j,
+          targetComponentId: canonical,
+        })
+      }
+    }
+    const completedJusts: Phase1DependencyJustification[] = validDeps.map((depId) => {
+      const existing = justByTargetLower.get(depId.toLowerCase())
+      if (existing) return existing
+      autoCompletedJustifications++
+      return {
+        targetComponentId: depId,
+        whyUsed: `Consume las capacidades funcionales provistas por ${depId}.`,
+        whenUsedCases: [
+          c.functionalities[0]
+            ? `Durante ${c.functionalities[0].id} (${c.functionalities[0].name}) y operaciones del componente.`
+            : 'Durante el flujo principal del componente.',
+        ],
+      }
+    })
+    return {
+      ...c,
+      dependsOn: validDeps,
+      dependencyJustifications: completedJusts,
+    }
+  })
+
+  return {
+    plan: {
+      ...plan,
+      components: cleanedComponents,
+    },
+    autoCompletedJustifications,
   }
 }
 

@@ -1004,6 +1004,138 @@ graph TD
     }
   }
 
+  // 7. Regresión Prueba 39: validation_error en submit_phase1_plan debe permitir corrección in-loop
+  //    y nunca colapsar al componente semilla de Fase 0 ni a un preámbulo "Voy a recongelar..."
+  {
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'reasoning-model',
+    })
+
+    const incompletePlan = makeSampleWorkBoardPlan()
+    incompletePlan.components[1].dependencyJustifications = [] // falta justificación de WorkBoardApp.Shared
+    const fixedPlan = makeSampleWorkBoardPlan()
+
+    // 7a: Corrección exitosa dentro del mismo turno (iteración 2 lee validation_error y corrige)
+    const originalFetch = globalThis.fetch
+    let p39Calls = 0
+    const receivedToolErrors: string[] = []
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      p39Calls++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>
+      }
+      const toolMsgs = (body.messages || []).filter((m) => m.role === 'tool')
+      for (const tm of toolMsgs) {
+        if (String(tm.content || '').includes('validation_error')) {
+          receivedToolErrors.push(String(tm.content))
+        }
+      }
+      if (p39Calls === 1) {
+        return createSseToolCallResponse(
+          SUBMIT_PHASE1_PLAN_TOOL_NAME,
+          incompletePlan as unknown as Record<string, unknown>,
+        )
+      }
+      return createSseToolCallResponse(
+        SUBMIT_PHASE1_PLAN_TOOL_NAME,
+        fixedPlan as unknown as Record<string, unknown>,
+      )
+    }) as typeof fetch
+
+    try {
+      const seedState = {
+        sessionId: undefined,
+        threadId: 'test-p39-inloop',
+        currentPhase: '1_STRATEGY_AND_PLAN',
+        activeSkill: 'GovernanceProject_Planner',
+        activeComponentId: null,
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: false,
+        phase0Data: {
+          step1: {
+            featureTitle: 'WorkBoardApp',
+            rawBusinessLanguageText: 'PWA Kanban local-first.',
+            needsList: [{ id: 'NEED-1', description: 'Offline', expectedImpact: 'Privacidad' }],
+          },
+          step2: {
+            marketStandard: 'COMPONENT_DRIVEN_UI',
+            currentSituation: { title: 'Manual', description: 'Manual', limitationsOrCapabilities: [] },
+            desiredSituation: { title: 'PWA', description: 'PWA', limitationsOrCapabilities: [] },
+          },
+          step3: {
+            featureComponentMappings: [
+              {
+                componentId: 'WorkBoardApp',
+                name: 'WebApp SPA+PWA',
+                action: 'CREATE' as const,
+                targetState: 'DESIRED' as const,
+                description: 'Semilla Fase 0',
+                dependsOn: [],
+              },
+            ],
+          },
+        },
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph: {},
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res7a = await node_phase1_strategy_and_plan(seedState)
+      assert.equal(p39Calls, 2, 'Debe permitir al LLM leer validation_error y corregir en la iteración 2 del mismo turno')
+      assert.ok(receivedToolErrors.length > 0, 'La iteración 2 debe recibir el mensaje tool con validation_error')
+      assert.ok(res7a.componentsGraph?.['WorkBoardApp.Boards'], 'Debe contener los componentes reales del plan')
+      assert.ok(!res7a.componentsGraph?.['WorkBoardApp'], 'No debe quedar el componente semilla de Fase 0')
+      const md7a = (await readWorkspaceFile(resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md'))).content
+      assert.ok(md7a.includes('F1 · Crear y renombrar tablero'), 'ARQUITECTURA_SOLUCION.md debe proyectar el plan completo')
+
+      // 7b: Incluso si el LLM nunca añade la justificación y responde con una frase "Voy a recongelar...",
+      //     se recupera `lastParsedPhase1Plan` completo en lugar de colapsar a la semilla `WorkBoardApp`.
+      clearVirtualFiles()
+      globalThis.fetch = (async () =>
+        createSseToolCallResponse(
+          SUBMIT_PHASE1_PLAN_TOOL_NAME,
+          incompletePlan as unknown as Record<string, unknown>,
+          'Voy a recongelar el contrato completo corrigiendo todas las dependencyJustifications ausentes y eliminando WorkBoardApp.',
+        )) as typeof fetch
+
+      const res7b = await node_phase1_strategy_and_plan(seedState)
+      assert.ok(res7b.componentsGraph?.['WorkBoardApp.Shared'] && res7b.componentsGraph?.['WorkBoardApp.Boards'], 'Debe recuperar el plan real completo')
+      assert.ok(!res7b.componentsGraph?.['WorkBoardApp'], 'NUNCA debe colapsar al componente semilla WorkBoardApp')
+      assert.equal(
+        res7b.componentsGraph?.['WorkBoardApp.Boards']?.dependencyJustifications?.length,
+        1,
+        'Debe autocompletar la justificación faltante sin perder el plan',
+      )
+      const md7b = (await readWorkspaceFile(resolveLocalloopDocPath('doc/fase-1-arquitectura/ARQUITECTURA_SOLUCION.md'))).content
+      assert.ok(
+        md7b.includes('F1 · Crear y renombrar tablero') && !md7b.startsWith('Voy a recongelar'),
+        'ARQUITECTURA_SOLUCION.md debe proyectar el documento completo y NUNCA quedar reducido a un preámbulo',
+      )
+      console.log('✓ Test 7: Regresión Prueba 39 (corrección in-loop de validation_error y recuperación no destructiva de Fase 1) verificada.')
+    } finally {
+      globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
   console.log('=== Todas las pruebas de Contrato JSON Fase 1, [S4]/[U3] y Anti-Fallback Fase 2.1 pasaron ===')
 }
 
