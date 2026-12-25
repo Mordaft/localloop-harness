@@ -1,4 +1,4 @@
-import{_ as e,b as t,g as n,x as r,y as i}from"./index-d2hSqQe7.js";import{Ut as a,kt as o}from"./core-mcp-llm-BGrkD0vL.js";import{Gt as s}from"./sdlc-execution-JfHo3isK.js";function c(){let e=document.documentElement.classList.toggle(`dark`);localStorage.setItem(`theme`,e?`dark`:`light`),t(),s(e)}function l(){let e=n();return`
+import{_ as e,b as t,g as n,x as r,y as i}from"./index-AGrtaw3b.js";import{Nt as a,qt as o}from"./core-mcp-llm-BSoCQCZ0.js";import{en as s}from"./sdlc-execution-Cyd_5jq5.js";function c(){let e=document.documentElement.classList.toggle(`dark`);localStorage.setItem(`theme`,e?`dark`:`light`),t(),s(e)}function l(){let e=n();return`
     <button id="lang-toggle" class="inline-flex items-center gap-1.5 rounded-lg border border-border-default bg-bg-card px-2.5 py-2 text-xs font-semibold text-text-secondary transition hover:bg-bg-elevated hover:text-text-primary" title="${e.common.toggleLang}">
       ${i(`globe-alt`,`h-4 w-4 text-primary`)}
       <span>${e.common.langCode}</span>
@@ -10,7 +10,7 @@ import{_ as e,b as t,g as n,x as r,y as i}from"./index-d2hSqQe7.js";import{Ut as
       <circle cx="22" cy="34" r="4" fill="rgb(var(--color-accent))"/>
       <circle cx="45.5" cy="34" r="4" fill="rgb(var(--color-primary))"/>
     </svg>
-  `}function f(e){let t=n();return e===a.COMPLETED||e===t.domain.statuses.completed?`bg-accent/15 text-accent border border-accent/30`:e===a.WAITING_APPROVAL||e===t.domain.statuses.waitingApproval?`bg-warning/15 text-warning border border-warning/30`:e===a.BUDGET_EXCEEDED||e===t.domain.statuses.budgetExceeded?`bg-warning/20 text-warning border border-warning/40`:e===a.ERROR||e===t.domain.statuses.error?`bg-red-500/15 text-red-500 border border-red-500/30`:e===a.RUNNING||e===t.domain.statuses.running?`bg-primary/15 text-primary border border-primary/30`:`bg-secondary/15 text-secondary border border-secondary/30`}function p(){let e=o();if(!e.useApiKey||e.apiKey)return``;let t=n();return`
+  `}function f(e){let t=n();return e===o.COMPLETED||e===t.domain.statuses.completed?`bg-accent/15 text-accent border border-accent/30`:e===o.WAITING_APPROVAL||e===t.domain.statuses.waitingApproval?`bg-warning/15 text-warning border border-warning/30`:e===o.BUDGET_EXCEEDED||e===t.domain.statuses.budgetExceeded?`bg-warning/20 text-warning border border-warning/40`:e===o.ERROR||e===t.domain.statuses.error?`bg-red-500/15 text-red-500 border border-red-500/30`:e===o.RUNNING||e===t.domain.statuses.running?`bg-primary/15 text-primary border border-primary/30`:`bg-secondary/15 text-secondary border border-secondary/30`}function p(){let e=a();if(!e.useApiKey||e.apiKey)return``;let t=n();return`
     <div role="alert" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-300">
       <div class="flex items-start gap-2.5 min-w-0">
         <span class="mt-0.5 shrink-0 text-amber-400">${i(`key`,`h-4 w-4`)}</span>
@@ -24,7 +24,7 @@ import{_ as e,b as t,g as n,x as r,y as i}from"./index-d2hSqQe7.js";import{Ut as
         <span>${t.settings.apiKeyBannerAction}</span>
       </a>
     </div>
-  `}function m(e){let t=n(),a=r(),s=o(),c=!(!s.useApiKey||s.apiKey),l=t=>t===e?`flex w-full items-center gap-3 rounded-lg bg-primary/15 px-3 py-2.5 text-left text-sm font-medium text-primary border border-primary/30`:`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-text-secondary transition hover:bg-bg-elevated hover:text-text-primary`;return`
+  `}function m(e){let t=n(),o=r(),s=a(),c=!(!s.useApiKey||s.apiKey),l=t=>t===e?`flex w-full items-center gap-3 rounded-lg bg-primary/15 px-3 py-2.5 text-left text-sm font-medium text-primary border border-primary/30`:`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm text-text-secondary transition hover:bg-bg-elevated hover:text-text-primary`;return`
     <aside class="flex w-64 shrink-0 flex-col justify-between border-r border-border-default bg-bg-sidebar p-4">
       <div>
         <div class="mb-6 flex items-center gap-3 px-2 py-1">
@@ -32,7 +32,7 @@ import{_ as e,b as t,g as n,x as r,y as i}from"./index-d2hSqQe7.js";import{Ut as
             ${d(`h-7 w-7`)}
           </div>
           <div class="min-w-0">
-            <p class="truncate font-display text-sm font-bold tracking-tight text-text-primary">${a.companyName}</p>
+            <p class="truncate font-display text-sm font-bold tracking-tight text-text-primary">${o.companyName}</p>
             <p class="text-[11px] text-text-muted">${t.sidebar.workspace}</p>
           </div>
         </div>
