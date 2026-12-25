@@ -2531,6 +2531,7 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     verifiedDigestsByComponent,
     componentsGraph: graph,
     projects: state.projects,
+    projectCodingRules: state.projectCodingRules,
   })
   for (const cid of relocateRes.correctedComponentIds) {
     specsByComponent[cid] = relocateRes.updatedSpecsByComponent[cid]

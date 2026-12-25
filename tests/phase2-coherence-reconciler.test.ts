@@ -670,7 +670,40 @@ async function runTests() {
     assert.equal(updatedPortabilityFile.imports[0].from, 'work-board-app/src/tags/types.ts')
     assert.ok(updatedPortabilityFile.dependsOnFiles.includes('work-board-app/src/tags/types.ts'))
     assert.ok(!updatedPortabilityFile.dependsOnFiles.includes('work-board-app/src/tags/ports.ts'))
-    console.log('✓ 3. Capa 1 (0 LLM): autoRelocateMovedExportImports reubica imports con símbolo exacto en otro fichero.')
+
+    // Verificar agnosticismo: en un stack sin `import type` (ej. Python/Go/Rust, `requiresExplicitTypeOnlyImports: false`),
+    // autoRelocateMovedExportImports NO debe forzar `typeOnly: true` al reubicar una interface/protocol.
+    const specsNonTs = structuredClone(specs)
+    specsNonTs['WorkBoardApp.Portability'].files[0].imports[0].symbols[0].typeOnly = false
+    const relocNonTs = autoRelocateMovedExportImports({
+      specsByComponent: specsNonTs,
+      componentsGraph: state.componentsGraph,
+      projects: state.projects,
+      projectCodingRules: {
+        'work-board-app': {
+          projectId: 'work-board-app',
+          projectName: 'Python Service',
+          projectRootDir: 'work-board-app',
+          stackTitle: 'Python + FastAPI',
+          analyzedAt: new Date().toISOString(),
+          applicable: true,
+          summary: 'Python 3.12',
+          sourceConfigFiles: ['pyproject.toml'],
+          compilerAndLanguageRules: [],
+          forbiddenPatterns: [],
+          moduleAndImportConventions: [],
+          lintAndQualityRules: [],
+          testingRules: [],
+          requiresExplicitTypeOnlyImports: false,
+        },
+      },
+    })
+    assert.equal(
+      relocNonTs.updatedSpecsByComponent['WorkBoardApp.Portability'].files[0].imports[0].symbols[0].typeOnly,
+      false,
+      'En stacks con requiresExplicitTypeOnlyImports=false no debe forzarse typeOnly=true',
+    )
+    console.log('✓ 3. Capa 1 (0 LLM): autoRelocateMovedExportImports reubica imports con símbolo exacto en otro fichero (agnóstico a stack).')
   }
 
   // ---------------------------------------------------------------------------

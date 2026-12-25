@@ -2525,6 +2525,7 @@ export function autoRelocateMovedExportImports(params: {
   verifiedDigestsByComponent?: Record<string, ComponentInterfaceDigest>
   componentsGraph: Record<string, ComponentNode>
   projects?: ProjectWorkspaceSpec[]
+  projectCodingRules?: Record<string, ProjectCodingRulesProfile>
 }): {
   updatedSpecsByComponent: Record<string, ComponentTechnicalSpec>
   correctedComponentIds: string[]
@@ -2535,6 +2536,7 @@ export function autoRelocateMovedExportImports(params: {
     verifiedDigestsByComponent = {},
     componentsGraph,
     projects = [],
+    projectCodingRules = {},
   } = params
 
   interface LookupEntry {
@@ -2633,6 +2635,11 @@ export function autoRelocateMovedExportImports(params: {
       projects.find((p) => p.componentIds?.includes(compId))
     const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
     const specSourceDir = ownerProject?.sourceDirectory
+    const codingRules =
+      (ownerProject?.projectId ? projectCodingRules[ownerProject.projectId] : undefined) ||
+      (comp?.projectId ? projectCodingRules[comp.projectId] : undefined) ||
+      ownerProject?.codingRules
+    const enforceTypeOnly = codingRules?.requiresExplicitTypeOnlyImports !== false
     const allowedAncestors = dagAncestors.get(compId) || new Set<string>()
 
     // Construir grafo local para evitar introducir ciclos intra-componente al reubicar imports
@@ -2776,7 +2783,9 @@ export function autoRelocateMovedExportImports(params: {
             providerCompId,
             symbol: {
               ...sym,
-              typeOnly: sym.typeOnly || isPureTypeKind(chosen.exportKind),
+              typeOnly: enforceTypeOnly
+                ? sym.typeOnly || isPureTypeKind(chosen.exportKind)
+                : sym.typeOnly,
             },
           })
           relocations.push({

@@ -3,6 +3,8 @@ import type { OpenAiToolSpec } from '../../../llm/llm-client'
 import type {
   ComponentInterfaceDigest,
   ComponentNode,
+  ProjectCodingRulesProfile,
+  ProjectWorkspaceSpec,
   SDLCStateType,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
@@ -136,7 +138,8 @@ export function getPhase2ReconcilerToolSpecs(): OpenAiToolSpec[] {
             },
             typeOnly: {
               type: 'boolean',
-              description: 'true si el símbolo destino es interface/type puro.',
+              description:
+                'true si el símbolo destino es un contrato de solo tipo (interface/type/trait/protocol) y el lenguaje del proyecto exige imports de solo tipo.',
             },
           },
           required: ['consumerComponentId', 'consumerFilePath', 'oldFrom', 'oldSymbol', 'newFrom'],
@@ -148,7 +151,7 @@ export function getPhase2ReconcilerToolSpecs(): OpenAiToolSpec[] {
       function: {
         name: UPSERT_CONTRACT_EXPORT_TOOL_NAME,
         description:
-          'Añade o actualiza quirúrgicamente un símbolo exportado (type, interface, const, function, class) o un método/campo dentro de una clase/interface existente, tanto en un componente PROVEEDOR como en el propio componente, cuando el símbolo es una necesidad legítima sin equivalente existente.',
+          'Añade o actualiza quirúrgicamente un símbolo exportado (type, interface, struct, trait, protocol, record, enum, const, function, class) o un método/campo dentro de un tipo compuesto existente, tanto en un componente PROVEEDOR como en el propio componente, cuando el símbolo es una necesidad legítima sin equivalente existente.',
         parameters: {
           type: 'object',
           properties: {
@@ -168,7 +171,7 @@ export function getPhase2ReconcilerToolSpecs(): OpenAiToolSpec[] {
             parentExportName: {
               type: 'string',
               description:
-                'Nombre de una class/interface ya exportada en targetFilePath cuando solo quieres añadir o actualizar un método o campo suyo.',
+                'Nombre de un símbolo compuesto ya exportado (class/interface/struct/trait/protocol/record) en targetFilePath cuando solo quieres añadir o actualizar un método o campo suyo.',
             },
             methodSpec: {
               type: 'object',
@@ -259,7 +262,37 @@ function findGlobalFile(
   return undefined
 }
 
-function normalizeRawExportForReconciler(raw: Record<string, unknown>): Record<string, unknown> {
+function inferDefaultFeatureId(
+  targetFile: SpecFileContract,
+  targetSpec: ComponentTechnicalSpec,
+  compNode?: ComponentNode,
+): string {
+  for (const exp of targetFile.exports) {
+    const f1 = exp.functionBehavior?.implementsFeatures?.[0]?.trim()
+    if (f1) return f1
+    for (const m of exp.methods || []) {
+      const mf = m.implementsFeatures?.[0]?.trim()
+      if (mf) return mf
+    }
+  }
+  for (const f of targetSpec.files) {
+    for (const exp of f.exports) {
+      const f1 = exp.functionBehavior?.implementsFeatures?.[0]?.trim()
+      if (f1) return f1
+      for (const m of exp.methods || []) {
+        const mf = m.implementsFeatures?.[0]?.trim()
+        if (mf) return mf
+      }
+    }
+  }
+  const graphFeat = compNode?.functionalities?.[0]?.id?.trim()
+  return graphFeat || 'F1'
+}
+
+function normalizeRawExportForReconciler(
+  raw: Record<string, unknown>,
+  defaultFeatureId: string,
+): Record<string, unknown> {
   const unwrapped = deepUnwrapStringifiedJson(raw).value
   const copy: Record<string, unknown> =
     unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)
@@ -278,12 +311,12 @@ function normalizeRawExportForReconciler(raw: Record<string, unknown>): Record<s
     const fb: Record<string, unknown> =
       copy.functionBehavior && typeof copy.functionBehavior === 'object'
         ? { ...(copy.functionBehavior as Record<string, unknown>) }
-        : { purpose: String(copy.description || `Ejecutar ${copy.name || 'función'}`) }
+        : { purpose: String(copy.description || `Ejecutar ${copy.name || 'operación'}`) }
     if (!fb.purpose || typeof fb.purpose !== 'string') {
-      fb.purpose = String(copy.description || `Ejecutar ${copy.name || 'función'}`)
+      fb.purpose = String(copy.description || `Ejecutar ${copy.name || 'operación'}`)
     }
     if (!Array.isArray(fb.implementsFeatures) || fb.implementsFeatures.length === 0) {
-      fb.implementsFeatures = ['F1']
+      fb.implementsFeatures = [defaultFeatureId]
     }
     if (!Array.isArray(fb.behaviorSteps) || fb.behaviorSteps.length === 0) {
       fb.behaviorSteps = [String(fb.purpose)]
@@ -296,7 +329,7 @@ function normalizeRawExportForReconciler(raw: Record<string, unknown>): Record<s
         {
           condition: 'Entrada inválida o fuera de contrato',
           mechanism: 'throw',
-          errorTypeOrCode: 'Error',
+          errorTypeOrCode: 'INVALID_CONTRACT_INPUT',
         },
       ]
     }
@@ -308,7 +341,10 @@ function normalizeRawExportForReconciler(raw: Record<string, unknown>): Record<s
   return copy
 }
 
-function normalizeRawMethodForReconciler(raw: Record<string, unknown>): Record<string, unknown> {
+function normalizeRawMethodForReconciler(
+  raw: Record<string, unknown>,
+  defaultFeatureId: string,
+): Record<string, unknown> {
   const unwrapped = deepUnwrapStringifiedJson(raw).value
   const copy: Record<string, unknown> =
     unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)
@@ -317,13 +353,13 @@ function normalizeRawMethodForReconciler(raw: Record<string, unknown>): Record<s
   if (!Array.isArray(copy.params)) copy.params = []
   if (!copy.returnType || typeof copy.returnType !== 'string') copy.returnType = 'void'
   if (!copy.purpose || typeof copy.purpose !== 'string') {
-    copy.purpose = `Ejecutar ${copy.name || 'método'}`
+    copy.purpose = `Ejecutar ${copy.name || 'operación'}`
   }
   if (!Array.isArray(copy.implementsFeatures) || copy.implementsFeatures.length === 0) {
-    copy.implementsFeatures = ['F1']
+    copy.implementsFeatures = [defaultFeatureId]
   }
   if (!Array.isArray(copy.behaviorSteps) || copy.behaviorSteps.length === 0) {
-    copy.behaviorSteps = [String(copy.purpose || `Ejecutar ${copy.name || 'método'}`)]
+    copy.behaviorSteps = [String(copy.purpose)]
   }
   if (!Array.isArray(copy.validations) || copy.validations.length === 0) {
     copy.validations = ['Parámetros validados conforme a la firma del contrato']
@@ -333,7 +369,7 @@ function normalizeRawMethodForReconciler(raw: Record<string, unknown>): Record<s
       {
         condition: 'Estado o parámetros inválidos',
         mechanism: 'throw',
-        errorTypeOrCode: 'Error',
+        errorTypeOrCode: 'INVALID_CONTRACT_INPUT',
       },
     ]
   }
@@ -350,11 +386,32 @@ function normalizeRawMethodForReconciler(raw: Record<string, unknown>): Record<s
 export function applyReconcilerToolOperation(params: {
   workingSpecs: Record<string, ComponentTechnicalSpec>
   componentsGraph: Record<string, ComponentNode>
+  projects?: ProjectWorkspaceSpec[]
+  projectCodingRules?: Record<string, ProjectCodingRulesProfile>
   toolName: string
   args: Record<string, unknown>
 }): { ok: boolean; message: string; mutatedComponentIds?: string[] } {
-  const { workingSpecs, componentsGraph, toolName, args } = params
+  const {
+    workingSpecs,
+    componentsGraph,
+    projects = [],
+    projectCodingRules = {},
+    toolName,
+    args,
+  } = params
   const dagAncestors = buildTransitiveDagAncestors(componentsGraph)
+
+  const resolveEnforceTypeOnly = (compId: string, spec: ComponentTechnicalSpec): boolean => {
+    const comp = componentsGraph[compId]
+    const ownerProject =
+      projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
+      projects.find((p) => p.componentIds?.includes(compId))
+    const codingRules =
+      (ownerProject?.projectId ? projectCodingRules[ownerProject.projectId] : undefined) ||
+      (comp?.projectId ? projectCodingRules[comp.projectId] : undefined) ||
+      ownerProject?.codingRules
+    return codingRules?.requiresExplicitTypeOnlyImports !== false
+  }
 
   if (toolName === REMAP_CONTRACT_IMPORT_TOOL_NAME) {
     const consumerCompId = String(args.consumerComponentId || '').trim()
@@ -434,10 +491,13 @@ export function applyReconcilerToolOperation(params: {
       }
     }
 
+    const enforceTypeOnly = resolveEnforceTypeOnly(consumerCompId, consumerSpec)
     const resolvedTypeOnly =
       explicitTypeOnly !== undefined
         ? explicitTypeOnly
-        : prevTypeOnly || isPureTypeKind(targetExport.kind)
+        : enforceTypeOnly
+          ? prevTypeOnly || isPureTypeKind(targetExport.kind)
+          : prevTypeOnly
     const newFromKey = normKey(targetInfo.file.path)
     const existingNewImp = nextImports.find(
       (i) => i.sourceType === 'internal_file' && normKey(i.from) === newFromKey,
@@ -523,9 +583,15 @@ export function applyReconcilerToolOperation(params: {
             .join(', ')}].`,
         }
       }
+      const defaultFeatureId = inferDefaultFeatureId(
+        targetFile,
+        targetSpec,
+        componentsGraph[targetCompId],
+      )
       if (args.methodSpec && typeof args.methodSpec === 'object') {
         const normalizedMethod = normalizeRawMethodForReconciler(
           args.methodSpec as Record<string, unknown>,
+          defaultFeatureId,
         )
         const parsedMethod = SpecMethodSchema.safeParse(normalizedMethod)
         if (!parsedMethod.success) {
@@ -569,8 +635,14 @@ export function applyReconcilerToolOperation(params: {
     }
 
     if (args.exportSpec && typeof args.exportSpec === 'object') {
+      const defaultFeatureId = inferDefaultFeatureId(
+        targetFile,
+        targetSpec,
+        componentsGraph[targetCompId],
+      )
       const normalizedExp = normalizeRawExportForReconciler(
         args.exportSpec as Record<string, unknown>,
+        defaultFeatureId,
       )
       const parsedExp = SpecExportSchema.safeParse(normalizedExp)
       if (!parsedExp.success) {
@@ -797,8 +869,8 @@ export function buildReconcilerPromptForComponent(params: {
     `[RECONCILIACIÓN QUIRÚRGICA DE CONTRATOS JSON — COMPONENTE \`${componentId}\` (${cappedIssues.length} error(es))]`,
     `Tu ÚNICA tarea es resolver estos errores de coherencia determinista aplicando parches atómicos y mínimos sin reescribir contratos sanos.`,
     `### Reglas de decisión (en orden de prioridad):`,
-    `1. **Equivalente ya existente (preferido):** si el proveedor (o el propio componente) ya expone un símbolo equivalente con nombre parecido (ej. \`FeedbackTone\` en lugar de \`ToastTone\`) o en otro fichero real del catálogo \`availableFiles\`, invoca \`${REMAP_CONTRACT_IMPORT_TOOL_NAME}\`.`,
-    `2. **Capacidad legítima ausente en proveedor o clase local:** si el símbolo o método NO tiene equivalente y el consumidor realmente lo requiere (ej. un helper de tokens en \`DesignSystem\` o un método olvidado en una clase de servicio), invoca \`${UPSERT_CONTRACT_EXPORT_TOOL_NAME}\` sobre el fichero real correspondiente (puede ser del componente proveedor o del propio \`${componentId}\`). Si el consumidor importaba una ruta inexistente, añade el export en un fichero real del proveedor y luego usa \`${REMAP_CONTRACT_IMPORT_TOOL_NAME}\` para apuntar a él.`,
+    `1. **Equivalente ya existente (preferido):** si el proveedor (o el propio componente) ya expone un símbolo equivalente con nombre parecido (p. ej. distinto prefijo o alias pero idéntica semántica) o en otro fichero real del catálogo \`availableFiles\`, invoca \`${REMAP_CONTRACT_IMPORT_TOOL_NAME}\`.`,
+    `2. **Capacidad legítima ausente en proveedor o tipo compuesto local:** si el símbolo o miembro NO tiene equivalente y el consumidor realmente lo requiere (p. ej. una operación o contrato público compartido en el módulo proveedor, o un miembro omitido en una entidad/servicio local), invoca \`${UPSERT_CONTRACT_EXPORT_TOOL_NAME}\` sobre el fichero real correspondiente (puede ser del componente proveedor o del propio \`${componentId}\`). Si el consumidor importaba una ruta inexistente, añade el export en un fichero real del proveedor y luego usa \`${REMAP_CONTRACT_IMPORT_TOOL_NAME}\` para apuntar a él.`,
     `3. **Limpieza / test desalineado:** si un import/dependencia es muerto o un test apunta a un símbolo inexistente cuyo equivalente ya existe, usa \`${PATCH_CONTRACT_FILE_REF_TOOL_NAME}\`.`,
     `4. Cuando termines los parches necesarios, invoca \`${FINISH_RECONCILIATION_TOOL_NAME}\`.`,
     `### Errores detectados:`,
@@ -909,6 +981,8 @@ export async function reconcileCoherenceIssuesWithSubagent(params: {
       const res = applyReconcilerToolOperation({
         workingSpecs: candidateSpecs,
         componentsGraph: graph,
+        projects: state.projects,
+        projectCodingRules: state.projectCodingRules,
         toolName,
         args,
       })
