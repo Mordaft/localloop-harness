@@ -2694,15 +2694,30 @@ async function renderWorkspaceScreenImpl(
                     expectedImpact: 'Riesgo de desalineación arquitectónica o integración en Fase 3.',
                   },
                 ]
+          const isPhase21DesignHitl =
+            pendingPhase2Hitl?.origin === 'phase2_1_design' ||
+            conflicts.some((c) => c.id.startsWith('SPEC-L1-'))
+          const canAcceptWithDebt =
+            !isPhase21DesignHitl || pendingPhase2Hitl?.hasRecoverableDraft !== false
+          const hitlCardTitle = isPhase21DesignHitl
+            ? 'Validación de Contrato Técnico (Fase 2.1 - HITL)'
+            : 'Decisión Gatekeeper de Arquitectura (Fase 2.2 - HITL)'
+          const hitlCardSubtitle = isPhase21DesignHitl
+            ? `El contrato JSON técnico de <code class="font-mono text-text-primary">${escapeHtml(hitlCompName)}</code> (<code class="font-mono">${escapeHtml(hitlCompId)}</code>) mantiene ${conflicts.length} error(es) deterministas tras ${pendingPhase2Hitl?.attemptsUsed || 3} intentos.`
+            : `El diseño técnico de <code class="font-mono text-text-primary">${escapeHtml(hitlCompName)}</code> (<code class="font-mono">${escapeHtml(hitlCompId)}</code>) mantiene ${conflicts.length} punto(s) sin cumplir tras ${pendingPhase2Hitl?.attemptsUsed || 2} validaciones.`
+          const revalidateBtnLabel = isPhase21DesignHitl ? 'Reintentar Fase 2.1' : 'Re-validar Fase 2.2'
+          const revalidateBtnTitle = isPhase21DesignHitl
+            ? 'Vuelve a ejecutar el diseño técnico de Fase 2.1 para este componente'
+            : 'Vuelve a ejecutar la validación determinista de Fase 2.2 leyendo los .spec.json actuales en disco'
           return `
-                  <div id="hitl-phase2-gatekeeper-card" data-component-id="${escapeHtmlAttr(hitlCompId)}" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
+                  <div id="hitl-phase2-gatekeeper-card" data-component-id="${escapeHtmlAttr(hitlCompId)}" data-hitl-origin="${isPhase21DesignHitl ? 'phase2_1_design' : 'phase2_2_coordination'}" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
                     <div class="flex items-center gap-3">
                       <div class="text-amber-400">
                         ${heroIcon('exclamation-triangle', 'h-5 w-5')}
                       </div>
                       <div>
-                        <h3 class="font-display text-sm font-bold text-text-primary">Decisión Gatekeeper de Arquitectura (Fase 2.2 - HITL)</h3>
-                        <p class="text-xs text-text-muted mt-0.5">El diseño técnico de <code class="font-mono text-text-primary">${escapeHtml(hitlCompName)}</code> (<code class="font-mono">${escapeHtml(hitlCompId)}</code>) mantiene ${conflicts.length} punto(s) sin cumplir tras ${pendingPhase2Hitl?.attemptsUsed || 2} validaciones.</p>
+                        <h3 class="font-display text-sm font-bold text-text-primary">${hitlCardTitle}</h3>
+                        <p class="text-xs text-text-muted mt-0.5">${hitlCardSubtitle}</p>
                       </div>
                     </div>
 
@@ -2746,15 +2761,19 @@ async function renderWorkspaceScreenImpl(
                         <span>${i18n.common.restartFromScratch}</span>
                       </button>
                       <div class="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
-                        <button id="hitl-phase2-revalidate-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition shadow-sm" title="Vuelve a ejecutar la validación determinista de Fase 2.2 leyendo los .spec.json actuales en disco">
+                        <button id="hitl-phase2-revalidate-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition shadow-sm" title="${escapeHtmlAttr(revalidateBtnTitle)}">
                           ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
-                          <span>Re-validar Fase 2.2</span>
+                          <span>${revalidateBtnLabel}</span>
                         </button>
-                        <button id="hitl-phase2-accept-debt-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
+                        ${
+                          canAcceptWithDebt
+                            ? `<button id="hitl-phase2-accept-debt-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 transition shadow-sm">
                           <span>1) Anotar Deuda Técnica y Aceptar</span>
-                        </button>
+                        </button>`
+                            : ''
+                        }
                         <button id="hitl-phase2-send-instructions-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl border border-primary/50 bg-primary/15 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition shadow-sm">
-                          <span>2) Enviar Instrucciones a Fase 2.1</span>
+                          <span>${canAcceptWithDebt ? '2) Enviar Instrucciones a Fase 2.1' : 'Enviar Instrucciones a Fase 2.1'}</span>
                         </button>
                       </div>
                     </div>
@@ -3862,6 +3881,7 @@ async function renderWorkspaceScreenImpl(
     const formatted = formatPhase2GatekeeperHitlSubmission({
       decision: 'revalidate',
       componentId: compId,
+      origin: pendingPhase2Hitl?.origin,
       generalNotes: notesVal || undefined,
     })
     await dispatchHumanTurnAndRun(formatted)

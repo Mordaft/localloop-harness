@@ -97,6 +97,8 @@ export const SKILL_TREE: SkillBranch[] = [
           'search_web_guidance',
           'read_web_guidance_doc',
           'submit_component_spec',
+          'upsert_component_file_spec',
+          'finalize_component_spec',
           'submit_fix_spec',
           'propose_design_options',
           'sub_agent',
@@ -107,7 +109,7 @@ export const SKILL_TREE: SkillBranch[] = [
           tags: ['contracts', 'interfaces', 'local_scope', 'technical_spec'],
         }),
         buildSystemPrompt: (state) =>
-          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`) y traduciendo al 100% las funcionalidades, validaciones, uso de información y dependencias justificadas de Fase 1 (\`[S4]\`). GUARDRAIL ESTRICTO (0 CÓDIGO): NO escribas ni pegues código fuente ejecutable ni prosa Markdown extensa. En Fase 2.1 emites OBLIGATORIAMENTE el contrato JSON determinista v2.0 invocando \`submit_component_spec\` (o \`submit_fix_spec\` en remediaciones de Fase 5): clasificando cada tipo/interfaz con su \`dataRole\` (\`domain_entity\`, \`persistence_entity\`, \`transport_dto\`, \`presentation_view_model\`, \`value_object\`, \`service_or_logic\`, \`error_type\`, \`config_or_constant\`), describiendo cada método/función con \`implementsFeatures\`, \`purpose\`, \`behaviorSteps\`, \`usedDataEntities\`, \`validations\`, \`failureModes\`, \`sideEffects\`, \`mappingRules\` y \`collaboratorCalls\`. En Fase 2.3 el compilador determinista genera \`[file].partial.spec.json\` y despacha los sub-agentes por fichero sin contaminar las especificaciones.`,
+          `[SKILL: ComponentTechnical_Designer] Estás ejecutando la Fase 2 del componente ${state.activeComponentId} sobre la estructura base verificada en Fase 1.5, respetando estrictamente las directrices arquitectónicas de Fase 0 (\`[S3]\`) y traduciendo al 100% las funcionalidades, validaciones, uso de información y dependencias justificadas de Fase 1 (\`[S4]\`). GUARDRAIL ESTRICTO (0 CÓDIGO): NO escribas ni pegues código fuente ejecutable ni prosa Markdown extensa. En Fase 2.1 entregas OBLIGATORIAMENTE el contrato JSON determinista v2.0 de forma incremental por lotes de 1–3 ficheros invocando \`upsert_component_file_spec\` y cerrando con \`finalize_component_spec\` (o \`submit_component_spec\` solo si el componente tiene 1–2 ficheros; \`submit_fix_spec\` en remediaciones de Fase 5): clasificando cada tipo/interfaz con su \`dataRole\` (\`domain_entity\`, \`persistence_entity\`, \`transport_dto\`, \`presentation_view_model\`, \`value_object\`, \`service_or_logic\`, \`error_type\`, \`config_or_constant\`), describiendo cada método/función con \`implementsFeatures\`, \`purpose\`, \`behaviorSteps\`, \`usedDataEntities\`, \`validations\`, \`failureModes\`, \`sideEffects\`, \`mappingRules\` y \`collaboratorCalls\`. En Fase 2.3 el compilador determinista genera \`[file].partial.spec.json\` y despacha los sub-agentes por fichero sin contaminar las especificaciones.`,
       },
       {
         id: 'Design_Coordinator',

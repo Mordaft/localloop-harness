@@ -33,6 +33,7 @@ import {
   stripMarkdownCodeFences,
 } from '../sandbox/browser-sandbox'
 import { executeSandboxedJs } from '../sandbox/code-runner'
+import { deepUnwrapStringifiedJson, repairJsonString } from '../agent/sdlc/contracts/json-repair'
 
 interface RawToolCallDelta {
   index?: number
@@ -287,15 +288,19 @@ export function safeParseJsonObject(raw: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(trimmed) as unknown
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
+      return deepUnwrapStringifiedJson(parsed as Record<string, unknown>).value
     }
   } catch {
+    const repaired = repairJsonString(trimmed)
+    if (repaired.ok && repaired.value && typeof repaired.value === 'object' && !Array.isArray(repaired.value)) {
+      return deepUnwrapStringifiedJson(repaired.value as Record<string, unknown>).value
+    }
     const objects = completeJsonObjects(trimmed)
     for (const candidate of objects) {
       try {
         const parsed = JSON.parse(candidate) as unknown
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>
+          return deepUnwrapStringifiedJson(parsed as Record<string, unknown>).value
         }
       } catch {
         // Continue trying next object

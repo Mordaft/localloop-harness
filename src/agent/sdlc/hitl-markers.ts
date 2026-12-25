@@ -18,14 +18,19 @@ export const PHASE2_HITL_REVALIDATE_MARKER = '[FASE2_GATEKEEPER_REVALIDAR]'
 export function formatPhase2GatekeeperHitlSubmission(params: {
   decision: 'accept_with_debt' | 'provide_instructions' | 'revalidate'
   componentId: string
+  origin?: 'phase2_1_design' | 'phase2_2_coordination'
   instructionsByConflict?: Array<{ conflictId: string; point: string; instruction: string }>
   generalNotes?: string
 }): string {
   if (params.decision === 'revalidate') {
     const notes = params.generalNotes?.trim()
+    const decisionLine =
+      params.origin === 'phase2_1_design'
+        ? 'Decisión: Reintentar el diseño técnico de Fase 2.1 para generar/validar el contrato JSON del componente.'
+        : 'Decisión: Re-ejecutar la validación determinista de Fase 2.2 sobre los contratos actuales en disco.'
     return [
       `${PHASE2_HITL_REVALIDATE_MARKER} Componente: \`${params.componentId}\``,
-      'Decisión: Re-ejecutar la validación determinista de Fase 2.2 sobre los contratos actuales en disco.',
+      decisionLine,
       ...(notes ? [`Notas adicionales: ${notes}`] : []),
     ].join('\n')
   }

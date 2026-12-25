@@ -284,6 +284,8 @@ export function resolveStalledSdlcRecovery(
         componentsGraph: recoveredGraph,
         componentRepairCounts: repairCounts,
         activeComponentId: null,
+        pendingPhase2GatekeeperHitl: null,
+        phase2GatekeeperHitlResponse: null,
         pendingAssistedExecution: null,
         pendingManualResolutionHitl: null,
         ...(hasUnimplementedComponents
@@ -627,6 +629,7 @@ export async function executeSessionTurn(
       const HITL_INTERRUPT_NODES = new Set([
         'phase0_process_discovery',
         'phase1_confirm_framework',
+        'phase2_coordination_hitl',
         'phase3_assisted_execution',
         'phase4_business_decision',
         'phase4_manual_resolution_hitl',

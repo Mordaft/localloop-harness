@@ -138,13 +138,84 @@ function isPureTypeKind(kind?: SpecExportKind): boolean {
   return kind === 'interface' || kind === 'type' || kind === 'trait' || kind === 'protocol'
 }
 
+function splitIdentifierTokens(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[^A-Za-z0-9]+/g, ' ')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0)
+}
+
+/**
+ * Puntúa la similitud léxica entre un símbolo pedido y un candidato exportado (0..100).
+ * Prioriza coincidencia exacta case-insensitive, prefijo/subcadena y solapamiento de tokens camelCase/snake_case.
+ */
+export function scoreSymbolNameSimilarity(candidate: string, target: string): number {
+  const cleanTarget = target.includes('.') ? target.split('.').pop()!.trim() : target.trim()
+  const cLow = candidate.trim().toLowerCase()
+  const tLow = cleanTarget.toLowerCase()
+  if (!cLow || !tLow) return 0
+  if (cLow === tLow) return 100
+  let score = 0
+  if (cLow.startsWith(tLow) || tLow.startsWith(cLow)) score += 45
+  else if (cLow.includes(tLow) || tLow.includes(cLow)) score += 32
+
+  const cTokens = splitIdentifierTokens(candidate)
+  const tTokens = splitIdentifierTokens(cleanTarget)
+  if (cTokens.length > 0 && tTokens.length > 0) {
+    const cSet = new Set(cTokens)
+    let shared = 0
+    for (const tok of tTokens) {
+      if (cSet.has(tok)) shared++
+    }
+    if (shared > 0) {
+      score += Math.round((shared / Math.max(cTokens.length, tTokens.length)) * 50)
+      if (cTokens[cTokens.length - 1] === tTokens[tTokens.length - 1]) score += 12
+    }
+  }
+  return Math.min(99, score)
+}
+
+/**
+ * Formatea una vista compacta de símbolos disponibles priorizando los más parecidos al símbolo buscado.
+ * Evita que errores repetidos con 50+ símbolos disparen el consumo de tokens de `[U4]` en reintentos.
+ */
+export function formatAvailableExportsPreview(
+  availableNames: string[],
+  targetSymbol: string,
+  maxItems = 14,
+): string {
+  const unique = Array.from(new Set(availableNames.filter(Boolean)))
+  if (unique.length === 0) return 'ninguno'
+  if (unique.length <= maxItems) return unique.join(', ')
+
+  const ranked = [...unique].sort((a, b) => {
+    const diff = scoreSymbolNameSimilarity(b, targetSymbol) - scoreSymbolNameSimilarity(a, targetSymbol)
+    return diff !== 0 ? diff : a.localeCompare(b)
+  })
+  const shown = ranked.slice(0, maxItems)
+  const remaining = unique.length - shown.length
+  return `${shown.join(', ')}, ... (+${remaining} más)`
+}
+
+const VALID_MEMBER_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
 function matchesExportTargetSymbol(
   targetSymbol: string,
   availableExports: Array<{
     name: string
+    kind?: SpecExportKind
+    signature?: string
     fields?: Array<{ name: string }>
     methods?: Array<{ name: string }>
     fromVerifiedDigest?: boolean
+  }>,
+  allKnownExports?: Array<{
+    name: string
+    kind?: SpecExportKind
+    fields?: Array<{ name: string }>
+    methods?: Array<{ name: string }>
   }>,
 ): boolean {
   const clean = targetSymbol.trim()
@@ -152,6 +223,7 @@ function matchesExportTargetSymbol(
   if (availableExports.some((e) => e.name === clean)) return true
 
   // Matiz 4: aceptar notación cualificada `ExportName.methodName` / `ExportName.fieldName`
+  // incluyendo factory functions (`createService().method`) y objetos/constantes exportados (`api.method`).
   const dotIdx = clean.indexOf('.')
   if (dotIdx > 0 && dotIdx < clean.length - 1) {
     const parentName = clean.slice(0, dotIdx).trim()
@@ -161,6 +233,33 @@ function matchesExportTargetSymbol(
     if (parentExp.fromVerifiedDigest) return true
     if (parentExp.methods?.some((m) => m.name === memberName)) return true
     if (parentExp.fields?.some((f) => f.name === memberName)) return true
+
+    // Factory functions (`kind === 'function'`) o constantes/objetos de servicio (`kind === 'const'`)
+    // no declaran `methods[]` propios, pero devuelven o contienen una instancia con métodos/campos.
+    if (
+      (parentExp.kind === 'function' || parentExp.kind === 'const') &&
+      VALID_MEMBER_IDENTIFIER_RE.test(memberName)
+    ) {
+      const lookupPool = allKnownExports && allKnownExports.length > 0 ? allKnownExports : availableExports
+      const sig = parentExp.signature || ''
+      if (sig) {
+        const referencedTypes = lookupPool.filter(
+          (candidate) =>
+            candidate.name !== parentExp.name &&
+            ((candidate.methods && candidate.methods.length > 0) ||
+              (candidate.fields && candidate.fields.length > 0)) &&
+            new RegExp(`\\b${candidate.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(sig),
+        )
+        if (referencedTypes.length > 0) {
+          return referencedTypes.some(
+            (t) =>
+              t.methods?.some((m) => m.name === memberName) ||
+              t.fields?.some((f) => f.name === memberName),
+          )
+        }
+      }
+      return true
+    }
   }
   return false
 }
@@ -794,6 +893,67 @@ export function validateComponentSpecLevel1(
           expectedImpact: 'El planificador de sub-agentes podría ejecutar el consumidor en paralelo antes que el proveedor.',
         })
       }
+
+      // Capa 0 (Nivel 1): validar símbolos importados entre ficheros del MISMO componente
+      // para detectar errores intra-componente ya en Fase 2.1 antes de llegar a Fase 2.2.
+      if (impMatch) {
+        const targetFile = impMatch.entry
+        const targetExportsByName = new Map<string, SpecExport>()
+        for (const te of targetFile.exports) {
+          targetExportsByName.set(te.name, te)
+        }
+        const targetExportNames = Array.from(targetExportsByName.keys())
+        const enforceLocalTypeOnly = ctx.codingRules?.requiresExplicitTypeOnlyImports === true
+
+        for (const sym of imp.symbols) {
+          if (sym.name === '*') {
+            if (targetFile.exports.length === 0) {
+              pushIssue({
+                code: 'MISSING_EXPORTED_SYMBOL',
+                severity: 'ERROR',
+                componentId: spec.componentId,
+                targetComponentId: spec.componentId,
+                filePath: file.path,
+                symbolName: sym.name,
+                message: `"${file.path}" (${spec.componentId}) importa "*" desde "${targetFile.path}" (${spec.componentId}), pero dicho fichero no declara ningún símbolo exportado.`,
+                expected: 'Al menos un símbolo exportado en el módulo destino',
+                actual: '*',
+                expectedImpact: 'Re-exportación o namespace vacío sin símbolos disponibles.',
+              })
+            }
+            continue
+          }
+          const exported = targetExportsByName.get(sym.name)
+          if (!exported) {
+            const preview = formatAvailableExportsPreview(targetExportNames, sym.name)
+            pushIssue({
+              code: 'MISSING_EXPORTED_SYMBOL',
+              severity: 'ERROR',
+              componentId: spec.componentId,
+              targetComponentId: spec.componentId,
+              filePath: file.path,
+              symbolName: sym.name,
+              message: `"${file.path}" (${spec.componentId}) importa el símbolo "${sym.name}" desde "${targetFile.path}" (${spec.componentId}), pero no existe en sus exports [${preview}].`,
+              expected: `Uno de: [${preview}]`,
+              actual: sym.name,
+              expectedImpact: 'Error garantizado de símbolo no exportado (TS2305 / ImportError) en compilación.',
+            })
+          } else if (enforceLocalTypeOnly && !sym.typeOnly && isPureTypeKind(exported.kind)) {
+            pushIssue({
+              code: 'INCOMPATIBLE_TYPE_ONLY_IMPORT',
+              severity: 'ERROR',
+              componentId: spec.componentId,
+              targetComponentId: spec.componentId,
+              filePath: file.path,
+              symbolName: sym.name,
+              message: `"${file.path}" importa "${sym.name}" con typeOnly=false, pero en "${targetFile.path}" está declarado como "${exported.kind}" (solo tipo).`,
+              expected: 'typeOnly: true',
+              actual: 'typeOnly: false',
+              expectedImpact: 'Fallo de compilación bajo verbatimModuleSyntax / isolatedModules.',
+            })
+          }
+        }
+      }
     }
 
     if (file.kind === 'source') {
@@ -962,16 +1122,18 @@ export function validateComponentSpecLevel1(
             })
             if (!hasCrossComponentImport) {
               const availableNames = Array.from(new Set(candidateExports.map((e) => e.name)))
+              const allComponentExports = spec.files.flatMap((f) => f.exports)
               for (const tc of testCases) {
-                if (!matchesExportTargetSymbol(tc.targetSymbol, candidateExports)) {
+                if (!matchesExportTargetSymbol(tc.targetSymbol, candidateExports, allComponentExports)) {
+                  const preview = formatAvailableExportsPreview(availableNames, tc.targetSymbol)
                   pushIssue({
                     code: 'TEST_TARGET_SYMBOL_NOT_EXPORTED',
                     severity: 'ERROR',
                     componentId: spec.componentId,
                     filePath: file.path,
                     symbolName: tc.targetSymbol,
-                    message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${availableNames.join(', ') || 'ninguno'}].`,
-                    expected: availableNames.join(', ') || 'Al menos un símbolo exportado',
+                    message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${preview}].`,
+                    expected: preview !== 'ninguno' ? preview : 'Al menos un símbolo exportado',
                     actual: tc.targetSymbol,
                     expectedImpact: 'Error de compilación/importación en pruebas unitarias.',
                   })
@@ -1546,18 +1708,20 @@ export function validateGlobalSpecsCoherence(params: {
           if (sym.name === '*') {
             if (target.exportsByName.size === 0 && !target.fromVerifiedDigest) {
               rowBroken = true
-              pushIssue({
-                code: 'MISSING_EXPORTED_SYMBOL',
-                severity: 'ERROR',
-                componentId: compId,
-                targetComponentId: target.componentId,
-                filePath: file.path,
-                symbolName: sym.name,
-                message: `"${file.path}" (${compId}) importa "*" desde "${target.path}" (${target.componentId}), pero dicho fichero no declara ningún símbolo exportado.`,
-                expected: 'Al menos un símbolo exportado en el módulo destino',
-                actual: '*',
-                expectedImpact: 'Re-exportación o namespace vacío sin símbolos disponibles.',
-              })
+              if (!hasIssueAlready('MISSING_EXPORTED_SYMBOL', compId, file.path, sym.name)) {
+                pushIssue({
+                  code: 'MISSING_EXPORTED_SYMBOL',
+                  severity: 'ERROR',
+                  componentId: compId,
+                  targetComponentId: target.componentId,
+                  filePath: file.path,
+                  symbolName: sym.name,
+                  message: `"${file.path}" (${compId}) importa "*" desde "${target.path}" (${target.componentId}), pero dicho fichero no declara ningún símbolo exportado.`,
+                  expected: 'Al menos un símbolo exportado en el módulo destino',
+                  actual: '*',
+                  expectedImpact: 'Re-exportación o namespace vacío sin símbolos disponibles.',
+                })
+              }
             } else {
               for (const expName of target.exportsByName.keys()) {
                 barrelReachableExports.add(expName)
@@ -1572,33 +1736,38 @@ export function validateGlobalSpecsCoherence(params: {
           const exported = target.exportsByName.get(sym.name)
           if (!exported) {
             rowBroken = true
-            const available = Array.from(target.exportsByName.keys())
-            pushIssue({
-              code: 'MISSING_EXPORTED_SYMBOL',
-              severity: 'ERROR',
-              componentId: compId,
-              targetComponentId: target.componentId,
-              filePath: file.path,
-              symbolName: sym.name,
-              message: `"${file.path}" (${compId}) importa el símbolo "${sym.name}" desde "${target.path}" (${target.componentId}), pero no existe en sus exports [${available.join(', ') || 'ninguno'}].`,
-              expected: `Uno de: [${available.join(', ')}]`,
-              actual: sym.name,
-              expectedImpact: 'Error garantizado de símbolo no exportado (TS2305 / ImportError) en compilación.',
-            })
+            if (!hasIssueAlready('MISSING_EXPORTED_SYMBOL', compId, file.path, sym.name)) {
+              const available = Array.from(target.exportsByName.keys())
+              const preview = formatAvailableExportsPreview(available, sym.name)
+              pushIssue({
+                code: 'MISSING_EXPORTED_SYMBOL',
+                severity: 'ERROR',
+                componentId: compId,
+                targetComponentId: target.componentId,
+                filePath: file.path,
+                symbolName: sym.name,
+                message: `"${file.path}" (${compId}) importa el símbolo "${sym.name}" desde "${target.path}" (${target.componentId}), pero no existe en sus exports [${preview}].`,
+                expected: `Uno de: [${preview}]`,
+                actual: sym.name,
+                expectedImpact: 'Error garantizado de símbolo no exportado (TS2305 / ImportError) en compilación.',
+              })
+            }
           } else if (enforceTypeOnlyCheck && !sym.typeOnly && isPureTypeKind(exported.kind)) {
             rowBroken = true
-            pushIssue({
-              code: 'INCOMPATIBLE_TYPE_ONLY_IMPORT',
-              severity: 'ERROR',
-              componentId: compId,
-              targetComponentId: target.componentId,
-              filePath: file.path,
-              symbolName: sym.name,
-              message: `"${file.path}" importa "${sym.name}" con typeOnly=false, pero en "${target.path}" está declarado como "${exported.kind}" (solo tipo).`,
-              expected: 'typeOnly: true',
-              actual: 'typeOnly: false',
-              expectedImpact: 'Fallo de compilación bajo verbatimModuleSyntax / isolatedModules.',
-            })
+            if (!hasIssueAlready('INCOMPATIBLE_TYPE_ONLY_IMPORT', compId, file.path, sym.name)) {
+              pushIssue({
+                code: 'INCOMPATIBLE_TYPE_ONLY_IMPORT',
+                severity: 'ERROR',
+                componentId: compId,
+                targetComponentId: target.componentId,
+                filePath: file.path,
+                symbolName: sym.name,
+                message: `"${file.path}" importa "${sym.name}" con typeOnly=false, pero en "${target.path}" está declarado como "${exported.kind}" (solo tipo).`,
+                expected: 'typeOnly: true',
+                actual: 'typeOnly: false',
+                expectedImpact: 'Fallo de compilación bajo verbatimModuleSyntax / isolatedModules.',
+              })
+            }
           }
         }
 
@@ -1641,20 +1810,22 @@ export function validateGlobalSpecsCoherence(params: {
         const allImportedExports: GlobalExportEntry[] = importedGlobalTargets.flatMap((t) =>
           Array.from(t.exportsByName.values()),
         )
+        const allComponentExports = spec.files.flatMap((f) => f.exports)
         const availableNames = Array.from(new Set(allImportedExports.map((e) => e.name)))
         for (const tc of file.testCases) {
           if (
-            !matchesExportTargetSymbol(tc.targetSymbol, allImportedExports) &&
+            !matchesExportTargetSymbol(tc.targetSymbol, allImportedExports, allComponentExports) &&
             !hasIssueAlready('TEST_TARGET_SYMBOL_NOT_EXPORTED', compId, file.path, tc.targetSymbol)
           ) {
+            const preview = formatAvailableExportsPreview(availableNames, tc.targetSymbol)
             pushIssue({
               code: 'TEST_TARGET_SYMBOL_NOT_EXPORTED',
               severity: 'ERROR',
               componentId: compId,
               filePath: file.path,
               symbolName: tc.targetSymbol,
-              message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${availableNames.join(', ') || 'ninguno'}].`,
-              expected: availableNames.join(', ') || 'Símbolo exportado por un fichero importado',
+              message: `El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${preview}].`,
+              expected: preview !== 'ninguno' ? preview : 'Símbolo exportado por un fichero importado',
               actual: tc.targetSymbol,
               expectedImpact: 'Error de compilación/importación en pruebas unitarias.',
             })
@@ -2330,6 +2501,379 @@ export function autoCorrectTestToCodeSpecPaths(params: {
     updatedSpecsByComponent,
     correctedComponentIds: Array.from(correctedComponentIds),
     corrections,
+  }
+}
+
+export interface MovedExportImportRelocation {
+  componentId: string
+  filePath: string
+  symbolName: string
+  providerComponentId: string
+  fromFile: string
+  toFile: string
+}
+
+/**
+ * Paso A0.5 (Capa 1 — 0 LLM) en Fase 2.2:
+ * Reubicación determinista de imports cuyo símbolo exacto no existe en el fichero destino
+ * declarado (`MISSING_EXPORTED_SYMBOL`), pero SÍ existe con nombre exacto e inequívoco en otro
+ * fichero del mismo componente proveedor (o del propio componente en imports intra-componente),
+ * verificando ausencia de ciclos intra-componente y alineación estricta con el DAG.
+ */
+export function autoRelocateMovedExportImports(params: {
+  specsByComponent: Record<string, ComponentTechnicalSpec>
+  verifiedDigestsByComponent?: Record<string, ComponentInterfaceDigest>
+  componentsGraph: Record<string, ComponentNode>
+  projects?: ProjectWorkspaceSpec[]
+}): {
+  updatedSpecsByComponent: Record<string, ComponentTechnicalSpec>
+  correctedComponentIds: string[]
+  relocations: MovedExportImportRelocation[]
+} {
+  const {
+    specsByComponent,
+    verifiedDigestsByComponent = {},
+    componentsGraph,
+    projects = [],
+  } = params
+
+  interface LookupEntry {
+    componentId: string
+    path: string
+    kind?: SpecFileKind
+    exportsByName: Map<string, { name: string; kind?: SpecExportKind }>
+  }
+  interface SymbolLocation {
+    path: string
+    key: string
+    kind?: SpecFileKind
+    exportKind?: SpecExportKind
+  }
+
+  const globalLookup = new Map<string, LookupEntry>()
+  const symbolsByComponent = new Map<string, Map<string, SymbolLocation[]>>()
+
+  const registerSymbol = (compId: string, loc: SymbolLocation, symName: string) => {
+    let compMap = symbolsByComponent.get(compId)
+    if (!compMap) {
+      compMap = new Map()
+      symbolsByComponent.set(compId, compMap)
+    }
+    let locs = compMap.get(symName)
+    if (!locs) {
+      locs = []
+      compMap.set(symName, locs)
+    }
+    if (!locs.some((l) => l.key === loc.key)) {
+      locs.push(loc)
+    }
+  }
+
+  for (const [compId, digest] of Object.entries(verifiedDigestsByComponent)) {
+    if (specsByComponent[compId]) continue
+    for (const df of digest.files || []) {
+      const k = normKey(df.path)
+      if (!k) continue
+      const normPath = normalizePosixDir(df.path)
+      const exportsByName = new Map<string, { name: string; kind?: SpecExportKind }>()
+      for (const sym of df.exports || []) {
+        exportsByName.set(sym, { name: sym })
+        registerSymbol(compId, { path: normPath, key: k }, sym)
+      }
+      globalLookup.set(k, { componentId: compId, path: normPath, exportsByName })
+    }
+  }
+
+  for (const [compId, spec] of Object.entries(specsByComponent)) {
+    for (const f of spec.files) {
+      const k = normKey(f.path)
+      if (!k) continue
+      const normPath = normalizePosixDir(f.path)
+      const exportsByName = new Map<string, { name: string; kind?: SpecExportKind }>()
+      for (const exp of f.exports) {
+        exportsByName.set(exp.name, { name: exp.name, kind: exp.kind })
+        if (f.kind !== 'test') {
+          registerSymbol(compId, { path: normPath, key: k, kind: f.kind, exportKind: exp.kind }, exp.name)
+        }
+      }
+      globalLookup.set(k, { componentId: compId, path: normPath, kind: f.kind, exportsByName })
+    }
+  }
+
+  const dagAncestors = buildTransitiveDagAncestors(componentsGraph)
+  const updatedSpecsByComponent: Record<string, ComponentTechnicalSpec> = { ...specsByComponent }
+  const correctedComponentIds = new Set<string>()
+  const relocations: MovedExportImportRelocation[] = []
+
+  const wouldCreateIntraCycle = (
+    adj: Map<string, Set<string>>,
+    fromKey: string,
+    candidateTargetKey: string,
+  ): boolean => {
+    if (fromKey === candidateTargetKey) return true
+    const visited = new Set<string>()
+    const stack = [candidateTargetKey]
+    while (stack.length > 0) {
+      const cur = stack.pop()!
+      if (cur === fromKey) return true
+      if (visited.has(cur)) continue
+      visited.add(cur)
+      const nexts = adj.get(cur)
+      if (nexts) {
+        for (const n of nexts) stack.push(n)
+      }
+    }
+    return false
+  }
+
+  for (const [compId, spec] of Object.entries(specsByComponent)) {
+    const comp = componentsGraph[compId]
+    const ownerProject =
+      projects.find((p) => p.projectId === (comp?.projectId || spec.projectId)) ||
+      projects.find((p) => p.componentIds?.includes(compId))
+    const specRootDir = comp?.projectRootDir || ownerProject?.rootDir || spec.projectRootDir
+    const specSourceDir = ownerProject?.sourceDirectory
+    const allowedAncestors = dagAncestors.get(compId) || new Set<string>()
+
+    // Construir grafo local para evitar introducir ciclos intra-componente al reubicar imports
+    const localFileKeys = new Set(spec.files.map((f) => normKey(f.path)))
+    const localAdj = new Map<string, Set<string>>()
+    for (const f of spec.files) {
+      const fk = normKey(f.path)
+      const deps = new Set<string>()
+      for (const d of f.dependsOnFiles) {
+        const res = resolveInternalSpecPath({
+          rawTarget: d,
+          fromFilePath: f.path,
+          fromFileKind: f.kind,
+          sutPath: f.sutPath,
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (res && localFileKeys.has(res.key)) deps.add(res.key)
+      }
+      for (const imp of f.imports) {
+        if (imp.sourceType !== 'internal_file') continue
+        const res = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: f.path,
+          fromFileKind: f.kind,
+          sutPath: f.sutPath,
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        if (res && localFileKeys.has(res.key)) deps.add(res.key)
+      }
+      localAdj.set(fk, deps)
+    }
+
+    let compChanged = false
+    const addedExternalComps = new Set<string>()
+
+    const nextFiles = spec.files.map((file) => {
+      const fileKey = normKey(file.path)
+      let fileChanged = false
+      const rebuiltImports: SpecFileContract['imports'] = []
+      const relocatedTargets: Array<{
+        toPath: string
+        providerCompId: string
+        symbol: SpecFileContract['imports'][number]['symbols'][number]
+      }> = []
+      const emptiedOldFromKeys = new Set<string>()
+
+      for (const imp of file.imports) {
+        if (imp.sourceType !== 'internal_file') {
+          rebuiltImports.push(imp)
+          continue
+        }
+
+        const resolvedTarget = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
+          projectRootDir: specRootDir,
+          sourceDir: specSourceDir,
+          lookup: globalLookup,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+
+        const providerCompId = resolvedTarget
+          ? resolvedTarget.entry.componentId
+          : imp.ownerComponentId &&
+              (imp.ownerComponentId === compId || allowedAncestors.has(imp.ownerComponentId))
+            ? imp.ownerComponentId
+            : undefined
+
+        if (!providerCompId) {
+          rebuiltImports.push(imp)
+          continue
+        }
+        if (providerCompId !== compId && !allowedAncestors.has(providerCompId)) {
+          rebuiltImports.push(imp)
+          continue
+        }
+
+        const compSymbols = symbolsByComponent.get(providerCompId)
+        if (!compSymbols) {
+          rebuiltImports.push(imp)
+          continue
+        }
+
+        const keptSymbols: typeof imp.symbols = []
+        let movedAnyFromThisImp = false
+
+        for (const sym of imp.symbols) {
+          if (sym.name === '*') {
+            keptSymbols.push(sym)
+            continue
+          }
+          if (resolvedTarget && resolvedTarget.entry.exportsByName.has(sym.name)) {
+            keptSymbols.push(sym)
+            continue
+          }
+
+          const rawCandidates = (compSymbols.get(sym.name) || []).filter(
+            (loc) =>
+              loc.key !== fileKey &&
+              (providerCompId !== compId || !wouldCreateIntraCycle(localAdj, fileKey, loc.key)),
+          )
+          const nonBarrelCandidates = rawCandidates.filter((loc) => loc.kind !== 'barrel')
+          const chosen =
+            nonBarrelCandidates.length === 1
+              ? nonBarrelCandidates[0]
+              : nonBarrelCandidates.length === 0 && rawCandidates.length === 1
+                ? rawCandidates[0]
+                : null
+
+          if (!chosen) {
+            keptSymbols.push(sym)
+            continue
+          }
+
+          movedAnyFromThisImp = true
+          fileChanged = true
+          if (providerCompId === compId) {
+            let deps = localAdj.get(fileKey)
+            if (!deps) {
+              deps = new Set()
+              localAdj.set(fileKey, deps)
+            }
+            deps.add(chosen.key)
+          } else {
+            addedExternalComps.add(providerCompId)
+          }
+
+          relocatedTargets.push({
+            toPath: chosen.path,
+            providerCompId,
+            symbol: {
+              ...sym,
+              typeOnly: sym.typeOnly || isPureTypeKind(chosen.exportKind),
+            },
+          })
+          relocations.push({
+            componentId: compId,
+            filePath: file.path,
+            symbolName: sym.name,
+            providerComponentId: providerCompId,
+            fromFile: imp.from,
+            toFile: chosen.path,
+          })
+        }
+
+        if (keptSymbols.length > 0) {
+          rebuiltImports.push(movedAnyFromThisImp ? { ...imp, symbols: keptSymbols } : imp)
+        } else if (movedAnyFromThisImp) {
+          emptiedOldFromKeys.add(normKey(resolvedTarget?.entry.path || imp.from))
+        }
+      }
+
+      if (!fileChanged) return file
+      compChanged = true
+
+      // Fusionar símbolos reubicados en imports existentes o crear nuevas entradas
+      const mergedImports: SpecFileContract['imports'] = rebuiltImports.map((i) => ({
+        ...i,
+        symbols: [...i.symbols],
+      }))
+      const addedDepPaths = new Set<string>()
+
+      for (const rel of relocatedTargets) {
+        addedDepPaths.add(rel.toPath)
+        const targetKey = normKey(rel.toPath)
+        const existingImp = mergedImports.find(
+          (i) => i.sourceType === 'internal_file' && normKey(i.from) === targetKey,
+        )
+        if (existingImp) {
+          const already = existingImp.symbols.some(
+            (s) => s.name === rel.symbol.name && (s.alias || '') === (rel.symbol.alias || ''),
+          )
+          if (!already) existingImp.symbols.push(rel.symbol)
+        } else {
+          mergedImports.push({
+            from: rel.toPath,
+            sourceType: 'internal_file',
+            ownerComponentId: rel.providerCompId,
+            symbols: [rel.symbol],
+          })
+        }
+      }
+
+      // Sincronizar dependsOnFiles: retirar orígenes vaciados si ya no se importan y añadir destinos
+      const activeImportKeys = new Set(
+        mergedImports
+          .filter((i) => i.sourceType === 'internal_file')
+          .map((i) => normKey(i.from)),
+      )
+      const sutKey = file.sutPath ? normKey(file.sutPath) : ''
+      const nextDeps = file.dependsOnFiles.filter((d) => {
+        const dk = normKey(d)
+        if (emptiedOldFromKeys.has(dk) && !activeImportKeys.has(dk) && dk !== sutKey) {
+          return false
+        }
+        return true
+      })
+      const existingDepKeys = new Set(nextDeps.map((d) => normKey(d)))
+      for (const depPath of addedDepPaths) {
+        const dk = normKey(depPath)
+        if (!existingDepKeys.has(dk)) {
+          nextDeps.push(depPath)
+          existingDepKeys.add(dk)
+        }
+      }
+
+      return {
+        ...file,
+        dependsOnFiles: nextDeps,
+        imports: mergedImports,
+      }
+    })
+
+    if (compChanged) {
+      correctedComponentIds.add(compId)
+      const nextDependsOnComps = Array.from(
+        new Set([...(spec.dependsOnComponents || []), ...Array.from(addedExternalComps)]),
+      )
+      updatedSpecsByComponent[compId] = {
+        ...spec,
+        dependsOnComponents: nextDependsOnComps,
+        files: nextFiles,
+      }
+    }
+  }
+
+  return {
+    updatedSpecsByComponent,
+    correctedComponentIds: Array.from(correctedComponentIds),
+    relocations,
   }
 }
 

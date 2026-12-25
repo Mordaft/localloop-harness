@@ -2,6 +2,8 @@ export {
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
   PATCH_COMPONENT_SPEC_TOOL_NAME,
+  UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   SPEC_SCHEMA_VERSION,
   SpecExportKindSchema,
   SpecFileKindSchema,
@@ -20,12 +22,15 @@ export {
   ComponentFixSpecSchema,
   PartialFileSpecJsonSchema,
   extractJsonObjectFromText,
+  autoCompleteRedundantSpecFields,
+  parseSpecFileContract,
   parseComponentTechnicalSpec,
   parseComponentFixSpec,
   deriveFileInventoryFromSpec,
   buildDefaultComponentTechnicalSpec,
   buildDefaultComponentFixSpec,
   getPhase2DesignToolSpecs,
+  getPhase2IncrementalDesignToolSpecs,
   getPhase2CoordinatorToolSpecs,
   type SpecExportKind,
   type SpecFileKind,
@@ -49,7 +54,10 @@ export {
 
 export {
   autoCorrectTestToCodeSpecPaths,
+  autoRelocateMovedExportImports,
   computeRelativeImportFromTo,
+  formatAvailableExportsPreview,
+  scoreSymbolNameSimilarity,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
@@ -57,6 +65,7 @@ export {
   compilePartialFileSpecJson,
   type ComponentSpecValidationContext,
   type GlobalValidationResult,
+  type MovedExportImportRelocation,
   type TestToCodePathCorrection,
 } from './spec-validator'
 
@@ -94,3 +103,29 @@ export {
   type Phase1ValidationIssue,
   type Phase1ComponentTaskSlice,
 } from './phase1-plan-schema'
+
+export {
+  repairJsonString,
+  deepUnwrapStringifiedJson,
+  formatMalformedJsonDiagnostics,
+  type JsonRepairSuccess,
+  type JsonRepairFailure,
+  type JsonRepairResult,
+  type MalformedJsonFieldDiagnostic,
+  type DeepUnwrapResult,
+} from './json-repair'
+
+export {
+  REMAP_CONTRACT_IMPORT_TOOL_NAME,
+  UPSERT_CONTRACT_EXPORT_TOOL_NAME,
+  PATCH_CONTRACT_FILE_REF_TOOL_NAME,
+  FINISH_RECONCILIATION_TOOL_NAME,
+  getPhase2ReconcilerToolSpecs,
+  applyReconcilerToolOperation,
+  buildReconcilerPromptForComponent,
+  reconcileCoherenceIssuesWithSubagent,
+  setPhase2ReconcilerRunnerOverride,
+  hasPhase2ReconcilerRunnerOverride,
+  type Phase2ReconcilerBatchResult,
+  type Phase2ReconcilerRunnerOverride,
+} from './phase2-reconciler'

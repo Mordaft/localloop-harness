@@ -8,10 +8,17 @@ import {
   resolveInternalSpecPath,
   resolvePosixRelativePath,
 } from '../project-paths'
+import {
+  deepUnwrapStringifiedJson,
+  formatMalformedJsonDiagnostics,
+  repairJsonString,
+} from './json-repair'
 
 export const SUBMIT_COMPONENT_SPEC_TOOL_NAME = 'submit_component_spec'
 export const SUBMIT_FIX_SPEC_TOOL_NAME = 'submit_fix_spec'
 export const PATCH_COMPONENT_SPEC_TOOL_NAME = 'patch_component_spec'
+export const UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME = 'upsert_component_file_spec'
+export const FINALIZE_COMPONENT_SPEC_TOOL_NAME = 'finalize_component_spec'
 
 export const SPEC_SCHEMA_VERSION = '2.0' as const
 
@@ -515,7 +522,7 @@ function normalizeSpecPaths(
       const fileKind = typeof f.kind === 'string' ? f.kind : undefined
       if (typeof f.path === 'string') f.path = filePath
       if (typeof f.pairedTestPath === 'string') {
-        f.pairedTestPath = canonicalizeInternalRef({
+        const canonPaired = canonicalizeInternalRef({
           rawRef: f.pairedTestPath,
           fromFilePath: filePath,
           fromFileKind: fileKind,
@@ -523,9 +530,14 @@ function normalizeSpecPaths(
           sourceDir: options?.sourceDir,
           localFileLookup,
         })
+        if (canonPaired) {
+          f.pairedTestPath = canonPaired
+        } else {
+          delete f.pairedTestPath
+        }
       }
       if (typeof f.sutPath === 'string') {
-        f.sutPath = canonicalizeInternalRef({
+        const canonSut = canonicalizeInternalRef({
           rawRef: f.sutPath,
           fromFilePath: filePath,
           fromFileKind: fileKind,
@@ -533,10 +545,18 @@ function normalizeSpecPaths(
           sourceDir: options?.sourceDir,
           localFileLookup,
         })
+        if (canonSut) {
+          f.sutPath = canonSut
+        } else {
+          delete f.sutPath
+        }
       }
       const resolvedSutPath = typeof f.sutPath === 'string' ? f.sutPath : undefined
+      const resolvedPairedTestPath = typeof f.pairedTestPath === 'string' ? f.pairedTestPath : undefined
       if (Array.isArray(f.dependsOnFiles)) {
-        f.dependsOnFiles = f.dependsOnFiles
+        const selfKey = filePath.toLowerCase()
+        const pairedKey = resolvedPairedTestPath?.toLowerCase()
+        const normalizedDeps = f.dependsOnFiles
           .map((d) =>
             canonicalizeInternalRef({
               rawRef: d,
@@ -548,7 +568,15 @@ function normalizeSpecPaths(
               localFileLookup,
             }),
           )
-          .filter(Boolean)
+          .filter((d): d is string => {
+            if (!d) return false
+            const low = d.toLowerCase()
+            // Evitar auto-dependencia del propio fichero y ciclos `src -> pairedTest -> src`
+            if (selfKey && low === selfKey) return false
+            if (fileKind !== 'test' && pairedKey && low === pairedKey) return false
+            return true
+          })
+        f.dependsOnFiles = Array.from(new Set(normalizedDeps))
       }
       if (Array.isArray(f.imports)) {
         f.imports = f.imports.map((imp) => {
@@ -567,10 +595,21 @@ function normalizeSpecPaths(
               localFileLookup,
             })
           }
+          if (typeof impObj.ownerComponentId === 'string' && !impObj.ownerComponentId.trim()) {
+            delete impObj.ownerComponentId
+          }
           if (Array.isArray(impObj.symbols)) {
-            impObj.symbols = impObj.symbols.map((s) =>
-              typeof s === 'string' ? { name: s.trim(), typeOnly: false } : s,
-            )
+            impObj.symbols = impObj.symbols.map((s) => {
+              if (typeof s === 'string') return { name: s.trim(), typeOnly: false }
+              if (s && typeof s === 'object' && !Array.isArray(s)) {
+                const sObj = { ...(s as Record<string, unknown>) }
+                if (typeof sObj.alias === 'string' && !sObj.alias.trim()) {
+                  delete sObj.alias
+                }
+                return sObj
+              }
+              return s
+            })
           }
           return impObj
         })
@@ -579,6 +618,19 @@ function normalizeSpecPaths(
         f.exports = f.exports.map((exp) => {
           if (!exp || typeof exp !== 'object') return exp
           const expObj = { ...(exp as Record<string, unknown>) }
+          if (typeof expObj.dataRole === 'string' && !expObj.dataRole.trim()) {
+            delete expObj.dataRole
+          }
+          if (Array.isArray(expObj.fields)) {
+            expObj.fields = expObj.fields.map((fl) => {
+              if (!fl || typeof fl !== 'object') return fl
+              const flObj = { ...(fl as Record<string, unknown>) }
+              if (typeof flObj.constraints === 'string' && !flObj.constraints.trim()) {
+                delete flObj.constraints
+              }
+              return flObj
+            })
+          }
           if (Array.isArray(expObj.methods)) {
             expObj.methods = expObj.methods.map((m) => {
               if (!m || typeof m !== 'object') return m
@@ -614,6 +666,12 @@ function normalizeSpecPaths(
           localFileLookup,
         })
       }
+      if (typeof uiObj.viewModelType === 'string' && !uiObj.viewModelType.trim()) {
+        delete uiObj.viewModelType
+      }
+      if (typeof uiObj.visualHierarchy === 'string' && !uiObj.visualHierarchy.trim()) {
+        delete uiObj.visualHierarchy
+      }
       return uiObj
     })
   }
@@ -627,11 +685,8 @@ export function extractJsonObjectFromText(rawText: string): unknown | null {
   if (!cleaned) return null
 
   const tryParse = (candidate: string): unknown | null => {
-    try {
-      return JSON.parse(candidate)
-    } catch {
-      return null
-    }
+    const res = repairJsonString(candidate)
+    return res.ok ? res.value : null
   }
 
   const direct = tryParse(cleaned)
@@ -679,7 +734,15 @@ export function parseComponentTechnicalSpec(
     return { ok: false, errors: ['La entrada no es un objeto JSON válido de ComponentTechnicalSpec.'] }
   }
 
-  const rawObj = obj as Record<string, unknown>
+  const deepUnwrapped = deepUnwrapStringifiedJson(obj as Record<string, unknown>)
+  if (deepUnwrapped.malformedFields.length > 0) {
+    return {
+      ok: false,
+      errors: formatMalformedJsonDiagnostics(deepUnwrapped.malformedFields),
+    }
+  }
+
+  const rawObj = deepUnwrapped.value
   const unwrapped =
     rawObj.spec && typeof rawObj.spec === 'object' && !Array.isArray(rawObj.spec)
       ? (rawObj.spec as Record<string, unknown>)
@@ -759,6 +822,361 @@ export function parseComponentTechnicalSpec(
   return { ok: true, data: parsed.data }
 }
 
+function inferDataRoleForExport(exp: SpecExport, fileLayer: SpecLayer): SpecDataRole {
+  const name = exp.name.trim()
+  if (exp.kind === 'class') {
+    if (/(?:Error|Exception)$/i.test(name)) return 'error_type'
+    if (exp.methods && exp.methods.length > 0) return 'service_or_logic'
+    if (fileLayer === 'infrastructure' && /(?:Record|Row|Entity|Table|Store|Schema)$/i.test(name)) {
+      return 'persistence_entity'
+    }
+    return 'domain_entity'
+  }
+  if (/(?:Error|Exception|Fault)$/i.test(name)) return 'error_type'
+  if (/(?:ViewModel|Props|UiState|ScreenState|ViewState)$/i.test(name) || fileLayer === 'presentation') {
+    return 'presentation_view_model'
+  }
+  if (/(?:Dto|DTO|Result|Input|Output|Request|Response|Payload|Params|Args|Command|Query|Event)$/i.test(name)) {
+    return 'transport_dto'
+  }
+  if (/(?:Config|Options|Settings|Constants|Defaults)$/i.test(name)) {
+    return 'config_or_constant'
+  }
+  if (fileLayer === 'infrastructure' || /(?:Record|Row|Table|Schema|Persisted|Storage)$/i.test(name)) {
+    return 'persistence_entity'
+  }
+  if (exp.kind === 'enum' || exp.kind === 'type') {
+    return 'value_object'
+  }
+  return 'domain_entity'
+}
+
+function extractRootPackageName(rawFrom: string): string {
+  const clean = rawFrom.trim()
+  if (!clean) return ''
+  if (clean.startsWith('@')) {
+    const parts = clean.split('/')
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : clean
+  }
+  return clean.split('/')[0]
+}
+
+/**
+ * Auto-deriva de forma 100% determinista los campos estructuralmente redundantes en un
+ * `ComponentTechnicalSpec` ya validado por Zod para evitar reintentos destructivos por olvidos
+ * mecánicos (sin inventar lógica de negocio ni cobertura falsa de funcionalidades `implementsFeatures`):
+ *  1. Sincroniza `dependsOnFiles[]` desde `imports[]` (`sourceType === "internal_file"`).
+ *  2. Enlaza `sutPath` en `dependsOnFiles[]` e `imports[]` de ficheros `kind === "test"`.
+ *  3. Sincroniza `externalDependencies[]` desde `imports[]` (`sourceType === "external_package"`).
+ *  4. Completa `dataRole` ausente en tipos compuestos/enums según nombre y capa.
+ *  5. Completa `purpose` (desde `description`/`behaviorSteps[0]`), `sideEffects` (por defecto `["pure"]`
+ *     o `["calls_collaborator"]`) y `failureModes` (cuando el método declaró `validations[]` reales pero
+ *     omitió el array de fallos).
+ */
+export function autoCompleteRedundantSpecFields(
+  spec: ComponentTechnicalSpec,
+  options?: { sourceDir?: string },
+): {
+  spec: ComponentTechnicalSpec
+  autoCompletions: string[]
+} {
+  const cloned: ComponentTechnicalSpec = structuredClone(spec)
+  const autoCompletions: string[] = []
+  const rootDir = normalizePosixDir(cloned.projectRootDir || '.')
+
+  const fileByKey = new Map<string, SpecFileContract>()
+  for (const f of cloned.files) {
+    fileByKey.set(normalizePosixDir(f.path).toLowerCase(), f)
+  }
+
+  const knownExternalPkgLower = new Set(
+    (cloned.externalDependencies || []).map((d) => d.packageName.trim().toLowerCase()),
+  )
+  const DATA_ROLE_KINDS = new Set<SpecExportKind>(['interface', 'type', 'class', 'struct', 'record', 'enum'])
+
+  for (const file of cloned.files) {
+    const existingDepsLower = new Set(file.dependsOnFiles.map((d) => normalizePosixDir(d).toLowerCase()))
+
+    // 1. Derivar `dependsOnFiles[]` desde `imports[]` internos
+    for (const imp of file.imports) {
+      if (imp.sourceType === 'internal_file') {
+        const resolved = resolveInternalSpecPath({
+          rawTarget: imp.from,
+          fromFilePath: file.path,
+          fromFileKind: file.kind,
+          sutPath: file.sutPath,
+          projectRootDir: rootDir,
+          sourceDir: options?.sourceDir,
+          lookup: fileByKey,
+          isBarrel: (e) => e.kind === 'barrel',
+          isTestEntry: (e) => e.kind === 'test',
+        })
+        const depPath = resolved ? resolved.entry.path : normalizePosixDir(imp.from)
+        const depKey = depPath.toLowerCase()
+        if (depPath && depKey !== normalizePosixDir(file.path).toLowerCase() && !existingDepsLower.has(depKey)) {
+          file.dependsOnFiles.push(depPath)
+          existingDepsLower.add(depKey)
+          autoCompletions.push(`dependsOnFiles: añadido "${depPath}" en "${file.path}" desde imports[]`)
+        }
+      } else if (imp.sourceType === 'external_package') {
+        // 3. Derivar `externalDependencies[]` desde imports externos
+        const pkgName = extractRootPackageName(imp.from)
+        if (pkgName && !knownExternalPkgLower.has(pkgName.toLowerCase())) {
+          cloned.externalDependencies.push({
+            packageName: pkgName,
+            importedSymbols: imp.symbols.map((s) => s.name),
+            purpose: `Paquete externo importado por ${file.path}.`,
+          })
+          knownExternalPkgLower.add(pkgName.toLowerCase())
+          autoCompletions.push(`externalDependencies: registrado "${pkgName}" desde imports[] de "${file.path}"`)
+        }
+      }
+    }
+
+    // 2. Auto-enlazar `sutPath` en ficheros `kind === "test"`
+    if (file.kind === 'test' && file.sutPath) {
+      const sutMatch = resolveInternalSpecPath({
+        rawTarget: file.sutPath,
+        fromFilePath: file.path,
+        fromFileKind: file.kind,
+        projectRootDir: rootDir,
+        sourceDir: options?.sourceDir,
+        lookup: fileByKey,
+        isBarrel: (e) => e.kind === 'barrel',
+        isTestEntry: (e) => e.kind === 'test',
+      })
+      if (sutMatch) {
+        const sut = sutMatch.entry
+        if (!existingDepsLower.has(sutMatch.key)) {
+          file.dependsOnFiles.push(sut.path)
+          existingDepsLower.add(sutMatch.key)
+          autoCompletions.push(`test.dependsOnFiles: añadido sutPath "${sut.path}" en "${file.path}"`)
+        }
+
+        const alreadyImportsSut = file.imports.some((imp) => {
+          if (imp.sourceType !== 'internal_file') return false
+          const impMatch = resolveInternalSpecPath({
+            rawTarget: imp.from,
+            fromFilePath: file.path,
+            fromFileKind: file.kind,
+            sutPath: file.sutPath,
+            projectRootDir: rootDir,
+            sourceDir: options?.sourceDir,
+            lookup: fileByKey,
+            isBarrel: (e) => e.kind === 'barrel',
+            isTestEntry: (e) => e.kind === 'test',
+          })
+          if (!impMatch) return false
+          if (impMatch.key === sutMatch.key) return true
+          if (impMatch.entry.kind === 'barrel') {
+            return impMatch.entry.imports.some((bImp) => {
+              if (bImp.sourceType !== 'internal_file') return false
+              const bMatch = resolveInternalSpecPath({
+                rawTarget: bImp.from,
+                fromFilePath: impMatch.entry.path,
+                fromFileKind: impMatch.entry.kind,
+                projectRootDir: rootDir,
+                sourceDir: options?.sourceDir,
+                lookup: fileByKey,
+                isBarrel: (e) => e.kind === 'barrel',
+                isTestEntry: (e) => e.kind === 'test',
+              })
+              return bMatch?.key === sutMatch.key
+            })
+          }
+          return false
+        })
+
+        if (!alreadyImportsSut && sut.exports.length > 0) {
+          const sutExportsByName = new Map(sut.exports.map((e) => [e.name, e]))
+          const targetBaseNames = Array.from(
+            new Set(
+              (file.testCases || [])
+                .map((tc) => tc.targetSymbol.split('.')[0].trim())
+                .filter((name) => sutExportsByName.has(name)),
+            ),
+          )
+          const symbolsToImport =
+            targetBaseNames.length > 0
+              ? targetBaseNames.map((name) => {
+                  const exp = sutExportsByName.get(name)!
+                  return {
+                    name,
+                    typeOnly: exp.kind === 'interface' || exp.kind === 'type',
+                  }
+                })
+              : [
+                  {
+                    name: (sut.exports.find((e) => e.kind !== 'interface' && e.kind !== 'type') || sut.exports[0]).name,
+                    typeOnly:
+                      (sut.exports.find((e) => e.kind !== 'interface' && e.kind !== 'type') || sut.exports[0]).kind ===
+                        'interface' ||
+                      (sut.exports.find((e) => e.kind !== 'interface' && e.kind !== 'type') || sut.exports[0]).kind ===
+                        'type',
+                  },
+                ]
+          file.imports.push({
+            from: sut.path,
+            sourceType: 'internal_file',
+            ownerComponentId: cloned.componentId,
+            symbols: symbolsToImport,
+          })
+          autoCompletions.push(
+            `test.imports: enlazado sutPath "${sut.path}" (${symbolsToImport.map((s) => s.name).join(', ')}) en "${file.path}"`,
+          )
+        }
+      }
+    }
+
+      if (file.kind === 'barrel' && file.imports.length > 0) {
+        const importedEntries: Array<{
+          exportedName: string
+          sourceName: string
+          typeOnly: boolean
+          sourceExport?: SpecExport
+        }> = []
+        const importedNameSet = new Set<string>()
+        for (const imp of file.imports) {
+          const impMatch =
+            imp.sourceType === 'internal_file'
+              ? resolveInternalSpecPath({
+                  rawTarget: imp.from,
+                  fromFilePath: file.path,
+                  fromFileKind: file.kind,
+                  projectRootDir: rootDir,
+                  sourceDir: options?.sourceDir,
+                  lookup: fileByKey,
+                  isBarrel: (e) => e.kind === 'barrel',
+                  isTestEntry: (e) => e.kind === 'test',
+                })
+              : null
+          const sourceExportsByName = new Map<string, SpecExport>(
+            (impMatch?.entry.exports || []).map((e) => [e.name, e]),
+          )
+          for (const sym of imp.symbols) {
+            if (sym.name === '*') {
+              for (const srcExp of impMatch?.entry.exports || []) {
+                if (!importedNameSet.has(srcExp.name)) {
+                  importedNameSet.add(srcExp.name)
+                  importedEntries.push({
+                    exportedName: srcExp.name,
+                    sourceName: srcExp.name,
+                    typeOnly: Boolean(sym.typeOnly || srcExp.kind === 'interface' || srcExp.kind === 'type'),
+                    sourceExport: srcExp,
+                  })
+                }
+              }
+              continue
+            }
+            const exportedName = (sym.alias || sym.name).trim()
+            if (!exportedName || importedNameSet.has(exportedName)) continue
+            importedNameSet.add(exportedName)
+            importedEntries.push({
+              exportedName,
+              sourceName: sym.name,
+              typeOnly: Boolean(sym.typeOnly),
+              sourceExport: sourceExportsByName.get(sym.name),
+            })
+          }
+        }
+
+        if (importedEntries.length > 0) {
+          const invalidPlaceholderExports = file.exports.filter((e) => !importedNameSet.has(e.name))
+          if (invalidPlaceholderExports.length > 0) {
+            const keptExports = file.exports.filter((e) => importedNameSet.has(e.name))
+            const keptNames = new Set(keptExports.map((e) => e.name))
+            const expandedExports: SpecExport[] = [...keptExports]
+            for (const entry of importedEntries) {
+              if (keptNames.has(entry.exportedName)) continue
+              const src = entry.sourceExport
+              expandedExports.push({
+                name: entry.exportedName,
+                kind: src?.kind ?? (entry.typeOnly ? 'type' : 'const'),
+                ...(src?.dataRole ? { dataRole: src.dataRole } : {}),
+                signature:
+                  src?.signature ??
+                  `export ${entry.typeOnly ? 'type ' : ''}{ ${entry.sourceName === entry.exportedName ? entry.exportedName : `${entry.sourceName} as ${entry.exportedName}`} }`,
+                description:
+                  src?.description ??
+                  `Re-exportación pública de ${entry.exportedName} desde ${file.path}.`,
+              })
+              keptNames.add(entry.exportedName)
+            }
+            file.exports = expandedExports
+            autoCompletions.push(
+              `barrel.exports: reconciliado(s) placeholder(s) [${invalidPlaceholderExports.map((e) => e.name).join(', ')}] en "${file.path}" con ${expandedExports.length} símbolo(s) reales de imports[]`,
+            )
+          }
+        }
+      }
+
+    // 4 & 5. Completar `dataRole` y defaults semánticos menores en métodos/funciones reales
+    if (file.kind !== 'barrel' && file.kind !== 'test') {
+      for (const exp of file.exports) {
+        if (DATA_ROLE_KINDS.has(exp.kind) && !exp.dataRole) {
+          const inferred = inferDataRoleForExport(exp, file.layer)
+          exp.dataRole = inferred
+          autoCompletions.push(`dataRole: inferido "${inferred}" para "${exp.name}" en "${file.path}"`)
+        }
+
+        const completeBehaviorDefaults = (
+          beh: {
+            purpose?: string
+            description?: string
+            behaviorSteps: string[]
+            validations: string[]
+            failureModes: Array<{
+              condition: string
+              mechanism: 'throw' | 'return_result' | 'return_null' | 'http_status' | 'ui_error_state'
+              errorTypeOrCode: string
+            }>
+            sideEffects: string[]
+            collaboratorCalls: Array<{ target: string; when: string; onFailure?: string }>
+          },
+          ownerLabel: string,
+          fallbackDescription?: string,
+        ) => {
+          if (!beh.purpose?.trim()) {
+            const fallbackPurpose =
+              beh.description?.trim() || fallbackDescription?.trim() || beh.behaviorSteps[0]?.trim()
+            if (fallbackPurpose) {
+              beh.purpose = fallbackPurpose
+              autoCompletions.push(`purpose: rellenado desde descripción/paso 1 en ${ownerLabel}`)
+            }
+          }
+          if (beh.behaviorSteps.length > 0 && beh.sideEffects.length === 0) {
+            const defaultEffect =
+              beh.collaboratorCalls.length > 0
+                ? `Invoca ${beh.collaboratorCalls.map((c) => c.target).join(', ')}`
+                : 'pure'
+            beh.sideEffects.push(defaultEffect)
+            autoCompletions.push(`sideEffects: asignado ["${defaultEffect}"] en ${ownerLabel}`)
+          }
+          if (beh.validations.length > 0 && beh.failureModes.length === 0) {
+            beh.failureModes.push({
+              condition: beh.validations[0].length >= 3 ? beh.validations[0] : 'Incumplimiento de validación de entrada',
+              mechanism: 'throw',
+              errorTypeOrCode: 'Error("VALIDATION_ERROR")',
+            })
+            autoCompletions.push(`failureModes: derivado desde validations[0] en ${ownerLabel}`)
+          }
+        }
+
+        if (exp.methods && exp.methods.length > 0) {
+          for (const method of exp.methods) {
+            completeBehaviorDefaults(method, `${exp.name}.${method.name}`)
+          }
+        }
+        if (exp.kind === 'function' && exp.functionBehavior) {
+          completeBehaviorDefaults(exp.functionBehavior, exp.name, exp.description)
+        }
+      }
+    }
+  }
+
+  return { spec: cloned, autoCompletions }
+}
+
 export function parseComponentFixSpec(
   rawInput: unknown,
   defaults?: {
@@ -777,7 +1195,15 @@ export function parseComponentFixSpec(
     return { ok: false, errors: ['La entrada no es un objeto JSON válido de ComponentFixSpec.'] }
   }
 
-  const rawObj = obj as Record<string, unknown>
+  const deepUnwrappedFix = deepUnwrapStringifiedJson(obj as Record<string, unknown>)
+  if (deepUnwrappedFix.malformedFields.length > 0) {
+    return {
+      ok: false,
+      errors: formatMalformedJsonDiagnostics(deepUnwrappedFix.malformedFields),
+    }
+  }
+
+  const rawObj = deepUnwrappedFix.value
   const unwrapped =
     rawObj.fixSpec && typeof rawObj.fixSpec === 'object' && !Array.isArray(rawObj.fixSpec)
       ? (rawObj.fixSpec as Record<string, unknown>)
@@ -1483,7 +1909,10 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
   required: ['componentId', 'summary', 'files'],
 }
 
-export function getPhase2DesignToolSpecs(isRemediation = false): OpenAiToolSpec[] {
+export function getPhase2DesignToolSpecs(
+  isRemediation = false,
+  options?: { compactFilesRef?: boolean },
+): OpenAiToolSpec[] {
   if (isRemediation) {
     return [
       {
@@ -1534,14 +1963,169 @@ export function getPhase2DesignToolSpecs(isRemediation = false): OpenAiToolSpec[
     ]
   }
 
+  const flatProps = FLAT_SPEC_PARAMETERS_SCHEMA.properties as Record<string, unknown>
+  const parametersSchema = options?.compactFilesRef
+    ? {
+        type: 'object',
+        properties: {
+          componentId: flatProps.componentId,
+          projectId: flatProps.projectId,
+          projectRootDir: flatProps.projectRootDir,
+          archStandard: flatProps.archStandard,
+          dependsOnComponents: flatProps.dependsOnComponents,
+          summary: flatProps.summary,
+          externalDependencies: flatProps.externalDependencies,
+          files: {
+            type: 'array',
+            items: { type: 'object' },
+            description:
+              'Solo para componentes muy pequeños (1–2 ficheros): usa exactamente el esquema SpecFileContract definido en upsert_component_file_spec.files[]. Para 3 o más ficheros usa SIEMPRE upsert_component_file_spec (lotes de 1–3 ficheros) + finalize_component_spec.',
+          },
+          uiComponents: {
+            type: 'array',
+            items: { type: 'object' },
+            description: 'Opcional. Mismo esquema uiComponents[] definido en upsert_component_file_spec.',
+          },
+        },
+        required: ['componentId', 'summary', 'files'],
+      }
+    : FLAT_SPEC_PARAMETERS_SCHEMA
+
   return [
     {
       type: 'function',
       function: {
         name: SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+        description: options?.compactFilesRef
+          ? 'Atajo monolítico SOLO para componentes muy pequeños (1–2 ficheros). Para componentes con 3 o más ficheros usa SIEMPRE `upsert_component_file_spec` (lotes de 1–3 ficheros) y cierra con `finalize_component_spec` para evitar errores de formato JSON.'
+          : 'Entrega la especificación técnica determinista en JSON (`ComponentTechnicalSpec`) del componente. Sustituye por completo la prosa Markdown: define inventario cerrado de ficheros (código + pruebas), imports/exports exactos con firmas, dependencias de ficheros y casos de prueba. Se valida inmediatamente con Zod y reglas estáticas.',
+        parameters: parametersSchema,
+      },
+    },
+  ]
+}
+
+/**
+ * Parsea y valida individualmente un fichero de contrato (`SpecFileContract`) para la entrega
+ * incremental/modular (`upsert_component_file_spec`), aplicando desempaquetado y reparación
+ * determinista de JSON y normalización de rutas.
+ */
+export function parseSpecFileContract(
+  rawFile: unknown,
+  defaults?: {
+    componentId?: string
+    projectRootDir?: string
+    sourceDir?: string
+  },
+): { ok: true; data: SpecFileContract } | { ok: false; errors: string[] } {
+  let obj: unknown = rawFile
+  if (typeof obj === 'string') {
+    const rep = repairJsonString(obj)
+    if (!rep.ok) {
+      return {
+        ok: false,
+        errors: [
+          `file: JSON inválido${typeof rep.position === 'number' ? ` cerca de la posición ${rep.position}` : ''} (${rep.error})${rep.snippet ? ` | fragmento: "...${rep.snippet}..."` : ''}`,
+        ],
+      }
+    }
+    obj = rep.value
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, errors: ['file: debe ser un objeto SpecFileContract válido.'] }
+  }
+
+  const unwrapped = deepUnwrapStringifiedJson(obj as Record<string, unknown>)
+  if (unwrapped.malformedFields.length > 0) {
+    return { ok: false, errors: formatMalformedJsonDiagnostics(unwrapped.malformedFields) }
+  }
+
+  const f = { ...unwrapped.value }
+  const kind = typeof f.kind === 'string' ? f.kind : ''
+  const rawErrors: string[] = []
+  if (f.exports !== undefined && !Array.isArray(f.exports)) {
+    rawErrors.push('file.exports debe ser un array.')
+  }
+  if (f.imports !== undefined && !Array.isArray(f.imports)) {
+    rawErrors.push('file.imports debe ser un array.')
+  }
+  if (f.dependsOnFiles !== undefined && !Array.isArray(f.dependsOnFiles)) {
+    rawErrors.push('file.dependsOnFiles debe ser un array.')
+  }
+  if ((kind === 'source' || kind === 'types' || kind === 'barrel') && f.exports === undefined) {
+    rawErrors.push(`file.exports es obligatorio para ficheros kind="${kind}".`)
+  }
+  if (rawErrors.length > 0) {
+    return { ok: false, errors: rawErrors }
+  }
+
+  // Reutilizar la normalización canónica de rutas pasando un envoltorio temporal
+  const tempWrapper = normalizeSpecPaths(
+    {
+      projectRootDir: defaults?.projectRootDir || '.',
+      files: [f],
+    },
+    { sourceDir: defaults?.sourceDir },
+  )
+  const normalizedFile = Array.isArray(tempWrapper.files) ? tempWrapper.files[0] : f
+  const parsed = SpecFileContractSchema.safeParse(normalizedFile)
+  if (!parsed.success) {
+    return { ok: false, errors: formatZodIssues(parsed.error.issues) }
+  }
+  return { ok: true, data: parsed.data }
+}
+
+export function getPhase2IncrementalDesignToolSpecs(): OpenAiToolSpec[] {
+  const flatProps = FLAT_SPEC_PARAMETERS_SCHEMA.properties as Record<string, unknown>
+  const filesProp = flatProps.files as { items: Record<string, unknown> }
+  return [
+    {
+      type: 'function',
+      function: {
+        name: UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
         description:
-          'Entrega la especificación técnica determinista en JSON (`ComponentTechnicalSpec`) del componente. Sustituye por completo la prosa Markdown: define inventario cerrado de ficheros (código + pruebas), imports/exports exactos con firmas, dependencias de ficheros y casos de prueba. Se valida inmediatamente con Zod y reglas estáticas.',
-        parameters: FLAT_SPEC_PARAMETERS_SCHEMA,
+          'RECOMENDADO para componentes con varios ficheros: registra o actualiza de forma incremental 1 a 3 ficheros en `files[]` dentro del borrador en curso del componente (Fase 2.1). Cada fichero se valida inmediatamente con Zod y queda persistido en disco: si un fichero falla, los anteriores NO se pierden. Envía `summary` en la primera llamada (o en `finalize_component_spec`).',
+        parameters: {
+          type: 'object',
+          properties: {
+            componentId: flatProps.componentId,
+            summary: flatProps.summary,
+            dependsOnComponents: flatProps.dependsOnComponents,
+            externalDependencies: flatProps.externalDependencies,
+            uiComponents: flatProps.uiComponents,
+            files: {
+              type: 'array',
+              description:
+                'Lote pequeño de 1 a 3 ficheros (`SpecFileContract`, ej. 1 fichero `source` y su `test` emparejado, o 2 ficheros de dominio) a registrar o actualizar por `path`.',
+              items: filesProp.items,
+            },
+            removeFilePaths: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Opcional. Rutas de ficheros previamente registrados que deseas eliminar del borrador.',
+            },
+          },
+          required: ['componentId'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: FINALIZE_COMPONENT_SPEC_TOOL_NAME,
+        description:
+          'Ensambla y valida (Zod + auto-completado + Nivel 1) el contrato completo del componente a partir de todos los ficheros ya registrados con `upsert_component_file_spec`. Si falta algún ajuste en 1 o 2 ficheros, conserva el borrador íntegro y te devuelve los errores exactos para parchear solo esos ficheros.',
+        parameters: {
+          type: 'object',
+          properties: {
+            componentId: flatProps.componentId,
+            summary: flatProps.summary,
+            dependsOnComponents: flatProps.dependsOnComponents,
+            externalDependencies: flatProps.externalDependencies,
+            uiComponents: flatProps.uiComponents,
+          },
+          required: ['componentId'],
+        },
       },
     },
   ]

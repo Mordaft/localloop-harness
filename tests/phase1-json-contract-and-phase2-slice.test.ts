@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict'
 import {
+  FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   PHASE1_PLAN_JSON_RELATIVE_PATH,
   SUBMIT_PHASE1_PLAN_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  autoCompleteRedundantSpecFields,
   buildPhase1ComponentTaskSlice,
+  deepUnwrapStringifiedJson,
   formatPhase1ComponentTaskSliceMarkdown,
+  parseComponentTechnicalSpec,
   parsePhase1SolutionPlan,
   phase1PlanToComponentsAndProjects,
   renderPhase1PlanToMarkdown,
+  repairJsonString,
+  validateComponentSpecLevel1,
   validatePhase1SolutionPlan,
   type Phase1SolutionPlan,
 } from '../src/agent/sdlc/contracts'
@@ -31,6 +38,7 @@ import { resolveLocalloopDocPath } from '../src/agent/sdlc/guardrails'
 import {
   clearVirtualFiles,
   readWorkspaceFile,
+  writeWorkspaceFileDirect,
 } from '../src/fs/workspace-fs'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
@@ -705,8 +713,10 @@ graph TD
 
       // Verificar que Fase 2.1 conserva herramientas de apoyo (fs_read_file, fs_list_dir, engram_search, web_guidance)
       // junto a submit_component_spec, excluyendo sub_agent/fs_write_file/propose_design_options, e inyecta el slice JSON en [U3]
-      assert.equal(liveCalls, 3, `Cada intento con submit_component_spec directo debe ejecutar 1 sola llamada sin _final_synth (obtenidas: ${liveCalls})`)
-      for (const toolList of phase21PublishedToolLists) {
+      assert.ok(liveCalls >= 3, `Debe haber ejecutado al menos los 3 intentos de validación (obtenidas: ${liveCalls})`)
+      const nonTransitionToolLists = phase21PublishedToolLists.filter((tl) => tl.length > 1)
+      assert.ok(nonTransitionToolLists.length >= 1, 'Debe exponer las herramientas de apoyo en las rondas de diseño')
+      for (const toolList of nonTransitionToolLists) {
         assert.ok(toolList.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME), 'Fase 2.1 debe exponer submit_component_spec')
         assert.ok(toolList.includes('fs_read_file'), 'Fase 2.1 debe conservar fs_read_file para leer scaffold o diseños en disco')
         assert.ok(toolList.includes('engram_search'), 'Fase 2.1 debe conservar engram_search')
@@ -717,6 +727,10 @@ graph TD
           phase21UserPrompts[0]?.includes('Mover y reordenar tarjetas') &&
           phase21UserPrompts[0]?.includes('.localloop/doc/fase-1-arquitectura/plan-solucion.json'),
         'El prompt [U3] de Fase 2.1 debe inyectar inline el contrato JSON completo de Fase 1 e indicar la ruta exacta precargada',
+      )
+      assert.ok(
+        phase21UserPrompts.some((p) => p.includes('BORRADOR INCREMENTAL YA GUARDADO EN MEMORIA')),
+        'En reintentos externos debe reutilizar el borrador incremental guardado (inventario compacto + ficheros afectados) en lugar de regenerar desde cero',
       )
 
       assert.ok(res.pendingPhase2GatekeeperHitl, 'Debe pausar en HITL en lugar de sustituir silenciosamente por defaultSpecJson')
@@ -983,13 +997,17 @@ graph TD
       } as unknown as SDLCStateType
 
       const res = await node_phase2_design_component(state)
-      assert.equal(callIdx, 5, 'Tras 4 rondas de consulta debe ejecutar exactamente 1 ronda final de entrega de contrato')
+      assert.equal(callIdx, 5, 'Tras 4 rondas de consulta debe ejecutar la transición a entrega de contrato en la ronda 5')
       assert.deepEqual(
-        seenToolsPerCall[4],
-        [SUBMIT_COMPONENT_SPEC_TOOL_NAME],
-        'La ronda de transición final solo debe exponer submit_component_spec (sin más fs_read_file ni _final_synth Markdown)',
+        [...seenToolsPerCall[4]].sort(),
+        [
+          FINALIZE_COMPONENT_SPEC_TOOL_NAME,
+          SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+          UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+        ].sort(),
+        'La ronda de transición tras exploración solo debe exponer herramientas de entrega de contrato (sin fs_read_file ni búsqueda)',
       )
-      assert.equal(res.pendingPhase2GatekeeperHitl, undefined, 'Al entregar el contrato válido en la transición no debe pausar en HITL')
+      assert.equal(res.pendingPhase2GatekeeperHitl ?? null, null, 'Al entregar el contrato válido en la transición debe limpiar pendingPhase2GatekeeperHitl (null)')
       assert.equal(res.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
       const specPath = resolveLocalloopDocPath(
         'doc/fase-2-diseno-tecnico/WorkBoardApp.Shared.spec.json',
@@ -1130,6 +1148,999 @@ graph TD
         'ARQUITECTURA_SOLUCION.md debe proyectar el documento completo y NUNCA quedar reducido a un preámbulo',
       )
       console.log('✓ Test 7: Regresión Prueba 39 (corrección in-loop de validation_error y recuperación no destructiva de Fase 1) verificada.')
+    } finally {
+      globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
+  // 8. Auto-derivación determinista, superficie pública compacta de dependencias,
+  //    validación unificada Zod+Nivel 1 in-loop y volcado de diagnóstico en disco (.debug.md + .attempt-N.json)
+  {
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local:11434/v1',
+      model: 'reasoning-model',
+      maxTokens: 32768,
+    })
+
+    // 8a. Verificar autoCompleteRedundantSpecFields sobre un spec al que le faltan campos redundantes
+    const rawMinimalSpec = parseComponentTechnicalSpec({
+      componentId: 'WorkBoardApp.Boards',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'COMPONENT_DRIVEN_UI',
+      dependsOnComponents: ['WorkBoardApp.Shared'],
+      summary: {
+        purpose: 'Reglas del tablero Kanban.',
+        approachName: 'Kanban Rules',
+        invariants: ['Nombres únicos de tableros.'],
+      },
+      files: [
+        {
+          path: 'work-board-app/src/boards/boardService.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Alta y movimiento de tarjetas.',
+          dependsOnFiles: [], // omitido a propósito: debe derivarse desde imports[]
+          imports: [
+            {
+              from: 'work-board-app/src/shared/helpers.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Shared',
+              symbols: [{ name: 'createUniqueId', typeOnly: false }],
+            },
+            {
+              from: 'dexie',
+              sourceType: 'external_package',
+              symbols: [{ name: 'Dexie', typeOnly: false }],
+            },
+          ],
+          exports: [
+            {
+              name: 'BoardResultDto',
+              kind: 'interface',
+              // dataRole omitido a propósito -> debe inferirse transport_dto
+              signature: 'interface BoardResultDto { id: string; title: string }',
+              fields: [
+                { name: 'id', type: 'string', required: true },
+                { name: 'title', type: 'string', required: true },
+              ],
+            },
+            {
+              name: 'createBoard',
+              kind: 'function',
+              signature: 'function createBoard(title: string): BoardResultDto',
+              description: 'Crea un tablero validando nombre obligatorio.',
+              functionBehavior: {
+                implementsFeatures: ['F1', 'F2'],
+                // purpose omitido -> hereda description
+                behaviorSteps: ['1. Validar título', '2. Generar ID con createUniqueId', '3. Devolver DTO'],
+                usedDataEntities: [{ entityName: 'BoardResultDto', role: 'transport_dto', usage: 'transform_out' }],
+                validations: ['Título no vacío tras trim'],
+                failureModes: [], // omitido -> deriva desde validations[0]
+                sideEffects: [], // omitido -> deriva ["pure"]
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          pairedTestPath: 'work-board-app/tests/boards/boardService.test.ts',
+        },
+        {
+          path: 'work-board-app/tests/boards/boardService.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Tests de boardService.',
+          dependsOnFiles: [], // omitido -> auto-enlaza sutPath
+          imports: [], // omitido -> auto-enlaza sutPath + createBoard
+          exports: [],
+          sutPath: 'work-board-app/src/boards/boardService.ts',
+          testCases: [
+            {
+              id: 'TC-1',
+              targetSymbol: 'createBoard',
+              scenario: 'Crea tablero válido',
+              expectedOutcome: 'Devuelve BoardResultDto con id y title',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    })
+    assert.equal(rawMinimalSpec.ok, true)
+    if (!rawMinimalSpec.ok) throw new Error(rawMinimalSpec.errors.join('; '))
+
+    const { spec: autoFixed, autoCompletions } = autoCompleteRedundantSpecFields(rawMinimalSpec.data, {
+      sourceDir: 'work-board-app/src',
+    })
+    assert.ok(autoCompletions.length >= 6, `Debe registrar todas las auto-derivaciones (obtenidas: ${autoCompletions.length})`)
+    const l1AfterAuto = validateComponentSpecLevel1(autoFixed, {
+      projectRootDir: 'work-board-app',
+      sourceDir: 'work-board-app/src',
+      testDir: 'work-board-app/tests',
+    }).filter((i) => i.severity === 'ERROR')
+    assert.deepEqual(l1AfterAuto, [], `Tras autoCompleteRedundantSpecFields no deben quedar errores mecánicos L1: ${JSON.stringify(l1AfterAuto)}`)
+    assert.equal(autoFixed.files[0].exports[0].dataRole, 'transport_dto')
+    assert.ok(autoFixed.externalDependencies.some((d) => d.packageName === 'dexie'))
+
+    // 8b. Verificar superficie pública compacta de dependencias + validación unificada in-loop + debug dump en disco
+    const samplePlan = makeSampleWorkBoardPlan()
+    const { componentsGraph, projects } = phase1PlanToComponentsAndProjects(samplePlan)
+    componentsGraph['WorkBoardApp.Shared'].status = 'DESIGN_PENDING_APPROVAL'
+    componentsGraph['WorkBoardApp.Boards'].status = 'IN_DESIGN'
+
+    const sharedSpecWithInternalSecret = {
+      schemaVersion: '2.0',
+      componentId: 'WorkBoardApp.Shared',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'COMPONENT_DRIVEN_UI',
+      dependsOnComponents: [],
+      summary: { purpose: 'Utilidades', approachName: 'Helpers', invariants: ['ID único'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/shared/helpers.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'IDs y normalización.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'createUniqueId',
+              kind: 'function',
+              signature: 'function createUniqueId(prefix: string): string',
+              description: 'Genera ID único.',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Genera ID',
+                behaviorSteps: ['INTERNAL_SHARED_STEP_DO_NOT_LEAK_TO_CONSUMERS'],
+                usedDataEntities: [],
+                validations: ['INTERNAL_SHARED_VALIDATION_SECRET'],
+                failureModes: [{ condition: 'INTERNAL_FAIL_SECRET', mechanism: 'throw', errorTypeOrCode: 'Error("X")' }],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'work-board-app/tests/shared/helpers.test.ts',
+        },
+      ],
+    }
+    const sharedSpecPath = resolveLocalloopDocPath(
+      'doc/fase-2-diseno-tecnico/WorkBoardApp.Shared.spec.json',
+      'work-board-app',
+    )
+    await writeWorkspaceFileDirect(sharedSpecPath, JSON.stringify(sharedSpecWithInternalSecret, null, 2))
+    componentsGraph['WorkBoardApp.Shared'].specFilePath = sharedSpecPath
+
+    const boardsSpecMissingF2 = structuredClone(rawMinimalSpec.data)
+    boardsSpecMissingF2.files[0].exports[1].functionBehavior!.implementsFeatures = ['F1'] // falta F2
+    const boardsSpecComplete = structuredClone(rawMinimalSpec.data)
+
+    const originalFetch = globalThis.fetch
+    let unifiedCalls = 0
+    let firstUserPrompt = ''
+    let sawL1ErrorInLoop = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      unifiedCalls++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>
+      }
+      if (unifiedCalls === 1) {
+        firstUserPrompt = String((body.messages || []).find((m) => m.role === 'user')?.content || '')
+        return createSseToolCallResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, boardsSpecMissingF2 as unknown as Record<string, unknown>)
+      }
+      const toolMsgs = (body.messages || []).filter((m) => m.role === 'tool')
+      if (toolMsgs.some((m) => String(m.content || '').includes('UNCOVERED_PHASE1_FEATURE'))) {
+        sawL1ErrorInLoop = true
+      }
+      return createSseToolCallResponse(SUBMIT_COMPONENT_SPEC_TOOL_NAME, boardsSpecComplete as unknown as Record<string, unknown>)
+    }) as typeof fetch
+
+    try {
+      const state8 = {
+        sessionId: undefined,
+        threadId: 'test-phase21-debug-and-unified',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        activeSkill: 'ComponentTechnical_Designer',
+        activeComponentId: 'WorkBoardApp.Boards',
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
+        projects,
+        globalPhase1Anchor: buildGlobalPhase1Anchor({
+          phase1PlanJson: samplePlan,
+          userHitlDirectives: 'Aprobado',
+          frameworkConfig: {
+            framework: 'Vanilla TypeScript + Vite',
+            projectStructureSummary: 'work-board-app',
+            setupScriptsGenerated: true,
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            hasUI: true,
+          },
+          scaffold: {
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            frameworkTitle: 'Vanilla TypeScript + Vite',
+            hasUI: true,
+            componentDirectory: 'work-board-app/src',
+            serviceDirectory: 'work-board-app/src',
+            testDirectory: 'work-board-app/tests',
+            fileExtension: 'ts',
+            manifestFiles: [],
+            configFiles: [],
+            skeletonFiles: [],
+            dependencies: { runtime: {}, devOrTest: {} },
+            testing: { unitTestRunner: 'vitest', unitTestDir: 'work-board-app/tests', e2eTestRunner: 'playwright', e2eTestDir: 'e2e' },
+            lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+          },
+          componentsGraph,
+        }),
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph,
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res8 = await node_phase2_design_component(state8)
+      assert.equal(unifiedCalls, 2, 'Debe corregir UNCOVERED_PHASE1_FEATURE in-loop en la iteración 2 del intento 1 (sin relanzar intento 2)')
+      assert.equal(sawL1ErrorInLoop, true, 'El tool result de iteración 1 debe entregar el error Nivel 1 UNCOVERED_PHASE1_FEATURE directamente in-loop')
+      assert.equal(res8.componentsGraph?.['WorkBoardApp.Boards']?.status, 'DESIGN_PENDING_APPROVAL')
+
+      // Verificar superficie pública compacta de dependencia (sin detalles internos ajenos)
+      assert.ok(firstUserPrompt.includes('createUniqueId'), 'Debe exponer la firma pública de la dependencia WorkBoardApp.Shared')
+      assert.ok(
+        !firstUserPrompt.includes('INTERNAL_SHARED_STEP_DO_NOT_LEAK_TO_CONSUMERS') &&
+          !firstUserPrompt.includes('INTERNAL_SHARED_VALIDATION_SECRET'),
+        'depDiskSpecsMd NO debe filtrar behaviorSteps ni validations internos de las dependencias',
+      )
+
+      // Verificar volcado de diagnóstico en disco (JSON por intento + resumen Markdown)
+      const debugJsonPath = resolveLocalloopDocPath(
+        'doc/fase-2-diseno-tecnico/debug/WorkBoardApp.Boards.attempt-1.json',
+        'work-board-app',
+      )
+      const debugMdPath = resolveLocalloopDocPath(
+        'doc/fase-2-diseno-tecnico/debug/WorkBoardApp.Boards.debug.md',
+        'work-board-app',
+      )
+      const debugJson = JSON.parse((await readWorkspaceFile(debugJsonPath)).content)
+      assert.equal(debugJson.validation.verdict, 'ACCEPTED')
+      assert.ok(debugJson.validation.autoCompletionsApplied.length >= 6, 'El volcado JSON debe registrar los auto-completados aplicados')
+      assert.ok(debugJson.contextBudget.estimatedToolsTokens > 0, 'El volcado JSON debe incluir estimatedToolsTokens')
+      assert.ok(debugJson.contextBudget.u3SubBreakdownChars.phase1Slice > 0, 'Debe desglosar los chars de phase1Slice en [U3]')
+      const debugMd = (await readWorkspaceFile(debugMdPath)).content
+      assert.ok(debugMd.includes('# Diagnóstico Fase 2.1 — `WorkBoardApp.Boards`') && debugMd.includes('ACCEPTED'))
+      console.log('✓ Test 8: Auto-derivación, depSpecs compacto, validación unificada Zod+L1 in-loop y debug dumps verificados.')
+    } finally {
+      globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
+  // 9. Reparación determinista de JSON stringificado (`files: "[...]"` con `"type": boolean`, comas sobrantes, `components: "[...]"`)
+  {
+    const samplePlan = makeSampleWorkBoardPlan()
+    const stringifiedPlanPayload = {
+      ...samplePlan,
+      components: JSON.stringify(samplePlan.components),
+      projects: JSON.stringify(samplePlan.projects),
+    }
+    const parsedDoubleEncodedPlan = parsePhase1SolutionPlan(stringifiedPlanPayload)
+    assert.equal(
+      parsedDoubleEncodedPlan.ok,
+      true,
+      `parsePhase1SolutionPlan debe desempaquetar components/projects stringificados: ${!parsedDoubleEncodedPlan.ok ? parsedDoubleEncodedPlan.errors.join('; ') : ''}`,
+    )
+
+    const repairedBareType = repairJsonString(
+      '[{"name": "ok", "type": boolean, "required": true, "description": "Flag"},]',
+    )
+    assert.equal(repairedBareType.ok, true, 'repairJsonString debe reparar "type": boolean y comas finales')
+    if (repairedBareType.ok) {
+      const arr = repairedBareType.value as Array<{ name: string; type: string; required: boolean }>
+      assert.equal(arr[0].type, 'boolean')
+      assert.equal(arr[0].required, true, 'Los booleanos reales true/false NO deben convertirse en string')
+    }
+
+    const malformedUnwrap = deepUnwrapStringifiedJson({
+      componentId: 'WorkBoardApp.Storage',
+      files: '[{"path": "a.ts", "exports": [INVALID!!!',
+    })
+    assert.equal(malformedUnwrap.malformedFields.length, 1, 'Debe reportar diagnóstico exacto de JSON irrecuperable')
+    assert.equal(malformedUnwrap.malformedFields[0].fieldPath, 'files')
+    console.log('✓ Test 9: Desempaquetado y reparación determinista de JSON stringificado verificados.')
+  }
+
+  // 10. Nivel 1 sin falsos positivos: factoryFn.method en testCases[].targetSymbol + auto-reconciliación de barrels
+  {
+    const factoryAndBarrelRaw = {
+      componentId: 'WorkBoardApp.Storage',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'COMPONENT_DRIVEN_UI',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Almacén local con factory function y barrel.',
+        approachName: 'Factory + Barrel',
+        invariants: ['Apertura única antes de operar'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/storage/storage.types.ts',
+          kind: 'types',
+          layer: 'infrastructure',
+          responsibility: 'Tipos públicos del almacén.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'StorageState',
+              kind: 'interface',
+              dataRole: 'transport_dto',
+              signature: 'export interface StorageState { ready: boolean }',
+              description: 'Estado del almacén.',
+              fields: [{ name: 'ready', type: 'boolean', required: true, description: 'Listo' }],
+            },
+            {
+              name: 'IStorageService',
+              kind: 'interface',
+              dataRole: 'service_or_logic',
+              signature: 'export interface IStorageService { open(): Promise<void>; getState(): StorageState }',
+              description: 'Contrato del servicio de almacén.',
+              methods: [
+                {
+                  name: 'open',
+                  params: [],
+                  returnType: 'Promise<void>',
+                  async: true,
+                  implementsFeatures: ['F1'],
+                  purpose: 'Abre el almacén local.',
+                  behaviorSteps: ['Abrir IndexedDB', 'Actualizar estado a ready'],
+                  usedDataEntities: [{ entityName: 'StorageState', role: 'transport_dto', usage: 'transform_out' }],
+                  validations: ['Almacén disponible en navegador'],
+                  failureModes: [{ condition: 'Bloqueado', mechanism: 'throw', errorTypeOrCode: 'Error("BLOCKED")' }],
+                  sideEffects: ['IndexedDB open'],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+                {
+                  name: 'getState',
+                  params: [],
+                  returnType: 'StorageState',
+                  implementsFeatures: ['F1'],
+                  purpose: 'Devuelve el estado actual.',
+                  behaviorSteps: ['Retornar snapshot de estado'],
+                  usedDataEntities: [{ entityName: 'StorageState', role: 'transport_dto', usage: 'read' }],
+                  validations: ['Siempre disponible'],
+                  failureModes: [{ condition: 'Ninguno', mechanism: 'return_result', errorTypeOrCode: 'N/A' }],
+                  sideEffects: ['pure'],
+                  mappingRules: [],
+                  collaboratorCalls: [],
+                },
+              ],
+            },
+          ],
+          businessConstants: [],
+        },
+        {
+          path: 'work-board-app/src/storage/storage.service.ts',
+          kind: 'source',
+          layer: 'infrastructure',
+          responsibility: 'Factoría del servicio de almacén.',
+          dependsOnFiles: ['work-board-app/src/storage/storage.types.ts'],
+          imports: [
+            {
+              from: 'work-board-app/src/storage/storage.types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Storage',
+              symbols: [{ name: 'IStorageService', typeOnly: true }],
+            },
+          ],
+          exports: [
+            {
+              name: 'createStorageService',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function createStorageService(): IStorageService',
+              description: 'Crea una instancia de IStorageService.',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Construye el adaptador de almacenamiento.',
+                behaviorSteps: ['Inicializar estado cerrado', 'Devolver fachada IStorageService'],
+                usedDataEntities: [{ entityName: 'IStorageService', role: 'service_or_logic', usage: 'transform_out' }],
+                validations: ['Entorno soportado'],
+                failureModes: [{ condition: 'Entorno inválido', mechanism: 'throw', errorTypeOrCode: 'Error("ENV")' }],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'work-board-app/tests/storage/storage.service.spec.ts',
+        },
+        {
+          path: 'work-board-app/src/storage/index.ts',
+          kind: 'barrel',
+          layer: 'application',
+          responsibility: 'Barrel público.',
+          dependsOnFiles: [
+            'work-board-app/src/storage/storage.types.ts',
+            'work-board-app/src/storage/storage.service.ts',
+          ],
+          imports: [
+            {
+              from: 'work-board-app/src/storage/storage.types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Storage',
+              symbols: [
+                { name: 'StorageState', typeOnly: true },
+                { name: 'IStorageService', typeOnly: true },
+              ],
+            },
+            {
+              from: 'work-board-app/src/storage/storage.service.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Storage',
+              symbols: [{ name: 'createStorageService', typeOnly: false }],
+            },
+          ],
+          exports: [
+            {
+              name: 'StorageTypesReexports',
+              kind: 'type',
+              signature: 'export type * from "./storage.types"',
+              description: 'Re-exportación agrupada de tipos.',
+            },
+            {
+              name: 'createStorageService',
+              kind: 'function',
+              signature: 'export { createStorageService } from "./storage.service"',
+              description: 'Re-exporta la factoría.',
+            },
+          ],
+          businessConstants: [],
+        },
+        {
+          path: 'work-board-app/tests/storage/storage.service.spec.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de la factoría y sus métodos.',
+          dependsOnFiles: ['work-board-app/src/storage/storage.service.ts'],
+          imports: [
+            {
+              from: 'work-board-app/src/storage/storage.service.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.Storage',
+              symbols: [{ name: 'createStorageService', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          sutPath: 'work-board-app/src/storage/storage.service.ts',
+          testCases: [
+            {
+              id: 'SVC-1',
+              targetSymbol: 'createStorageService.open',
+              scenario: 'Abre el almacén correctamente',
+              expectedOutcome: 'Resuelve y deja estado ready=true',
+              category: 'nominal',
+            },
+            {
+              id: 'SVC-2',
+              targetSymbol: 'createStorageService.getState',
+              scenario: 'Consulta el estado tras apertura',
+              expectedOutcome: 'Devuelve { ready: true }',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const parsed10 = parseComponentTechnicalSpec(factoryAndBarrelRaw)
+    assert.equal(parsed10.ok, true)
+    if (!parsed10.ok) throw new Error(parsed10.errors.join('; '))
+    const ac10 = autoCompleteRedundantSpecFields(parsed10.data, { sourceDir: 'work-board-app/src' })
+    assert.ok(
+      ac10.autoCompletions.some((a) => a.includes('barrel.exports')),
+      'Debe reconciliar automáticamente StorageTypesReexports en el barrel',
+    )
+    const l1_10 = validateComponentSpecLevel1(ac10.spec, {
+      projectRootDir: 'work-board-app',
+      sourceDir: 'work-board-app/src',
+      testDir: 'work-board-app/tests',
+    }).filter((i) => i.severity === 'ERROR')
+    assert.equal(
+      l1_10.length,
+      0,
+      `Factory function + barrel reconciliado deben pasar Nivel 1 con 0 errores, obtenidos: ${l1_10.map((e) => `${e.code}: ${e.message}`).join(' | ')}`,
+    )
+
+    // También debe seguir rechazando un método inexistente en la interfaz de retorno conocida
+    const badMethodSpec = structuredClone(ac10.spec)
+    badMethodSpec.files[3].testCases![0].targetSymbol = 'createStorageService.nonExistentMethod'
+    const l1_bad = validateComponentSpecLevel1(badMethodSpec, {
+      projectRootDir: 'work-board-app',
+      sourceDir: 'work-board-app/src',
+      testDir: 'work-board-app/tests',
+    }).filter((i) => i.code === 'TEST_TARGET_SYMBOL_NOT_EXPORTED')
+    assert.equal(l1_bad.length, 1, 'Debe seguir detectando métodos inventados cuando la interfaz de retorno es conocida')
+    console.log('✓ Test 10: Factory functions en testCases[].targetSymbol y reconciliación de barrels verificados.')
+  }
+
+  // 11. Entrega incremental en Fase 2.1 (`upsert_component_file_spec` por lotes + compactación + parche + `finalize_component_spec`)
+  {
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'test-incremental-model',
+    })
+
+    const samplePlan = makeSampleWorkBoardPlan()
+    const { componentsGraph, projects } = phase1PlanToComponentsAndProjects(samplePlan)
+    const boardSourceFile = {
+      path: 'work-board-app/src/boards/board-service.ts',
+      kind: 'source',
+      layer: 'domain',
+      responsibility: 'Servicio de tableros Kanban',
+      dependsOnFiles: [],
+      imports: [],
+      exports: [
+        {
+          name: 'BoardModel',
+          kind: 'interface',
+          dataRole: 'domain_entity',
+          signature: 'export interface BoardModel { id: string; name: string }',
+          description: 'Tablero Kanban.',
+          fields: [
+            { name: 'id', type: 'string', required: true, description: 'ID único' },
+            { name: 'name', type: 'string', required: true, description: 'Nombre del tablero' },
+          ],
+        },
+        {
+          name: 'createBoard',
+          kind: 'function',
+          dataRole: 'service_or_logic',
+          signature: 'export function createBoard(name: string): BoardModel',
+          description: 'Crea un tablero.',
+          functionBehavior: {
+            implementsFeatures: ['F1'], // Intencionalmente falta F2 en la primera pasada para probar parche incremental
+            purpose: 'Crear tablero',
+            behaviorSteps: ['Trim nombre', 'Crear entidad BoardModel'],
+            usedDataEntities: [{ entityName: 'BoardModel', role: 'domain_entity', usage: 'transform_out' }],
+            validations: ['Nombre no vacío'],
+            failureModes: [{ condition: 'Vacío', mechanism: 'throw', errorTypeOrCode: 'Error("EMPTY")' }],
+            sideEffects: ['pure'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        },
+      ],
+      businessConstants: [],
+      pairedTestPath: 'work-board-app/tests/boards/board-service.test.ts',
+    }
+    const boardSourceFileFixed = structuredClone(boardSourceFile)
+    boardSourceFileFixed.exports[1].functionBehavior!.implementsFeatures = ['F1', 'F2']
+
+    const boardTestFile = {
+      path: 'work-board-app/tests/boards/board-service.test.ts',
+      kind: 'test',
+      layer: 'test',
+      responsibility: 'Tests de tableros',
+      dependsOnFiles: ['work-board-app/src/boards/board-service.ts'],
+      imports: [
+        {
+          from: 'work-board-app/src/boards/board-service.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'WorkBoardApp.Boards',
+          symbols: [{ name: 'createBoard', typeOnly: false }],
+        },
+      ],
+      exports: [],
+      businessConstants: [],
+      sutPath: 'work-board-app/src/boards/board-service.ts',
+      testCases: [
+        {
+          id: 'B-1',
+          targetSymbol: 'createBoard',
+          scenario: 'Nombre válido',
+          expectedOutcome: 'Devuelve BoardModel',
+          category: 'nominal',
+        },
+      ],
+    }
+
+    const originalFetch = globalThis.fetch
+    let incStep = 0
+    let sawCompactedPrevStagedArgs = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      incStep++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{
+          role: string
+          content?: string
+          tool_calls?: Array<{ function: { name: string; arguments: string } }>
+        }>
+      }
+      if (incStep >= 2) {
+        const assistantMsgs = (body.messages || []).filter((m) => m.role === 'assistant')
+        for (const am of assistantMsgs) {
+          for (const tc of am.tool_calls || []) {
+            if (tc.function.name === UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME && tc.function.arguments.includes('"_staged_persisted":true')) {
+              sawCompactedPrevStagedArgs = true
+            }
+          }
+        }
+      }
+      if (incStep === 1) {
+        // Lote 1: source (con F2 faltante) + cabecera
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Boards',
+          summary: {
+            purpose: 'Gestión de tableros Kanban',
+            approachName: 'Incremental',
+            invariants: ['Nombre único'],
+          },
+          files: [boardSourceFile],
+        })
+      }
+      if (incStep === 2) {
+        // Lote 2: test file
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Boards',
+          files: [boardTestFile],
+        })
+      }
+      if (incStep === 3) {
+        // Intento de cierre -> rechazado por UNCOVERED_PHASE1_FEATURE (F2) conservando los 2 ficheros en borrador
+        return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Boards',
+        })
+      }
+      if (incStep === 4) {
+        // Parche quirúrgico SOLO del fichero source (sin reenviar boardTestFile!)
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Boards',
+          files: [boardSourceFileFixed],
+        })
+      }
+      // Cierre definitivo -> ACCEPTED
+      return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+        componentId: 'WorkBoardApp.Boards',
+      })
+    }) as typeof fetch
+
+    try {
+      const state11 = {
+        sessionId: undefined,
+        threadId: 'test-phase21-incremental-delivery',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        activeSkill: 'ComponentTechnical_Designer',
+        activeComponentId: 'WorkBoardApp.Boards',
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
+        projects,
+        globalPhase1Anchor: buildGlobalPhase1Anchor({
+          phase1PlanJson: samplePlan,
+          userHitlDirectives: 'Aprobado',
+          frameworkConfig: {
+            framework: 'Vanilla TypeScript + Vite',
+            projectStructureSummary: 'work-board-app',
+            setupScriptsGenerated: true,
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            hasUI: true,
+          },
+          scaffold: {
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            frameworkTitle: 'Vanilla TypeScript + Vite',
+            hasUI: true,
+            componentDirectory: 'work-board-app/src',
+            serviceDirectory: 'work-board-app/src',
+            testDirectory: 'work-board-app/tests',
+            fileExtension: 'ts',
+            manifestFiles: [],
+            configFiles: [],
+            skeletonFiles: [],
+            dependencies: { runtime: {}, devOrTest: {} },
+            testing: { unitTestRunner: 'vitest', unitTestDir: 'work-board-app/tests', e2eTestRunner: 'playwright', e2eTestDir: 'e2e' },
+            lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+          },
+          componentsGraph,
+        }),
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph,
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res11 = await node_phase2_design_component(state11)
+      assert.equal(incStep, 5, 'Debe completar el flujo incremental (2 lotes + finalize con error + parche 1 fichero + finalize OK) en 1 solo intento')
+      assert.equal(sawCompactedPrevStagedArgs, true, 'Los argumentos de upsert_component_file_spec ya persistidos deben compactarse en el historial')
+      assert.equal(res11.componentsGraph?.['WorkBoardApp.Boards']?.status, 'DESIGN_PENDING_APPROVAL')
+
+      const stagedPath = resolveLocalloopDocPath(
+        'doc/fase-2-diseno-tecnico/debug/WorkBoardApp.Boards.staged-draft.json',
+        'work-board-app',
+      )
+      const stagedSnapshot = JSON.parse((await readWorkspaceFile(stagedPath)).content)
+      assert.equal(stagedSnapshot.stagedFilesCount, 2, 'El borrador incremental en disco debe conservar ambos ficheros tras parchear solo 1')
+      console.log('✓ Test 11: Entrega incremental por lotes, compactación en vivo, parche de 1 fichero y finalize_component_spec verificados.')
+    } finally {
+      globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
+  // 12. Regresiones Prueba 41: comillas internas sin escapar, pairedTestPath:"", validación temprana de functionBehavior en upsert y transición exploración -> incremental in-loop
+  {
+    // 12a. Comillas dobles internas sin escapar en JSON string
+    const innerQuotesRepaired = repairJsonString(
+      '{"purpose": "Lenguaje visual oscuro "Carbon Velvet": tokens cerrados", "approachName": "Tokens "Puros", sin E/S", "invariants": ["OK"]}',
+    )
+    assert.equal(innerQuotesRepaired.ok, true, 'repairJsonString debe escapar comillas internas sin escapar dentro de valores string')
+    if (innerQuotesRepaired.ok) {
+      const obj = innerQuotesRepaired.value as { purpose: string; approachName: string }
+      assert.ok(obj.purpose.includes('"Carbon Velvet"'))
+      assert.ok(obj.approachName.includes('"Puros"'))
+    }
+
+    // 12b. Strings opcionales vacíos (pairedTestPath: "", sutPath: "") normalizados antes de Zod
+    const specWithEmptyOptionals = {
+      componentId: 'WorkBoardApp.Theming',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'COMPONENT_DRIVEN_UI',
+      dependsOnComponents: [],
+      summary: { purpose: 'Tema visual', approachName: 'Tokens', invariants: ['Oscuro por defecto'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/theming/types.ts',
+          kind: 'types',
+          layer: 'presentation',
+          responsibility: 'Tipos de tema',
+          pairedTestPath: '',
+          sutPath: '',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'ThemeMode',
+              kind: 'type',
+              dataRole: 'value_object',
+              signature: "type ThemeMode = 'dark'",
+              description: 'Modo de tema.',
+            },
+          ],
+          businessConstants: [],
+        },
+      ],
+    }
+    const parsedEmptyOpt = parseComponentTechnicalSpec(specWithEmptyOptionals)
+    assert.equal(
+      parsedEmptyOpt.ok,
+      true,
+      `pairedTestPath:"" en fichero types NO debe fallar Zod: ${!parsedEmptyOpt.ok ? parsedEmptyOpt.errors.join('; ') : ''}`,
+    )
+
+    // 12c. Transición in-loop tras 4 rondas de exploración -> entrega incremental con rechazo temprano de functionBehavior faltante
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'test-prueba41-model',
+    })
+    const samplePlan = makeSampleWorkBoardPlan()
+    const { componentsGraph, projects } = phase1PlanToComponentsAndProjects(samplePlan)
+
+    const sourceMissingBehavior = {
+      path: 'work-board-app/src/shared/helpers.ts',
+      kind: 'source',
+      layer: 'domain',
+      responsibility: 'Utilidades',
+      dependsOnFiles: [],
+      imports: [],
+      exports: [
+        {
+          name: 'createUniqueId',
+          kind: 'function',
+          dataRole: 'service_or_logic',
+          signature: 'export function createUniqueId(prefix: string): string',
+          description: 'Genera ID único.',
+          // sin functionBehavior -> debe rechazarse ya en upsert_component_file_spec!
+        },
+      ],
+      businessConstants: [],
+      pairedTestPath: 'work-board-app/tests/shared/helpers.test.ts',
+    }
+    const sourceFixedBehavior = {
+      ...sourceMissingBehavior,
+      exports: [
+        {
+          ...sourceMissingBehavior.exports[0],
+          functionBehavior: {
+            implementsFeatures: ['F1', 'F2'],
+            purpose: 'Generar ID único y normalizar texto',
+            behaviorSteps: ['Limpiar prefijo', 'Generar sufijo aleatorio'],
+            usedDataEntities: [],
+            validations: ['Prefijo no vacío'],
+            failureModes: [{ condition: 'Vacío', mechanism: 'throw', errorTypeOrCode: 'Error("EMPTY")' }],
+            sideEffects: ['pure'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        },
+      ],
+    }
+    const helperTestFile = {
+      path: 'work-board-app/tests/shared/helpers.test.ts',
+      kind: 'test',
+      layer: 'test',
+      responsibility: 'Tests helpers',
+      dependsOnFiles: ['work-board-app/src/shared/helpers.ts'],
+      imports: [
+        {
+          from: 'work-board-app/src/shared/helpers.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'WorkBoardApp.Shared',
+          symbols: [{ name: 'createUniqueId', typeOnly: false }],
+        },
+      ],
+      exports: [],
+      businessConstants: [],
+      sutPath: 'work-board-app/src/shared/helpers.ts',
+      testCases: [
+        {
+          id: 'H-1',
+          targetSymbol: 'createUniqueId',
+          scenario: 'Prefijo válido',
+          expectedOutcome: 'Devuelve ID con prefijo',
+          category: 'nominal',
+        },
+      ],
+    }
+
+    const originalFetch = globalThis.fetch
+    let step12 = 0
+    let sawEarlyFunctionBehaviorRejection = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      step12++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content?: string }>
+      }
+      if ((body.messages || []).some((m) => m.role === 'tool' && String(m.content || '').includes('debe declarar functionBehavior completo'))) {
+        sawEarlyFunctionBehaviorRejection = true
+      }
+      if (step12 <= 4) {
+        return createSseToolCallResponse('fs_read_file', { path: 'work-board-app/tsconfig.json' })
+      }
+      if (step12 === 5) {
+        // Tras agotar 4 rondas de exploración, el bucle continúa en modo incremental!
+        // Enviamos test válido + source sin functionBehavior: test debe guardarse y source rechazarse temprano.
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+          summary: { purpose: 'Utilidades compartidas', approachName: 'Funciones puras', invariants: ['Determinista'] },
+          files: [helperTestFile, sourceMissingBehavior],
+        })
+      }
+      if (step12 === 6) {
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+          files: [sourceFixedBehavior],
+        })
+      }
+      return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+        componentId: 'WorkBoardApp.Shared',
+      })
+    }) as typeof fetch
+
+    try {
+      const state12 = {
+        sessionId: undefined,
+        threadId: 'test-phase21-prueba41-regressions',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        activeSkill: 'ComponentTechnical_Designer',
+        activeComponentId: 'WorkBoardApp.Shared',
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
+        projects,
+        globalPhase1Anchor: buildGlobalPhase1Anchor({
+          phase1PlanJson: samplePlan,
+          userHitlDirectives: 'Aprobado',
+          frameworkConfig: {
+            framework: 'Vanilla TypeScript + Vite',
+            projectStructureSummary: 'work-board-app',
+            setupScriptsGenerated: true,
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            hasUI: true,
+          },
+          scaffold: {
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            frameworkTitle: 'Vanilla TypeScript + Vite',
+            hasUI: true,
+            componentDirectory: 'work-board-app/src',
+            serviceDirectory: 'work-board-app/src',
+            testDirectory: 'work-board-app/tests',
+            fileExtension: 'ts',
+            manifestFiles: [],
+            configFiles: [],
+            skeletonFiles: [],
+            dependencies: { runtime: {}, devOrTest: {} },
+            testing: { unitTestRunner: 'vitest', unitTestDir: 'work-board-app/tests', e2eTestRunner: 'playwright', e2eTestDir: 'e2e' },
+            lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+          },
+          componentsGraph,
+        }),
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph,
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res12 = await node_phase2_design_component(state12)
+      assert.equal(step12, 7, 'Debe completar 4 exploraciones + 2 upserts incrementales + finalize en 1 solo intento')
+      assert.equal(sawEarlyFunctionBehaviorRejection, true, 'Debe rechazar functionBehavior faltante ya en upsert_component_file_spec')
+      assert.equal(res12.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
+      console.log('✓ Test 12: Regresiones Prueba 41 (comillas internas, strings vacíos, validación temprana y transición incremental in-loop) verificadas.')
     } finally {
       globalThis.fetch = originalFetch
       clearVirtualFiles()

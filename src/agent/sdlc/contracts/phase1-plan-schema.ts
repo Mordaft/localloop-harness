@@ -10,6 +10,7 @@ import type {
 import { isNamespacedComponentId } from '../scaffold/dag-parser'
 import { normalizeProjectRootDir, pascalCaseToKebabCase } from '../scaffold/phase1-5-runner'
 import { extractJsonObjectFromText } from './technical-spec-schema'
+import { deepUnwrapStringifiedJson, formatMalformedJsonDiagnostics } from './json-repair'
 
 export const PHASE1_PLAN_SCHEMA_VERSION = '1.0' as const
 export const SUBMIT_PHASE1_PLAN_TOOL_NAME = 'submit_phase1_plan'
@@ -365,7 +366,15 @@ export function parsePhase1SolutionPlan(
     }
   }
 
-  const normalized = normalizeRawPhase1PlanInput(obj as Record<string, unknown>, defaults)
+  const deepUnwrapped = deepUnwrapStringifiedJson(obj as Record<string, unknown>)
+  if (deepUnwrapped.malformedFields.length > 0) {
+    return {
+      ok: false,
+      errors: formatMalformedJsonDiagnostics(deepUnwrapped.malformedFields),
+    }
+  }
+
+  const normalized = normalizeRawPhase1PlanInput(deepUnwrapped.value, defaults)
   const parsed = Phase1SolutionPlanSchema.safeParse(normalized)
   if (!parsed.success) {
     return { ok: false, errors: formatZodErrors(parsed.error.issues) }

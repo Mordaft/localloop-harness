@@ -60,9 +60,11 @@ import {
   type SubagentFileTaskInput,
 } from './subagent-file-worker'
 import {
+  FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   PATCH_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
+  UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
 } from '../contracts/technical-spec-schema'
@@ -85,6 +87,7 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
   'plan_and_delegate_tasks',
   'delegate_subagent_scope',
   PATCH_COMPONENT_SPEC_TOOL_NAME,
+  UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
 ])
@@ -99,6 +102,7 @@ export const TERMINAL_DECISION_TOOLS = new Set([
   'reject_with_redesign',
   SUBMIT_PHASE1_PLAN_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
+  FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
 ])
 
@@ -244,9 +248,40 @@ export function compactStaleToolOutputsInConversation(
   let compactedCount = 0
   for (let i = 0; i < conversationMessages.length; i++) {
     const msg = conversationMessages[i]
-    if (msg.role !== 'tool' || typeof msg.content !== 'string') continue
     const msgIter = toolMsgIterations.get(i)
     if (msgIter === undefined || msgIter > currentIteration - 2) continue
+
+    // Compactar también argumentos masivos de tool_calls antiguos del asistente (ej. envíos JSON
+    // rechazados de iteraciones pasadas) para evitar desbordar el límite de contexto.
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      let modifiedAssistant = false
+      const nextCalls = msg.tool_calls.map((tc) => {
+        const argStr = tc.function?.arguments || ''
+        if (argStr.length > 4000 && !argStr.includes('"_compacted_prev_turn"')) {
+          modifiedAssistant = true
+          compactedCount++
+          return {
+            ...tc,
+            function: {
+              ...tc.function,
+              arguments: JSON.stringify({
+                _compacted_prev_turn: true,
+                tool: tc.function.name,
+                originalChars: argStr.length,
+                note: 'Argumentos extensos de iteración anterior compactados para preservar ventana de contexto.',
+              }),
+            },
+          }
+        }
+        return tc
+      })
+      if (modifiedAssistant) {
+        conversationMessages[i] = { ...msg, tool_calls: nextCalls }
+      }
+      continue
+    }
+
+    if (msg.role !== 'tool' || typeof msg.content !== 'string') continue
     if (msg.content.length <= thresholdChars) continue
     if (msg.content.startsWith('[Salida compactada de ')) continue
 
@@ -296,6 +331,63 @@ export async function streamLlmPhase(params: {
    * 1 ronda final acotada exclusivamente a dicha herramienta en lugar de caer a `_final_synth` en Markdown.
    */
   requiredTerminalToolName?: string
+  /**
+   * Conjunto equivalente de herramientas terminales que satisfacen el cierre del contrato JSON
+   * (ej. `submit_component_spec` O `finalize_component_spec` en entrega incremental).
+   */
+  acceptedTerminalToolNames?: string[]
+  /**
+   * Límite opcional de rondas puras de exploración (sin invocar aún herramientas de staging/entrega
+   * de contrato) antes de forzar la transición de entrega, manteniendo `maxToolIterations` amplio
+   * para permitir entregas incrementales de múltiples ficheros.
+   */
+  maxExplorationIterations?: number
+  /**
+   * Manejador personalizado opcional para herramientas con estado del turno (ej. staging incremental
+   * `upsert_component_file_spec` y cierre `finalize_component_spec`).
+   */
+  customToolHandler?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) =>
+    | Promise<{
+        output: string
+        isIterative?: boolean
+        acceptedTerminal?: boolean
+        compactAssistantArgsSummary?: Record<string, unknown>
+      } | null>
+    | {
+        output: string
+        isIterative?: boolean
+        acceptedTerminal?: boolean
+        compactAssistantArgsSummary?: Record<string, unknown>
+      }
+    | null
+  /**
+   * Hook opcional invocado in-loop cuando se agotan las rondas puras de exploración (`maxExplorationIterations`).
+   * Si devuelve `{ tools, prompt }`, el bucle NO se corta: restringe las herramientas activas a las devueltas
+   * (ej. `upsert_component_file_spec` + `finalize_component_spec`), inyecta el recordatorio y continúa iterando
+   * para permitir la entrega incremental completa en lotes pequeños.
+   */
+  onExplorationBudgetReached?: (
+    publishedTools: OpenAiToolSpec[],
+  ) => { tools: OpenAiToolSpec[]; prompt: string } | null
+  /**
+   * Hook opcional para personalizar las herramientas y el prompt de la ronda final de transición
+   * de contrato cuando ya existen ficheros parcialmente registrados en borrador.
+   */
+  resolveFinalContractTransitionTools?: (
+    publishedTools: OpenAiToolSpec[],
+  ) => { tools: OpenAiToolSpec[]; prompt: string } | null
+  /**
+   * Validador unificado opcional para herramientas terminales de contrato JSON (ej. Zod + Auto-completado + Nivel 1).
+   * Cuando se suministra, se ejecuta directamente dentro del bucle de herramientas para evitar la asimetría
+   * de devolver `"accepted"` en Zod y rechazar después en Nivel 1 descartando el turno completo.
+   */
+  validateTerminalToolArgs?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => { ok: true; summary?: Record<string, unknown> } | { ok: false; errors: string[] }
   /** Contexto de enriquecimiento automático que la tool `sub_agent` inyecta (reglas [S5], lecciones aprendidas, projectRootDir, timeout). */
   subagentEnrichment?: SubagentEnrichmentContext
   requireLiveLlm?: boolean
@@ -322,7 +414,7 @@ export async function streamLlmPhase(params: {
   let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
-  const maxToolIterations = Math.min(16, Math.max(1, params.maxToolIterations ?? 4))
+  const maxToolIterations = Math.min(20, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
@@ -554,8 +646,27 @@ export async function streamLlmPhase(params: {
     let subagentDispatchNudges = 0
     let subagentFailureRetryNudges = 0
     let explorationBudgetReached = false
+    let pureExplorationIterations = 0
+    let hasContractStagingProgress = false
+    let consecutiveValidationErrors = 0
+    const MAX_CONSECUTIVE_VALIDATION_ERRORS = 3
+    const maxExplorationIterations = params.maxExplorationIterations
+    const acceptedTerminalTargets = new Set<string>(
+      [
+        ...(params.requiredTerminalToolName ? [params.requiredTerminalToolName] : []),
+        ...(params.acceptedTerminalToolNames || []),
+      ].filter(Boolean),
+    )
+    const hasSatisfiedRequiredTerminal = (): boolean => {
+      if (acceptedTerminalTargets.size === 0) return false
+      for (const name of acceptedTerminalTargets) {
+        if (acceptedTerminalTools.has(name)) return true
+      }
+      return false
+    }
     let forceToolChoiceNext: 'auto' | 'required' | undefined
     let lastSubagentProgressSig = ''
+    let activeIterationTools: OpenAiToolSpec[] = publishedTools
 
     for (
       let iteration = 0;
@@ -576,7 +687,7 @@ export async function streamLlmPhase(params: {
         modelProfile: requestedModelProfile,
         promptCacheKey,
         messages: conversationMessages,
-        tools: publishedTools,
+        tools: activeIterationTools,
         toolChoice: effectiveToolChoice,
         signal: callbacks?.signal,
         requestTimeoutMs: phaseRequestTimeoutMs,
@@ -679,17 +790,22 @@ export async function streamLlmPhase(params: {
         })
       }
 
-      conversationMessages.push({
-        role: 'assistant',
-        content: response.contentBuffer || '',
-        tool_calls: historyToolCalls,
-      })
+      const assistantMsgIdx =
+        conversationMessages.push({
+          role: 'assistant',
+          content: response.contentBuffer || '',
+          tool_calls: historyToolCalls,
+        }) - 1
+      toolMsgIterations.set(assistantMsgIdx, iteration)
 
       let hasIterativeQueryTool = false
       let hasNewConstructionWrite = false
       let roundUsedSubagentTools = false
       let roundEnqueuedSubagent = false
       let roundWaitingTimedOut = false
+      let roundHadContractTool = false
+      let roundHadValidationError = false
+      let roundHadAcceptedStagedFile = false
 
       for (const tc of response.toolCalls) {
         if (
@@ -735,7 +851,32 @@ export async function streamLlmPhase(params: {
               error: `La herramienta "${tc.name}" no está autorizada para el rol activo (${effectiveRoleId}) en esta fase.`,
               allowedTools: Array.from(allowedRoleToolNames).sort(),
             })
-          } else if (tc.name === 'search_web_guidance' || tc.name === 'read_web_guidance_doc') {
+          } else {
+            const customRes = params.customToolHandler
+              ? await params.customToolHandler(tc.name, tc.args)
+              : null
+            if (customRes !== null) {
+              roundHadContractTool = true
+              hasContractStagingProgress = true
+              toolResultOutput = customRes.output
+              if (toolResultOutput.includes('"validation_error"') || toolResultOutput.includes('"file_validation_error"')) {
+                roundHadValidationError = true
+              } else {
+                roundHadAcceptedStagedFile = true
+              }
+              if (customRes.isIterative) {
+                hasIterativeQueryTool = true
+              }
+              if (customRes.acceptedTerminal) {
+                acceptedTerminalTools.add(tc.name)
+              }
+              if (customRes.compactAssistantArgsSummary) {
+                const targetCall = historyToolCalls.find((h) => h.id === tc.id)
+                if (targetCall) {
+                  targetCall.function.arguments = JSON.stringify(customRes.compactAssistantArgsSummary)
+                }
+              }
+            } else if (tc.name === 'search_web_guidance' || tc.name === 'read_web_guidance_doc') {
             toolResultOutput = await executeWebGuidanceTool(tc.name, tc.args)
           } else if (tc.name === 'engram_search' || tc.name === 'memory_search') {
             const engram = getPersistentEngram()
@@ -823,6 +964,8 @@ export async function streamLlmPhase(params: {
               message: snapshot.message,
             })
           } else if (tc.name === SUBMIT_PHASE1_PLAN_TOOL_NAME) {
+            roundHadContractTool = true
+            hasContractStagingProgress = true
             const parsed = parsePhase1SolutionPlan(tc.args)
             if (!parsed.ok) {
               hasIterativeQueryTool = true
@@ -861,44 +1004,91 @@ export async function streamLlmPhase(params: {
               }
             }
           } else if (tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
-            const parsed = parseComponentTechnicalSpec(tc.args)
-            if (parsed.ok) {
-              acceptedTerminalTools.add(tc.name)
-              toolResultOutput = JSON.stringify({
-                status: 'accepted',
-                tool: tc.name,
-                componentId: parsed.data.componentId,
-                filesCount: parsed.data.files.length,
-              })
+            roundHadContractTool = true
+            hasContractStagingProgress = true
+            if (params.validateTerminalToolArgs) {
+              const unified = params.validateTerminalToolArgs(tc.name, tc.args)
+              if (unified.ok) {
+                acceptedTerminalTools.add(tc.name)
+                toolResultOutput = JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  ...(unified.summary || {}),
+                })
+              } else {
+                hasIterativeQueryTool = true
+                roundHadValidationError = true
+                toolResultOutput = JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: unified.errors,
+                  instruction:
+                    'El contrato JSON tiene errores de esquema o validación Nivel 1. Corrige ÚNICAMENTE los puntos indicados conservando el resto del diseño y vuelve a invocar submit_component_spec.',
+                })
+              }
             } else {
-              hasIterativeQueryTool = true
-              toolResultOutput = JSON.stringify({
-                status: 'validation_error',
-                tool: tc.name,
-                errors: parsed.errors,
-                instruction:
-                  'El contrato JSON incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_component_spec.',
-              })
+              const parsed = parseComponentTechnicalSpec(tc.args)
+              if (parsed.ok) {
+                acceptedTerminalTools.add(tc.name)
+                toolResultOutput = JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  componentId: parsed.data.componentId,
+                  filesCount: parsed.data.files.length,
+                })
+              } else {
+                hasIterativeQueryTool = true
+                toolResultOutput = JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: parsed.errors,
+                  instruction:
+                    'El contrato JSON incumple el esquema Zod. Corrige todos los campos indicados y vuelve a invocar submit_component_spec.',
+                })
+              }
             }
           } else if (tc.name === SUBMIT_FIX_SPEC_TOOL_NAME) {
-            const parsed = parseComponentFixSpec(tc.args)
-            if (parsed.ok) {
-              acceptedTerminalTools.add(tc.name)
-              toolResultOutput = JSON.stringify({
-                status: 'accepted',
-                tool: tc.name,
-                componentId: parsed.data.componentId,
-                targetFilesCount: parsed.data.targetFiles.length,
-              })
+            roundHadContractTool = true
+            hasContractStagingProgress = true
+            if (params.validateTerminalToolArgs) {
+              const unified = params.validateTerminalToolArgs(tc.name, tc.args)
+              if (unified.ok) {
+                acceptedTerminalTools.add(tc.name)
+                toolResultOutput = JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  ...(unified.summary || {}),
+                })
+              } else {
+                hasIterativeQueryTool = true
+                toolResultOutput = JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: unified.errors,
+                  instruction:
+                    'El contrato JSON de remediación tiene errores de validación. Corrige los errores indicados y vuelve a invocar submit_fix_spec.',
+                })
+              }
             } else {
-              hasIterativeQueryTool = true
-              toolResultOutput = JSON.stringify({
-                status: 'validation_error',
-                tool: tc.name,
-                errors: parsed.errors,
-                instruction:
-                  'El contrato JSON de remediación incumple el esquema Zod. Corrige los errores y vuelve a invocar submit_fix_spec.',
-              })
+              const parsed = parseComponentFixSpec(tc.args)
+              if (parsed.ok) {
+                acceptedTerminalTools.add(tc.name)
+                toolResultOutput = JSON.stringify({
+                  status: 'accepted',
+                  tool: tc.name,
+                  componentId: parsed.data.componentId,
+                  targetFilesCount: parsed.data.targetFiles.length,
+                })
+              } else {
+                hasIterativeQueryTool = true
+                toolResultOutput = JSON.stringify({
+                  status: 'validation_error',
+                  tool: tc.name,
+                  errors: parsed.errors,
+                  instruction:
+                    'El contrato JSON de remediación incumple el esquema Zod. Corrige los errores y vuelve a invocar submit_fix_spec.',
+                })
+              }
             }
           } else if (tc.name === PATCH_COMPONENT_SPEC_TOOL_NAME) {
             const targetCompId = String(tc.args.componentId || '').trim()
@@ -1105,11 +1295,12 @@ export async function streamLlmPhase(params: {
           } else if (mcpReport.registry.has(tc.name)) {
             const mcpTool = mcpReport.registry.get(tc.name)!
             toolResultOutput = await callMcpTool(mcpTool, tc.args, mcpAuthContext)
-          } else {
-            if (tc.name === 'approve_design' || tc.name === 'reject_with_redesign') {
-              acceptedTerminalTools.add(tc.name)
+            } else {
+              if (tc.name === 'approve_design' || tc.name === 'reject_with_redesign') {
+                acceptedTerminalTools.add(tc.name)
+              }
+              toolResultOutput = JSON.stringify({ status: 'ok', tool: tc.name, args: tc.args })
             }
-            toolResultOutput = JSON.stringify({ status: 'ok', tool: tc.name, args: tc.args })
           }
 
           const elapsedMs = Date.now() - toolStartTime
@@ -1257,6 +1448,57 @@ export async function streamLlmPhase(params: {
         }
       }
 
+      if (
+        !roundHadContractTool &&
+        !hasContractStagingProgress &&
+        !explorationBudgetReached &&
+        typeof maxExplorationIterations === 'number' &&
+        maxExplorationIterations > 0
+      ) {
+        pureExplorationIterations++
+        if (pureExplorationIterations >= maxExplorationIterations) {
+          explorationBudgetReached = true
+          const transitionInLoop = params.onExplorationBudgetReached?.(publishedTools) ?? null
+          if (transitionInLoop && transitionInLoop.tools.length > 0 && iteration < maxToolIterations - 1) {
+            activeIterationTools = useStableToolCatalog ? publishedTools : transitionInLoop.tools
+            conversationMessages.push({
+              role: 'user',
+              content: transitionInLoop.prompt,
+            })
+            trace('llm.phase.exploration_transition_in_loop', {
+              phaseName,
+              pureExplorationIterations,
+              remainingIterations: maxToolIterations - iteration - 1,
+              nextTools: transitionInLoop.tools.map((t) => t.function.name),
+            })
+            continue
+          }
+          trace('llm.phase.exploration_budget_reached', {
+            phaseName,
+            pureExplorationIterations,
+            maxExplorationIterations,
+          })
+          break
+        }
+      }
+
+      if (hasSatisfiedRequiredTerminal()) {
+        break
+      }
+
+      if (roundHadValidationError && !roundHadAcceptedStagedFile) {
+        consecutiveValidationErrors++
+        if (consecutiveValidationErrors >= MAX_CONSECUTIVE_VALIDATION_ERRORS) {
+          trace('llm.phase.validation_error_cap_reached', {
+            phaseName,
+            consecutiveValidationErrors,
+          })
+          break
+        }
+      } else if (roundHadAcceptedStagedFile) {
+        consecutiveValidationErrors = 0
+      }
+
       // Si no se invocaron herramientas de lectura/consulta:
       // En Fase 3 (construcción), si se escribió al menos un archivo nuevo con fs_write_file,
       // permitimos continuar iterando para que el LLD escriba el resto de ficheros del componente
@@ -1340,24 +1582,35 @@ export async function streamLlmPhase(params: {
     const requiredTerminalToolName = params.requiredTerminalToolName
     if (
       requiredTerminalToolName &&
-      !acceptedTerminalTools.has(requiredTerminalToolName)
+      !hasSatisfiedRequiredTerminal()
     ) {
+      const customTransition = params.resolveFinalContractTransitionTools?.(publishedTools) ?? null
       const requiredToolSpec = publishedTools.find(
         (t) => t.function.name === requiredTerminalToolName,
       )
-      if (requiredToolSpec) {
+      const transitionTools =
+        customTransition && customTransition.tools.length > 0
+          ? customTransition.tools
+          : requiredToolSpec
+            ? [requiredToolSpec]
+            : []
+      if (transitionTools.length > 0) {
+        const transitionToolNames = new Set(transitionTools.map((t) => t.function.name))
         trace('llm.phase.transition_to_required_contract_tool', {
           phaseName,
           requiredTerminalToolName,
+          transitionTools: Array.from(transitionToolNames),
           priorToolCallsCount: allExecutedToolCalls.length,
         })
         conversationMessages.push({
           role: 'user',
-          content: `Has completado las rondas de consulta previa (lectura de ficheros / documentación / memoria). NO realices más búsquedas ni lecturas. Con la información ya recopilada y el contrato pre-cargado en \`[U3]\`, invoca AHORA obligatoriamente \`${requiredTerminalToolName}\` entregando el contrato JSON completo y válido.`,
+          content:
+            customTransition?.prompt ||
+            `Has completado las rondas de consulta previa (lectura de ficheros / documentación / memoria). NO realices más búsquedas ni lecturas. Con la información ya recopilada y el contrato pre-cargado en \`[U3]\`, invoca AHORA obligatoriamente \`${requiredTerminalToolName}\` entregando el contrato JSON completo y válido.`,
         })
         const contractToolsForFinalTurn = useStableToolCatalog
           ? publishedTools
-          : [requiredToolSpec]
+          : transitionTools
         const contractResp = await streamChatCompletion({
           scopeId: `sdlc_${sessionId || 'test'}_${phaseName.replace(/[^a-zA-Z0-9]/g, '_')}_contract_submit`,
           modelProfile: requestedModelProfile,
@@ -1375,9 +1628,16 @@ export async function streamLlmPhase(params: {
           accumulatedContent = contractResp.contentBuffer.trim()
         }
         for (const tc of contractResp.toolCalls) {
-          if (tc.name === requiredTerminalToolName) {
+          if (transitionToolNames.has(tc.name) || acceptedTerminalTargets.has(tc.name)) {
             allExecutedToolCalls.push(tc)
-            acceptedTerminalTools.add(tc.name)
+            if (params.customToolHandler) {
+              const finalCustom = await params.customToolHandler(tc.name, tc.args)
+              if (finalCustom?.acceptedTerminal) {
+                acceptedTerminalTools.add(tc.name)
+              }
+            } else {
+              acceptedTerminalTools.add(tc.name)
+            }
           }
         }
       }

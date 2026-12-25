@@ -17,11 +17,14 @@ import {
   SUB_AGENT_WORKING_TOOL_NAME,
 } from '../sdlc/execution/subagent-file-worker'
 import {
+  FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   getPhase2CoordinatorToolSpecs,
   getPhase2DesignToolSpecs,
+  getPhase2IncrementalDesignToolSpecs,
   PATCH_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
+  UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
 } from '../sdlc/contracts/technical-spec-schema'
 import {
   getPhase1PlanToolSpecs,
@@ -54,6 +57,8 @@ export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
   propose_design_options: 'DESIGN',
   propose_project_scaffold: 'DESIGN',
   [SUBMIT_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
+  [UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME]: 'DESIGN',
+  [FINALIZE_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
   [SUBMIT_FIX_SPEC_TOOL_NAME]: 'DESIGN',
   [PATCH_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
 
@@ -178,6 +183,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
   for (const specTool of [
     ...getPhase1PlanToolSpecs(),
     ...getPhase2DesignToolSpecs(false),
+    ...getPhase2IncrementalDesignToolSpecs(),
     ...getPhase2DesignToolSpecs(true),
     ...getPhase2CoordinatorToolSpecs(),
   ]) {

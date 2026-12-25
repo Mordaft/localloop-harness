@@ -394,6 +394,10 @@ export interface Phase2GatekeeperConflictItem {
 export interface PendingPhase2GatekeeperHitl {
   componentId: string
   componentName: string
+  /** Fase que originó la pausa HITL: validación de contrato en Fase 2.1 o coordinación/gatekeeper en Fase 2.2. */
+  origin?: 'phase2_1_design' | 'phase2_2_coordination'
+  /** Indica en Fase 2.1 si existe un borrador real del LLM que pueda aceptarse con deuda técnica. */
+  hasRecoverableDraft?: boolean
   attemptsUsed: number
   conflicts: Phase2GatekeeperConflictItem[]
   summary: string
