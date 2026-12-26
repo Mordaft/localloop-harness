@@ -584,6 +584,10 @@ async function formatDependencySpecsFromDiskMarkdown(
       const buildCompactContract = (ultraCompact: boolean) => ({
         componentId: loaded.specJson!.componentId,
         projectRootDir: loaded.specJson!.projectRootDir,
+        ...(loaded.specJson!.summary.sharedConventions &&
+        loaded.specJson!.summary.sharedConventions.length > 0
+          ? { sharedConventions: loaded.specJson!.summary.sharedConventions }
+          : {}),
         files: nonTestFiles.map((f) => {
           const constExports = f.exports.filter((e) => e.kind === 'const')
           const nonConstExports = f.exports.filter((e) => e.kind !== 'const')
@@ -594,7 +598,10 @@ async function formatDependencySpecsFromDiskMarkdown(
             kind: f.kind,
             ...(ultraCompact
               ? {
-                  exports: detailedList.map((exp) => `${exp.kind} ${exp.name}: ${exp.signature}`),
+                  exports: detailedList.map(
+                    (exp) =>
+                      `${exp.kind} ${exp.name}: ${exp.signature}${exp.allowedValues?.length ? ` [allowedValues: ${exp.allowedValues.join(', ')}]` : ''}`,
+                  ),
                 }
               : {
                   layer: f.layer,
@@ -603,6 +610,9 @@ async function formatDependencySpecsFromDiskMarkdown(
                     kind: exp.kind,
                     ...(exp.dataRole ? { dataRole: exp.dataRole } : {}),
                     signature: exp.signature,
+                    ...(exp.allowedValues && exp.allowedValues.length > 0
+                      ? { allowedValues: exp.allowedValues }
+                      : {}),
                     ...(exp.fields && exp.fields.length > 0
                       ? {
                           fields: exp.fields.map((fl) => `${fl.name}${fl.required === false ? '?' : ''}: ${fl.type}`),
@@ -1475,7 +1485,8 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
    - \`files[]\`: inventario exacto de TODOS los ficheros (\`kind: "source" | "test" | "types" | "barrel" | "entrypoint" | "asset"\`) con extensión explícita dentro de \`${scopedProjectRoot || '.'}\`. Usa \`"entrypoint"\` para puntos de entrada raíz sin exports obligatorios y \`"asset"\` para ficheros declarativos/estáticos sin exports. Todo \`source\`/\`types\`/\`barrel\` DEBE declarar \`exports.length > 0\`. Declara \`businessConstants[]\` si el fichero define límites o constantes compartidas con los tests.
    - Todo fichero \`source\` DEBE declarar su \`pairedTestPath\` y existir su entrada \`kind: "test"\` con \`sutPath\` y \`testCases[]\` apuntando a \`targetSymbol\` reales (o \`ExportName.methodName\`) de los ficheros importados.
    - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) para \`sourceType: "internal_file"\` (con \`ownerComponentId\` exacto). Usa \`sourceType: "stdlib"\` para biblioteca estándar y \`sourceType: "external_package"\` ÚNICAMENTE para paquetes de terceros listados en \`allowedExternalPackages\` de Fase 1.5.
-   - \`exports[]\`: firma exacta (\`signature\`), \`description\` (1 frase sin código), \`kind\`, y \`dataRole\` (\`domain_entity | value_object | persistence_entity | transport_dto | presentation_view_model | service_or_logic | error_type | config_or_constant\`). En tipos compuestos declara \`fields[]\` y/o \`methods[]\` salvo \`isMarker: true\`.
+   - \`exports[]\`: firma exacta (\`signature\`), \`description\` (1 frase sin código), \`kind\`, y \`dataRole\` (\`domain_entity | value_object | persistence_entity | transport_dto | presentation_view_model | service_or_logic | error_type | config_or_constant\`). En tipos compuestos declara \`fields[]\` y/o \`methods[]\` salvo \`isMarker: true\`. Para enums, uniones cerradas y tipos \`dataRole: "error_type"\`, declara \`allowedValues[]\` con la lista exacta de valores/códigos permitidos (todos los códigos citados en \`failureModes[].errorTypeOrCode\` y \`testCases[]\` DEBEN existir exactamente en ese catálogo cerrado).
+   - \`summary.sharedConventions[]\`: declara aquí las convenciones y valores canónicos compartidos entre ficheros hermanos del componente o hacia consumidores (prefijos de IDs, prefijos de variables/claves, unidades canónicas, catálogos cerrados de identificadores) para evitar divergencias entre módulos. Si una dependencia ya declara \`sharedConventions\` en \`[U3]\`, respeta sus valores literalmente.
    - **Semántica obligatoria por método (en \`methods[]\`) y por función top-level (en \`functionBehavior\` si \`kind === "function"\`):** declara SIEMPRE de forma telegráfica y 0 código: \`implementsFeatures[]\` (cubriendo TODAS las funcionalidades \`F1..Fn\` de Fase 1), \`purpose\`, \`behaviorSteps[]\` (2-6 pasos ordenados), \`usedDataEntities[]\`, \`validations[]\`, \`failureModes[]\` (condición + mecanismo + código/error), \`sideEffects[]\`, \`mappingRules[]\` y \`collaboratorCalls[]\`.
    - En \`uiComponents[]\` (si aplica UI): incluye \`viewModelType\`, \`dataBindings[]\` (campos + estados empty/loading/error) y \`testSelectors[]\` (\`data-testid\` / ARIA).${projectScopeInstruction}`,
       validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,

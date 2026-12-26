@@ -140,6 +140,9 @@ export function renderComponentSpecToMarkdown(
     (spec.summary.invariants.length > 0
       ? `\n${spec.summary.invariants.map((i) => `- ${i}`).join('\n')}\n`
       : '') +
+    (spec.summary.sharedConventions && spec.summary.sharedConventions.length > 0
+      ? `\n**Convenciones compartidas:**\n${spec.summary.sharedConventions.map((c) => `- **${c.name}:** ${c.rule}${c.canonicalValues && c.canonicalValues.length > 0 ? ` (\`${c.canonicalValues.join('`, `')}\`)` : ''}`).join('\n')}\n`
+      : '') +
     `\n#### 2. Inventario Cerrado de Ficheros (${spec.files.length})\n` +
     `| Fichero | Tipo / Capa | Exports | Imports | Responsabilidad |\n` +
     `| :--- | :--- | :--- | :--- | :--- |\n` +

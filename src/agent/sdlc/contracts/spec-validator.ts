@@ -28,6 +28,7 @@ import {
   type SpecFileKind,
   type SpecFunctionBehavior,
   type SpecMethod,
+  type SpecSharedConvention,
 } from './technical-spec-schema'
 
 export interface ComponentSpecValidationContext {
@@ -308,6 +309,151 @@ function formatMethodBehaviorBrief(behavior?: SpecFunctionBehavior): string {
   return segs.join(' | ')
 }
 
+const GENERIC_NON_CATALOG_UPPER_TOKENS = new Set([
+  'VALIDATION_ERROR',
+  'TYPE_ERROR',
+  'RANGE_ERROR',
+  'SYNTAX_ERROR',
+  'REFERENCE_ERROR',
+  'ABORT_ERROR',
+  'DOM_EXCEPTION',
+  'HTTP_200',
+  'HTTP_201',
+  'HTTP_204',
+  'HTTP_400',
+  'HTTP_401',
+  'HTTP_403',
+  'HTTP_404',
+  'HTTP_409',
+  'HTTP_422',
+  'HTTP_429',
+  'HTTP_500',
+  'HTTP_502',
+  'HTTP_503',
+  'UTF_8',
+  'ISO_8601',
+  'WCAG_AA',
+  'WCAG_AAA',
+  'ARIA_LIVE',
+  'LOCAL_STORAGE',
+  'SESSION_STORAGE',
+  'INDEXED_DB',
+])
+
+/**
+ * Extrae determinísticamente (100 % agnóstico a lenguaje) los valores cerrados declarados
+ * en un símbolo exportado (`allowedValues[]` explícito o literales/miembros cerrados en `signature`).
+ */
+export function extractClosedAllowedValuesFromExport(exp: SpecExport): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (v: string) => {
+    const clean = v.trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+
+  if (exp.allowedValues && exp.allowedValues.length > 0) {
+    for (const v of exp.allowedValues) push(v)
+    return out
+  }
+
+  const isClosedCandidate =
+    exp.dataRole === 'error_type' ||
+    exp.kind === 'enum' ||
+    /ErrorCode|ErrorCodes|ErrorKind|ErrorType/i.test(exp.name)
+  if (!isClosedCandidate || !exp.signature) return out
+
+  // 1) Literales entrecomillados en uniones / Literal[...] / enums con valores string
+  for (const m of exp.signature.matchAll(/['"]([A-Za-z][A-Za-z0-9_.:-]{1,64})['"]/g)) {
+    push(m[1])
+  }
+
+  // 2) Miembros dentro de llaves `{ A, B, C }` en enums de lenguajes tipados
+  if (out.length === 0 && exp.kind === 'enum') {
+    const braceMatch = exp.signature.match(/\{([^}]+)\}/)
+    if (braceMatch?.[1]) {
+      for (const part of braceMatch[1].split(',')) {
+        const token = part.trim().split(/[\s=(:]/)[0]?.trim()
+        if (token && /^[A-Z][A-Za-z0-9_]+$/.test(token)) {
+          push(token)
+        }
+      }
+    }
+  }
+
+  return out
+}
+
+function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): {
+  codes: Set<string>
+  sourceSymbols: string[]
+  localErrorClassNames: Set<string>
+  knownNonErrorIdentifiers: Set<string>
+} {
+  const codes = new Set<string>()
+  const sourceSymbols: string[] = []
+  const localErrorClassNames = new Set<string>()
+  const knownNonErrorIdentifiers = new Set<string>()
+
+  for (const sp of specs) {
+    for (const f of sp.files) {
+      for (const c of f.businessConstants || []) {
+        knownNonErrorIdentifiers.add(c.name.trim())
+      }
+      for (const tc of f.testCases || []) {
+        knownNonErrorIdentifiers.add(tc.id.trim().replace(/-/g, '_'))
+      }
+      for (const exp of f.exports) {
+        knownNonErrorIdentifiers.add(exp.name.trim())
+        if (exp.dataRole === 'error_type' && exp.kind === 'class') {
+          localErrorClassNames.add(exp.name.trim())
+        }
+        const isErrorCodeCatalog =
+          (exp.dataRole === 'error_type' || /ErrorCode|ErrorCodes|ErrorKind/i.test(exp.name)) &&
+          exp.kind !== 'class' &&
+          exp.kind !== 'interface'
+        if (!isErrorCodeCatalog) continue
+        const values = extractClosedAllowedValuesFromExport(exp)
+        if (values.length >= 2) {
+          sourceSymbols.push(exp.name)
+          for (const v of values) codes.add(v)
+        }
+      }
+    }
+  }
+
+  return { codes, sourceSymbols, localErrorClassNames, knownNonErrorIdentifiers }
+}
+
+function extractReferencedErrorCodes(
+  text: string,
+  knownNonErrorIdentifiers: Set<string>,
+): string[] {
+  if (!text) return []
+  const found: string[] = []
+  const seen = new Set<string>()
+  const pushIfCode = (raw: string) => {
+    const clean = raw.trim()
+    if (!clean || seen.has(clean)) return
+    if (knownNonErrorIdentifiers.has(clean)) return
+    if (GENERIC_NON_CATALOG_UPPER_TOKENS.has(clean)) return
+    seen.add(clean)
+    found.push(clean)
+  }
+
+  // 1) Códigos UPPER_SNAKE_CASE entrecomillados (p. ej. Error('INVALID_COLOR_VALUE'))
+  for (const m of text.matchAll(/['"]([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)['"]/g)) {
+    pushIfCode(m[1])
+  }
+  // 2) Códigos UPPER_SNAKE_CASE sin comillas (p. ej. "código COLOR_NOT_IN_PALETTE")
+  for (const m of text.matchAll(/\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g)) {
+    pushIfCode(m[1])
+  }
+  return found
+}
+
 function formatExportSignatureWithMembers(exp: {
   name: string
   kind?: SpecExportKind
@@ -315,6 +461,7 @@ function formatExportSignatureWithMembers(exp: {
   description?: string
   signature?: string
   isMarker?: boolean
+  allowedValues?: string[]
   fields?: Array<{ name: string; type: string; required?: boolean; description?: string; constraints?: string }>
   methods?: Array<SpecMethod | {
     name: string
@@ -338,6 +485,9 @@ function formatExportSignatureWithMembers(exp: {
   const parts: string[] = []
   if (exp.dataRole) parts.push(`[role=${exp.dataRole}]`)
   if (exp.signature) parts.push(exp.signature)
+  if (exp.allowedValues && exp.allowedValues.length > 0) {
+    parts.push(`allowedValues: [${exp.allowedValues.join(', ')}]`)
+  }
   if (exp.description) parts.push(`desc: ${exp.description}`)
   if (exp.storageContract) {
     parts.push(
@@ -1214,6 +1364,81 @@ export function validateComponentSpecLevel1(
     }
   }
 
+  // 3c. Validación determinista (100 % agnóstica) de códigos de error en failureModes[] y testCases[]
+  // contra el catálogo cerrado de códigos de error (`allowedValues` / unión cerrada) del componente.
+  const localErrorCatalog = collectClosedErrorCodeCatalog([spec])
+  if (localErrorCatalog.codes.size >= 2) {
+    const allowedPreview = Array.from(localErrorCatalog.codes).join(', ')
+    const canValidateUnscopedCodes = (spec.dependsOnComponents || []).length === 0
+    const mentionsLocalErrorClass = (text: string): boolean =>
+      Array.from(localErrorCatalog.localErrorClassNames).some((cls) => text.includes(cls))
+
+    for (const file of spec.files) {
+      if (file.kind === 'source' || file.kind === 'entrypoint' || file.kind === 'types') {
+        for (const exp of file.exports) {
+          const checkFailureModesList = (
+            ownerLabel: string,
+            fms: Array<{ condition: string; mechanism: string; errorTypeOrCode: string }> | undefined,
+          ) => {
+            for (const fm of fms || []) {
+              if (!canValidateUnscopedCodes && !mentionsLocalErrorClass(fm.errorTypeOrCode)) continue
+              const refs = extractReferencedErrorCodes(
+                fm.errorTypeOrCode,
+                localErrorCatalog.knownNonErrorIdentifiers,
+              )
+              for (const codeRef of refs) {
+                if (!localErrorCatalog.codes.has(codeRef)) {
+                  pushIssue({
+                    code: 'UNDECLARED_ERROR_CODE',
+                    severity: 'ERROR',
+                    componentId: spec.componentId,
+                    filePath: file.path,
+                    symbolName: `${ownerLabel}:${codeRef}`,
+                    message: `"${ownerLabel}" en "${file.path}" declara failureMode con código "${codeRef}", pero no existe en el catálogo cerrado de errores de "${spec.componentId}" (${localErrorCatalog.sourceSymbols.join(', ')}: [${allowedPreview}]).`,
+                    expected: `Uno de: [${allowedPreview}] (o añadir "${codeRef}" a allowedValues del tipo de error)`,
+                    actual: codeRef,
+                    expectedImpact:
+                      'Contradicción contractual que provoca fallos de tipo/compilación o casts inseguros en Fase 2.3.',
+                  })
+                }
+              }
+            }
+          }
+          if (exp.functionBehavior) {
+            checkFailureModesList(exp.name, exp.functionBehavior.failureModes)
+          }
+          for (const m of exp.methods || []) {
+            checkFailureModesList(`${exp.name}.${m.name}`, m.failureModes)
+          }
+        }
+      } else if (file.kind === 'test' && canValidateUnscopedCodes) {
+        for (const tc of file.testCases || []) {
+          if (tc.category !== 'error') continue
+          const refs = extractReferencedErrorCodes(
+            tc.expectedOutcome,
+            localErrorCatalog.knownNonErrorIdentifiers,
+          )
+          for (const codeRef of refs) {
+            if (!localErrorCatalog.codes.has(codeRef)) {
+              pushIssue({
+                code: 'UNDECLARED_ERROR_CODE',
+                severity: 'ERROR',
+                componentId: spec.componentId,
+                filePath: file.path,
+                symbolName: `${tc.id}:${codeRef}`,
+                message: `El caso de prueba "${tc.id}" en "${file.path}" espera el código de error "${codeRef}", pero no existe en el catálogo cerrado de errores de "${spec.componentId}" (${localErrorCatalog.sourceSymbols.join(', ')}: [${allowedPreview}]).`,
+                expected: `Uno de: [${allowedPreview}]`,
+                actual: codeRef,
+                expectedImpact:
+                  'Las pruebas unitarias esperarán un código de error inexistente respecto al contrato real.',
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+
   // 4. Detección de ciclos intra-componente
   const intraAdj = new Map<string, string[]>()
   for (const file of spec.files) {
@@ -1837,6 +2062,88 @@ export function validateGlobalSpecsCoherence(params: {
     }
   }
 
+  // 3b. Validación global de códigos de error cerrados en componentes con dependencias (cubre también errores de proveedores)
+  for (const [compId, spec] of Object.entries(specsByComponent)) {
+    const scopeSpecs: ComponentTechnicalSpec[] = [spec]
+    for (const depCompId of dagAncestors.get(compId) || new Set<string>()) {
+      const depSpec = specsByComponent[depCompId]
+      if (depSpec) scopeSpecs.push(depSpec)
+    }
+    const scopedCatalog = collectClosedErrorCodeCatalog(scopeSpecs)
+    if (scopedCatalog.codes.size < 2) continue
+    const allowedPreview = Array.from(scopedCatalog.codes).join(', ')
+
+    for (const file of spec.files) {
+      if (file.kind === 'source' || file.kind === 'entrypoint' || file.kind === 'types') {
+        for (const exp of file.exports) {
+          const checkFailureModesList = (
+            ownerLabel: string,
+            fms: Array<{ condition: string; mechanism: string; errorTypeOrCode: string }> | undefined,
+          ) => {
+            for (const fm of fms || []) {
+              const refs = extractReferencedErrorCodes(
+                fm.errorTypeOrCode,
+                scopedCatalog.knownNonErrorIdentifiers,
+              )
+              for (const codeRef of refs) {
+                if (
+                  !scopedCatalog.codes.has(codeRef) &&
+                  !hasIssueAlready('UNDECLARED_ERROR_CODE', compId, file.path, `${ownerLabel}:${codeRef}`)
+                ) {
+                  pushIssue({
+                    code: 'UNDECLARED_ERROR_CODE',
+                    severity: 'ERROR',
+                    componentId: compId,
+                    filePath: file.path,
+                    symbolName: `${ownerLabel}:${codeRef}`,
+                    message: `"${ownerLabel}" en "${file.path}" (${compId}) declara failureMode con código "${codeRef}", pero no existe en el catálogo cerrado de errores disponible (${scopedCatalog.sourceSymbols.join(', ')}: [${allowedPreview}]).`,
+                    expected: `Uno de: [${allowedPreview}]`,
+                    actual: codeRef,
+                    expectedImpact:
+                      'Contradicción contractual que provoca errores de compilación o casts inseguros en Fase 2.3.',
+                  })
+                }
+              }
+            }
+          }
+          if (exp.functionBehavior) {
+            checkFailureModesList(exp.name, exp.functionBehavior.failureModes)
+          }
+          for (const m of exp.methods || []) {
+            checkFailureModesList(`${exp.name}.${m.name}`, m.failureModes)
+          }
+        }
+      } else if (file.kind === 'test') {
+        for (const tc of file.testCases || []) {
+          if (tc.category !== 'error') continue
+          const refs = extractReferencedErrorCodes(
+            tc.expectedOutcome,
+            scopedCatalog.knownNonErrorIdentifiers,
+          )
+          for (const codeRef of refs) {
+            if (
+              !scopedCatalog.codes.has(codeRef) &&
+              !hasIssueAlready('UNDECLARED_ERROR_CODE', compId, file.path, `${tc.id}:${codeRef}`)
+            ) {
+              pushIssue({
+                code: 'UNDECLARED_ERROR_CODE',
+                severity: 'ERROR',
+                componentId: compId,
+                filePath: file.path,
+                symbolName: `${tc.id}:${codeRef}`,
+                message: `El caso de prueba "${tc.id}" en "${file.path}" (${compId}) espera el código de error "${codeRef}", pero no existe en el catálogo cerrado de errores disponible (${scopedCatalog.sourceSymbols.join(', ')}: [${allowedPreview}]).`,
+                expected: `Uno de: [${allowedPreview}]`,
+                actual: codeRef,
+                expectedImpact:
+                  'Las pruebas unitarias esperarán un código de error inexistente respecto al contrato real.',
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+
   // 4. Detección de ciclos globales entre ficheros
   for (const { cycle } of detectFileGraphCycles(globalAdj)) {
     const firstEntry = globalIndex.get(cycle[0])
@@ -2141,6 +2448,9 @@ export function compilePartialFileSpecJson(params: {
       kind: resolvedExp.kind,
       signature: resolvedExp.signature,
       ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
+      ...(resolvedExp.allowedValues && resolvedExp.allowedValues.length > 0
+        ? { allowedValues: resolvedExp.allowedValues }
+        : {}),
       ...(slimFields ? { fields: slimFields } : {}),
       ...(slimMethods ? { methods: slimMethods } : {}),
     }
@@ -2267,6 +2577,33 @@ export function compilePartialFileSpecJson(params: {
       ? [...(file.constraints || [])]
       : [...(file.constraints || []), ...(spec.summary.invariants || [])]
 
+  // Propagar determinísticamente las convenciones compartidas del componente y de sus proveedores directos
+  // (prefijos de IDs/variables, unidades canónicas, catálogos cerrados) a todos los ficheros no-barrel.
+  const propagatedSharedConventions: SpecSharedConvention[] = []
+  if (file.kind !== 'barrel') {
+    const seenConvNames = new Set<string>()
+    const pushConv = (conv: SpecSharedConvention) => {
+      const k = conv.name.trim().toLowerCase()
+      if (!k || seenConvNames.has(k)) return
+      seenConvNames.add(k)
+      propagatedSharedConventions.push(conv)
+    }
+    for (const conv of spec.summary.sharedConventions || []) {
+      pushConv(conv)
+    }
+    for (const depCompId of spec.dependsOnComponents || []) {
+      const depSpec = allSpecsByComponent[depCompId]
+      for (const conv of depSpec?.summary.sharedConventions || []) {
+        pushConv(conv)
+      }
+    }
+  }
+
+  const testTargetSymbols =
+    file.kind === 'test' && file.testCases && file.testCases.length > 0
+      ? Array.from(new Set(file.testCases.map((tc) => tc.targetSymbol.trim()).filter(Boolean)))
+      : []
+
   const partialJson: PartialFileSpecJson = {
     schemaVersion: SPEC_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
@@ -2286,6 +2623,9 @@ export function compilePartialFileSpecJson(params: {
     ),
     exportsToDefine: projectedExportsToDefine,
     businessConstants: file.businessConstants || [],
+    ...(propagatedSharedConventions.length > 0
+      ? { sharedConventions: propagatedSharedConventions }
+      : {}),
     uiSpecs: fileUiSpecs,
     consumedContracts,
     externalImports,
@@ -2354,6 +2694,12 @@ export function compilePartialFileSpecJson(params: {
     consumed_contracts: consumedContracts,
     ...(file.businessConstants && file.businessConstants.length > 0
       ? { business_constants: file.businessConstants }
+      : {}),
+    ...(propagatedSharedConventions.length > 0
+      ? { shared_conventions: propagatedSharedConventions }
+      : {}),
+    ...(testTargetSymbols.length > 0
+      ? { test_target_symbols: testTargetSymbols }
       : {}),
     ...(fileUiSpecs.length > 0 ? { ui_specs: fileUiSpecs } : {}),
     ...(expectedTestScenarios.length > 0

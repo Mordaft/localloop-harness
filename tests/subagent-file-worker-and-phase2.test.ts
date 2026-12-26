@@ -23,7 +23,11 @@ import {
   buildCompactCodingRulesBlock,
   buildCompactContractAuditPayload,
 } from '../src/agent/sdlc/execution/subagent-file-worker'
-import { compilePartialFileSpecJson } from '../src/agent/sdlc/contracts/spec-validator'
+import {
+  compilePartialFileSpecJson,
+  validateComponentSpecLevel1,
+  validateGlobalSpecsCoherence,
+} from '../src/agent/sdlc/contracts/spec-validator'
 import { extractComponentInterfaceDigest } from '../src/agent/context/interface-digest-extractor'
 import type { ComponentTechnicalSpec } from '../src/agent/sdlc/contracts/technical-spec-schema'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
@@ -1342,6 +1346,343 @@ async function runTests() {
       depsArr[0]?.declarationOutline?.includes('calculateTax'),
       'El auditor debe recibir declarationOutline agnóstico de cada dependencia',
     )
+  }
+
+  // 11. Punto 4 (100% agnóstico):
+  //   - 4A: allowedValues en tipos de error + validación determinista UNDECLARED_ERROR_CODE en L1 y L2
+  //   - 4B: summary.sharedConventions propagadas a parciales de hermanos y consumidores + inyección en prompt
+  //   - 4C: cobertura determinista de testCases[].targetSymbol en validateGeneratedSubagentCode (agnóstico a lenguaje)
+  {
+    const providerSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Design.Tokens',
+      projectId: 'demo',
+      projectRootDir: 'demo',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Catálogo de tokens visuales',
+        approachName: 'Catálogo cerrado',
+        invariants: ['Todos los tokens pertenecen al catálogo'],
+        sharedConventions: [
+          {
+            name: 'Prefijo de identificadores',
+            rule: 'Todos los identificadores de color comienzan por cv- y las variables CSS por --cv-',
+            canonicalValues: ['cv-accent-cobalt', 'cv-note-butter'],
+          },
+        ],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo/src/tokens/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos y códigos de error del catálogo',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'TokenErrorCode',
+              kind: 'enum',
+              signature: 'enum TokenErrorCode { INVALID_HEX, UNKNOWN_TOKEN }',
+              dataRole: 'error_type',
+              allowedValues: ['INVALID_HEX', 'UNKNOWN_TOKEN'],
+              description: 'Códigos cerrados de error del catálogo.',
+            },
+          ],
+          businessConstants: [],
+        },
+        {
+          path: 'demo/src/tokens/colors.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Validación de colores del catálogo',
+          dependsOnFiles: ['demo/src/tokens/types.ts'],
+          imports: [
+            {
+              from: 'demo/src/tokens/types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Design.Tokens',
+              symbols: [{ name: 'TokenErrorCode', typeOnly: true }],
+            },
+          ],
+          exports: [
+            {
+              name: 'parseHex',
+              kind: 'function',
+              signature: 'function parseHex(value: string): string',
+              dataRole: 'service_or_logic',
+              description: 'Valida color hex',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Normaliza hex',
+                behaviorSteps: ['Recorta espacios', 'Valida dígitos hexadecimales'],
+                usedDataEntities: [],
+                validations: ['Debe ser hex válido'],
+                failureModes: [
+                  {
+                    condition: 'Hex inválido',
+                    mechanism: 'throw',
+                    errorTypeOrCode: "TokenError('UNDECLARED_HEX_CODE')",
+                  },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [
+            { name: 'MAX_HEX_LEN', valueOrRule: '7', purpose: 'Longitud máxima con #' },
+          ],
+          pairedTestPath: 'demo/tests/tokens/colors.test.ts',
+        },
+        {
+          path: 'demo/tests/tokens/colors.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas unitarias de parseHex',
+          dependsOnFiles: ['demo/src/tokens/colors.ts'],
+          sutPath: 'demo/src/tokens/colors.ts',
+          imports: [
+            {
+              from: 'demo/src/tokens/colors.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Design.Tokens',
+              symbols: [{ name: 'parseHex', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          testCases: [
+            {
+              id: 'T-HEX-1',
+              targetSymbol: 'parseHex',
+              scenario: 'Rechaza hex inválido',
+              expectedOutcome: 'Lanza error con código INVENTED_TEST_CODE',
+              category: 'error',
+            },
+          ],
+        },
+      ],
+    }
+
+    const l1Issues = validateComponentSpecLevel1(providerSpec, { projectRootDir: 'demo' })
+    const undeclaredL1 = l1Issues.filter((i) => i.code === 'UNDECLARED_ERROR_CODE')
+    assert.equal(undeclaredL1.length, 2, 'L1 debe detectar códigos no declarados tanto en failureModes como en testCases error')
+    assert.ok(undeclaredL1.some((i) => i.actual === 'UNDECLARED_HEX_CODE'))
+    assert.ok(undeclaredL1.some((i) => i.actual === 'INVENTED_TEST_CODE'))
+
+    // Corregir los códigos al catálogo cerrado -> 0 errores UNDECLARED_ERROR_CODE
+    const cleanProviderSpec: ComponentTechnicalSpec = structuredClone(providerSpec)
+    cleanProviderSpec.files[1].exports[0].functionBehavior!.failureModes[0].errorTypeOrCode =
+      "TokenError('INVALID_HEX')"
+    cleanProviderSpec.files[2].testCases![0].expectedOutcome =
+      'Lanza error con código INVALID_HEX respetando MAX_HEX_LEN'
+    const cleanL1 = validateComponentSpecLevel1(cleanProviderSpec, { projectRootDir: 'demo' })
+    assert.equal(
+      cleanL1.filter((i) => i.code === 'UNDECLARED_ERROR_CODE').length,
+      0,
+      'Con códigos válidos y constantes de negocio conocidas no debe haber falsos positivos',
+    )
+
+    // 4A (L2) + 4B: componente consumidor hereda sharedConventions y valida códigos de error contra proveedor + propio
+    const consumerSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Design.Theming',
+      projectId: 'demo',
+      projectRootDir: 'demo',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: ['Design.Tokens'],
+      summary: {
+        purpose: 'Tematización sobre tokens',
+        approachName: 'Composición',
+        invariants: ['Solo usa tokens catalogados'],
+        sharedConventions: [
+          {
+            name: 'Clave de almacenamiento',
+            rule: 'Usar prefijo wb:theming:',
+          },
+        ],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo/src/theming/theme.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Resuelve tema',
+          dependsOnFiles: ['demo/src/tokens/colors.ts'],
+          imports: [
+            {
+              from: 'demo/src/tokens/colors.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Design.Tokens',
+              symbols: [{ name: 'parseHex', typeOnly: false }],
+            },
+          ],
+          exports: [
+            {
+              name: 'resolveAccent',
+              kind: 'function',
+              signature: 'function resolveAccent(hex: string): string',
+              dataRole: 'service_or_logic',
+              description: 'Resuelve color de acento',
+              functionBehavior: {
+                implementsFeatures: ['F2'],
+                purpose: 'Normaliza acento',
+                behaviorSteps: ['Delega en parseHex'],
+                usedDataEntities: [],
+                validations: ['hex válido'],
+                failureModes: [
+                  {
+                    condition: 'Hex inválido',
+                    mechanism: 'throw',
+                    errorTypeOrCode: "TokenError('INVALID_HEX')",
+                  },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo/tests/theming/theme.test.ts',
+        },
+        {
+          path: 'demo/tests/theming/theme.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de resolveAccent',
+          dependsOnFiles: ['demo/src/theming/theme.ts'],
+          sutPath: 'demo/src/theming/theme.ts',
+          imports: [
+            {
+              from: 'demo/src/theming/theme.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Design.Theming',
+              symbols: [{ name: 'resolveAccent', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          testCases: [
+            {
+              id: 'TH-1',
+              targetSymbol: 'resolveAccent',
+              scenario: 'Propaga INVALID_HEX',
+              expectedOutcome: 'Lanza INVALID_HEX',
+              category: 'error',
+            },
+          ],
+        },
+      ],
+    }
+
+    const globalClean = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'Design.Tokens': cleanProviderSpec,
+        'Design.Theming': consumerSpec,
+      },
+      componentsGraph: {
+        'Design.Tokens': {
+          id: 'Design.Tokens',
+          name: 'Tokens',
+          description: 'Tokens',
+          dependsOn: [],
+          status: 'DESIGN_APPROVED',
+        },
+        'Design.Theming': {
+          id: 'Design.Theming',
+          name: 'Theming',
+          description: 'Theming',
+          dependsOn: ['Design.Tokens'],
+          status: 'DESIGN_APPROVED',
+        },
+      },
+    })
+    assert.equal(
+      globalClean.issues.filter((i) => i.code === 'UNDECLARED_ERROR_CODE').length,
+      0,
+      'L2 debe aceptar códigos de error heredados del componente proveedor',
+    )
+
+    // Propagación de sharedConventions a parciales y prompt del consumidor
+    const { partialJson: themePartial, subagentTask: themeTask } = compilePartialFileSpecJson({
+      spec: consumerSpec,
+      file: consumerSpec.files[0],
+      mode: 'create',
+      allSpecsByComponent: {
+        'Design.Tokens': cleanProviderSpec,
+        'Design.Theming': consumerSpec,
+      },
+    })
+    assert.equal(themePartial.sharedConventions?.length, 2, 'El parcial del consumidor debe heredar convenciones propias y del proveedor')
+    assert.ok(
+      themePartial.sharedConventions?.some((c) => c.canonicalValues?.includes('cv-accent-cobalt')),
+      'Debe propagar canonicalValues del proveedor',
+    )
+    assert.equal(themeTask.shared_conventions?.length, 2)
+
+    let capturedThemePrompt = ''
+    setSubagentRunnerOverride(async ({ userPrompt }) => {
+      capturedThemePrompt = userPrompt
+      return {
+        sourceCode: `import { parseHex } from '../tokens/colors.ts'\nexport function resolveAccent(hex: string): string { return parseHex(hex) }\n`,
+      }
+    })
+    const convPool = new ComponentSubagentPool({ projectRootDir: 'demo' })
+    convPool.enqueue(themeTask)
+    await convPool.waitForWorking('Design.Theming', 5000)
+    setSubagentRunnerOverride(null)
+    assert.ok(
+      capturedThemePrompt.includes('[CONVENCIONES Y VALORES CANÓNICOS COMPARTIDOS') &&
+        capturedThemePrompt.includes('cv-accent-cobalt'),
+      'El prompt del sub-agente debe inyectar las convenciones y valores canónicos compartidos',
+    )
+
+    // 4C: Cobertura determinista de test_target_symbols (agnóstica a lenguaje: TS y Python)
+    const { subagentTask: themeTestTask } = compilePartialFileSpecJson({
+      spec: consumerSpec,
+      file: consumerSpec.files[1],
+      mode: 'create',
+    })
+    assert.deepEqual(themeTestTask.test_target_symbols, ['resolveAccent'])
+
+    const missingTargetTs = validateGeneratedSubagentCode({
+      filePath: 'demo/tests/theming/theme.test.ts',
+      kind: 'test',
+      content: `import { describe, it, expect } from 'vitest'\n// resolveAccent solo en comentario\ndescribe('resolveAccent behavior', () => { it('dummy', () => expect(1).toBe(1)) })\n`,
+      task: themeTestTask,
+    })
+    assert.equal(missingTargetTs.ok, false, 'Debe fallar si el test solo menciona el targetSymbol en comentarios o strings de describe/it')
+    assert.ok(missingTargetTs.issues.some((i) => i.includes('Cobertura contractual de test incompleta')))
+
+    const missingTargetPy = validateGeneratedSubagentCode({
+      filePath: 'demo/tests/test_billing.py',
+      kind: 'test',
+      content: `# calculate_tax solo en comentario\ndef test_dummy():\n    assert 1 == 1\n`,
+      task: {
+        id_componente: 'Demo.Billing',
+        ruta_test: 'demo/tests/test_billing.py',
+        test_target_symbols: ['BillingService.calculate_tax'],
+      },
+    })
+    assert.equal(missingTargetPy.ok, false, 'La cobertura de targetSymbol debe funcionar igual en Python (agnóstico)')
+
+    const presentTargetPy = validateGeneratedSubagentCode({
+      filePath: 'demo/tests/test_billing.py',
+      kind: 'test',
+      content: `def test_tax():\n    assert svc.calculate_tax(100) == 21\n`,
+      task: {
+        id_componente: 'Demo.Billing',
+        ruta_test: 'demo/tests/test_billing.py',
+        test_target_symbols: ['BillingService.calculate_tax'],
+      },
+    })
+    assert.equal(presentTargetPy.ok, true, 'Debe pasar cuando el símbolo objetivo sí se ejercita en Python')
   }
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')

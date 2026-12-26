@@ -30,6 +30,7 @@ import type {
   SpecBusinessConstant,
   SpecExport,
   SpecFileKind,
+  SpecSharedConvention,
   SpecUiComponent,
 } from '../contracts/technical-spec-schema'
 import {
@@ -78,6 +79,10 @@ export interface SubagentFileTaskInput {
   consumed_contracts?: ResolvedConsumedContract[]
   /** Constantes y límites de negocio del fichero compartidos con pruebas unitarias. */
   business_constants?: SpecBusinessConstant[]
+  /** Convenciones y valores canónicos compartidos del componente y sus proveedores directos. */
+  shared_conventions?: SpecSharedConvention[]
+  /** Símbolos objetivo exactos declarados en `testCases[].targetSymbol` para auditoría determinista de cobertura. */
+  test_target_symbols?: string[]
   /** Especificaciones UI (ViewModel, bindings y selectores de test) asociadas a este fichero. */
   ui_specs?: SpecUiComponent[]
   /** Escenarios clave del test emparejado inyectados también en ficheros `source` para alinear casos borde y errores. */
@@ -1400,6 +1405,12 @@ function stripEphemeralFixFields(task: SubagentFileTaskInput): SubagentFileTaskI
     ...(task.business_constants && task.business_constants.length > 0
       ? { business_constants: task.business_constants }
       : {}),
+    ...(task.shared_conventions && task.shared_conventions.length > 0
+      ? { shared_conventions: task.shared_conventions }
+      : {}),
+    ...(task.test_target_symbols && task.test_target_symbols.length > 0
+      ? { test_target_symbols: [...task.test_target_symbols] }
+      : {}),
     ...(task.ui_specs && task.ui_specs.length > 0
       ? { ui_specs: task.ui_specs }
       : {}),
@@ -1673,6 +1684,12 @@ function buildSubagentPrompts(params: {
   if (task.business_constants && task.business_constants.length > 0) {
     userParts.push(
       `\n[CONSTANTES Y LÍMITES DE NEGOCIO DEL FICHERO]\n${task.business_constants.map((c) => `- ${c.name} = ${c.valueOrRule} (${c.purpose})`).join('\n')}`,
+    )
+  }
+
+  if (task.shared_conventions && task.shared_conventions.length > 0) {
+    userParts.push(
+      `\n[CONVENCIONES Y VALORES CANÓNICOS COMPARTIDOS (RESPETAR LITERALMENTE)]\n${task.shared_conventions.map((c) => `- ${c.name}: ${c.rule}${c.canonicalValues && c.canonicalValues.length > 0 ? ` | valores canónicos: [${c.canonicalValues.join(', ')}]` : ''}`).join('\n')}`,
     )
   }
 
@@ -2825,6 +2842,37 @@ export function validateGeneratedSubagentCode(params: {
     }
   }
 
+  // Cobertura determinista agnóstica de símbolos objetivo en ficheros de pruebas unitarias:
+  // todo `targetSymbol` declarado en `testCases[]` debe aparecer referenciado/ejercitado en el código
+  // real de la suite (ignorando comentarios y cadenas de texto como títulos de `describe`/`it`).
+  if (kind === 'test' && task?.test_target_symbols && task.test_target_symbols.length > 0) {
+    const codeWithoutCommentsAndStrings = content
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/(^|[^:\\])\/\/.*$/gm, '$1 ')
+      .replace(/^\s*#.*$/gm, ' ')
+      .replace(/'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|`(?:\\.|[^`\\])*`/g, ' ')
+    const missingTargets: string[] = []
+    for (const rawTarget of task.test_target_symbols) {
+      const target = rawTarget.trim()
+      if (!target) continue
+      const parts = target
+        .split(/\.|::/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+      const leafSym = parts[parts.length - 1] || target
+      const escapedLeaf = leafSym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const re = new RegExp(`\\b${escapedLeaf}\\b`)
+      if (!re.test(codeWithoutCommentsAndStrings)) {
+        missingTargets.push(target)
+      }
+    }
+    if (missingTargets.length > 0) {
+      issues.push(
+        `Cobertura contractual de test incompleta: el fichero de prueba no referencia ni ejercita el/los símbolo(s) objetivo declarado(s) en testCases: [${missingTargets.join(', ')}].`,
+      )
+    }
+  }
+
   return {
     ok: issues.length === 0,
     issues,
@@ -3630,7 +3678,8 @@ export class ComponentSubagentPool {
       iss.includes('Paquete externo no permitido') ||
       iss.includes('Guardrail anti-borrado') ||
       iss.includes('Contrato exportado incumplido') ||
-      iss.includes('Import interno inválido')
+      iss.includes('Import interno inválido') ||
+      iss.includes('Cobertura contractual de test incompleta')
 
     const evaluateCandidate = async (
       cand: { path: string; content: string; kind: 'source' | 'test'; unclosedMarker?: boolean } | undefined,

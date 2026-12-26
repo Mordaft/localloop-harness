@@ -134,6 +134,12 @@ export const SpecBusinessConstantSchema = z.object({
   purpose: z.string().trim().min(3),
 })
 
+export const SpecSharedConventionSchema = z.object({
+  name: z.string().trim().min(1),
+  rule: z.string().trim().min(3),
+  canonicalValues: z.array(z.string().trim().min(1)).optional(),
+})
+
 const METHOD_BEHAVIOR_FIELDS = {
   implementsFeatures: z.array(z.string().trim().min(1)).default([]),
   purpose: z.string().trim().optional(),
@@ -163,6 +169,7 @@ export const SpecExportSchema = z.object({
   signature: z.string().trim().min(1, 'La firma exacta del símbolo exportado es obligatoria'),
   dataRole: SpecDataRoleSchema.optional(),
   isMarker: z.boolean().optional(),
+  allowedValues: z.array(z.string().trim().min(1)).optional(),
   fields: z.array(SpecFieldSchema).optional(),
   methods: z.array(SpecMethodSchema).optional(),
   functionBehavior: SpecFunctionBehaviorSchema.optional(),
@@ -235,6 +242,7 @@ export const ComponentTechnicalSpecSchema = z.object({
     purpose: z.string().trim().min(5, 'El propósito del componente es obligatorio'),
     approachName: z.string().trim().min(2).default('Diseño Modular'),
     invariants: z.array(z.string().trim().min(3)).default([]),
+    sharedConventions: z.array(SpecSharedConventionSchema).optional(),
   }),
   externalDependencies: z.array(SpecExternalDependencySchema).default([]),
   files: z.array(SpecFileContractSchema).min(1, 'El componente debe declarar al menos un fichero'),
@@ -248,6 +256,7 @@ export type SpecCollaboratorCall = z.infer<typeof SpecCollaboratorCallSchema>
 export type SpecStorageContract = z.infer<typeof SpecStorageContractSchema>
 export type SpecStateLifecycle = z.infer<typeof SpecStateLifecycleSchema>
 export type SpecBusinessConstant = z.infer<typeof SpecBusinessConstantSchema>
+export type SpecSharedConvention = z.infer<typeof SpecSharedConventionSchema>
 export type SpecFunctionBehavior = z.infer<typeof SpecFunctionBehaviorSchema>
 export type SpecMethod = z.infer<typeof SpecMethodSchema>
 export type SpecExportKind = z.infer<typeof SpecExportKindSchema>
@@ -315,6 +324,7 @@ export const ResolvedConsumedContractSchema = z.object({
       description: z.string().trim().optional(),
       signature: z.string().trim().optional(),
       isMarker: z.boolean().optional(),
+      allowedValues: z.array(z.string().trim().min(1)).optional(),
       fields: z.array(SpecFieldSchema).optional(),
       methods: z.array(ConsumedMethodSignatureSchema).optional(),
       functionBehavior: SpecFunctionBehaviorSchema.optional(),
@@ -337,6 +347,7 @@ export const PartialFileSpecJsonSchema = z.object({
   dependsOnFiles: z.array(z.string()).default([]),
   exportsToDefine: z.array(SpecExportSchema).default([]),
   businessConstants: z.array(SpecBusinessConstantSchema).default([]),
+  sharedConventions: z.array(SpecSharedConventionSchema).optional(),
   uiSpecs: z.array(SpecUiComponentSchema).default([]),
   consumedContracts: z.array(ResolvedConsumedContractSchema).default([]),
   externalImports: z.array(SpecFileImportSchema).default([]),
@@ -379,6 +390,7 @@ export interface DesignValidationIssue {
     | 'MISSING_DATA_ROLE'
     | 'INCOMPLETE_METHOD_BEHAVIOR'
     | 'MISSING_FAILURE_SEMANTICS'
+    | 'UNDECLARED_ERROR_CODE'
     | 'UNCOVERED_PHASE1_FEATURE'
     | 'UNDECLARED_USED_DATA_ENTITY'
     | 'MISSING_PERSISTENCE_CONTRACT'
@@ -1669,6 +1681,24 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
           items: { type: 'string' },
           description: 'Invariantes verificables de negocio y dominio.',
         },
+        sharedConventions: {
+          type: 'array',
+          description:
+            'Opcional pero recomendado: convenciones y valores canónicos compartidos entre ficheros hermanos y componentes consumidores (prefijos de IDs/variables/claves, unidades canónicas, catálogos cerrados de identificadores).',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Nombre corto de la convención (ej. "Prefijo de identificadores", "Unidad tipográfica").' },
+              rule: { type: 'string', description: 'Regla exacta aplicable a todos los ficheros del componente y sus consumidores.' },
+              canonicalValues: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Opcional. Lista cerrada de valores/IDs canónicos exactos que deben respetarse literalmente.',
+              },
+            },
+            required: ['name', 'rule'],
+          },
+        },
       },
       required: ['purpose', 'approachName', 'invariants'],
     },
@@ -1757,6 +1787,12 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
                 isMarker: {
                   type: 'boolean',
                   description: 'true solo para interfaces/traits/tipos marcador intencionalmente vacíos sin fields ni methods.',
+                },
+                allowedValues: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Recomendado para enums, tipos unión cerrados y dataRole="error_type": lista explícita y agnóstica de los valores literales/códigos permitidos (se valida determinísticamente contra failureModes[]).',
                 },
                 storageContract: {
                   type: 'object',
