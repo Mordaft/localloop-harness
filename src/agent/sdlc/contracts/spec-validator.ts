@@ -2080,6 +2080,72 @@ export function compilePartialFileSpecJson(params: {
   const consumedContracts: ResolvedConsumedContract[] = []
   const externalImports = file.imports.filter((i) => i.sourceType !== 'internal_file')
 
+  const projectConsumedSymbolForFileKind = (params: {
+    name: string
+    alias?: string
+    typeOnly: boolean
+    resolvedExp?: SpecExport
+  }): ResolvedConsumedContract['symbols'][number] => {
+    const { name, alias, typeOnly, resolvedExp } = params
+    const base: ResolvedConsumedContract['symbols'][number] = {
+      name,
+      ...(alias ? { alias } : {}),
+      typeOnly,
+    }
+    if (!resolvedExp) return base
+
+    // 1) `barrel`: solo re-exporta símbolos; nunca necesita firmas detalladas, miembros ni lógica interna.
+    if (file.kind === 'barrel') {
+      return {
+        ...base,
+        kind: resolvedExp.kind,
+      }
+    }
+
+    // 2) `test`: el sub-agente de pruebas recibe el código real del SUT en el prompt;
+    //    basta con la referencia de importación y firma compacta (sin functionBehavior ni miembros verbosos).
+    if (file.kind === 'test') {
+      return {
+        ...base,
+        kind: resolvedExp.kind,
+        signature: resolvedExp.signature,
+      }
+    }
+
+    // 3) `source` / `entrypoint` / `types` / `asset`: proyectar únicamente la superficie pública
+    //    consumible (firma + campos/métodos sin prosa ni behaviorSteps internos del colaborador).
+    const slimFields =
+      resolvedExp.fields && resolvedExp.fields.length > 0
+        ? resolvedExp.fields.map((f) => ({
+            name: f.name,
+            type: f.type,
+            required: f.required,
+          }))
+        : undefined
+    const slimMethods =
+      resolvedExp.methods && resolvedExp.methods.length > 0
+        ? resolvedExp.methods.map((m) => ({
+            name: m.name,
+            params: (m.params || []).map((p) => ({
+              name: p.name,
+              type: p.type,
+              optional: p.optional,
+            })),
+            returnType: m.returnType,
+            async: m.async,
+          }))
+        : undefined
+
+    return {
+      ...base,
+      kind: resolvedExp.kind,
+      signature: resolvedExp.signature,
+      ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
+      ...(slimFields ? { fields: slimFields } : {}),
+      ...(slimMethods ? { methods: slimMethods } : {}),
+    }
+  }
+
   for (const imp of file.imports) {
     if (imp.sourceType !== 'internal_file') continue
     const resolvedTarget = resolveInternalSpecPath({
@@ -2115,43 +2181,25 @@ export function compilePartialFileSpecJson(params: {
       if (s.name === '*' && targetInfo && targetInfo.exports.size > 0) {
         for (const expKey of targetInfo.exports.keys()) {
           const resolvedExp = resolveExportWithMembers(targetInfo, expKey) || targetInfo.exports.get(expKey)!
-          expandedSymbols.push({
-            name: resolvedExp.name,
-            typeOnly: s.typeOnly || isPureTypeKind(resolvedExp.kind),
-            kind: resolvedExp.kind,
-            ...(resolvedExp.dataRole ? { dataRole: resolvedExp.dataRole } : {}),
-            ...(resolvedExp.description ? { description: resolvedExp.description } : {}),
-            signature: resolvedExp.signature,
-            ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
-            ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
-            ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
-            ...(resolvedExp.functionBehavior ? { functionBehavior: resolvedExp.functionBehavior } : {}),
-            ...(resolvedExp.storageContract ? { storageContract: resolvedExp.storageContract } : {}),
-            ...(resolvedExp.stateLifecycle ? { stateLifecycle: resolvedExp.stateLifecycle } : {}),
-          })
+          expandedSymbols.push(
+            projectConsumedSymbolForFileKind({
+              name: resolvedExp.name,
+              typeOnly: s.typeOnly || isPureTypeKind(resolvedExp.kind),
+              resolvedExp,
+            }),
+          )
         }
         continue
       }
       const resolvedExp = targetInfo ? resolveExportWithMembers(targetInfo, s.name) : undefined
-      expandedSymbols.push({
-        name: s.name,
-        ...(s.alias ? { alias: s.alias } : {}),
-        typeOnly: s.typeOnly,
-        ...(resolvedExp
-          ? {
-              kind: resolvedExp.kind,
-              ...(resolvedExp.dataRole ? { dataRole: resolvedExp.dataRole } : {}),
-              ...(resolvedExp.description ? { description: resolvedExp.description } : {}),
-              signature: resolvedExp.signature,
-              ...(resolvedExp.isMarker !== undefined ? { isMarker: resolvedExp.isMarker } : {}),
-              ...(resolvedExp.fields && resolvedExp.fields.length > 0 ? { fields: resolvedExp.fields } : {}),
-              ...(resolvedExp.methods && resolvedExp.methods.length > 0 ? { methods: resolvedExp.methods } : {}),
-              ...(resolvedExp.functionBehavior ? { functionBehavior: resolvedExp.functionBehavior } : {}),
-              ...(resolvedExp.storageContract ? { storageContract: resolvedExp.storageContract } : {}),
-              ...(resolvedExp.stateLifecycle ? { stateLifecycle: resolvedExp.stateLifecycle } : {}),
-            }
-          : {}),
-      })
+      expandedSymbols.push(
+        projectConsumedSymbolForFileKind({
+          name: s.name,
+          alias: s.alias,
+          typeOnly: s.typeOnly,
+          resolvedExp,
+        }),
+      )
     }
     consumedContracts.push({
       fromPath: canonicalFromPath,
@@ -2204,6 +2252,21 @@ export function compilePartialFileSpecJson(params: {
       : undefined
   const expectedTestScenarios = pairedTestFile?.testCases || []
 
+  const projectedExportsToDefine: SpecExport[] =
+    file.kind === 'barrel'
+      ? file.exports.map((e) => ({
+          name: e.name,
+          kind: e.kind,
+          signature: e.signature,
+          ...(e.isMarker !== undefined ? { isMarker: e.isMarker } : {}),
+        }))
+      : file.exports
+
+  const partialConstraints =
+    file.kind === 'barrel'
+      ? [...(file.constraints || [])]
+      : [...(file.constraints || []), ...(spec.summary.invariants || [])]
+
   const partialJson: PartialFileSpecJson = {
     schemaVersion: SPEC_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
@@ -2221,7 +2284,7 @@ export function compilePartialFileSpecJson(params: {
         ...(file.sutPath ? [file.sutPath] : []),
       ]),
     ),
-    exportsToDefine: file.exports,
+    exportsToDefine: projectedExportsToDefine,
     businessConstants: file.businessConstants || [],
     uiSpecs: fileUiSpecs,
     consumedContracts,
@@ -2230,7 +2293,7 @@ export function compilePartialFileSpecJson(params: {
     ...(file.pairedTestPath ? { pairedTestPath: file.pairedTestPath } : {}),
     testCases: file.testCases || [],
     expectedTestScenarios,
-    constraints: [...(file.constraints || []), ...(spec.summary.invariants || [])],
+    constraints: partialConstraints,
     ...(mode === 'fix' && (matchingPatch || extraErrorsToFix || extraRepairInstructions)
       ? {
           fixContext: {
@@ -2243,7 +2306,7 @@ export function compilePartialFileSpecJson(params: {
       : {}),
   }
 
-  const exportedInterfaces = file.exports
+  const exportedInterfaces = projectedExportsToDefine
     .filter(
       (e) =>
         e.kind === 'interface' ||
@@ -2255,14 +2318,25 @@ export function compilePartialFileSpecJson(params: {
         e.kind === 'protocol' ||
         e.kind === 'record',
     )
-    .map((e) => `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`)
-  const exportedMethods = file.exports
+    .map((e) =>
+      file.kind === 'barrel'
+        ? `${e.kind} ${e.name}`
+        : `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`,
+    )
+  const exportedMethods = projectedExportsToDefine
     .filter((e) => e.kind === 'class' || e.kind === 'function')
-    .map((e) => `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`)
+    .map((e) =>
+      file.kind === 'barrel'
+        ? `${e.kind} ${e.name}`
+        : `${e.kind} ${e.name}: ${formatExportSignatureWithMembers(e)}`,
+    )
 
   const consumedSummaries = consumedContracts.map((c) => {
     const syms = c.symbols
       .map((s) => {
+        if (file.kind === 'barrel') {
+          return `${s.typeOnly ? 'type ' : ''}${s.alias ? `${s.name} as ${s.alias}` : s.name}`
+        }
         const detail = formatExportSignatureWithMembers(s)
         return `${s.typeOnly ? 'type ' : ''}${s.name}${detail ? ` (${detail})` : ''}`
       })
@@ -2276,7 +2350,7 @@ export function compilePartialFileSpecJson(params: {
     file_kind: file.kind,
     ...(file.kind === 'test' ? { ruta_test: file.path } : { ruta_codigo: file.path }),
     depends_on_files: partialJson.dependsOnFiles,
-    exports_to_define: file.exports,
+    exports_to_define: projectedExportsToDefine,
     consumed_contracts: consumedContracts,
     ...(file.businessConstants && file.businessConstants.length > 0
       ? { business_constants: file.businessConstants }
@@ -2304,10 +2378,13 @@ export function compilePartialFileSpecJson(params: {
     interfaces_exportadas: exportedInterfaces.length > 0 ? exportedInterfaces : undefined,
     metodos_publicos: exportedMethods.length > 0 ? exportedMethods : undefined,
     interfaces_consumidas: consumedSummaries.length > 0 ? consumedSummaries : undefined,
-    responsabilidad_e_invariantes: [
-      file.responsibility,
-      ...(spec.summary.invariants || []).map((inv) => `Invariante: ${inv}`),
-    ].join('\n'),
+    responsabilidad_e_invariantes:
+      file.kind === 'barrel'
+        ? file.responsibility
+        : [
+            file.responsibility,
+            ...(spec.summary.invariants || []).map((inv) => `Invariante: ${inv}`),
+          ].join('\n'),
     casos_prueba_clave:
       (file.testCases || []).length > 0
         ? (file.testCases || []).map(

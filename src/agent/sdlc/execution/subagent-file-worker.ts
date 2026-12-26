@@ -19,7 +19,10 @@ import {
 import { resolveEffectiveLlmConfig, type LlmModelProfile } from '../../../llm/llm-config'
 import { hashCodeSlice } from '../../../memory/engram-memory'
 import { getSessionCallbacks } from '../../agent-graph'
-import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
+import {
+  extractAgnosticDeclarationOutline,
+  extractComponentInterfaceDigest,
+} from '../../context/interface-digest-extractor'
 import type { LearnedGuardrail, ProjectCodingRulesProfile } from '../../context/types'
 import type { GeneratedComponentFile } from '../../sdlc-state'
 import type {
@@ -230,7 +233,7 @@ export const SubagentContractAuditResultSchema = z.object({
 
 export type SubagentContractAuditResult = z.infer<typeof SubagentContractAuditResultSchema> & {
   issues: string[]
-  auditedBy: 'llm' | 'custom_override' | 'skipped'
+  auditedBy: 'llm' | 'deterministic' | 'custom_override' | 'skipped'
   modelProfile?: LlmModelProfile
 }
 
@@ -388,11 +391,163 @@ function finalizeContractAuditResult(
 }
 
 /**
+ * Construye el payload compacto (sin `functionBehavior` ni descripciones verbosas de dependencias)
+ * para la auditoría contractual LLM, evitando desbordamientos de contexto en orquestadores y tests.
+ */
+export function buildCompactContractAuditPayload(params: {
+  filePath: string
+  fileKind: SpecFileKind
+  mode: SubagentWorkMode
+  content: string
+  exportsToDefine: SpecExport[]
+  consumedContracts: ResolvedConsumedContract[]
+  resolvedDependencies: ResolvedDependencyContext[]
+  allowedExternalPackages?: string[]
+}): Record<string, unknown> {
+  const {
+    filePath,
+    fileKind,
+    mode,
+    content,
+    exportsToDefine,
+    consumedContracts,
+    resolvedDependencies,
+    allowedExternalPackages,
+  } = params
+  const includeBehaviorChecks = fileKind === 'source' || fileKind === 'entrypoint'
+
+  const compactExports = exportsToDefine.map((e) => ({
+    name: e.name,
+    kind: e.kind,
+    ...(e.isMarker ? { isMarker: true } : {}),
+    ...(e.fields && e.fields.length > 0
+      ? { fields: e.fields.map((f) => `${f.name}${f.required === false ? '?' : ''}: ${f.type}`) }
+      : {}),
+    ...(e.methods && e.methods.length > 0
+      ? {
+          methods: e.methods.map((m) => ({
+            name: m.name,
+            returnType: m.returnType,
+            ...(m.async ? { async: true } : {}),
+            ...(includeBehaviorChecks && m.validations && m.validations.length > 0
+              ? { validations: m.validations }
+              : {}),
+            ...(includeBehaviorChecks && m.failureModes && m.failureModes.length > 0
+              ? {
+                  failureModes: m.failureModes.map(
+                    (fm) => `${fm.condition} -> ${fm.mechanism}(${fm.errorTypeOrCode})`,
+                  ),
+                }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(includeBehaviorChecks &&
+    e.functionBehavior?.validations &&
+    e.functionBehavior.validations.length > 0
+      ? { validations: e.functionBehavior.validations }
+      : {}),
+    ...(includeBehaviorChecks &&
+    e.functionBehavior?.failureModes &&
+    e.functionBehavior.failureModes.length > 0
+      ? {
+          failureModes: e.functionBehavior.failureModes.map(
+            (fm) => `${fm.condition} -> ${fm.mechanism}(${fm.errorTypeOrCode})`,
+          ),
+        }
+      : {}),
+  }))
+
+  const compactConsumed = consumedContracts.map((c) => ({
+    fromPath: c.fromPath,
+    relativeImportPath: c.relativeImportPath,
+    symbols: c.symbols.map((s) => (s.alias ? `${s.name} as ${s.alias}` : s.name)),
+  }))
+
+  const depsEvidence = resolvedDependencies.slice(0, 12).map((d) => {
+    const outline = d.content ? extractAgnosticDeclarationOutline(d.content, 1600) : ''
+    return {
+      path: d.path,
+      relativeImportPath: computeRelativeImportPath(filePath, d.path),
+      exportedSymbols: d.exports.slice(0, 120),
+      ...(outline ? { declarationOutline: outline } : {}),
+    }
+  })
+
+  const maxAuditCodeChars = 48_000
+  const auditedCode =
+    content.length <= maxAuditCodeChars
+      ? content
+      : `${content.slice(0, maxAuditCodeChars)}\n/* [TRUNCATED FOR AUDIT: ${content.length - maxAuditCodeChars} chars omitted] */`
+
+  return {
+    filePath,
+    fileKind,
+    mode,
+    exportsToDefine: compactExports,
+    consumedContracts: compactConsumed,
+    resolvedDependencies: depsEvidence,
+    allowedExternalPackages: Array.isArray(allowedExternalPackages)
+      ? allowedExternalPackages
+      : null,
+    generatedCode: auditedCode,
+  }
+}
+
+function auditBarrelDeterministically(params: {
+  content: string
+  exportsToDefine: SpecExport[]
+  modelProfile: LlmModelProfile
+}): SubagentContractAuditResult {
+  const { content, exportsToDefine, modelProfile } = params
+  // Detección agnóstica de re-exportación wildcard en líneas no-comentario (sin acoplar a un lenguaje único)
+  const hasWildcardReExport = content
+    .split(/\r?\n/)
+    .some((line) => {
+      const trimmed = line.trim()
+      if (!trimmed || /^(?:\/\/|\/\*|\*|#|--)/.test(trimmed)) return false
+      return /\b(?:export|use|import|reexport)\b/.test(trimmed) && /(?:^|[\s:.,(])\*(?:$|[\s;,)})])/.test(trimmed)
+    })
+
+  const missingOrDriftedExports: z.infer<typeof SubagentContractAuditResultSchema>['missingOrDriftedExports'] = []
+  if (!hasWildcardReExport) {
+    for (const exp of exportsToDefine) {
+      const escaped = exp.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const symRe = new RegExp(`\\b${escaped}\\b`)
+      if (!symRe.test(content)) {
+        missingOrDriftedExports.push({
+          symbolName: exp.name,
+          missingFields: [],
+          missingMethods: [],
+          reason: `El barrel no re-exporta el símbolo contractual "${exp.name}".`,
+        })
+      }
+    }
+  }
+
+  return finalizeContractAuditResult(
+    {
+      verdict: missingOrDriftedExports.length === 0 ? 'PASS' : 'FAIL',
+      missingOrDriftedExports,
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [],
+      summary:
+        missingOrDriftedExports.length === 0
+          ? 'Auditoría determinista de barrel superada (0 llamadas LLM).'
+          : `Faltan ${missingOrDriftedExports.length} símbolo(s) re-exportados en el barrel.`,
+    },
+    'deterministic',
+    modelProfile,
+  )
+}
+
+/**
  * Capa 2 (100% agnóstica a tecnología, grados de libertad acotados con esquema Zod):
  * Audita un fichero generado por sub-agente (`types`, `source`, `barrel`, `entrypoint`, `test`)
  * en modo `create` o `fix` frente a `exportsToDefine`, `consumedContracts` / código real de
  * dependencias y `allowedExternalPackages` de Fase 1.5.
- * Omite únicamente `fileKind === 'asset'`.
+ * Omite únicamente `fileKind === 'asset'`, y resuelve `fileKind === 'barrel'` determinísticamente (0 LLM).
  */
 export async function auditGeneratedFileContractWithLlm(params: {
   jobId: string
@@ -463,6 +618,26 @@ export async function auditGeneratedFileContractWithLlm(params: {
     }
   }
 
+  // Los ficheros `barrel` son re-exportaciones puras: los imports ya los valida `validateGeneratedSubagentCode`
+  // y los símbolos re-exportados se comprueban determinísticamente sin consumir tokens LLM.
+  if (fileKind === 'barrel') {
+    const barrelRes = auditBarrelDeterministically({
+      content,
+      exportsToDefine,
+      modelProfile,
+    })
+    trace('subagent.contract_audit.completed', {
+      jobId,
+      filePath,
+      fileKind,
+      modelProfile,
+      auditedBy: 'deterministic',
+      verdict: barrelRes.verdict,
+      missingExports: barrelRes.missingOrDriftedExports.length,
+    })
+    return barrelRes
+  }
+
   const hasContractToVerify =
     exportsToDefine.length > 0 ||
     consumedContracts.length > 0 ||
@@ -481,12 +656,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
   }
 
   const gate = getConcurrencyGateForProfile(modelProfile)
-  const depsEvidence = resolvedDependencies.slice(0, 8).map((d) => ({
-    path: d.path,
-    relativeImportPath: computeRelativeImportPath(filePath, d.path),
-    exportedSymbols: d.exports.slice(0, 32),
-    codePreview: d.content ? d.content.slice(0, 2200) : undefined,
-  }))
+  const auditTimeoutMs = Math.max(60_000, 45_000 + gate.getLimit() * 15_000)
 
   const systemPrompt =
     'Eres un Auditor Determinista de Contratos de Ficheros (100% agnóstico a lenguaje). ' +
@@ -497,22 +667,17 @@ export async function auditGeneratedFileContractWithLlm(params: {
     '4. `missingValidationsOrFailureModes`: si `fileKind === "source"` y `exportsToDefine` declara `validations[]` o `failureModes[]` en métodos o `functionBehavior`, comprueba que cada validación obligatoria está implementada y que el mecanismo de fallo (`throw`, `return_result`, `return_null`, `http_status`, `ui_error_state`) coincide con el contrato.\n' +
     'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 4 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
 
-  const userPrompt = JSON.stringify(
-    {
-      filePath,
-      fileKind,
-      mode,
-      exportsToDefine,
-      consumedContracts,
-      resolvedDependencies: depsEvidence,
-      allowedExternalPackages: Array.isArray(allowedExternalPackages)
-        ? allowedExternalPackages
-        : null,
-      generatedCode: content.slice(0, 14000),
-    },
-    null,
-    2,
-  )
+  const compactAuditPayload = buildCompactContractAuditPayload({
+    filePath,
+    fileKind,
+    mode,
+    content,
+    exportsToDefine,
+    consumedContracts,
+    resolvedDependencies,
+    allowedExternalPackages,
+  })
+  const userPrompt = JSON.stringify(compactAuditPayload)
 
   try {
     const res = await streamChatCompletion({
@@ -524,7 +689,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
       ],
       tools: [AUDIT_GENERATED_FILE_CONTRACT_TOOL_SPEC],
       concurrencyGate: gate,
-      requestTimeoutMs: 45_000,
+      requestTimeoutMs: auditTimeoutMs,
       signal,
     })
 
@@ -1138,7 +1303,7 @@ function sanitizePartialSpecForPrompt(
     if (mode === 'fix') {
       delete projected.dependsOnFiles
     }
-    return JSON.stringify(projected, null, 2)
+    return JSON.stringify(projected)
   } catch {
     return trimmed
   }
@@ -1358,12 +1523,12 @@ function buildSubagentPrompts(params: {
         ? 12000
         : 16000
   const maxTotalDepChars = compactMode
-    ? 4500
+    ? 5000
     : concurrencyLimit >= 4
-      ? 9000
+      ? 12000
       : concurrencyLimit >= 2
-        ? 12000
-        : 16000
+        ? 16000
+        : 20000
 
   // MESSAGE 0 (SYSTEM): 100% idéntico entre todos los sub-agentes del mismo componente/proyecto
   // para que LM Studio / llama.cpp reutilice el prefijo KV entre llamadas paralelas.
@@ -1436,6 +1601,13 @@ function buildSubagentPrompts(params: {
     )
   }
 
+  const isBarrelTask = task.file_kind === 'barrel'
+  if (isBarrelTask) {
+    userParts.push(
+      `\n[TIPO DE FICHERO: BARREL DE RE-EXPORTACIÓN]\nEste fichero es un barrel puro: re-exporta únicamente los símbolos exactos listados desde sus rutas relativas reales sin añadir lógica nueva ni reimplementar tipos o funciones.`,
+    )
+  }
+
   const exportsText = formatStringOrList(task.interfaces_exportadas)
   if (exportsText) {
     userParts.push(`\n[INTERFACES Y TIPOS A EXPORTAR]\n${exportsText}`)
@@ -1448,7 +1620,7 @@ function buildSubagentPrompts(params: {
 
   const hasResolvedDeps = Boolean(resolvedDependencies && resolvedDependencies.length > 0)
   const consumedText =
-    !isFixingExistingFile && !(importsText && hasResolvedDeps)
+    !isFixingExistingFile && !hasResolvedDeps && !isBarrelTask
       ? formatStringOrList(task.interfaces_consumidas)
       : ''
   if (consumedText) {
@@ -1457,7 +1629,31 @@ function buildSubagentPrompts(params: {
     )
   }
 
-  if (partialSpecMarkdown?.trim()) {
+  const testCasesList: string[] = Array.isArray(task.casos_prueba_clave)
+    ? task.casos_prueba_clave.map((c) => String(c || '').trim()).filter(Boolean)
+    : typeof (task.casos_prueba_clave as unknown) === 'string'
+      ? String(task.casos_prueba_clave)
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
+          .filter(Boolean)
+      : []
+
+  // En el camino determinista basado en `.partial.spec.json`, todas las secciones del contrato
+  // ya se proyectan limpiamente arriba/abajo: NO volver a volcar el JSON completo (evita duplicación
+  // masiva y recortes destructivos a mitad del contrato). Solo se inyecta `[ESPECIFICACIÓN PARCIAL]`
+  // para ficheros Markdown legacy (`.partial.spec.md`) o tareas JSON sin campos proyectados.
+  const isJsonPartialSpec = Boolean(partialSpecMarkdown?.trim().startsWith('{'))
+  const taskAlreadyProjectsSpec = Boolean(
+    (task.exports_to_define && task.exports_to_define.length > 0) ||
+      exportsText ||
+      methodsText ||
+      testCasesList.length > 0 ||
+      (task.expected_test_scenarios && task.expected_test_scenarios.length > 0) ||
+      (task.business_constants && task.business_constants.length > 0) ||
+      (task.ui_specs && task.ui_specs.length > 0) ||
+      Boolean(task.responsabilidad_e_invariantes?.trim()),
+  )
+  if (partialSpecMarkdown?.trim() && (!isJsonPartialSpec || !taskAlreadyProjectsSpec)) {
     const keepConsumed =
       !hasResolvedDeps ||
       (resolvedDependencies?.length || 0) > 6 ||
@@ -1473,15 +1669,6 @@ function buildSubagentPrompts(params: {
       `\n[RESPONSABILIDAD E INVARIANTES]\n${truncateForSubagentBudget(task.responsabilidad_e_invariantes, maxFieldChars)}`,
     )
   }
-
-  const testCasesList: string[] = Array.isArray(task.casos_prueba_clave)
-    ? task.casos_prueba_clave.map((c) => String(c || '').trim()).filter(Boolean)
-    : typeof (task.casos_prueba_clave as unknown) === 'string'
-      ? String(task.casos_prueba_clave)
-          .split(/\r?\n/)
-          .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, '').trim())
-          .filter(Boolean)
-      : []
 
   if (task.business_constants && task.business_constants.length > 0) {
     userParts.push(
@@ -1507,13 +1694,13 @@ function buildSubagentPrompts(params: {
 
   if (sourcePath && task.expected_test_scenarios && task.expected_test_scenarios.length > 0) {
     userParts.push(
-      `\n[ESCENARIOS CLAVE Y CASOS BORDE QUE VERIFICARÁ LA SUITE UNITARIA]\nAsegúrate de que tu implementación cubre todos estos casos nominales, límite y de error:\n${task.expected_test_scenarios.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
+      `\n[ESCENARIOS CLAVE Y CASOS BORDE QUE VERIFICARÁ LA SUITE UNITARIA]\nAsegúrate de que tu implementación cubre todos estos casos nominales, límite y de error:\n${task.expected_test_scenarios.slice(0, compactMode ? 12 : 48).map((c) => `- ${c}`).join('\n')}`,
     )
   }
 
   if (testPath && testCasesList.length > 0) {
     userParts.push(
-      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${testCasesList.slice(0, compactMode ? 8 : 16).map((c) => `- ${c}`).join('\n')}`,
+      `\n[CASOS DE PRUEBA UNITARIA OBLIGATORIOS]\n${testCasesList.slice(0, compactMode ? 12 : 48).map((c) => `- ${c}`).join('\n')}`,
     )
   }
 
@@ -1561,7 +1748,10 @@ function buildSubagentPrompts(params: {
         Math.max(400, Math.floor(remainingBudget / depsLeft)),
       )
       let codeSnippet = ''
-      if (dep.content && dep.content.trim() && remainingBudget > 400 && sortedDeps.length <= 6) {
+      if (isBarrelTask) {
+        // Un barrel solo necesita las rutas relativas exactas y los símbolos exportados; nunca el cuerpo de implementación.
+        codeSnippet = ''
+      } else if (dep.content && dep.content.trim() && remainingBudget > 400 && sortedDeps.length <= 6) {
         const sliced = truncateForSubagentBudget(dep.content, perDepBudget)
         remainingBudget = Math.max(0, remainingBudget - sliced.length)
         codeSnippet = `  [CÓDIGO REAL DE ${dep.path}]\n${sliced}`
@@ -2656,9 +2846,75 @@ export class ComponentSubagentPool {
   private seq = 0
   /** Cola serializada de respaldo para reintentos cuando falla un slot paralelo (KV overflow / 5xx / timeout). */
   private serializedRetryTail: Promise<void> = Promise.resolve()
+  /**
+   * Semáforo por ciclo de vida completo de fichero (`generar -> auditar -> self_repair`) con prioridad
+   * (`types=0`, `source/entrypoint=1`, `barrel=2`, `test/asset=3`). Evita el intercalado round-robin
+   * cuando `maxConcurrency` es bajo (especialmente `1`), mantiene caliente la KV cache en `self_repair`
+   * y desbloquea antes el camino crítico.
+   */
+  private activeFileExecutions = 0
+  private readonly fileExecutionWaiters: Array<{
+    priority: number
+    seq: number
+    resolve: () => void
+    reject: (err: unknown) => void
+  }> = []
+  private fileWaiterSeq = 0
 
   constructor(enrichment: SubagentEnrichmentContext = {}) {
     this.enrichment = enrichment
+  }
+
+  private acquireFileExecutionSlot(
+    priority: number,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const effectiveLimit = Math.max(1, Math.floor(limit || 1))
+    if (this.activeFileExecutions < effectiveLimit) {
+      this.activeFileExecutions++
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        priority,
+        seq: ++this.fileWaiterSeq,
+        resolve: () => {
+          cleanup()
+          resolve()
+        },
+        reject: (err: unknown) => {
+          cleanup()
+          reject(err)
+        },
+      }
+      const onAbort = () => {
+        const idx = this.fileExecutionWaiters.indexOf(waiter)
+        if (idx >= 0) this.fileExecutionWaiters.splice(idx, 1)
+        waiter.reject(new DOMException('Aborted', 'AbortError'))
+      }
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
+      this.fileExecutionWaiters.push(waiter)
+      this.fileExecutionWaiters.sort((a, b) => a.priority - b.priority || a.seq - b.seq)
+    })
+  }
+
+  private releaseFileExecutionSlot(limit: number): void {
+    const effectiveLimit = Math.max(1, Math.floor(limit || 1))
+    if (this.fileExecutionWaiters.length > 0 && this.activeFileExecutions <= effectiveLimit) {
+      const next = this.fileExecutionWaiters.shift()
+      if (next) {
+        next.resolve()
+        return
+      }
+    }
+    this.activeFileExecutions = Math.max(0, this.activeFileExecutions - 1)
   }
 
   private enqueueSerializedRetry<T>(fn: () => Promise<T>): Promise<T> {
@@ -3158,6 +3414,41 @@ export class ComponentSubagentPool {
     partialSpecMarkdown?: string
     partialSpecPath?: string
   }): Promise<{ path: string; content: string; kind: 'source' | 'test' }> {
+    const gate = getConcurrencyGateForProfile('coding')
+    const concurrencyLimit = gate.getLimit()
+    const filePriority =
+      params.task.file_kind === 'types'
+        ? 0
+        : params.kind === 'test' ||
+            params.task.file_kind === 'test' ||
+            params.task.file_kind === 'asset'
+          ? 3
+          : params.task.file_kind === 'barrel'
+            ? 2
+            : 1
+
+    await this.acquireFileExecutionSlot(filePriority, concurrencyLimit, this.enrichment.signal)
+    try {
+      return await this.runSingleTargetGenerationLifecycle(params, gate, concurrencyLimit)
+    } finally {
+      this.releaseFileExecutionSlot(concurrencyLimit)
+    }
+  }
+
+  private async runSingleTargetGenerationLifecycle(
+    params: {
+      record: SubagentJobRecord
+      task: SubagentFileTaskInput
+      targetPath: string
+      kind: 'source' | 'test'
+      existingContent?: string
+      resolvedDependencies: ResolvedDependencyContext[]
+      partialSpecMarkdown?: string
+      partialSpecPath?: string
+    },
+    gate: ReturnType<typeof getConcurrencyGateForProfile>,
+    concurrencyLimit: number,
+  ): Promise<{ path: string; content: string; kind: 'source' | 'test' }> {
     const {
       record,
       task,
@@ -3168,8 +3459,6 @@ export class ComponentSubagentPool {
       partialSpecMarkdown,
       partialSpecPath,
     } = params
-    const gate = getConcurrencyGateForProfile('coding')
-    const concurrencyLimit = gate.getLimit()
     const codingResolved = resolveEffectiveLlmConfig('coding')
 
     // Escalar el timeout de inactividad con la concurrencia para tolerar prefills en cola en LM Studio
@@ -3386,6 +3675,49 @@ export class ComponentSubagentPool {
         requiredExportedSymbols,
       })
 
+      // Enriquecer las dependencias visibles para el auditor con cualquier fichero real resuelto
+      // en `depMap` (p. ej. imports transitivos de tipos en tests o hermanos ya completados en el pool),
+      // evitando falsos positivos de `invalidInternalImports` sobre ficheros/símbolos reales en disco.
+      const auditDependencies: ResolvedDependencyContext[] = resolvedDependencies.map((d) => ({
+        ...d,
+        exports:
+          d.exports.length > 0 || !d.content
+            ? d.exports
+            : extractComponentInterfaceDigest({
+                component: {
+                  id: record.componentId,
+                  name: record.componentId,
+                  description: '',
+                  dependsOn: [],
+                  status: 'IN_BUILD',
+                  files: [{ path: d.path, content: d.content }],
+                },
+              }).files.flatMap((df) => df.exports || []),
+      }))
+      const auditDepPathsLower = new Set(
+        auditDependencies.map((d) => normalizePosixDir(d.path).toLowerCase()),
+      )
+      for (const [depPath, depContent] of depMap.entries()) {
+        const normLower = normalizePosixDir(depPath).toLowerCase()
+        if (auditDepPathsLower.has(normLower)) continue
+        auditDepPathsLower.add(normLower)
+        const extractedExports = extractComponentInterfaceDigest({
+          component: {
+            id: record.componentId,
+            name: record.componentId,
+            description: '',
+            dependsOn: [],
+            status: 'IN_BUILD',
+            files: [{ path: depPath, content: depContent }],
+          },
+        }).files.flatMap((df) => df.exports || [])
+        auditDependencies.push({
+          path: depPath,
+          exports: extractedExports,
+          content: depContent,
+        })
+      }
+
       const contractAudit = await auditGeneratedFileContractWithLlm({
         jobId: record.jobId,
         filePath: targetPath,
@@ -3394,7 +3726,7 @@ export class ComponentSubagentPool {
         content: cand.content,
         exportsToDefine: effectiveExportsToDefine,
         consumedContracts: effectiveConsumedContracts,
-        resolvedDependencies,
+        resolvedDependencies: auditDependencies,
         allowedExternalPackages: effectiveAllowedExternalPackages,
         modelProfile: auditModelProfile,
         signal: this.enrichment.signal,
@@ -3615,7 +3947,7 @@ export class ComponentSubagentPool {
             })
             resolvedDependencies.push({
               path: depPath,
-              exports: miniDigest.files.flatMap((df) => df.exports || []).slice(0, 24),
+              exports: miniDigest.files.flatMap((df) => df.exports || []).slice(0, 120),
               content: readRes.content,
             })
           }
@@ -3829,7 +4161,7 @@ export class ComponentSubagentPool {
             files: [sourceWritten],
           },
         })
-        record.exportedSymbols = miniDigest.files.flatMap((df) => df.exports || []).slice(0, 24)
+        record.exportedSymbols = miniDigest.files.flatMap((df) => df.exports || []).slice(0, 120)
       }
       record.writtenFiles = written
 

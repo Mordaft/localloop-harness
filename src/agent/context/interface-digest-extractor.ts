@@ -1,41 +1,18 @@
 import type { AtomicTestEvidence } from '../../memory/engram-memory'
 import type { ComponentNode, TechnicalDesignProposal } from '../sdlc-state'
+import type { ComponentTechnicalSpec } from '../sdlc/contracts/technical-spec-schema'
 import type { ComponentInterfaceDigest, ComponentInterfaceDigestFile } from './types'
 
+/**
+ * Devuelve una etiqueta descriptiva del tipo de fichero basada únicamente en su extensión.
+ * Uso estrictamente informativo/metadato: el extractor estructural NO ramifica por lenguaje.
+ */
 export function detectLanguageFromPath(filePath: string): string {
   const ext = filePath.split('.').pop()?.toLowerCase() || ''
-  switch (ext) {
-    case 'ts':
-    case 'tsx':
-      return 'typescript'
-    case 'js':
-    case 'jsx':
-    case 'mjs':
-    case 'cjs':
-      return 'javascript'
-    case 'html':
-    case 'htm':
-      return 'html'
-    case 'css':
-    case 'scss':
-      return 'css'
-    case 'py':
-      return 'python'
-    case 'go':
-      return 'go'
-    case 'cs':
-      return 'csharp'
-    case 'rs':
-      return 'rust'
-    case 'json':
-    case 'webmanifest':
-      return 'json'
-    default:
-      return ext || 'text'
-  }
+  return ext || 'text'
 }
 
-function dedupePreserveOrder(items: string[], maxCount = 40): string[] {
+function dedupePreserveOrder(items: string[], maxCount = 120): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const raw of items) {
@@ -48,7 +25,283 @@ function dedupePreserveOrder(items: string[], maxCount = 40): string[] {
   return out
 }
 
-function extractTsJsSignatures(content: string): {
+function readBalancedSegment(
+  content: string,
+  openIdx: number,
+  openChar: string,
+  closeChar: string,
+  maxScan = 1600,
+): { text: string; endIdx: number } | null {
+  if (content[openIdx] !== openChar) return null
+  let depth = 0
+  let inQuote: string | null = null
+  const limit = Math.min(content.length, openIdx + maxScan)
+  for (let i = openIdx; i < limit; i++) {
+    const ch = content[i]
+    if (inQuote) {
+      if (ch === '\\') {
+        i++
+        continue
+      }
+      if (ch === inQuote) inQuote = null
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inQuote = ch
+      continue
+    }
+    if (ch === openChar) depth++
+    else if (ch === closeChar) {
+      depth--
+      if (depth === 0) {
+        return { text: content.slice(openIdx + 1, i), endIdx: i + 1 }
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Lee el sufijo de tipo de retorno tras `)` hasta el inicio del cuerpo (`{`, `;`, `=>`, `:` de bloque)
+ * de forma agnóstica a sintaxis (`: T`, `-> T`, `T {`, `(T, error) {`).
+ */
+function readReturnTypeSuffix(content: string, afterParenIdx: number): string {
+  const tail = content.slice(afterParenIdx, Math.min(content.length, afterParenIdx + 280))
+  let i = 0
+  let braceDepth = 0
+  let parenDepth = 0
+  let angleDepth = 0
+  let bracketDepth = 0
+  let inQuote: string | null = null
+  let end = 0
+
+  // Si empieza por `:` seguido de salto de línea o espacio+comentario (bloque estilo Python), no hay retorno explícito
+  if (/^\s*:\s*(?:\r?\n|$|#)/.test(tail)) return ''
+
+  for (; i < tail.length; i++) {
+    const ch = tail[i]
+    if (inQuote) {
+      if (ch === '\\') {
+        i++
+        continue
+      }
+      if (ch === inQuote) inQuote = null
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inQuote = ch
+      continue
+    }
+    if (ch === '(') parenDepth++
+    else if (ch === ')' && parenDepth > 0) parenDepth--
+    else if (ch === '[') bracketDepth++
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--
+    else if (ch === '<') angleDepth++
+    else if (ch === '>' && angleDepth > 0 && tail[i - 1] !== '=' && tail[i - 1] !== '-') angleDepth--
+    else if (ch === '{') {
+      const soFar = tail.slice(0, i).trim()
+      // Un `{` al principio tras `:` (ej. `: { a: number } {`) es un tipo objeto literal; tras un tipo ya escrito es inicio de cuerpo.
+      const isLiteralObjectReturn = /^:\s*$/.test(soFar) || /[|&]\s*$/.test(soFar)
+      if (braceDepth === 0 && parenDepth === 0 && angleDepth === 0 && bracketDepth === 0 && !isLiteralObjectReturn) {
+        end = i
+        break
+      }
+      braceDepth++
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--
+    } else if (
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      angleDepth === 0 &&
+      bracketDepth === 0 &&
+      (ch === ';' ||
+        (ch === '=' && tail[i + 1] === '>') ||
+        (ch === ':' && i > 0 && /^\s*->/.test(tail.slice(0, i))))
+    ) {
+      end = i
+      break
+    } else if (
+      ch === '\n' &&
+      braceDepth === 0 &&
+      parenDepth === 0 &&
+      angleDepth === 0 &&
+      bracketDepth === 0 &&
+      tail.slice(0, i).trim().length === 0
+    ) {
+      return ''
+    }
+    end = i + 1
+  }
+
+  const raw = tail.slice(0, end).replace(/\s+/g, ' ').trim()
+  if (!raw || raw === ':' || raw === '{') return ''
+  return raw.length > 100 ? ` ${raw.slice(0, 97)}...` : ` ${raw}`
+}
+
+const CONTROL_FLOW_KEYWORDS = new Set([
+  'if',
+  'else',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'case',
+  'catch',
+  'finally',
+  'try',
+  'return',
+  'throw',
+  'yield',
+  'await',
+  'match',
+  'when',
+  'select',
+  'defer',
+  'sizeof',
+  'typeof',
+  'new',
+  'delete',
+])
+
+const PRIVATE_MODIFIER_RE = /\b(?:private|protected|fileprivate)\b/
+
+/**
+ * Extrae las firmas de miembros públicos directos (profundidad 1) dentro de un bloque `{ ... }`
+ * de un contenedor (clase, struct, trait, interface, impl, módulo) de forma agnóstica a lenguaje.
+ */
+function extractContainerPublicMembers(body: string): string[] {
+  const members: string[] = []
+  let depth = 0
+  let inQuote: string | null = null
+  let lineStart = 0
+
+  for (let i = 0; i <= body.length; i++) {
+    const ch = i < body.length ? body[i] : '\n'
+    if (inQuote) {
+      if (ch === '\\') {
+        i++
+        continue
+      }
+      if (ch === inQuote) inQuote = null
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inQuote = ch
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) {
+        const headerCandidate = body.slice(lineStart, i).trim()
+        const parenIdx = headerCandidate.indexOf('(')
+        if (
+          parenIdx > 0 &&
+          !PRIVATE_MODIFIER_RE.test(headerCandidate.slice(0, parenIdx)) &&
+          !/^(?:\/\/|\/\*|\*|#)/.test(headerCandidate)
+        ) {
+          const nameMatch = headerCandidate
+            .slice(0, parenIdx)
+            .match(/([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]+>)?\s*$/)
+          const memberName = nameMatch?.[1]
+          if (
+            memberName &&
+            !CONTROL_FLOW_KEYWORDS.has(memberName) &&
+            !memberName.startsWith('_')
+          ) {
+            const balanced = readBalancedSegment(headerCandidate, parenIdx, '(', ')')
+            if (balanced) {
+              const params = balanced.text.replace(/\s+/g, ' ').trim()
+              const paramsShort = params.length > 100 ? `${params.slice(0, 97)}...` : params
+              const ret = readReturnTypeSuffix(headerCandidate, balanced.endIdx)
+              members.push(`${memberName}(${paramsShort})${ret}`)
+              if (members.length >= 20) break
+            }
+          }
+        }
+      }
+      depth++
+    } else if (ch === '}') {
+      if (depth > 0) depth--
+      if (depth === 0) lineStart = i + 1
+    } else if (ch === '\n' || ch === ';') {
+      if (depth === 0) lineStart = i + 1
+    }
+  }
+
+  return dedupePreserveOrder(members, 20)
+}
+
+/**
+ * Construye un esquema compacto (agnóstico a tecnología) de las declaraciones de nivel superior
+ * de cualquier fichero de código, útil tanto para el digest estructural como para que el auditor
+ * contractual LLM vea las declaraciones reales de dependencias en cualquier lenguaje.
+ */
+export function extractAgnosticDeclarationOutline(content: string, maxChars = 2500): string {
+  if (!content.trim()) return ''
+  const lines = content.split(/\r?\n/)
+  const out: string[] = []
+  let braceDepth = 0
+  let inBlockComment = false
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (inBlockComment) {
+      if (trimmed.includes('*/')) inBlockComment = false
+      continue
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/')) inBlockComment = true
+      continue
+    }
+    if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('--')) {
+      continue
+    }
+
+    const indent = rawLine.length - rawLine.trimStart().length
+    const isTopLevel = braceDepth === 0 && indent === 0
+    if (isTopLevel) {
+      // Omitir líneas puras de import/using/include/package para concentrar el presupuesto en declaraciones públicas
+      const isImportBoilerplate =
+        /^(?:import|from\s+\S+\s+import|using|include|#include|package|use\s+[^*]+;|require)\b/.test(trimmed) &&
+        !/^(?:pub\s+use|export\b)/.test(trimmed)
+      if (!isImportBoilerplate) {
+        out.push(trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed)
+      }
+    }
+
+    // Actualizar profundidad de llaves ignorando literales de cadena simples
+    let inQuote: string | null = null
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i]
+      if (inQuote) {
+        if (ch === '\\') {
+          i++
+          continue
+        }
+        if (ch === inQuote) inQuote = null
+        continue
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        inQuote = ch
+        continue
+      }
+      if (ch === '/' && trimmed[i + 1] === '/') break
+      if (ch === '{') braceDepth++
+      else if (ch === '}' && braceDepth > 0) braceDepth--
+    }
+  }
+
+  const joined = out.join('\n')
+  return joined.length <= maxChars ? joined : `${joined.slice(0, maxChars)}\n...`
+}
+
+/**
+ * Extractor estructural 100 % agnóstico de lenguaje:
+ * Analiza cualquier fichero fuente mediante estructura léxica universal (visibilidad explícita
+ * o declaraciones de nivel superior, paréntesis balanceados, bloques contenedor y re-exports),
+ * sin adaptadores ni ramificaciones por lenguaje de programación.
+ */
+function extractAgnosticInterfaceSurface(content: string): {
   exports: string[]
   domSelectors: string[]
   events: string[]
@@ -57,82 +310,152 @@ function extractTsJsSignatures(content: string): {
   const domSelectors: string[] = []
   const events: string[] = []
 
-  // 1. Clases exportadas y sus métodos públicos (firmas sin cuerpos)
-  const classRegex =
-    /\bexport\s+(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^>{]+>)?(?:\s+extends\s+[A-Za-z0-9_$.<>,\s]+)?(?:\s+implements\s+[A-Za-z0-9_$.<>,\s]+)?)\s*\{/g
+  // Detectar de forma puramente estructural si el fichero usa visibilidad explícita (`export`/`pub`/`public`)
+  // o convención de paquete con visibilidad por mayúscula inicial (`package <id>` sin `export`/`pub`/`public`).
+  const hasExplicitVisibility = /^\s*(?:export|pub(?:\([^)]*\))?|public)\s+/m.test(content)
+  const usesPackageCapitalizationVisibility =
+    !hasExplicitVisibility && /^\s*package\s+[A-Za-z_][A-Za-z0-9_]*\s*$/m.test(content)
+
+  const isVisibleIdentifier = (name: string, hasExplicitPrefix: boolean): boolean => {
+    if (!name || CONTROL_FLOW_KEYWORDS.has(name)) return false
+    if (name.startsWith('_')) return false
+    if (hasExplicitPrefix) return true
+    if (usesPackageCapitalizationVisibility) return /^[A-Z]/.test(name)
+    return true
+  }
+
+  // 1. Contenedores declarativos de nivel superior (class, interface, struct, trait, protocol, record, enum, type, module)
+  const containerRe =
+    /(?:^|\n)(?:(export(?:\s+default)?|pub(?:\([^)]*\))?|public|open)\s+)?(?:(?:abstract|sealed|partial|final|static|readonly|data|case|async)\s+)*(class|interface|struct|trait|protocol|record|enum|type|module)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^>{=\n]+>)?(?:\s+(?:extends|implements)\s+[A-Za-z0-9_$.<>,\s]+)?)/g
   let m: RegExpExecArray | null
-  while ((m = classRegex.exec(content)) !== null) {
-    const classHeader = m[1].replace(/\s+/g, ' ').trim()
-    // Extraer firmas de métodos públicos dentro del cuerpo aproximado de la clase
-    const startIdx = m.index + m[0].length
-    let depth = 1
-    let endIdx = startIdx
-    while (endIdx < content.length && depth > 0) {
-      const ch = content[endIdx]
-      if (ch === '{') depth++
-      else if (ch === '}') depth--
-      endIdx++
-    }
-    const body = content.slice(startIdx, Math.max(startIdx, endIdx - 1))
-    const methods: string[] = []
-    const methodRegex =
-      /(?:^|\n)[ \t]+(?:(?:public|static|async|readonly|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>\n]+>)?\s*\(([^)\n]{0,140})\)(?:\s*:\s*([^\{;\n]{1,80}))?\s*\{/g
-    let mm: RegExpExecArray | null
-    while ((mm = methodRegex.exec(body)) !== null) {
-      const mName = mm[1]
-      if (
-        ['if', 'for', 'while', 'switch', 'catch', 'return', 'constructor'].includes(mName) &&
-        mName !== 'constructor'
-      ) {
-        continue
-      }
-      if (mName.startsWith('_')) continue
-      // Ignorar métodos explícitamente private/protected
-      const linePrefix = body.slice(Math.max(0, mm.index - 20), mm.index + 30)
-      if (/\b(?:private|protected)\b/.test(linePrefix)) continue
-      const params = mm[2].replace(/\s+/g, ' ').trim()
-      const ret = mm[3] ? `: ${mm[3].replace(/\s+/g, ' ').trim()}` : ''
-      methods.push(`${mName}(${params})${ret}`)
-      if (methods.length >= 12) break
-    }
-    exports.push(
-      methods.length > 0
-        ? `class ${classHeader} { ${methods.join('; ')} }`
-        : `class ${classHeader}`,
-    )
-  }
+  while ((m = containerRe.exec(content)) !== null) {
+    const visPrefix = (m[1] || '').trim()
+    const kind = m[2]
+    const rawHeader = m[3].replace(/\s+/g, ' ').trim()
+    const baseName = rawHeader.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/)?.[1] || ''
+    if (hasExplicitVisibility && !visPrefix) continue
+    if (!isVisibleIdentifier(baseName, Boolean(visPrefix))) continue
 
-  // 2. Funciones exportadas
-  const fnRegex =
-    /\bexport\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^>\n]+>)?)\s*\(([^)\n]{0,160})\)(?:\s*:\s*([^\{;\n]{1,90}))?/g
-  while ((m = fnRegex.exec(content)) !== null) {
-    const ret = m[3] ? `: ${m[3].replace(/\s+/g, ' ').trim()}` : ''
-    exports.push(`function ${m[1].trim()}(${m[2].replace(/\s+/g, ' ').trim()})${ret}`)
-  }
+    const afterHeader = content.slice(m.index + m[0].length, m.index + m[0].length + 40)
+    const braceRelIdx = afterHeader.search(/\{/)
+    const isBlockContainer =
+      (kind === 'class' || kind === 'trait' || kind === 'protocol' || kind === 'record' || kind === 'module') &&
+      braceRelIdx >= 0 &&
+      !/^\s*=/.test(afterHeader.slice(0, braceRelIdx))
 
-  // 3. Interfaces y types exportados
-  const ifaceRegex =
-    /\bexport\s+(interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*(?:\s*<[^>{=\n]+>)?)/g
-  while ((m = ifaceRegex.exec(content)) !== null) {
-    exports.push(`${m[1]} ${m[2].trim()}`)
-  }
-
-  // 4. Constantes y arrow functions exportadas
-  const constRegex =
-    /\bexport\s+(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*([^=\n]{1,70}))?\s*=\s*(?:async\s*)?(?:\(([^)\n]{0,120})\)\s*(?::\s*([^=\n]{1,60}))?\s*=>)?/g
-  while ((m = constRegex.exec(content)) !== null) {
-    const name = m[1]
-    if (m[3] !== undefined) {
-      const ret = m[4] ? `: ${m[4].replace(/\s+/g, ' ').trim()}` : ''
-      exports.push(`const ${name} = (${m[3].replace(/\s+/g, ' ').trim()})${ret} => ...`)
-    } else if (m[2]) {
-      exports.push(`const ${name}: ${m[2].replace(/\s+/g, ' ').trim()}`)
+    if (isBlockContainer) {
+      const openBraceAbs = m.index + m[0].length + braceRelIdx
+      const balancedBody = readBalancedSegment(content, openBraceAbs, '{', '}', 16_000)
+      const members = balancedBody ? extractContainerPublicMembers(balancedBody.text) : []
+      exports.push(
+        members.length > 0
+          ? `${kind} ${rawHeader} { ${members.join('; ')} }`
+          : `${kind} ${rawHeader}`,
+      )
     } else {
-      exports.push(`const ${name}`)
+      exports.push(`${kind} ${rawHeader}`)
     }
   }
 
-  // 5. Selectores DOM observables en templates / código UI
+  // 2. Funciones/métodos de nivel superior con paréntesis balanceados (soporta callbacks anidados y firmas multilínea)
+  //    Cubre sintaxis con palabra clave (`function`, `func`, `fn`, `def`, `fun`, `sub`, `proc`) con o sin receptor `(r *T)`.
+  const fnKeywordRe =
+    /(?:^|\n)(?:(export(?:\s+default)?|pub(?:\([^)]*\))?|public|open)\s+)?(?:(?:async|static|extern|inline|override|virtual|suspend)\s+)*(function|func|fn|def|fun|sub|proc)\s+(?:(\([^)\n]{1,60}\))\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*<[^>\n]+>)?\s*\(/g
+  while ((m = fnKeywordRe.exec(content)) !== null) {
+    const visPrefix = (m[1] || '').trim()
+    const kw = m[2]
+    const receiver = m[3] ? `${m[3].replace(/\s+/g, ' ').trim()} ` : ''
+    const fnName = m[4].trim()
+    if (hasExplicitVisibility && !visPrefix) continue
+    if (!isVisibleIdentifier(fnName, Boolean(visPrefix))) continue
+
+    const openParenIdx = m.index + m[0].length - 1
+    const balanced = readBalancedSegment(content, openParenIdx, '(', ')')
+    if (balanced) {
+      const compactParams = balanced.text.replace(/\s+/g, ' ').trim()
+      const paramsSummary =
+        compactParams.length > 140 ? `${compactParams.slice(0, 137)}...` : compactParams
+      const ret = readReturnTypeSuffix(content, balanced.endIdx)
+      exports.push(`${kw} ${receiver}${fnName}(${paramsSummary})${ret}`)
+    } else {
+      exports.push(`${kw} ${receiver}${fnName}(...)`)
+    }
+  }
+
+  // 2b. Métodos/funciones con tipo de retorno prefijo (estilo C#/Java/C++: `public ReturnType Name(...)`)
+  const prefixTypedFnRe =
+    /(?:^|\n)[ \t]*(public|pub|export)\s+(?:(?:static|async|virtual|override|final|synchronized|extern)\s+)*([A-Za-z_][A-Za-z0-9_<>\[\]?.,\s]{0,50}?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g
+  while ((m = prefixTypedFnRe.exec(content)) !== null) {
+    const visPrefix = m[1]
+    const retType = m[2].replace(/\s+/g, ' ').trim()
+    const fnName = m[3].trim()
+    if (
+      /^(?:class|interface|struct|trait|protocol|record|enum|type|module|function|func|fn|def|fun|const|let|var|val|new|return)$/.test(
+        retType,
+      )
+    ) {
+      continue
+    }
+    if (!isVisibleIdentifier(fnName, true)) continue
+    const openParenIdx = m.index + m[0].length - 1
+    const balanced = readBalancedSegment(content, openParenIdx, '(', ')')
+    if (balanced) {
+      const compactParams = balanced.text.replace(/\s+/g, ' ').trim()
+      const paramsSummary =
+        compactParams.length > 140 ? `${compactParams.slice(0, 137)}...` : compactParams
+      exports.push(`${visPrefix} ${retType} ${fnName}(${paramsSummary})`)
+    }
+  }
+
+  // 3. Constantes y variables explícitamente exportadas (soporta tipos anotados multilínea y arrow functions)
+  const constRe =
+    /(?:^|\n)(?:export(?:\s+default)?|pub(?:\([^)]*\))?|public)\s+(?:(?:static|readonly|final)\s+)*(const|let|var|val)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  while ((m = constRe.exec(content)) !== null) {
+    const kw = m[1]
+    const name = m[2]
+    if (!isVisibleIdentifier(name, true)) continue
+    const afterName = content.slice(m.index + m[0].length, m.index + m[0].length + 260)
+    const singleLineArrow = afterName.match(
+      /^(?:\s*:\s*([^=\n]{1,70}))?\s*=\s*(?:async\s*)?\(([^)\n]{0,120})\)\s*(?::\s*([^=\n]{1,60}))?\s*=>/,
+    )
+    if (singleLineArrow) {
+      const ret = singleLineArrow[3] ? `: ${singleLineArrow[3].replace(/\s+/g, ' ').trim()}` : ''
+      exports.push(`${kw} ${name} = (${singleLineArrow[2].replace(/\s+/g, ' ').trim()})${ret} => ...`)
+      continue
+    }
+    const singleLineTyped = afterName.match(/^\s*:\s*([^=\n{]{1,80})\s*=/)
+    if (singleLineTyped) {
+      exports.push(`${kw} ${name}: ${singleLineTyped[1].replace(/\s+/g, ' ').trim()}`)
+    } else {
+      exports.push(`${kw} ${name}`)
+    }
+  }
+
+  // 4. Bloques de re-export nombrados (barrels en cualquier sintaxis: `export { ... }`, `pub use ...::{ ... }`, `__all__ = [...]`)
+  const bracedReExportRe = /\b(?:export(?:\s+type)?|pub\s+use\s+[A-Za-z0-9_:.]+::)\s*\{([^}]+)\}/g
+  while ((m = bracedReExportRe.exec(content)) !== null) {
+    const isBlockType = /\bexport\s+type\b/.test(m[0])
+    for (const part of m[1].split(',')) {
+      const clean = part.trim()
+      if (!clean || clean === '*') continue
+      const isType = isBlockType || /^type\s+/.test(clean)
+      const withoutType = clean.replace(/^type\s+/, '').trim()
+      const asMatch = withoutType.match(/^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?$/)
+      if (!asMatch) continue
+      const exportedName = asMatch[2] || asMatch[1]
+      if (exportedName === 'default') continue
+      exports.push(isType ? `type ${exportedName}` : exportedName)
+    }
+  }
+
+  const allListRe = /\b__all__\s*=\s*[\[(]([^\]\)]+)[\])]/g
+  while ((m = allListRe.exec(content)) !== null) {
+    for (const symMatch of m[1].matchAll(/['"]([A-Za-z_][A-Za-z0-9_]*)['"]/g)) {
+      exports.push(symMatch[1])
+    }
+  }
+
+  // 5. Superficie observable UI/DOM y eventos (extraída en cualquier fichero que la contenga, sin distinguir extensión)
   for (const idMatch of content.matchAll(/\bid=["']([A-Za-z0-9_-]{2,50})["']/g)) {
     domSelectors.push(`#${idMatch[1]}`)
   }
@@ -145,162 +468,79 @@ function extractTsJsSignatures(content: string): {
   for (const gbiMatch of content.matchAll(/\bgetElementById\(\s*['"`]([A-Za-z0-9_-]{2,50})['"`]\s*\)/g)) {
     domSelectors.push(`#${gbiMatch[1]}`)
   }
-
-  // 6. Eventos observables
+  for (const namedInput of content.matchAll(/<(form|button|input|select|textarea|canvas|main|nav)\b[^>]*\bname=["']([A-Za-z0-9_-]{1,40})["']/gi)) {
+    domSelectors.push(`${namedInput[1].toLowerCase()}[name="${namedInput[2]}"]`)
+  }
   for (const evMatch of content.matchAll(/\baddEventListener\(\s*['"`]([A-Za-z0-9_:-]{2,40})['"`]/g)) {
     events.push(`on:${evMatch[1]}`)
   }
   for (const ceMatch of content.matchAll(/\bnew\s+CustomEvent\(\s*['"`]([A-Za-z0-9_:-]{2,50})['"`]/g)) {
     events.push(`emit:${ceMatch[1]}`)
   }
+  for (const inlineEv of content.matchAll(/\bon(click|submit|change|input)=["']/gi)) {
+    events.push(`dom:${inlineEv[1].toLowerCase()}`)
+  }
 
   return {
-    exports: dedupePreserveOrder(exports, 28),
-    domSelectors: dedupePreserveOrder(domSelectors, 20),
+    exports: dedupePreserveOrder(exports, 120),
+    domSelectors: dedupePreserveOrder(domSelectors, 24),
     events: dedupePreserveOrder(events, 16),
   }
 }
 
-function extractHtmlSelectors(content: string): { domSelectors: string[]; events: string[] } {
-  const domSelectors: string[] = []
-  const events: string[] = []
-
-  for (const m of content.matchAll(/\bid=["']([A-Za-z0-9_-]{2,50})["']/g)) {
-    domSelectors.push(`#${m[1]}`)
-  }
-  for (const m of content.matchAll(/\bdata-testid=["']([A-Za-z0-9_-]{2,60})["']/g)) {
-    domSelectors.push(`[data-testid="${m[1]}"]`)
-  }
-  for (const m of content.matchAll(/<(form|button|input|select|textarea|canvas|main|nav)\b[^>]*\bname=["']([A-Za-z0-9_-]{1,40})["']/gi)) {
-    domSelectors.push(`${m[1].toLowerCase()}[name="${m[2]}"]`)
-  }
-  for (const m of content.matchAll(/\bon(click|submit|change|input)=["']/gi)) {
-    events.push(`dom:${m[1].toLowerCase()}`)
-  }
-
-  return {
-    domSelectors: dedupePreserveOrder(domSelectors, 24),
-    events: dedupePreserveOrder(events, 12),
-  }
-}
-
-function extractPythonSignatures(content: string): string[] {
-  const exports: string[] = []
-  for (const m of content.matchAll(/^(?:class)\s+([A-Za-z_][A-Za-z0-9_]*(?:\([^)\n]*\))?)\s*:/gm)) {
-    if (!m[1].startsWith('_')) exports.push(`class ${m[1].trim()}`)
-  }
-  for (const m of content.matchAll(/^(?:async\s+)?def\s+([A-Za-z][A-Za-z0-9_]*)\s*\(([^)\n]{0,140})\)(?:\s*->\s*([^:\n]{1,60}))?\s*:/gm)) {
-    if (!m[1].startsWith('_')) {
-      const ret = m[3] ? ` -> ${m[3].trim()}` : ''
-      exports.push(`def ${m[1]}(${m[2].replace(/\s+/g, ' ').trim()})${ret}`)
-    }
-  }
-  return dedupePreserveOrder(exports, 24)
-}
-
-function extractGoSignatures(content: string): string[] {
-  const exports: string[] = []
-  for (const m of content.matchAll(/^type\s+([A-Z][A-Za-z0-9_]*)\s+(struct|interface)\b/gm)) {
-    exports.push(`type ${m[1]} ${m[2]}`)
-  }
-  for (const m of content.matchAll(/^func\s+(?:\(([^)\n]{1,50})\)\s+)?([A-Z][A-Za-z0-9_]*)\s*\(([^)\n]{0,140})\)([^{\n]{0,80})\{/gm)) {
-    const recv = m[1] ? `(${m[1].trim()}) ` : ''
-    const ret = m[4].trim() ? ` ${m[4].trim()}` : ''
-    exports.push(`func ${recv}${m[2]}(${m[3].replace(/\s+/g, ' ').trim()})${ret}`)
-  }
-  return dedupePreserveOrder(exports, 24)
-}
-
-function extractCSharpSignatures(content: string): string[] {
-  const exports: string[] = []
-  for (const m of content.matchAll(/\bpublic\s+(?:partial\s+|static\s+|abstract\s+|sealed\s+)*(class|interface|struct|record|enum)\s+([A-Za-z_][A-Za-z0-9_<>,\s]*)/g)) {
-    exports.push(`public ${m[1]} ${m[2].replace(/\s+/g, ' ').trim()}`)
-  }
-  for (const m of content.matchAll(/\bpublic\s+(?:static\s+|async\s+|virtual\s+|override\s+)*([A-Za-z0-9_<>\[\]?]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)\n]{0,140})\)/g)) {
-    exports.push(`public ${m[1]} ${m[2]}(${m[3].replace(/\s+/g, ' ').trim()})`)
-  }
-  return dedupePreserveOrder(exports, 24)
-}
-
-function extractRustSignatures(content: string): string[] {
-  const exports: string[] = []
-  for (const m of content.matchAll(/\bpub\s+(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)\n]{0,140})\)(?:\s*->\s*([^{\n]{1,70}))?/g)) {
-    const ret = m[3] ? ` -> ${m[3].trim()}` : ''
-    exports.push(`pub fn ${m[1]}(${m[2].replace(/\s+/g, ' ').trim()})${ret}`)
-  }
-  for (const m of content.matchAll(/\bpub\s+(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)/g)) {
-    exports.push(`pub ${m[1]} ${m[2]}`)
-  }
-  return dedupePreserveOrder(exports, 24)
-}
-
 /**
- * Extrae de forma estática, determinista (coste 0 de tokens) y browser-safe
- * el digest comprimido de interfaces y superficie observable de un componente.
+ * Extrae de forma estática, determinista (coste 0 de tokens), browser-safe y 100 % agnóstica
+ * de tecnología el digest comprimido de interfaces y superficie observable de un componente.
+ * Si se aporta `technicalSpec` (`.spec.json`), prioriza sus símbolos contractuales como fuente
+ * de verdad agnóstica y los complementa con la superficie estructural real del fichero en disco.
  */
 export function extractComponentInterfaceDigest(params: {
   component: ComponentNode
   unitEvidence?: AtomicTestEvidence
   approvedDesign?: TechnicalDesignProposal
+  technicalSpec?: ComponentTechnicalSpec
 }): ComponentInterfaceDigest {
-  const { component, unitEvidence, approvedDesign } = params
+  const { component, unitEvidence, approvedDesign, technicalSpec } = params
   const digestFiles: ComponentInterfaceDigestFile[] = []
+
+  const specFilesByNormPath = new Map<string, ComponentTechnicalSpec['files'][number]>()
+  if (technicalSpec?.files) {
+    for (const sf of technicalSpec.files) {
+      specFilesByNormPath.set(sf.path.replace(/\\/g, '/').toLowerCase(), sf)
+    }
+  }
 
   for (const file of component.files || []) {
     const language = detectLanguageFromPath(file.path)
     const content = file.content || ''
+    const extracted = extractAgnosticInterfaceSurface(content)
+    const matchedSpecFile = specFilesByNormPath.get(file.path.replace(/\\/g, '/').toLowerCase())
+    const specExports = matchedSpecFile
+      ? matchedSpecFile.exports.map((e) => e.signature || `${e.kind} ${e.name}`)
+      : []
 
-    if (language === 'typescript' || language === 'javascript') {
-      const extracted = extractTsJsSignatures(content)
-      digestFiles.push({
-        path: file.path,
-        language,
-        exports: extracted.exports,
-        ...(extracted.domSelectors.length > 0 ? { domSelectors: extracted.domSelectors } : {}),
-        ...(extracted.events.length > 0 ? { events: extracted.events } : {}),
-      })
-    } else if (language === 'html') {
-      const extracted = extractHtmlSelectors(content)
-      digestFiles.push({
-        path: file.path,
-        language,
-        exports: ['HTML entry/template'],
-        ...(extracted.domSelectors.length > 0 ? { domSelectors: extracted.domSelectors } : {}),
-        ...(extracted.events.length > 0 ? { events: extracted.events } : {}),
-      })
-    } else if (language === 'python') {
-      digestFiles.push({ path: file.path, language, exports: extractPythonSignatures(content) })
-    } else if (language === 'go') {
-      digestFiles.push({ path: file.path, language, exports: extractGoSignatures(content) })
-    } else if (language === 'csharp') {
-      digestFiles.push({ path: file.path, language, exports: extractCSharpSignatures(content) })
-    } else if (language === 'rust') {
-      digestFiles.push({ path: file.path, language, exports: extractRustSignatures(content) })
-    } else if (language === 'css') {
-      const classes = dedupePreserveOrder(
-        Array.from(content.matchAll(/(#|\.)([A-Za-z_-][A-Za-z0-9_-]{1,40})\b/g)).map((m) => `${m[1]}${m[2]}`),
-        12,
-      )
-      digestFiles.push({
-        path: file.path,
-        language,
-        exports: ['Stylesheet'],
-        ...(classes.length > 0 ? { domSelectors: classes } : {}),
-      })
-    } else {
-      digestFiles.push({
-        path: file.path,
-        language,
-        exports: [file.description || 'Config/Manifest'],
-      })
-    }
+    const combinedExports = dedupePreserveOrder([...specExports, ...extracted.exports], 120)
+    const finalExports =
+      combinedExports.length > 0
+        ? combinedExports
+        : file.description
+          ? [file.description]
+          : []
+
+    digestFiles.push({
+      path: file.path,
+      language,
+      exports: finalExports,
+      ...(extracted.domSelectors.length > 0 ? { domSelectors: extracted.domSelectors } : {}),
+      ...(extracted.events.length > 0 ? { events: extracted.events } : {}),
+    })
   }
 
-  // Respaldo con contratos de Fase 2 si todavía no hay archivos construidos o si un archivo carecía de exports parseables
+  // Respaldo con contratos de Fase 2 si todavía no hay archivos construidos
   if (digestFiles.length === 0 && approvedDesign && approvedDesign.contracts.length > 0) {
     digestFiles.push({
-      path: component.targetPath || `src/components/${component.id}.ts`,
-      language: 'typescript',
+      path: component.targetPath || `src/components/${component.id}`,
+      language: detectLanguageFromPath(component.targetPath || ''),
       exports: approvedDesign.contracts.map((c) => `contract ${c.name}`),
     })
   }

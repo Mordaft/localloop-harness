@@ -294,6 +294,13 @@ export type PreservedContractRef = z.infer<typeof PreservedContractRefSchema>
 export type FixFilePatch = z.infer<typeof FixFilePatchSchema>
 export type ComponentFixSpec = z.infer<typeof ComponentFixSpecSchema>
 
+export const ConsumedMethodSignatureSchema = z.object({
+  name: z.string().trim().min(1),
+  params: z.array(SpecMethodParamSchema).default([]),
+  returnType: z.string().trim().min(1),
+  async: z.boolean().default(false),
+})
+
 export const ResolvedConsumedContractSchema = z.object({
   fromPath: z.string().trim().min(1),
   relativeImportPath: z.string().trim().min(1),
@@ -309,7 +316,7 @@ export const ResolvedConsumedContractSchema = z.object({
       signature: z.string().trim().optional(),
       isMarker: z.boolean().optional(),
       fields: z.array(SpecFieldSchema).optional(),
-      methods: z.array(SpecMethodSchema).optional(),
+      methods: z.array(ConsumedMethodSignatureSchema).optional(),
       functionBehavior: SpecFunctionBehaviorSchema.optional(),
       storageContract: SpecStorageContractSchema.optional(),
       stateLifecycle: SpecStateLifecycleSchema.optional(),

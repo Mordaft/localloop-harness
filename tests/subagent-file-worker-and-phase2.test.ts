@@ -18,7 +18,14 @@ import {
 } from '../src/agent/sdlc'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { setRequireLiveLlm, streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
-import { buildCompactCodingRulesBlock } from '../src/agent/sdlc/execution/subagent-file-worker'
+import {
+  auditGeneratedFileContractWithLlm,
+  buildCompactCodingRulesBlock,
+  buildCompactContractAuditPayload,
+} from '../src/agent/sdlc/execution/subagent-file-worker'
+import { compilePartialFileSpecJson } from '../src/agent/sdlc/contracts/spec-validator'
+import { extractComponentInterfaceDigest } from '../src/agent/context/interface-digest-extractor'
+import type { ComponentTechnicalSpec } from '../src/agent/sdlc/contracts/technical-spec-schema'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 import { resetProfileConcurrencyGates } from '../src/llm/llm-client'
 import { clearVirtualFiles, readWorkspaceFile } from '../src/fs/workspace-fs'
@@ -976,6 +983,366 @@ async function runTests() {
     allowedExternalPackages: ['zod', 'vitest'],
   })
   assert.equal(srcAllowedPkg.ok, true, 'Paquete listado en allowedExternalPackages debe pasar')
+
+  // 10. División determinista ligera por kind, cero duplicación de JSON en prompt y auditoría compacta / determinista de barrel
+  {
+    const richSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Theming',
+      projectId: 'demo',
+      projectRootDir: 'demo',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Gestión de tema',
+        approachName: 'Modular',
+        invariants: ['Invariante global 1', 'Invariante global 2'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo/src/theming/helper.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Helper de tema',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'ThemeConfig',
+              kind: 'interface',
+              signature: 'interface ThemeConfig',
+              dataRole: 'value_object',
+              description: 'Descripción extensa de ThemeConfig',
+              fields: [
+                {
+                  name: 'mode',
+                  type: 'string',
+                  required: true,
+                  description: 'Descripción larga del campo mode',
+                  constraints: 'solo dark',
+                },
+              ],
+            },
+            {
+              name: 'resolveTheme',
+              kind: 'function',
+              signature: 'function resolveTheme(cfg: ThemeConfig): string',
+              dataRole: 'service_or_logic',
+              description: 'Descripción larga de resolveTheme',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Resuelve tema',
+                behaviorSteps: ['Paso interno 1', 'Paso interno 2', 'Paso interno 3'],
+                usedDataEntities: [],
+                validations: ['cfg.mode no vacío'],
+                failureModes: [
+                  { condition: 'mode vacío', mechanism: 'throw', errorTypeOrCode: 'INVALID_MODE' },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: ['dark -> #121212'],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo/tests/theming/helper.test.ts',
+        },
+        {
+          path: 'demo/src/theming/service.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Servicio orquestador de tema',
+          dependsOnFiles: ['demo/src/theming/helper.ts'],
+          imports: [
+            {
+              from: './helper.ts',
+              sourceType: 'internal_file',
+              symbols: [
+                { name: 'ThemeConfig', typeOnly: true },
+                { name: 'resolveTheme', typeOnly: false },
+              ],
+            },
+          ],
+          exports: [
+            {
+              name: 'runTheming',
+              kind: 'function',
+              signature: 'function runTheming(cfg: ThemeConfig): string',
+              dataRole: 'service_or_logic',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                behaviorSteps: ['Delegar en resolveTheme'],
+                usedDataEntities: [],
+                validations: ['cfg definido'],
+                failureModes: [
+                  { condition: 'cfg nulo', mechanism: 'throw', errorTypeOrCode: 'NULL_CFG' },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo/tests/theming/service.test.ts',
+        },
+        {
+          path: 'demo/tests/theming/service.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas unitarias de service.ts',
+          dependsOnFiles: ['demo/src/theming/service.ts'],
+          sutPath: 'demo/src/theming/service.ts',
+          imports: [
+            {
+              from: '../../src/theming/service.ts',
+              sourceType: 'internal_file',
+              symbols: [{ name: 'runTheming', typeOnly: false }],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          testCases: [
+            {
+              id: 'T1',
+              targetSymbol: 'runTheming',
+              scenario: 'Resuelve tema válido',
+              expectedOutcome: 'Devuelve #121212',
+              category: 'nominal',
+            },
+          ],
+        },
+        {
+          path: 'demo/src/theming/index.ts',
+          kind: 'barrel',
+          layer: 'application',
+          responsibility: 'Barrel público del módulo',
+          dependsOnFiles: ['demo/src/theming/helper.ts', 'demo/src/theming/service.ts'],
+          imports: [
+            {
+              from: './helper.ts',
+              sourceType: 'internal_file',
+              symbols: [
+                { name: 'ThemeConfig', typeOnly: true },
+                { name: 'resolveTheme', typeOnly: false },
+              ],
+            },
+            {
+              from: './service.ts',
+              sourceType: 'internal_file',
+              symbols: [{ name: 'runTheming', typeOnly: false }],
+            },
+          ],
+          exports: [
+            { name: 'ThemeConfig', kind: 'interface', signature: 'interface ThemeConfig' },
+            { name: 'resolveTheme', kind: 'function', signature: 'function resolveTheme(cfg: ThemeConfig): string' },
+            { name: 'runTheming', kind: 'function', signature: 'function runTheming(cfg: ThemeConfig): string' },
+          ],
+          businessConstants: [],
+        },
+      ],
+    }
+
+    // 10a. `source`: conserva su propio functionBehavior pero elimina functionBehavior/descripciones de dependencias
+    const { partialJson: svcPartial, subagentTask: svcTask } = compilePartialFileSpecJson({
+      spec: richSpec,
+      file: richSpec.files[1],
+      mode: 'create',
+    })
+    assert.ok(svcPartial.exportsToDefine[0].functionBehavior?.behaviorSteps.length === 1)
+    const consumedCfg = svcPartial.consumedContracts[0].symbols.find((s) => s.name === 'ThemeConfig')
+    const consumedFn = svcPartial.consumedContracts[0].symbols.find((s) => s.name === 'resolveTheme')
+    assert.equal(consumedCfg?.fields?.[0]?.name, 'mode', 'source debe conservar fields mínimos de tipos consumidos')
+    assert.equal(consumedCfg?.fields?.[0]?.description, undefined, 'source no debe copiar prosa de fields consumidos')
+    assert.equal(consumedFn?.functionBehavior, undefined, 'source no debe copiar functionBehavior interno de colaboradores')
+
+    // 10b. `test`: consumedContracts ligero (sin functionBehavior/fields/methods)
+    const { partialJson: testPartial } = compilePartialFileSpecJson({
+      spec: richSpec,
+      file: richSpec.files[2],
+      mode: 'create',
+    })
+    assert.equal(testPartial.consumedContracts[0].symbols[0].functionBehavior, undefined, 'test no debe duplicar functionBehavior del SUT')
+    assert.equal(testPartial.consumedContracts[0].symbols[0].signature, 'function runTheming(cfg: ThemeConfig): string')
+
+    // 10c. `barrel`: ultra-ligero (sin signatures/fields/behavior/invariantes del componente)
+    const { partialJson: barrelPartial, subagentTask: barrelTask } = compilePartialFileSpecJson({
+      spec: richSpec,
+      file: richSpec.files[3],
+      mode: 'create',
+    })
+    assert.equal(barrelPartial.consumedContracts[0].symbols[0].signature, undefined, 'barrel no debe expandir firmas en consumedContracts')
+    assert.equal(barrelPartial.consumedContracts[0].symbols[0].fields, undefined, 'barrel no debe expandir fields en consumedContracts')
+    assert.equal(barrelPartial.constraints.length, 0, 'barrel no debe duplicar invariantes de negocio del componente')
+
+    // 10d. Auditoría determinista de barrel (0 LLM) + payload compacto para source
+    const barrelPass = await auditGeneratedFileContractWithLlm({
+      jobId: 'j-barrel-ok',
+      filePath: 'demo/src/theming/index.ts',
+      fileKind: 'barrel',
+      mode: 'create',
+      content: `export type { ThemeConfig } from './helper.ts'\nexport { resolveTheme } from './helper.ts'\nexport { runTheming } from './service.ts'\n`,
+      exportsToDefine: barrelPartial.exportsToDefine,
+      consumedContracts: barrelPartial.consumedContracts,
+      resolvedDependencies: [],
+    })
+    assert.equal(barrelPass.auditedBy, 'deterministic')
+    assert.equal(barrelPass.verdict, 'PASS')
+
+    const barrelFail = await auditGeneratedFileContractWithLlm({
+      jobId: 'j-barrel-miss',
+      filePath: 'demo/src/theming/index.ts',
+      fileKind: 'barrel',
+      mode: 'create',
+      content: `export { resolveTheme } from './helper.ts'\n`,
+      exportsToDefine: barrelPartial.exportsToDefine,
+      consumedContracts: barrelPartial.consumedContracts,
+      resolvedDependencies: [],
+    })
+    assert.equal(barrelFail.auditedBy, 'deterministic')
+    assert.equal(barrelFail.verdict, 'FAIL')
+    assert.ok(barrelFail.missingOrDriftedExports.some((e) => e.symbolName === 'runTheming'))
+
+    const compactAudit = buildCompactContractAuditPayload({
+      filePath: 'demo/src/theming/service.ts',
+      fileKind: 'source',
+      mode: 'create',
+      content: 'export function runTheming() { return "#121212" }\n',
+      exportsToDefine: svcPartial.exportsToDefine,
+      consumedContracts: svcPartial.consumedContracts,
+      resolvedDependencies: [],
+      allowedExternalPackages: ['vitest'],
+    })
+    const compactAuditJson = JSON.stringify(compactAudit)
+    assert.ok(!compactAuditJson.includes('behaviorSteps'), 'El payload del auditor no debe incluir behaviorSteps')
+    assert.ok(compactAuditJson.includes('NULL_CFG'), 'El payload del auditor debe conservar failureModes del propio fichero')
+
+    // 10e. Prompt de sub-agente determinista: cero volcado duplicado de .partial.spec.json y barrel sin cuerpos de dependencias
+    let capturedSvcPrompt = ''
+    let capturedBarrelPrompt = ''
+    setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+      if (task.ruta_codigo?.endsWith('service.ts')) {
+        capturedSvcPrompt = userPrompt
+        return { sourceCode: `import type { ThemeConfig } from './helper.ts'\nimport { resolveTheme } from './helper.ts'\nexport function runTheming(cfg: ThemeConfig): string { return resolveTheme(cfg) }\n` }
+      }
+      if (task.ruta_codigo?.endsWith('index.ts')) {
+        capturedBarrelPrompt = userPrompt
+        return { sourceCode: `export type { ThemeConfig } from './helper.ts'\nexport { resolveTheme } from './helper.ts'\nexport { runTheming } from './service.ts'\n` }
+      }
+      return { sourceCode: `export interface ThemeConfig { mode: string }\nexport function resolveTheme(cfg: ThemeConfig): string { return cfg.mode }\n` }
+    })
+    const slimPool = new ComponentSubagentPool({ projectRootDir: 'demo' })
+    const { subagentTask: helperTask } = compilePartialFileSpecJson({
+      spec: richSpec,
+      file: richSpec.files[0],
+      mode: 'create',
+    })
+    slimPool.enqueue(helperTask)
+    slimPool.enqueue(svcTask)
+    slimPool.enqueue(barrelTask)
+    const slimSnap = await slimPool.waitForWorking('Demo.Theming', 5000)
+    setSubagentRunnerOverride(null)
+    assert.equal(slimSnap.failedCount, 0)
+    assert.ok(
+      !capturedSvcPrompt.includes('[ESPECIFICACIÓN PARCIAL DEL FICHERO'),
+      'En el camino determinista .spec.json el prompt no debe duplicar ni truncar [ESPECIFICACIÓN PARCIAL DEL FICHERO]',
+    )
+    assert.ok(
+      capturedSvcPrompt.includes('Delegar en resolveTheme'),
+      'El prompt de source debe conservar los behaviorSteps proyectados del propio fichero',
+    )
+    assert.ok(
+      capturedBarrelPrompt.includes('[TIPO DE FICHERO: BARREL DE RE-EXPORTACIÓN]'),
+      'El prompt de barrel debe incluir su directiva específica',
+    )
+    assert.ok(
+      !capturedBarrelPrompt.includes('[CÓDIGO REAL DE '),
+      'El prompt de barrel no debe inyectar cuerpos completos de implementación de dependencias',
+    )
+
+    // 10f. Regresiones Prueba 41:
+    //   - extractComponentInterfaceDigest debe extraer funciones con paréntesis anidados, retornos multilínea,
+    //     constantes tipadas multilínea y re-exports `export { ... }` / `export type { ... }` sin truncar en 28.
+    //   - buildCompactContractAuditPayload no debe truncar ficheros >14 KB (ej. 20 KB) ocultando exports finales.
+    const complexTsSource = [
+      `export const CANVAS_DOT_GRID: {\n  readonly dotSizePx: number;\n  readonly spacingPx: number;\n} = { dotSizePx: 2, spacingPx: 24 };`,
+      `export function readSystemVisualPreferences(matchMediaImpl?: ((query: string) => boolean) | null): SystemVisualPreferences { return {} as any }`,
+      `export function deriveMotionPreferences(preferences: SystemVisualPreferences): {\n  readonly reduceMotion: boolean;\n  readonly animationScale: number;\n} { return { reduceMotion: false, animationScale: 1 } }`,
+      `export function subscribeSystemVisualPreferences(listener: (preferences: SystemVisualPreferences) => void): () => void { return () => {} }`,
+      `export function mapSystemColorSchemeToThemeMode(preferences: SystemVisualPreferences): ThemeModeId { return 'dark' }`,
+      `export type { ThemeConfig, ThemeModeId } from './types.ts'`,
+      `export { helperA, helperB as renamedB } from './helpers.ts'`,
+    ].join('\n\n')
+    const digest = extractComponentInterfaceDigest({
+      component: {
+        id: 'Demo.Theming',
+        name: 'Theming',
+        description: '',
+        dependsOn: [],
+        status: 'IN_BUILD',
+        files: [{ path: 'demo/src/theming/system-preferences.ts', content: complexTsSource }],
+      },
+    })
+    const extractedAll = digest.files[0].exports.join(' | ')
+    assert.ok(extractedAll.includes('CANVAS_DOT_GRID'), 'Debe extraer const con tipo objeto multilínea')
+    assert.ok(extractedAll.includes('readSystemVisualPreferences'), 'Debe extraer función con paréntesis anidados en parámetro callback')
+    assert.ok(extractedAll.includes('deriveMotionPreferences'), 'Debe extraer función con retorno objeto multilínea')
+    assert.ok(extractedAll.includes('subscribeSystemVisualPreferences'), 'Debe extraer función con callback y retorno función')
+    assert.ok(extractedAll.includes('mapSystemColorSchemeToThemeMode'), 'Debe extraer función normal')
+    assert.ok(extractedAll.includes('type ThemeConfig') && extractedAll.includes('type ThemeModeId'), 'Debe extraer export type { ... }')
+    assert.ok(extractedAll.includes('helperA') && extractedAll.includes('renamedB'), 'Debe extraer export { ... as ... }')
+
+    const largeSource = `${'// filler line\n'.repeat(1100)}export function applyThemeToDocument(): void { /* end */ }\n`
+    assert.ok(largeSource.length > 16000)
+    const largeAudit = buildCompactContractAuditPayload({
+      filePath: 'demo/src/theming/theme-composition.ts',
+      fileKind: 'source',
+      mode: 'create',
+      content: largeSource,
+      exportsToDefine: [],
+      consumedContracts: [],
+      resolvedDependencies: [],
+    })
+    assert.ok(
+      String(largeAudit.generatedCode).includes('export function applyThemeToDocument'),
+      'El auditor no debe truncar ficheros de 16-25 KB a 14 KB ocultando exports al final del fichero',
+    )
+
+    // 10g. Extractor agnóstico sin adaptadores por lenguaje (Kotlin / Java / Rust / Python / Go) + declarationOutline en auditor
+    const kotlinSource = `package com.demo.billing\n\npublic data class Invoice(val id: String)\npublic fun calculateTax(amount: Double, rule: (Double) -> Double): Double {\n  return rule(amount)\n}\nprivate fun internalCalc(): Double = 0.0\n`
+    const kotlinDigest = extractComponentInterfaceDigest({
+      component: {
+        id: 'Demo.Kotlin',
+        name: 'Kotlin',
+        description: '',
+        dependsOn: [],
+        status: 'IN_BUILD',
+        files: [{ path: 'billing/src/Invoice.kt', content: kotlinSource }],
+      },
+    })
+    const kotlinExports = kotlinDigest.files[0].exports.join(' | ')
+    assert.ok(kotlinExports.includes('Invoice'), 'El extractor agnóstico debe extraer clases en Kotlin sin adaptador dedicado')
+    assert.ok(kotlinExports.includes('calculateTax'), 'El extractor agnóstico debe extraer funciones con callback en Kotlin sin adaptador dedicado')
+    assert.ok(!kotlinExports.includes('internalCalc'), 'El extractor agnóstico debe omitir funciones private en Kotlin')
+
+    const kotlinAudit = buildCompactContractAuditPayload({
+      filePath: 'billing/tests/InvoiceTest.kt',
+      fileKind: 'test',
+      mode: 'create',
+      content: 'class InvoiceTest {}',
+      exportsToDefine: [],
+      consumedContracts: [],
+      resolvedDependencies: [
+        { path: 'billing/src/Invoice.kt', exports: kotlinDigest.files[0].exports, content: kotlinSource },
+      ],
+    })
+    const depsArr = kotlinAudit.resolvedDependencies as Array<{ declarationOutline?: string }>
+    assert.ok(
+      depsArr[0]?.declarationOutline?.includes('calculateTax'),
+      'El auditor debe recibir declarationOutline agnóstico de cada dependencia',
+    )
+  }
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }

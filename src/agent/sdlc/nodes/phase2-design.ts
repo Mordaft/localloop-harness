@@ -4026,10 +4026,11 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
   const chosenProposalForDigest =
     (state.technicalDesigns?.[compId] || [])[0] || generateComponentDesign(comp, state.marketArchStandard)
 
-  // Extraer determinísticamente (0 LLM) el Digest de Interfaces reales para fases posteriores
+  // Extraer determinísticamente (0 LLM, 100% agnóstico) el Digest de Interfaces reales para fases posteriores
   const componentDigest = extractComponentInterfaceDigest({
     component: updatedCompNode,
     approvedDesign: chosenProposalForDigest,
+    technicalSpec: loadedSpec.specJson || undefined,
   })
   try {
     await upsertScopedEngramArtifact({
