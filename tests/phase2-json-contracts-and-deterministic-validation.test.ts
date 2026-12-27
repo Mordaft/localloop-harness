@@ -2220,6 +2220,243 @@ async function runTests(): Promise<void> {
     console.log('✓ 12. Contratos v2.0 (Fase 1 funcional + reglas 0-LLM Fase 2.2 + proyección source Fase 2.3) verificados.')
   }
 
+  // ---------------------------------------------------------------------------
+  // 13. Regresión Prueba 42:
+  //     (a) Enums NO-error (allowedValues[] de dominio/UI) excluidos de UNDECLARED_ERROR_CODE
+  //     (b) Anti-regresión parcial (fichero eliminado, >50 % exports o exports referenciados,
+  //         sharedConventions[] y allowedValues[] eliminados)
+  // ---------------------------------------------------------------------------
+  {
+    const customizeSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Customize',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Catálogo de personalización',
+        approachName: 'Pure state machine',
+        invariants: ['Saldo no negativo'],
+        sharedConventions: [
+          {
+            name: 'ItemStatus',
+            rule: 'Usar estados canónicos',
+            canonicalValues: ['OWNED', 'LOCKED_INSUFFICIENT_CURRENCY'],
+          },
+        ],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/customize/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos y enums de personalización',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'CustomizeErrorCode',
+              kind: 'type',
+              dataRole: 'error_type',
+              signature: "type CustomizeErrorCode = 'ITEM_NOT_FOUND' | 'INSUFFICIENT_CURRENCY'",
+              description: 'Códigos cerrados de error',
+              allowedValues: ['ITEM_NOT_FOUND', 'INSUFFICIENT_CURRENCY'],
+            },
+            {
+              name: 'CustomizeItemStatus',
+              kind: 'type',
+              dataRole: 'value_object',
+              signature: "type CustomizeItemStatus = 'OWNED' | 'LOCKED_INSUFFICIENT_CURRENCY'",
+              description: 'Estado visual del ítem',
+              allowedValues: ['OWNED', 'LOCKED_INSUFFICIENT_CURRENCY'],
+            },
+            {
+              name: 'CustomizeActionType',
+              kind: 'type',
+              dataRole: 'value_object',
+              signature: "type CustomizeActionType = 'SELECT_ITEM' | 'CONFIRM_SELECTION'",
+              description: 'Acciones de interfaz',
+              allowedValues: ['SELECT_ITEM', 'CONFIRM_SELECTION'],
+            },
+          ],
+          businessConstants: [],
+        },
+        {
+          path: 'demo-app/src/customize/catalog.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Operaciones de compra y selección',
+          dependsOnFiles: ['demo-app/src/customize/types.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/customize/types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Customize',
+              symbols: [
+                { name: 'CustomizeErrorCode', typeOnly: true },
+                { name: 'CustomizeItemStatus', typeOnly: true },
+                { name: 'CustomizeActionType', typeOnly: true },
+              ],
+            },
+          ],
+          exports: [
+            {
+              name: 'preparePurchase',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function preparePurchase(id: string): CustomizeItemStatus',
+              description: 'Prepara compra',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Preparar compra',
+                behaviorSteps: ['Verificar saldo', 'Devolver estado'],
+                usedDataEntities: [],
+                validations: ['saldo suficiente'],
+                failureModes: [
+                  {
+                    condition: 'saldo insuficiente',
+                    mechanism: 'throw',
+                    errorTypeOrCode: 'INSUFFICIENT_CURRENCY',
+                  },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+            {
+              name: 'commitPurchase',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function commitPurchase(id: string): void',
+              description: 'Confirma compra',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Confirmar compra',
+                behaviorSteps: ['Descontar saldo'],
+                usedDataEntities: [],
+                validations: ['pendiente'],
+                failureModes: [
+                  {
+                    condition: 'no existe',
+                    mechanism: 'throw',
+                    errorTypeOrCode: 'ITEM_NOT_FOUND',
+                  },
+                ],
+                sideEffects: ['actualiza estado'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+            {
+              name: 'cancelPurchase',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function cancelPurchase(): void',
+              description: 'Cancela compra',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Cancelar compra',
+                behaviorSteps: ['Limpiar pendiente'],
+                usedDataEntities: [],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/customize/catalog.test.ts',
+        },
+        {
+          path: 'demo-app/tests/customize/catalog.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas de catálogo',
+          dependsOnFiles: ['demo-app/src/customize/catalog.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/customize/catalog.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Customize',
+              symbols: [
+                { name: 'preparePurchase', typeOnly: false },
+                { name: 'commitPurchase', typeOnly: false },
+                { name: 'cancelPurchase', typeOnly: false },
+              ],
+            },
+          ],
+          exports: [],
+          businessConstants: [],
+          sutPath: 'demo-app/src/customize/catalog.ts',
+          testCases: [
+            {
+              id: 'CC-4',
+              targetSymbol: 'preparePurchase',
+              scenario: 'Acción SELECT_ITEM con saldo insuficiente',
+              expectedOutcome:
+                'Ante SELECT_ITEM el ítem queda en estado LOCKED_INSUFFICIENT_CURRENCY y devuelve error INSUFFICIENT_CURRENCY',
+              category: 'error',
+            },
+            {
+              id: 'CC-5',
+              targetSymbol: 'commitPurchase',
+              scenario: 'Código inventado debe seguir fallando',
+              expectedOutcome: 'Devuelve error TOTALLY_INVENTED_CODE',
+              category: 'error',
+            },
+          ],
+        },
+      ],
+    }
+
+    const l1 = validateComponentSpecLevel1(customizeSpec, { projectRootDir: 'demo-app' })
+    const undeclared = l1.filter((i) => i.code === 'UNDECLARED_ERROR_CODE')
+    assert.equal(
+      undeclared.some((i) => i.actual === 'LOCKED_INSUFFICIENT_CURRENCY' || i.actual === 'SELECT_ITEM'),
+      false,
+      'Los literales de enums no-error (CustomizeItemStatus, CustomizeActionType) NO deben marcarse como UNDECLARED_ERROR_CODE',
+    )
+    assert.equal(
+      undeclared.some((i) => i.actual === 'TOTALLY_INVENTED_CODE'),
+      true,
+      'Un código de error realmente inexistente (TOTALLY_INVENTED_CODE) SÍ debe seguir detectándose',
+    )
+
+    // 13b. Anti-regresión parcial: perder 2/3 exports referenciados + sharedConventions + allowedValues
+    const partialLossCandidate: ComponentTechnicalSpec = structuredClone(customizeSpec)
+    partialLossCandidate.summary.sharedConventions = []
+    partialLossCandidate.files[0].exports[0].allowedValues = []
+    partialLossCandidate.files[1].exports = [partialLossCandidate.files[1].exports[0]] // borra commitPurchase y cancelPurchase
+    const partialReg = validateSpecAntiRegression(customizeSpec, partialLossCandidate)
+    assert.ok(
+      partialReg.some((i) => i.message.includes('sharedConventions')),
+      'Debe bloquear pérdida de summary.sharedConventions[]',
+    )
+    assert.ok(
+      partialReg.some((i) => i.message.includes('allowedValues')),
+      'Debe bloquear pérdida de allowedValues[] en export existente',
+    )
+    assert.ok(
+      partialReg.some((i) => i.message.includes('commitPurchase') && i.message.includes('cancelPurchase')),
+      'Debe bloquear pérdida parcial destructiva de exports referenciados por ficheros hermanos',
+    )
+
+    // 13c. Anti-regresión: borrar un fichero no-test completo
+    const droppedFileCandidate: ComponentTechnicalSpec = structuredClone(customizeSpec)
+    droppedFileCandidate.files = droppedFileCandidate.files.filter((f) => f.path !== 'demo-app/src/customize/types.ts')
+    const droppedFileReg = validateSpecAntiRegression(customizeSpec, droppedFileCandidate)
+    assert.ok(
+      droppedFileReg.some((i) => i.message.includes('demo-app/src/customize/types.ts')),
+      'Debe bloquear eliminación silenciosa de un fichero no-test previamente aprobado',
+    )
+    console.log('✓ 13. Regresión Prueba 42: exclusión de enums no-error en UNDECLARED_ERROR_CODE y anti-regresión parcial verificados.')
+  }
+
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
 }
 

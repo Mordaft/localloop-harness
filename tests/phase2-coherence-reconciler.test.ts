@@ -16,6 +16,7 @@ import {
   type ComponentTechnicalSpec,
 } from '../src/agent/sdlc'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
+import { applyReconcilerToolOperation } from '../src/agent/sdlc/contracts/phase2-reconciler'
 import { setRequireLiveLlm } from '../src/agent/sdlc/execution/llm-phase-streamer'
 import { clearVirtualFiles, getVirtualFile, writeWorkspaceFileDirect } from '../src/fs/workspace-fs'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
@@ -876,6 +877,60 @@ async function runTests() {
     })
     assert.ok(msg22.includes('Fase 2.2'), `Debe mantener Fase 2.2 cuando origin=phase2_2_coordination; obtenido: ${msg22}`)
     console.log('✓ 6. Literal HITL distingue Fase 2.1 vs Fase 2.2 en el mensaje enviado al chat.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Merge conservador en upsert_contract_export: no degrada definiciones previas
+  // ---------------------------------------------------------------------------
+  {
+    const state = makeTestState()
+    const specs = makeRichSpecsFixture()
+    const dsFile = specs['WorkBoardApp.DesignSystem'].files[0]
+    dsFile.exports.push({
+      name: 'ThemeErrorCode',
+      kind: 'type',
+      dataRole: 'error_type',
+      signature: "type ThemeErrorCode = 'INVALID_HEX' | 'UNKNOWN_TOKEN'",
+      description: 'Códigos cerrados de tema',
+      allowedValues: ['INVALID_HEX', 'UNKNOWN_TOKEN'],
+      fields: [
+        { name: 'code', type: 'string', required: true },
+        { name: 'severity', type: 'string', required: true },
+      ],
+    })
+
+    const res = applyReconcilerToolOperation({
+      workingSpecs: specs,
+      componentsGraph: state.componentsGraph,
+      projects: state.projects,
+      toolName: UPSERT_CONTRACT_EXPORT_TOOL_NAME,
+      args: {
+        targetComponentId: 'WorkBoardApp.DesignSystem',
+        targetFilePath: dsFile.path,
+        exportSpec: {
+          name: 'ThemeErrorCode',
+          kind: 'type',
+          dataRole: 'error_type',
+          signature: "type ThemeErrorCode = 'INVALID_HEX' | 'UNKNOWN_TOKEN' | 'CONTRAST_LOW'",
+          description: 'Códigos ampliados',
+          allowedValues: ['CONTRAST_LOW'],
+          fields: [{ name: 'detail', type: 'string', required: false }],
+        },
+      },
+    })
+    assert.equal(res.ok, true, `upsert_contract_export conservador debe aceptarse: ${res.message}`)
+    const updated = dsFile.exports.find((e) => e.name === 'ThemeErrorCode')!
+    assert.deepEqual(
+      [...(updated.allowedValues || [])].sort(),
+      ['CONTRAST_LOW', 'INVALID_HEX', 'UNKNOWN_TOKEN'],
+      'Merge conservador debe preservar allowedValues[] previos al añadir uno nuevo',
+    )
+    assert.deepEqual(
+      (updated.fields || []).map((f) => f.name).sort(),
+      ['code', 'detail', 'severity'],
+      'Merge conservador debe preservar fields[] previos al añadir un nuevo campo',
+    )
+    console.log('✓ 7. Reconciliador Capa 2 aplica merge conservador en upsert_contract_export sin perder definiciones previas.')
   }
 
   console.log('\n🎉 Todos los tests de coherencia en 3 capas y reconciliador JSON pasaron correctamente.')

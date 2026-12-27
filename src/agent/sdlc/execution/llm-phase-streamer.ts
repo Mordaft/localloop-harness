@@ -174,6 +174,56 @@ function isContext7ToolName(name: string): boolean {
   )
 }
 
+const PURE_READ_QUERY_TOOLS = new Set([
+  'fs_read_file',
+  'fs_list_dir',
+  'fs_list_files',
+  'engram_search',
+  'memory_search',
+  'search_web_guidance',
+  'read_web_guidance_doc',
+])
+
+function isDeduplicableReadQueryTool(name: string): boolean {
+  return PURE_READ_QUERY_TOOLS.has(name) || isContext7ToolName(name)
+}
+
+function canonicalizeForFingerprint(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForFingerprint)
+  }
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    sorted[key] = canonicalizeForFingerprint((value as Record<string, unknown>)[key])
+  }
+  return sorted
+}
+
+/**
+ * Calcula una huella canónica y determinista (100 % agnóstica de tecnología) para una
+ * invocación de herramienta, usada por el corta-bucles para bloquear repeticiones idénticas.
+ */
+export function computeToolCallFingerprint(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  rawArgs?: string,
+): string {
+  try {
+    const canonical = canonicalizeForFingerprint(args ?? {})
+    const serialized = JSON.stringify(canonical)
+    if (serialized && serialized !== '{}') {
+      return `${toolName}::${serialized}`
+    }
+  } catch {
+    // Fallback a rawArgs si existiese algún valor no serializable
+  }
+  const trimmedRaw = (rawArgs || '').trim()
+  return `${toolName}::${trimmedRaw || '{}'}`
+}
+
 /**
  * Ordena determinísticamente las herramientas por nombre y garantiza que las integraciones
  * basadas en configuración (Tether y Context7) solo se incluyan si están configuradas y validadas.
@@ -414,7 +464,7 @@ export async function streamLlmPhase(params: {
   let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
-  const maxToolIterations = Math.min(20, Math.max(1, params.maxToolIterations ?? 4))
+  const maxToolIterations = Math.min(24, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
@@ -647,9 +697,10 @@ export async function streamLlmPhase(params: {
     let subagentFailureRetryNudges = 0
     let explorationBudgetReached = false
     let pureExplorationIterations = 0
-    let hasContractStagingProgress = false
     let consecutiveValidationErrors = 0
+    let consecutiveBlockedToolRounds = 0
     const MAX_CONSECUTIVE_VALIDATION_ERRORS = 3
+    const MAX_CONSECUTIVE_BLOCKED_TOOL_ROUNDS = 3
     const maxExplorationIterations = params.maxExplorationIterations
     const acceptedTerminalTargets = new Set<string>(
       [
@@ -667,6 +718,9 @@ export async function streamLlmPhase(params: {
     let forceToolChoiceNext: 'auto' | 'required' | undefined
     let lastSubagentProgressSig = ''
     let activeIterationTools: OpenAiToolSpec[] = publishedTools
+    let activeAllowedToolNames = new Set<string>(allowedRoleToolNames)
+    const executedReadQueryFingerprints = new Map<string, number>()
+    const failedContractFingerprints = new Map<string, number>()
 
     for (
       let iteration = 0;
@@ -806,6 +860,8 @@ export async function streamLlmPhase(params: {
       let roundHadContractTool = false
       let roundHadValidationError = false
       let roundHadAcceptedStagedFile = false
+      let roundHadAnyUnblockedTool = false
+      let roundHadBlockedTool = false
 
       for (const tc of response.toolCalls) {
         if (
@@ -836,33 +892,114 @@ export async function streamLlmPhase(params: {
           })
         }
 
+        const tcFingerprint = computeToolCallFingerprint(tc.name, tc.args, tc.argumentsRaw)
         let toolResultOutput = ''
         try {
           if (truncatedToolCallIds.has(tc.id)) {
             hasIterativeQueryTool = true
+            roundHadValidationError = true
             toolResultOutput = JSON.stringify({
               status: 'truncated_arguments',
               tool: tc.name,
               message: `Error: los argumentos JSON de esta llamada a "${tc.name}" quedaron truncados por límite de salida (finish_reason="${response.finishReason || 'length'}"). Las demás llamadas válidas del turno ya se ejecutaron correctamente; vuelve a invocar únicamente esta llamada pendiente con una descripción más concisa.`,
             })
-          } else if (useStableToolCatalog && !allowedRoleToolNames.has(tc.name)) {
+          } else if (!activeAllowedToolNames.has(tc.name)) {
             hasIterativeQueryTool = true
+            roundHadBlockedTool = true
+            trace('tool.execute.not_allowed_blocked', {
+              toolName: tc.name,
+              phaseName,
+              iteration: iteration + 1,
+              explorationBudgetReached,
+              allowedTools: Array.from(activeAllowedToolNames).sort(),
+            })
             toolResultOutput = JSON.stringify({
-              error: `La herramienta "${tc.name}" no está autorizada para el rol activo (${effectiveRoleId}) en esta fase.`,
-              allowedTools: Array.from(allowedRoleToolNames).sort(),
+              status: 'tool_not_allowed',
+              error: explorationBudgetReached
+                ? `La fase de exploración ya ha finalizado: la herramienta "${tc.name}" está deshabilitada en lo que resta del turno. Invoca únicamente las herramientas permitidas.`
+                : `La herramienta "${tc.name}" no está autorizada para el rol activo (${effectiveRoleId}) en este intento.`,
+              allowedTools: Array.from(activeAllowedToolNames).sort(),
+            })
+          } else if (
+            isDeduplicableReadQueryTool(tc.name) &&
+            (executedReadQueryFingerprints.get(tcFingerprint) || 0) >= 1
+          ) {
+            const repeatCount = (executedReadQueryFingerprints.get(tcFingerprint) || 1) + 1
+            executedReadQueryFingerprints.set(tcFingerprint, repeatCount)
+            hasIterativeQueryTool = true
+            roundHadBlockedTool = true
+            trace('tool.execute.duplicate_read_blocked', {
+              toolName: tc.name,
+              phaseName,
+              iteration: iteration + 1,
+              repeatCount,
+            })
+            toolResultOutput = JSON.stringify({
+              status: 'duplicate_call_blocked',
+              tool: tc.name,
+              repeatCount,
+              message: `Ya ejecutaste exactamente esta misma consulta ("${tc.name}") en este turno y su resultado ya está en el historial. NO repitas lecturas ni búsquedas idénticas; avanza directamente con la entrega del contrato o la siguiente acción.`,
+            })
+          } else if (
+            params.customToolHandler &&
+            (failedContractFingerprints.get(tcFingerprint) || 0) >= 1
+          ) {
+            const repeatCount = (failedContractFingerprints.get(tcFingerprint) || 1) + 1
+            failedContractFingerprints.set(tcFingerprint, repeatCount)
+            roundHadContractTool = true
+            roundHadValidationError = true
+            roundHadBlockedTool = true
+            hasIterativeQueryTool = true
+            trace('tool.execute.duplicate_failed_contract_blocked', {
+              toolName: tc.name,
+              phaseName,
+              iteration: iteration + 1,
+              repeatCount,
+            })
+            toolResultOutput = JSON.stringify({
+              status: 'duplicate_failed_call_blocked',
+              tool: tc.name,
+              repeatCount,
+              message: `Has enviado exactamente la misma llamada fallida a "${tc.name}" (${repeatCount} veces) sin corregir los errores. Detén la repetición idéntica: corrige el formato JSON o los campos señalados en el error anterior antes de volver a invocarla.`,
             })
           } else {
+            roundHadAnyUnblockedTool = true
+            if (isDeduplicableReadQueryTool(tc.name)) {
+              executedReadQueryFingerprints.set(
+                tcFingerprint,
+                (executedReadQueryFingerprints.get(tcFingerprint) || 0) + 1,
+              )
+            } else if (
+              tc.name === 'fs_write_file' ||
+              tc.name === SUB_AGENT_TOOL_NAME ||
+              tc.name === SUB_AGENT_WORKING_TOOL_NAME ||
+              (mcpReport.registry.has(tc.name) && !isContext7ToolName(tc.name))
+            ) {
+              // Una herramienta mutadora puede cambiar ficheros en disco: invalidar caché de lecturas previas.
+              executedReadQueryFingerprints.clear()
+            }
             const customRes = params.customToolHandler
               ? await params.customToolHandler(tc.name, tc.args)
               : null
             if (customRes !== null) {
               roundHadContractTool = true
-              hasContractStagingProgress = true
               toolResultOutput = customRes.output
-              if (toolResultOutput.includes('"validation_error"') || toolResultOutput.includes('"file_validation_error"')) {
+              const isHardValidationError =
+                toolResultOutput.includes('"validation_error"') ||
+                toolResultOutput.includes('"file_validation_error"')
+              const isPartialValidationError = toolResultOutput.includes('"partial_validation_error"')
+              const hasNonEmptySavedPaths = /"savedPaths"\s*:\s*\[[^\]]+\]/.test(toolResultOutput)
+              if (isHardValidationError || (isPartialValidationError && !hasNonEmptySavedPaths)) {
                 roundHadValidationError = true
+                failedContractFingerprints.set(
+                  tcFingerprint,
+                  (failedContractFingerprints.get(tcFingerprint) || 0) + 1,
+                )
               } else {
                 roundHadAcceptedStagedFile = true
+                // El borrador en memoria avanzó/cambió: limpiar huellas fallidas previas para
+                // permitir re-invocar `finalize_component_spec` con los mismos argumentos tras parchear.
+                failedContractFingerprints.clear()
               }
               if (customRes.isIterative) {
                 hasIterativeQueryTool = true
@@ -965,7 +1102,6 @@ export async function streamLlmPhase(params: {
             })
           } else if (tc.name === SUBMIT_PHASE1_PLAN_TOOL_NAME) {
             roundHadContractTool = true
-            hasContractStagingProgress = true
             const parsed = parsePhase1SolutionPlan(tc.args)
             if (!parsed.ok) {
               hasIterativeQueryTool = true
@@ -1005,7 +1141,6 @@ export async function streamLlmPhase(params: {
             }
           } else if (tc.name === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
             roundHadContractTool = true
-            hasContractStagingProgress = true
             if (params.validateTerminalToolArgs) {
               const unified = params.validateTerminalToolArgs(tc.name, tc.args)
               if (unified.ok) {
@@ -1049,7 +1184,6 @@ export async function streamLlmPhase(params: {
             }
           } else if (tc.name === SUBMIT_FIX_SPEC_TOOL_NAME) {
             roundHadContractTool = true
-            hasContractStagingProgress = true
             if (params.validateTerminalToolArgs) {
               const unified = params.validateTerminalToolArgs(tc.name, tc.args)
               if (unified.ok) {
@@ -1450,7 +1584,6 @@ export async function streamLlmPhase(params: {
 
       if (
         !roundHadContractTool &&
-        !hasContractStagingProgress &&
         !explorationBudgetReached &&
         typeof maxExplorationIterations === 'number' &&
         maxExplorationIterations > 0
@@ -1460,6 +1593,7 @@ export async function streamLlmPhase(params: {
           explorationBudgetReached = true
           const transitionInLoop = params.onExplorationBudgetReached?.(publishedTools) ?? null
           if (transitionInLoop && transitionInLoop.tools.length > 0 && iteration < maxToolIterations - 1) {
+            activeAllowedToolNames = new Set(transitionInLoop.tools.map((t) => t.function.name))
             activeIterationTools = useStableToolCatalog ? publishedTools : transitionInLoop.tools
             conversationMessages.push({
               role: 'user',
@@ -1484,6 +1618,19 @@ export async function streamLlmPhase(params: {
 
       if (hasSatisfiedRequiredTerminal()) {
         break
+      }
+
+      if (roundHadBlockedTool && !roundHadAnyUnblockedTool) {
+        consecutiveBlockedToolRounds++
+        if (consecutiveBlockedToolRounds >= MAX_CONSECUTIVE_BLOCKED_TOOL_ROUNDS) {
+          trace('llm.phase.blocked_tool_loop_cap_reached', {
+            phaseName,
+            consecutiveBlockedToolRounds,
+          })
+          break
+        }
+      } else if (roundHadAnyUnblockedTool) {
+        consecutiveBlockedToolRounds = 0
       }
 
       if (roundHadValidationError && !roundHadAcceptedStagedFile) {

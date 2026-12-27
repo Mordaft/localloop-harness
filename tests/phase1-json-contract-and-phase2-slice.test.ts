@@ -35,6 +35,7 @@ import {
   node_phase2_design_component,
 } from '../src/agent/sdlc/nodes/phase2-design'
 import { resolveLocalloopDocPath } from '../src/agent/sdlc/guardrails'
+import { computeToolCallFingerprint } from '../src/agent/sdlc/execution/llm-phase-streamer'
 import {
   clearVirtualFiles,
   readWorkspaceFile,
@@ -712,16 +713,23 @@ graph TD
       const res = await node_phase2_design_component(phase2State)
 
       // Verificar que Fase 2.1 conserva herramientas de apoyo (fs_read_file, fs_list_dir, engram_search, web_guidance)
-      // junto a submit_component_spec, excluyendo sub_agent/fs_write_file/propose_design_options, e inyecta el slice JSON en [U3]
+      // en el Intento 0 de diseño inicial, y las restringe a herramientas de contrato en los reintentos de ajuste (`attempt > 0`),
+      // excluyendo siempre sub_agent/fs_write_file/propose_design_options e inyectando el slice JSON en [U3].
       assert.ok(liveCalls >= 3, `Debe haber ejecutado al menos los 3 intentos de validación (obtenidas: ${liveCalls})`)
       const nonTransitionToolLists = phase21PublishedToolLists.filter((tl) => tl.length > 1)
-      assert.ok(nonTransitionToolLists.length >= 1, 'Debe exponer las herramientas de apoyo en las rondas de diseño')
+      assert.ok(nonTransitionToolLists.length >= 2, 'Debe registrar al menos el intento inicial y los reintentos de ajuste')
+      const attempt0Tools = nonTransitionToolLists[0]
+      assert.ok(attempt0Tools.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME), 'Fase 2.1 (Intento 0) debe exponer submit_component_spec')
+      assert.ok(attempt0Tools.includes('fs_read_file'), 'Fase 2.1 (Intento 0) debe conservar fs_read_file para leer scaffold o diseños en disco')
+      assert.ok(attempt0Tools.includes('engram_search'), 'Fase 2.1 (Intento 0) debe conservar engram_search')
       for (const toolList of nonTransitionToolLists) {
-        assert.ok(toolList.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME), 'Fase 2.1 debe exponer submit_component_spec')
-        assert.ok(toolList.includes('fs_read_file'), 'Fase 2.1 debe conservar fs_read_file para leer scaffold o diseños en disco')
-        assert.ok(toolList.includes('engram_search'), 'Fase 2.1 debe conservar engram_search')
+        assert.ok(toolList.includes(SUBMIT_COMPONENT_SPEC_TOOL_NAME), 'Fase 2.1 debe exponer submit_component_spec en todos los intentos')
         assert.ok(!toolList.includes('fs_write_file') && !toolList.includes('sub_agent') && !toolList.includes('propose_design_options'), 'Fase 2.1 no debe exponer escritura ni sub-agentes')
       }
+      assert.ok(
+        nonTransitionToolLists.slice(1).some((tl) => !tl.includes('fs_read_file') && !tl.includes('engram_search')),
+        'En reintentos de ajuste (attempt > 0), Fase 2.1 debe restringir tools a contrato puro (sin fs_read_file ni engram_search)',
+      )
       assert.ok(
         phase21UserPrompts[0]?.includes('Crear y renombrar tablero') &&
           phase21UserPrompts[0]?.includes('Mover y reordenar tarjetas') &&
@@ -2143,6 +2151,337 @@ graph TD
       console.log('✓ Test 12: Regresiones Prueba 41 (comillas internas, strings vacíos, validación temprana y transición incremental in-loop) verificadas.')
     } finally {
       globalThis.fetch = originalFetch
+      clearVirtualFiles()
+    }
+  }
+
+  // 13. Mejora estructural Fase 2.1 (Prueba 42):
+  //     (a) computeToolCallFingerprint canónico agnóstico
+  //     (b) Scoping estricto de tools en attempt > 0 / borrador ya cargado (0 tools de exploración)
+  //     (c) Corta-bucles determinista para lecturas idénticas y upserts fallidos repetidos
+  //     (d) Compactación automática de previousDraftSpec grande en reanudación HITL
+  {
+    // 13a: Huella determinista independiente del orden de propiedades
+    const fpA = computeToolCallFingerprint('fs_read_file', { b: 2, a: { y: 1, x: 0 } })
+    const fpB = computeToolCallFingerprint('fs_read_file', { a: { x: 0, y: 1 }, b: 2 })
+    assert.equal(fpA, fpB, 'computeToolCallFingerprint debe ser invariante al orden de claves')
+    assert.notEqual(
+      fpA,
+      computeToolCallFingerprint('fs_read_file', { a: { x: 0, y: 2 }, b: 2 }),
+      'computeToolCallFingerprint debe distinguir argumentos distintos',
+    )
+
+    // 13b + 13c: Attempt 0 con duplicados de fs_read_file y upsert vacío repetido -> falla L1 ->
+    //            Attempt 1 publica ÚNICAMENTE las 3 tools de contrato (sin fs_read_file ni fs_list_dir)
+    clearVirtualFiles()
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'test-prueba42-structural-model',
+    })
+    const samplePlan = makeSampleWorkBoardPlan()
+    const { componentsGraph, projects } = phase1PlanToComponentsAndProjects(samplePlan)
+    const testSourceValid = {
+      path: 'work-board-app/src/shared/helpers.ts',
+      kind: 'source',
+      layer: 'domain',
+      responsibility: 'Utilidades de dominio',
+      dependsOnFiles: [],
+      imports: [],
+      exports: [
+        {
+          name: 'createUniqueId',
+          kind: 'function',
+          signature: 'export function createUniqueId(prefix: string): string',
+          description: 'Genera ID determinista con prefijo',
+          dataRole: 'service_or_logic',
+          functionBehavior: {
+            implementsFeatures: ['F1', 'F2'],
+            purpose: 'Generar identificador único validado y normalizar texto',
+            behaviorSteps: ['Validar prefijo no vacío', 'Construir ID con prefijo'],
+            usedDataEntities: [],
+            validations: ['prefix.trim().length > 0'],
+            failureModes: [
+              {
+                condition: 'prefix vacío',
+                mechanism: 'throw',
+                errorTypeOrCode: 'Error("EMPTY")',
+              },
+            ],
+            sideEffects: ['pure'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        },
+      ],
+      businessConstants: [],
+      pairedTestPath: 'work-board-app/tests/shared/helpers.test.ts',
+    }
+    const testUnitValid = {
+      path: 'work-board-app/tests/shared/helpers.test.ts',
+      kind: 'test',
+      layer: 'test',
+      responsibility: 'Tests helpers',
+      dependsOnFiles: ['work-board-app/src/shared/helpers.ts'],
+      imports: [
+        {
+          from: 'work-board-app/src/shared/helpers.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'WorkBoardApp.Shared',
+          symbols: [{ name: 'createUniqueId', typeOnly: false }],
+        },
+      ],
+      exports: [],
+      businessConstants: [],
+      sutPath: 'work-board-app/src/shared/helpers.ts',
+      testCases: [
+        {
+          id: 'H-1',
+          targetSymbol: 'createUniqueId',
+          scenario: 'Prefijo válido',
+          expectedOutcome: 'Devuelve ID con prefijo',
+          category: 'nominal',
+        },
+      ],
+    }
+
+    const originalFetch13 = globalThis.fetch
+    let step13 = 0
+    let sawDuplicateReadBlocked = false
+    let sawEmptyUpsertRejected = false
+    let sawDuplicateFailedContractBlocked = false
+    let attempt0ToolNames: string[] = []
+    let attempt1ToolNames: string[] = []
+    let sawAttempt1RepairPrompt = false
+
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      step13++
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        tools?: Array<{ function: { name: string } }>
+        messages?: Array<{ role: string; content?: string }>
+      }
+      const publishedNames = (body.tools || []).map((t) => t.function.name)
+      const toolOutputs = (body.messages || [])
+        .filter((m) => m.role === 'tool')
+        .map((m) => String(m.content || ''))
+      if (toolOutputs.some((o) => o.includes('"duplicate_call_blocked"'))) {
+        sawDuplicateReadBlocked = true
+      }
+      if (toolOutputs.some((o) => o.includes('"file_validation_error"') && o.includes('no incluía ningún fichero'))) {
+        sawEmptyUpsertRejected = true
+      }
+      if (toolOutputs.some((o) => o.includes('"duplicate_failed_call_blocked"'))) {
+        sawDuplicateFailedContractBlocked = true
+      }
+
+      if (step13 === 1) {
+        attempt0ToolNames = publishedNames
+        return createSseToolCallResponse('fs_read_file', { path: 'work-board-app/tsconfig.json' })
+      }
+      if (step13 === 2) {
+        // Repetición idéntica de lectura -> debe bloquearse con duplicate_call_blocked
+        return createSseToolCallResponse('fs_read_file', { path: 'work-board-app/tsconfig.json' })
+      }
+      if (step13 === 3) {
+        // Sube solo el source (falta el test -> L1 fallará)
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+          summary: { purpose: 'Utilidades compartidas', approachName: 'Funciones puras', invariants: ['Determinista'] },
+          files: [testSourceValid],
+        })
+      }
+      if (step13 === 4) {
+        // Envía upsert vacío (sin files ni metadatos) -> file_validation_error
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }
+      if (step13 === 5) {
+        // Repite exactamente el mismo upsert vacío -> duplicate_failed_call_blocked
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }
+      if (step13 === 6) {
+        // 3er error consecutivo (idéntico) -> rompe intento 0 y pasa a intento 1
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }
+      if (step13 === 7) {
+        // Transición final del intento 0 -> intenta finalize sin el fichero de test (L1 falla -> abre intento 1)
+        return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }
+      if (step13 === 8) {
+        // Intento 1 (Ajuste #1): SOLO deben publicarse las tools de contrato (0 exploración)
+        attempt1ToolNames = publishedNames
+        sawAttempt1RepairPrompt = (body.messages || []).some(
+          (m) => m.role === 'user' && String(m.content || '').includes('MODO AJUSTE DIRECTO (0 EXPLORACIÓN)'),
+        )
+        return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+          files: [testUnitValid],
+        })
+      }
+      return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+        componentId: 'WorkBoardApp.Shared',
+      })
+    }) as typeof fetch
+
+    try {
+      const state13 = {
+        sessionId: undefined,
+        threadId: 'test-phase21-structural-scoping',
+        currentPhase: '2_TECHNICAL_DESIGN_GATE',
+        activeSkill: 'ComponentTechnical_Designer',
+        activeComponentId: 'WorkBoardApp.Shared',
+        discoveryInputValid: true,
+        phase1FrameworkAgreed: true,
+        phase1_5ScaffoldingCompleted: true,
+        projects,
+        globalPhase1Anchor: buildGlobalPhase1Anchor({
+          phase1PlanJson: samplePlan,
+          userHitlDirectives: 'Aprobado',
+          frameworkConfig: {
+            framework: 'Vanilla TypeScript + Vite',
+            projectStructureSummary: 'work-board-app',
+            setupScriptsGenerated: true,
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            hasUI: true,
+          },
+          scaffold: {
+            runtime: 'browser',
+            archetype: 'web-pwa',
+            frameworkTitle: 'Vanilla TypeScript + Vite',
+            hasUI: true,
+            componentDirectory: 'work-board-app/src',
+            serviceDirectory: 'work-board-app/src',
+            testDirectory: 'work-board-app/tests',
+            fileExtension: 'ts',
+            manifestFiles: [],
+            configFiles: [],
+            skeletonFiles: [],
+            dependencies: { runtime: {}, devOrTest: {} },
+            testing: { unitTestRunner: 'vitest', unitTestDir: 'work-board-app/tests', e2eTestRunner: 'playwright', e2eTestDir: 'e2e' },
+            lifecycle: { setupCmd: '', setupSh: '', startCmd: '', startSh: '', testCmd: '', testSh: '' },
+          },
+          componentsGraph,
+        }),
+        useCases: [],
+        marketArchStandard: 'COMPONENT_DRIVEN_UI',
+        mcpServerConfig: { connected: false },
+        componentsGraph,
+        projectPlan: { milestones: [], backlog: [] },
+        technicalDesigns: {},
+        gatekeeperDecisions: {},
+        technicalDebtList: [],
+        unitEvidences: {},
+        e2eEvidences: null,
+        businessApproval: null,
+        rcaDiagnosis: null,
+        progressEvents: [],
+        discoveryCompleted: true,
+        messages: [],
+        pendingToolCalls: [],
+        turnsUsed: 0,
+        maxTurns: 20,
+      } as unknown as SDLCStateType
+
+      const res13 = await node_phase2_design_component(state13)
+      assert.equal(res13.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
+      assert.equal(sawDuplicateReadBlocked, true, 'Debe bloquear fs_read_file idéntico repetido')
+      assert.equal(sawEmptyUpsertRejected, true, 'Debe rechazar upsert_component_file_spec sin ficheros ni metadatos')
+      assert.equal(sawDuplicateFailedContractBlocked, true, 'Debe bloquear repetición idéntica de upsert fallido')
+      assert.equal(attempt0ToolNames.includes('fs_read_file'), true, 'Intento 0 fresco conserva fs_read_file')
+      assert.equal(attempt1ToolNames.includes('fs_read_file'), false, 'Intento 1 de ajuste NO debe publicar fs_read_file')
+      assert.equal(attempt1ToolNames.includes('fs_list_dir'), false, 'Intento 1 de ajuste NO debe publicar fs_list_dir')
+      assert.equal(attempt1ToolNames.includes('engram_search'), false, 'Intento 1 de ajuste NO debe publicar engram_search')
+      assert.deepEqual(
+        [...attempt1ToolNames].sort(),
+        [FINALIZE_COMPONENT_SPEC_TOOL_NAME, SUBMIT_COMPONENT_SPEC_TOOL_NAME, UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME].sort(),
+        'Intento 1 de ajuste debe publicar exclusivamente las 3 herramientas de contrato',
+      )
+      assert.equal(sawAttempt1RepairPrompt, true, 'Intento 1 debe inyectar aviso de MODO AJUSTE DIRECTO (0 EXPLORACIÓN)')
+
+      // 13d: Reanudación HITL con previousDraftSpec grande (>16 KB) -> compacta borrador y arranca ya sin tools de exploración
+      clearVirtualFiles()
+      const oversizedFillerFiles = Array.from({ length: 14 }, (_, idx) => ({
+        ...testSourceValid,
+        path: `work-board-app/src/shared/mod-${idx}.ts`,
+        responsibility: `Módulo auxiliar ${idx} ${'x'.repeat(1100)}`,
+        pairedTestPath: `work-board-app/tests/shared/mod-${idx}.test.ts`,
+      }))
+      const oversizedHitlDraft = {
+        schemaVersion: '2.0',
+        componentId: 'WorkBoardApp.Shared',
+        projectId: 'work-board-app',
+        projectRootDir: 'work-board-app',
+        archStandard: 'COMPONENT_DRIVEN_UI',
+        dependsOnComponents: [],
+        summary: { purpose: 'Utilidades compartidas', approachName: 'Modular', invariants: ['Determinista'] },
+        externalDependencies: [],
+        files: [testSourceValid, ...oversizedFillerFiles],
+      }
+      assert.ok(JSON.stringify(oversizedHitlDraft).length > 16_000, 'El borrador HITL de prueba debe superar 16 KB')
+
+      let hitlStep = 0
+      let hitlAttempt0Tools: string[] = []
+      let hitlUserPrompt = ''
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        hitlStep++
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          tools?: Array<{ function: { name: string } }>
+          messages?: Array<{ role: string; content?: string }>
+        }
+        if (hitlStep === 1) {
+          hitlAttempt0Tools = (body.tools || []).map((t) => t.function.name)
+          hitlUserPrompt = (body.messages || []).find((m) => m.role === 'user')?.content || ''
+          // Reemplazamos los ficheros sobrantes y añadimos el test faltante
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            removeFilePaths: oversizedFillerFiles.map((f) => f.path),
+            files: [testUnitValid],
+          })
+        }
+        return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }) as typeof fetch
+
+      const state13Hitl = {
+        ...state13,
+        phaseEphemeralContext: {
+          phase2DesignHitlFeedback: {
+            componentId: 'WorkBoardApp.Shared',
+            previousErrors: ['[MISSING_TEST_FILE] (work-board-app/src/shared/helpers.ts) Falta test emparejado'],
+            previousDraftSpec: oversizedHitlDraft,
+          },
+        },
+      } as unknown as SDLCStateType
+
+      const res13Hitl = await node_phase2_design_component(state13Hitl)
+      assert.equal(res13Hitl.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
+      assert.deepEqual(
+        [...hitlAttempt0Tools].sort(),
+        [FINALIZE_COMPONENT_SPEC_TOOL_NAME, SUBMIT_COMPONENT_SPEC_TOOL_NAME, UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME].sort(),
+        'Reanudación HITL con borrador cargado debe arrancar desde el intento 0 solo con tools de contrato',
+      )
+      assert.equal(
+        hitlUserPrompt.includes('BORRADOR PREVIO PRE-CARGADO EN MEMORIA'),
+        true,
+        'Borrador HITL >16 KB debe compactarse a inventario + ficheros afectados',
+      )
+      assert.equal(
+        hitlUserPrompt.includes('x'.repeat(500)),
+        false,
+        'Borrador HITL compactado NO debe volcar el texto masivo de ficheros sanos no afectados',
+      )
+      console.log('✓ Test 13: Scoping de tools en reintentos/HITL, compactación de borrador HITL >16 KB y corta-bucles determinista verificados.')
+    } finally {
+      globalThis.fetch = originalFetch13
       clearVirtualFiles()
     }
   }

@@ -961,12 +961,49 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
           ? [`Notas generales HITL: ${activePhase21HitlFeedback.generalNotes}`]
           : []),
         ...(activePhase21HitlFeedback.previousDraftSpec
-          ? [
-              `Borrador JSON previo del componente (corrígelo preservando el diseño real):`,
-              '```json',
-              JSON.stringify(activePhase21HitlFeedback.previousDraftSpec),
-              '```',
-            ]
+          ? (() => {
+              const MAX_HITL_DRAFT_CHARS = 16_000
+              const prevDraft = activePhase21HitlFeedback.previousDraftSpec!
+              const fullPrevJson = JSON.stringify(prevDraft)
+              if (fullPrevJson.length <= MAX_HITL_DRAFT_CHARS) {
+                return [
+                  `Borrador JSON previo del componente ya cargado en memoria (corrígelo preservando el diseño real):`,
+                  '```json',
+                  fullPrevJson,
+                  '```',
+                ]
+              }
+              const inventoryLines = prevDraft.files.map(
+                (f) =>
+                  `- \`${f.path}\` (${f.kind}/${f.layer}) | exports: [${f.exports.map((e) => e.name).join(', ') || '—'}]${f.pairedTestPath ? ` | test: \`${f.pairedTestPath}\`` : ''}${f.sutPath ? ` | sut: \`${f.sutPath}\`` : ''}`,
+              )
+              const prevErrorsLower = (activePhase21HitlFeedback.previousErrors || []).map((e) =>
+                e.toLowerCase(),
+              )
+              const affectedFiles: SpecFileContract[] = []
+              let used = 0
+              for (const f of prevDraft.files) {
+                const lowerPath = f.path.toLowerCase()
+                if (prevErrorsLower.length > 0 && !prevErrorsLower.some((e) => e.includes(lowerPath))) {
+                  continue
+                }
+                const s = JSON.stringify(f)
+                if (used + s.length > MAX_HITL_DRAFT_CHARS - 2_000 && affectedFiles.length > 0) break
+                affectedFiles.push(f)
+                used += s.length
+              }
+              return [
+                `[BORRADOR PREVIO PRE-CARGADO EN MEMORIA (${prevDraft.files.length} FICHERO(S)) — NO REGENERES FICHEROS SANOS]`,
+                `Todos los ficheros listados abajo YA están cargados en el borrador incremental. Usa \`${UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME}\` ÚNICAMENTE para añadir ficheros faltantes o corregir los afectados y cierra con \`${FINALIZE_COMPONENT_SPEC_TOOL_NAME}\`:`,
+                inventoryLines.join('\n'),
+                ...(affectedFiles.length > 0
+                  ? [
+                      `[JSON ACTUAL DE LOS FICHEROS AFECTADOS (${affectedFiles.map((f) => f.path).join(', ')})]`,
+                      `\`\`\`json\n${JSON.stringify(affectedFiles)}\n\`\`\``,
+                    ]
+                  : []),
+              ]
+            })()
           : []),
       ].join('\n\n')
     : ''
@@ -1124,7 +1161,6 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     scopedProjectRoot || undefined,
   )
   const effectivePrimaryConfig = resolveEffectiveLlmConfig('primary')
-  const estimatedToolsTokensForTurn = estimateToolsTokens(designOnlyTools)
   const scaffoldSliceMd = isCrossComponentRemediation
     ? fullSystemAtlasMd || formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
     : formatComponentScaffoldContractMarkdown(scaffoldContract, depDigests)
@@ -1413,6 +1449,17 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   }
 
   for (let attempt = 0; attempt <= MAX_SPEC_REPAIR_ATTEMPTS; attempt++) {
+    // En reintentos (`attempt > 0`), rediseños de Fase 2.2 o reanudaciones HITL con borrador ya
+    // cargado en memoria, toda la información de exploración y dependencias ya está en `[U3]`:
+    // publicamos ÚNICAMENTE las herramientas de contrato y desactivamos MCP de exploración para
+    // ahorrar tokens de schema y dedicar el 100 % del presupuesto de iteraciones a corregir/cerrar.
+    const isRepairOrStagedAttempt =
+      !isPhase5Remediation &&
+      (attempt > 0 || isCoordinationRedesign || stagedDraft.filesByPath.size > 0)
+    const attemptTools = isRepairOrStagedAttempt ? specSubmissionTools : designOnlyTools
+    const attemptIncludeRoleMcp = !isRepairOrStagedAttempt
+    const attemptEstimatedToolsTokens = estimateToolsTokens(attemptTools)
+
     const repairDirective =
       attempt > 0 && lastValidationErrors.length > 0
         ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${MAX_SPEC_REPAIR_ATTEMPTS}): tu llamada anterior a \`${requiredToolName}\` falló la validación determinista (Zod / Nivel 1). Corrige ÚNICAMENTE estos errores preservando el resto del diseño y vuelve a invocar \`${requiredToolName}\`:\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
@@ -1427,7 +1474,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         seedStagedDraftFromSpec(lastZodValidSpecJson)
       }
       const baseSliceChars = engramSliceParts.reduce((acc, p) => acc + p.length, 0)
-      const estimatedBaseTokens = Math.ceil(baseSliceChars / 3.5) + estimatedToolsTokensForTurn + 7500
+      const estimatedBaseTokens = Math.ceil(baseSliceChars / 3.5) + attemptEstimatedToolsTokens + 7500
       const remainingTokensForDraft = Math.max(800, effectivePrimaryConfig.maxTokens - estimatedBaseTokens - 4000)
       const maxDraftChars = Math.min(24_000, remainingTokensForDraft * 3)
 
@@ -1489,8 +1536,8 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
    - \`summary.sharedConventions[]\`: declara aquí las convenciones y valores canónicos compartidos entre ficheros hermanos del componente o hacia consumidores (prefijos de IDs, prefijos de variables/claves, unidades canónicas, catálogos cerrados de identificadores) para evitar divergencias entre módulos. Si una dependencia ya declara \`sharedConventions\` en \`[U3]\`, respeta sus valores literalmente.
    - **Semántica obligatoria por método (en \`methods[]\`) y por función top-level (en \`functionBehavior\` si \`kind === "function"\`):** declara SIEMPRE de forma telegráfica y 0 código: \`implementsFeatures[]\` (cubriendo TODAS las funcionalidades \`F1..Fn\` de Fase 1), \`purpose\`, \`behaviorSteps[]\` (2-6 pasos ordenados), \`usedDataEntities[]\`, \`validations[]\`, \`failureModes[]\` (condición + mecanismo + código/error), \`sideEffects[]\`, \`mappingRules[]\` y \`collaboratorCalls[]\`.
    - En \`uiComponents[]\` (si aplica UI): incluye \`viewModelType\`, \`dataBindings[]\` (campos + estados empty/loading/error) y \`testSelectors[]\` (\`data-testid\` / ARIA).${projectScopeInstruction}`,
-      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-      allowedToolNames: designOnlyTools.map((t) => t.function.name),
+      validatedMcpSupplement: attemptIncludeRoleMcp ? resolvedSkill.mcpPromptSupplement : undefined,
+      allowedToolNames: attemptTools.map((t) => t.function.name),
       componentId: compId,
       engramSliceMarkdown: attemptEngramSliceMd,
       ephemeralTaskPrompt:
@@ -1512,6 +1559,9 @@ Ruta canónica de persistencia en disco: \`${specFilePath}\`
 Entrega el contrato técnico JSON completo y verificable (sin código fuente ni prosa Markdown) usando preferentemente lotes pequeños de 1–3 ficheros con \`${UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME}\` y cerrando con \`${FINALIZE_COMPONENT_SPEC_TOOL_NAME}\` (o \`${SUBMIT_COMPONENT_SPEC_TOOL_NAME}\` si el componente solo tiene 1–2 ficheros).` +
             (isCoordinationRedesign
               ? `\n\n⚠️ MODO CORRECCIÓN FASE 2.2 (Ronda ${coordinationFeedback!.round}/${coordinationFeedback!.maxRounds}): el borrador actual ya está cargado en memoria. Corrige ÚNICAMENTE los ficheros afectados por los ${coordinationFeedback!.issues.length} error(es) deterministas indicados arriba con \`${UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME}\` y cierra con \`${FINALIZE_COMPONENT_SPEC_TOOL_NAME}\`.`
+              : '') +
+            (isRepairOrStagedAttempt
+              ? `\n\n🎯 MODO AJUSTE DIRECTO (0 EXPLORACIÓN): en este intento solo están habilitadas las herramientas de contrato (${attemptTools.map((t) => `\`${t.function.name}\``).join(', ')}). Toda la información de dependencias, reglas y los ${stagedDraft.filesByPath.size} fichero(s) ya guardados están cargados en \`[U3]\` y en memoria; no realices lecturas ni búsquedas y dedica todas las llamadas a subir/corregir los ficheros pendientes y cerrar con \`${FINALIZE_COMPONENT_SPEC_TOOL_NAME}\`.`
               : '')) +
         repairDirective,
     })
@@ -1519,14 +1569,14 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
     // Persistir marcador inicial ligero en debug.md para visibilidad en tiempo real desde el inicio del intento
     if (attempt === 0 && attemptDebugRecords.length === 0) {
       const initBd = phase2DesignAssembled.breakdown
-      const initEstTotal = initBd.totalEstimatedTokens + estimatedToolsTokensForTurn
+      const initEstTotal = initBd.totalEstimatedTokens + attemptEstimatedToolsTokens
       const initDebugMd = [
         `# Diagnóstico Fase 2.1 — \`${compId}\` *(En curso — Intento 1/${MAX_SPEC_REPAIR_ATTEMPTS + 1})*`,
         '',
         `- **Proyecto:** \`${ownerProject?.projectId || comp.projectId || 'default'}\` (\`${scopedProjectRoot || '.'}\`)`,
         `- **Límite de entrada configurado (\`maxInputTokens\`):** ${effectivePrimaryConfig.maxTokens} tokens`,
         `- **Est. Input inicial (S+U+Tools):** ${initEstTotal} tokens (${initEstTotal > effectivePrimaryConfig.maxTokens ? '⚠️ SUPERA LÍMITE' : 'OK'})`,
-        `- **Tools publicadas (${designOnlyTools.length}):** ${designOnlyTools.map((t) => `\`${t.function.name}\``).join(', ')} (~${estimatedToolsTokensForTurn} tokens)`,
+        `- **Tools publicadas (${attemptTools.length}):** ${attemptTools.map((t) => `\`${t.function.name}\``).join(', ')} (~${attemptEstimatedToolsTokens} tokens)`,
         `- **Ficheros en borrador incremental:** ${stagedDraft.filesByPath.size} (\`${stagedDraftPath}\`)`,
       ].join('\n')
       try {
@@ -1551,10 +1601,10 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       assembledContext: phase2DesignAssembled,
       systemPrompt: phase2DesignAssembled.systemPrompt,
       userPrompt: phase2DesignAssembled.userPrompt,
-      tools: designOnlyTools,
-      includeRoleMcp: true,
-      maxToolIterations: isPhase5Remediation ? 4 : 18,
-      maxExplorationIterations: 4,
+      tools: attemptTools,
+      includeRoleMcp: attemptIncludeRoleMcp,
+      maxToolIterations: isPhase5Remediation ? 4 : 20,
+      maxExplorationIterations: isRepairOrStagedAttempt ? 0 : 4,
       requiredTerminalToolName: requiredToolName,
       acceptedTerminalToolNames: isPhase5Remediation
         ? [SUBMIT_FIX_SPEC_TOOL_NAME]
@@ -1610,24 +1660,32 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
               }
 
               const argsObj = unwrappedArgs.value as Record<string, unknown>
+              let updatedMetadata = false
               if (argsObj.summary && typeof argsObj.summary === 'object' && !Array.isArray(argsObj.summary)) {
                 stagedDraft.summary = argsObj.summary as Record<string, unknown>
+                updatedMetadata = true
               }
               if (Array.isArray(argsObj.dependsOnComponents)) {
                 const deps = argsObj.dependsOnComponents
                   .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-                if (deps.length > 0) stagedDraft.dependsOnComponents = deps
+                if (deps.length > 0) {
+                  stagedDraft.dependsOnComponents = deps
+                  updatedMetadata = true
+                }
               }
               if (Array.isArray(argsObj.externalDependencies)) {
                 stagedDraft.externalDependencies = argsObj.externalDependencies
+                updatedMetadata = true
               }
               if (Array.isArray(argsObj.uiComponents)) {
                 stagedDraft.uiComponents = argsObj.uiComponents
+                updatedMetadata = true
               }
               if (Array.isArray(argsObj.removeFilePaths)) {
                 for (const rm of argsObj.removeFilePaths) {
                   if (typeof rm === 'string' && rm.trim()) {
                     stagedDraft.filesByPath.delete(normalizePosixDir(rm).toLowerCase())
+                    updatedMetadata = true
                   }
                 }
               }
@@ -1638,6 +1696,22 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
               }
               if (argsObj.file !== undefined) {
                 rawFilesList.push(argsObj.file)
+              }
+
+              if (rawFilesList.length === 0 && !updatedMetadata) {
+                return {
+                  isIterative: true,
+                  output: JSON.stringify({
+                    status: 'file_validation_error',
+                    tool: toolName,
+                    stagedFilesCount: stagedDraft.filesByPath.size,
+                    errors: [
+                      'La llamada a upsert_component_file_spec no incluía ningún fichero en `file` ni `files[]` ni cambios de metadatos.',
+                    ],
+                    instruction:
+                      'Incluye al menos un objeto de fichero válido en `file` o `files[]` (con path, kind, layer, exports/imports/testCases), o invoca `finalize_component_spec` si todos los ficheros ya están guardados.',
+                  }),
+                }
               }
 
               const savedPaths: string[] = []
@@ -1693,6 +1767,63 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                     }
                   }
 
+                  // Anti-regresión inmediata en upsert_component_file_spec: si el parche sobrescribe un
+                  // fichero ya guardado eliminando exports aún consumidos o probados por otros ficheros
+                  // del borrador (o borrando su catálogo allowedValues[]), rechazar en el acto sin perder
+                  // la versión sana previa para reconducir al LLM en el mismo intento.
+                  const candidateKey = normalizePosixDir(fData.path).toLowerCase()
+                  const prevStaged = stagedDraft.filesByPath.get(candidateKey)
+                  if (
+                    prevStaged &&
+                    (fData.kind === 'source' || fData.kind === 'types' || fData.kind === 'barrel') &&
+                    prevStaged.exports.length > 0
+                  ) {
+                    const nextExportNames = new Set(fData.exports.map((e) => e.name))
+                    const removedExports = prevStaged.exports
+                      .map((e) => e.name)
+                      .filter((name) => !nextExportNames.has(name))
+                    if (removedExports.length > 0) {
+                      const batchPathsLower = new Set(
+                        rawFilesList
+                          .map((rf) =>
+                            rf && typeof rf === 'object' && !Array.isArray(rf)
+                              ? normalizePosixDir(String((rf as Record<string, unknown>).path || '')).toLowerCase()
+                              : '',
+                          )
+                          .filter(Boolean),
+                      )
+                      const referencedRemoved = new Set<string>()
+                      for (const [otherKey, otherFile] of stagedDraft.filesByPath.entries()) {
+                        if (otherKey === candidateKey || batchPathsLower.has(otherKey)) continue
+                        for (const imp of otherFile.imports) {
+                          if (
+                            imp.sourceType === 'internal_file' &&
+                            normalizePosixDir(imp.from).toLowerCase() === candidateKey
+                          ) {
+                            for (const s of imp.symbols) {
+                              if (removedExports.includes(s.name)) referencedRemoved.add(s.name)
+                            }
+                          }
+                        }
+                        if (
+                          otherFile.kind === 'test' &&
+                          otherFile.sutPath &&
+                          normalizePosixDir(otherFile.sutPath).toLowerCase() === candidateKey
+                        ) {
+                          for (const tc of otherFile.testCases || []) {
+                            const rootSym = tc.targetSymbol.split('.')[0].trim()
+                            if (removedExports.includes(rootSym)) referencedRemoved.add(rootSym)
+                          }
+                        }
+                      }
+                      if (referencedRemoved.size > 0) {
+                        earlyFileErrors.push(
+                          `Sobrescritura destructiva bloqueada en "${fData.path}": eliminaría export(s) que siguen siendo consumidos o probados por otros ficheros del borrador ([${Array.from(referencedRemoved).join(', ')}]). Conserva esos exports o actualiza en el mismo lote los ficheros consumidores.`,
+                        )
+                      }
+                    }
+                  }
+
                   if (earlyFileErrors.length > 0) {
                     rejectedFiles.push({
                       index: idx,
@@ -1700,8 +1831,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                       errors: earlyFileErrors,
                     })
                   } else {
-                    const key = normalizePosixDir(fData.path).toLowerCase()
-                    stagedDraft.filesByPath.set(key, fData)
+                    stagedDraft.filesByPath.set(candidateKey, fData)
                     savedPaths.push(fData.path)
                     exportsByPath[fData.path] = fData.exports.map((e) => e.name)
                   }
@@ -1723,6 +1853,11 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
               }))
 
               const hasErrors = rejectedFiles.length > 0
+              const upsertStatus = hasErrors
+                ? savedPaths.length > 0
+                  ? 'partial_validation_error'
+                  : 'file_validation_error'
+                : 'staged'
               return {
                 isIterative: true,
                 compactAssistantArgsSummary:
@@ -1735,14 +1870,16 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                       }
                     : undefined,
                 output: JSON.stringify({
-                  status: hasErrors ? 'partial_validation_error' : 'staged',
+                  status: upsertStatus,
                   tool: toolName,
                   savedPaths,
                   rejectedFiles,
                   stagedFilesCount: stagedDraft.filesByPath.size,
                   stagedFiles: stagedInventory,
                   instruction: hasErrors
-                    ? 'Los ficheros listados en savedPaths quedaron persistidos. Corrige únicamente los ficheros de rejectedFiles y sigue registrando el resto; cuando estén todos, invoca finalize_component_spec.'
+                    ? savedPaths.length > 0
+                      ? 'Los ficheros listados en savedPaths quedaron persistidos. Corrige únicamente los ficheros de rejectedFiles y sigue registrando el resto; cuando estén todos, invoca finalize_component_spec.'
+                      : 'Ningún fichero de este lote fue guardado. Corrige los errores de rejectedFiles antes de reenviar; los ficheros previos del borrador siguen intactos.'
                     : 'Fichero(s) validados y guardados en el borrador. Continúa registrando los ficheros pendientes en lotes de 1-3 o invoca finalize_component_spec si ya están todos (código + tests).',
                 }),
               }
@@ -1870,7 +2007,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
 
     lastLlmDesignResult = llmDesign
     const bd = phase2DesignAssembled.breakdown
-    const totalEstWithTools = bd.totalEstimatedTokens + estimatedToolsTokensForTurn
+    const totalEstWithTools = bd.totalEstimatedTokens + attemptEstimatedToolsTokens
     const baseDebugContextBudget: Phase21AttemptDebugRecord['contextBudget'] = {
       maxInputTokens: effectivePrimaryConfig.maxTokens,
       systemTokens: {
@@ -1893,9 +2030,9 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         coordinationFeedback: coordinationFeedbackMd.length,
         previousDraft: previousAttemptDraftMd.length,
       },
-      toolsCount: designOnlyTools.length,
-      publishedToolNames: designOnlyTools.map((t) => t.function.name),
-      estimatedToolsTokens: estimatedToolsTokensForTurn,
+      toolsCount: attemptTools.length,
+      publishedToolNames: attemptTools.map((t) => t.function.name),
+      estimatedToolsTokens: attemptEstimatedToolsTokens,
       totalEstimatedInputTokens: totalEstWithTools,
       exceedsMaxInputTokens: totalEstWithTools > effectivePrimaryConfig.maxTokens,
       llmReportedPromptTokens: llmDesign.tokenUsage.promptTokens,

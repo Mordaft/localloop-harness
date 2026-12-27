@@ -393,11 +393,18 @@ function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): {
   knownNonErrorIdentifiers: Set<string>
 } {
   const codes = new Set<string>()
-  const sourceSymbols: string[] = []
+  const sourceSymbolsSet = new Set<string>()
   const localErrorClassNames = new Set<string>()
   const knownNonErrorIdentifiers = new Set<string>()
 
   for (const sp of specs) {
+    // Valores canónicos de convenciones compartidas no son códigos de error no declarados
+    for (const conv of sp.summary?.sharedConventions || []) {
+      for (const cv of conv.canonicalValues || []) {
+        const trimmed = cv.trim()
+        if (trimmed) knownNonErrorIdentifiers.add(trimmed)
+      }
+    }
     for (const f of sp.files) {
       for (const c of f.businessConstants || []) {
         knownNonErrorIdentifiers.add(c.name.trim())
@@ -414,17 +421,27 @@ function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): {
           (exp.dataRole === 'error_type' || /ErrorCode|ErrorCodes|ErrorKind/i.test(exp.name)) &&
           exp.kind !== 'class' &&
           exp.kind !== 'interface'
-        if (!isErrorCodeCatalog) continue
         const values = extractClosedAllowedValuesFromExport(exp)
+        if (!isErrorCodeCatalog) {
+          // Literales válidos de enums/uniones cerradas que NO son de error (ej. estados de dominio,
+          // acciones UI/flujo) no deben marcarse como códigos de error no declarados al citarse en tests.
+          for (const v of values) knownNonErrorIdentifiers.add(v)
+          continue
+        }
         if (values.length >= 2) {
-          sourceSymbols.push(exp.name)
+          sourceSymbolsSet.add(exp.name)
           for (const v of values) codes.add(v)
         }
       }
     }
   }
 
-  return { codes, sourceSymbols, localErrorClassNames, knownNonErrorIdentifiers }
+  return {
+    codes,
+    sourceSymbols: Array.from(sourceSymbolsSet),
+    localErrorClassNames,
+    knownNonErrorIdentifiers,
+  }
 }
 
 function extractReferencedErrorCodes(
@@ -3461,14 +3478,72 @@ export function validateSpecAntiRegression(
     })
   }
 
+  const prevConventionsCount = previousSpec.summary.sharedConventions?.length || 0
+  const nextConventionsCount = candidateSpec.summary.sharedConventions?.length || 0
+  if (prevConventionsCount > 0 && nextConventionsCount === 0) {
+    pushIssue({
+      code: 'SPEC_REGRESSION_DETECTED',
+      severity: 'ERROR',
+      componentId: candidateSpec.componentId,
+      message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento vació summary.sharedConventions[] (antes: ${prevConventionsCount}).`,
+      expected: 'Conservar las convenciones canónicas compartidas del componente',
+      actual: '0 sharedConventions',
+      expectedImpact: 'Los ficheros hermanos y consumidores perderían las convenciones compartidas acordadas.',
+    })
+  }
+
   const prevFilesByKey = new Map<string, SpecFileContract>()
   for (const pf of previousSpec.files) {
     prevFilesByKey.set(normKey(pf.path), pf)
   }
+  const nextFilesByKey = new Map<string, SpecFileContract>()
+  for (const nf of candidateSpec.files) {
+    nextFilesByKey.set(normKey(nf.path), nf)
+  }
+
+  // Protección contra borrado silencioso de ficheros no-test previamente aprobados en Fase 2.1
+  if (previousSpec.files.length >= 2) {
+    const droppedNonTestFiles: string[] = []
+    for (const pf of previousSpec.files) {
+      if (pf.kind === 'test') continue
+      if (!nextFilesByKey.has(normKey(pf.path))) {
+        droppedNonTestFiles.push(pf.path)
+      }
+    }
+    if (droppedNonTestFiles.length > 0) {
+      pushIssue({
+        code: 'SPEC_REGRESSION_DETECTED',
+        severity: 'ERROR',
+        componentId: candidateSpec.componentId,
+        filePath: droppedNonTestFiles[0],
+        message: `Regresión destructiva en "${candidateSpec.componentId}": el reintento eliminó ${droppedNonTestFiles.length} fichero(s) previamente aprobados: [${droppedNonTestFiles.join(', ')}].`,
+        expected: 'Conservar todos los ficheros válidos del contrato previo corrigiendo solo los errores reportados',
+        actual: `Faltan: ${droppedNonTestFiles.join(', ')}`,
+        expectedImpact: 'Rompe imports internos y de consumidores dependientes de esos módulos.',
+      })
+    }
+  }
+
+  // Mapa de símbolos aún importados por ficheros hermanos en el candidato (para detectar pérdida parcial crítica)
+  const siblingImportedSymbolsByTarget = new Map<string, Set<string>>()
+  for (const nf of candidateSpec.files) {
+    for (const imp of nf.imports) {
+      if (imp.sourceType !== 'internal_file') continue
+      const targetKey = normKey(imp.from)
+      let set = siblingImportedSymbolsByTarget.get(targetKey)
+      if (!set) {
+        set = new Set<string>()
+        siblingImportedSymbolsByTarget.set(targetKey, set)
+      }
+      for (const s of imp.symbols) set.add(s.name)
+    }
+  }
+
   for (const nf of candidateSpec.files) {
     if (nf.kind !== 'source' && nf.kind !== 'types' && nf.kind !== 'barrel') continue
     const prevFile = prevFilesByKey.get(normKey(nf.path))
-    if (prevFile && prevFile.exports.length > 0 && nf.exports.length === 0) {
+    if (!prevFile) continue
+    if (prevFile.exports.length > 0 && nf.exports.length === 0) {
       pushIssue({
         code: 'SPEC_REGRESSION_DETECTED',
         severity: 'ERROR',
@@ -3479,6 +3554,54 @@ export function validateSpecAntiRegression(
         actual: '0 exports',
         expectedImpact: 'Rompe contratos consumidos por otros ficheros y pruebas.',
       })
+      continue
+    }
+
+    const nextExportByName = new Map<string, SpecExport>()
+    for (const exp of nf.exports) nextExportByName.set(exp.name, exp)
+    const droppedExports = prevFile.exports
+      .map((e) => e.name)
+      .filter((name) => !nextExportByName.has(name))
+    const siblingRefs = siblingImportedSymbolsByTarget.get(normKey(nf.path))
+    const droppedReferencedExports = droppedExports.filter((name) => siblingRefs?.has(name))
+
+    // Bloquear si elimina exports que siguen siendo importados por ficheros hermanos o si borra >50 % de los exports previos (>=3)
+    if (
+      droppedReferencedExports.length > 0 ||
+      (prevFile.exports.length >= 3 && droppedExports.length > prevFile.exports.length / 2)
+    ) {
+      const highlighted =
+        droppedReferencedExports.length > 0 ? droppedReferencedExports : droppedExports
+      pushIssue({
+        code: 'SPEC_REGRESSION_DETECTED',
+        severity: 'ERROR',
+        componentId: candidateSpec.componentId,
+        filePath: nf.path,
+        message: `Regresión parcial destructiva en "${nf.path}": se perdieron ${droppedExports.length}/${prevFile.exports.length} exports previos ([${highlighted.join(', ')}]).`,
+        expected: 'Conservar los exports públicos existentes al parchear el fichero',
+        actual: `${nf.exports.length} exports (antes: ${prevFile.exports.length})`,
+        expectedImpact: 'Elimina símbolos validados en Fase 2.1 que otros módulos o pruebas consumen.',
+      })
+    }
+
+    // Protección contra borrado de allowedValues[] en exports existentes
+    for (const prevExp of prevFile.exports) {
+      const prevVals = prevExp.allowedValues?.length || 0
+      if (prevVals < 2) continue
+      const nextExp = nextExportByName.get(prevExp.name)
+      if (nextExp && (nextExp.allowedValues?.length || 0) === 0) {
+        pushIssue({
+          code: 'SPEC_REGRESSION_DETECTED',
+          severity: 'ERROR',
+          componentId: candidateSpec.componentId,
+          filePath: nf.path,
+          symbolName: prevExp.name,
+          message: `Regresión destructiva en "${nf.path}": el export "${prevExp.name}" perdió su catálogo allowedValues[] (antes: ${prevVals} valores).`,
+          expected: `Conservar allowedValues[] de "${prevExp.name}"`,
+          actual: '0 allowedValues',
+          expectedImpact: 'Se pierde la validación determinista de valores/códigos permitidos.',
+        })
+      }
     }
   }
 

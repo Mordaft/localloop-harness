@@ -383,6 +383,61 @@ function normalizeRawMethodForReconciler(
  * Ejecuta una operación atómica del reconciliador sobre `workingSpecs` en memoria,
  * validando inmediatamente que la referencia destino sea real y coherente con el DAG.
  */
+/**
+ * Combina conservadoramente un export entrante del reconciliador sobre uno ya aprobado en Fase 2.1
+ * para impedir que una corrección cruzada pierda fields[], methods[], allowedValues[] o semántica previa.
+ */
+function mergeExistingExportConservatively(existing: SpecExport, incoming: SpecExport): SpecExport {
+  const mergedFields = [...(existing.fields || [])]
+  for (const incField of incoming.fields || []) {
+    const fi = mergedFields.findIndex((f) => f.name === incField.name)
+    if (fi >= 0) mergedFields[fi] = incField
+    else mergedFields.push(incField)
+  }
+
+  const mergedMethods = [...(existing.methods || [])]
+  for (const incMethod of incoming.methods || []) {
+    const mi = mergedMethods.findIndex((m) => m.name === incMethod.name)
+    if (mi >= 0) mergedMethods[mi] = incMethod
+    else mergedMethods.push(incMethod)
+  }
+
+  const mergedAllowedValues = Array.from(
+    new Set([...(existing.allowedValues || []), ...(incoming.allowedValues || [])]),
+  )
+
+  const keepExistingFb =
+    Boolean(existing.functionBehavior) &&
+    (!incoming.functionBehavior ||
+      ((existing.functionBehavior?.behaviorSteps?.length || 0) > 0 &&
+        (incoming.functionBehavior.behaviorSteps?.length || 0) === 0))
+
+  return {
+    ...existing,
+    ...incoming,
+    ...(mergedFields.length > 0 ? { fields: mergedFields } : {}),
+    ...(mergedMethods.length > 0 ? { methods: mergedMethods } : {}),
+    ...(mergedAllowedValues.length > 0 ? { allowedValues: mergedAllowedValues } : {}),
+    ...(keepExistingFb
+      ? { functionBehavior: existing.functionBehavior }
+      : incoming.functionBehavior
+        ? { functionBehavior: incoming.functionBehavior }
+        : existing.functionBehavior
+          ? { functionBehavior: existing.functionBehavior }
+          : {}),
+    ...(incoming.storageContract
+      ? { storageContract: incoming.storageContract }
+      : existing.storageContract
+        ? { storageContract: existing.storageContract }
+        : {}),
+    ...(incoming.stateLifecycle
+      ? { stateLifecycle: incoming.stateLifecycle }
+      : existing.stateLifecycle
+        ? { stateLifecycle: existing.stateLifecycle }
+        : {}),
+  }
+}
+
 export function applyReconcilerToolOperation(params: {
   workingSpecs: Record<string, ComponentTechnicalSpec>
   componentsGraph: Record<string, ComponentNode>
@@ -655,12 +710,18 @@ export function applyReconcilerToolOperation(params: {
       }
       const expData: SpecExport = parsedExp.data
       const idx = targetFile.exports.findIndex((e) => e.name === expData.name)
-      if (idx >= 0) targetFile.exports[idx] = expData
-      else targetFile.exports.push(expData)
+      const mergedExisting = idx >= 0
+      if (idx >= 0) {
+        targetFile.exports[idx] = mergeExistingExportConservatively(targetFile.exports[idx], expData)
+      } else {
+        targetFile.exports.push(expData)
+      }
       autoCompleteRedundantSpecFields(targetSpec)
       return {
         ok: true,
-        message: `Export "${expData.name}" (${expData.kind}) registrado en "${targetFile.path}" (${targetCompId}).`,
+        message: mergedExisting
+          ? `Export "${expData.name}" (${expData.kind}) actualizado con merge conservador en "${targetFile.path}" (${targetCompId}).`
+          : `Export "${expData.name}" (${expData.kind}) registrado en "${targetFile.path}" (${targetCompId}).`,
         mutatedComponentIds: [targetCompId],
       }
     }
@@ -952,7 +1013,8 @@ export async function reconcileCoherenceIssuesWithSubagent(params: {
   const systemPrompt =
     'Eres un Sub-Agente Reconciliador de Contratos JSON (Fase 2.2 de LocalLoop). ' +
     'Tu especialidad es cruzar definiciones JSON entre componentes proveedores y consumidores para resolver errores exactos de imports, rutas, símbolos equivalentes y exports/métodos faltantes mediante parches atómicos mínimos. ' +
-    'NUNCA inventes rutas inexistentes ni escribas código fuente ejecutable. Usa exclusivamente las herramientas de parche atómico y cierra con finish_reconciliation.'
+    'NO existen herramientas de lectura ni búsqueda en disco (fs_read_file, fs_list_dir, engram_search, web_guidance ni MCP): toda la superficie real de proveedores y consumidores ya está cargada en este prompt. ' +
+    'NUNCA inventes rutas inexistentes, NO elimines definiciones válidas previas ni escribas código fuente ejecutable. Usa exclusivamente las 4 herramientas de parche atómico y cierra con finish_reconciliation.'
 
   for (const compId of orderedAffectedIds.slice(0, maxComponentsPerPass)) {
     const compBlockingErrors = currentValidation.issues.filter(
@@ -1014,7 +1076,7 @@ export async function reconcileCoherenceIssuesWithSubagent(params: {
           tools: reconcilerTools,
           includeRoleMcp: false,
           stableToolCatalog: false,
-          maxToolIterations: 8,
+          maxToolIterations: 24,
           acceptedTerminalToolNames: [FINISH_RECONCILIATION_TOOL_NAME],
           customToolHandler: async (toolName, args) => {
             if (toolName === FINISH_RECONCILIATION_TOOL_NAME) {
