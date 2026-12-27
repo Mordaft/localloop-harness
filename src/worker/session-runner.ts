@@ -208,16 +208,31 @@ export function resolveStalledSdlcRecovery(
   const repairCounts = { ...((storedValues.componentRepairCounts || {}) as Record<string, number>) }
   let hasUnimplementedComponents = false
 
+  const specArtifacts = (storedValues.technicalSpecArtifacts || {}) as Record<
+    string,
+    { specFilePath?: string } | undefined
+  >
+
   for (const [id, comp] of Object.entries(rawGraph)) {
     const copy = { ...comp, dependsOn: [...(comp.dependsOn || [])] }
+    const hasApprovedDesign =
+      Boolean(storedValues.phase2DesignApproved) &&
+      (Boolean(copy.specFilePath) || Boolean(specArtifacts[id]?.specFilePath))
     if (copy.status === 'DESIGN_PENDING_APPROVAL' || copy.status === 'DESIGN_APPROVED') {
       // Conservar especificaciones ya persistidas o aprobadas por el nodo de coordinación
       repairCounts[id] = 0
     } else if (
-      (copy.status === 'IN_BUILD' || copy.status === 'IN_DEVELOPMENT' || copy.status === 'UNIT_TESTING') &&
-      Boolean(copy.specFilePath) &&
-      Boolean(storedValues.phase2DesignApproved)
+      hasApprovedDesign &&
+      (copy.status === 'IN_BUILD' ||
+        copy.status === 'IN_DEVELOPMENT' ||
+        copy.status === 'UNIT_TESTING' ||
+        copy.status === 'FAILED' ||
+        copy.status === 'IN_DESIGN' ||
+        copy.status === 'READY')
     ) {
+      // Cuando Fase 2.2 ya aprobó los contratos (`phase2DesignApproved === true`), recuperar
+      // componentes pendientes/fallidos directamente a Fase 2.3 sin regenerar sus `.spec.json`
+      // (tanto Fase 2.2 como Fase 5 ponen explícitamente `phase2DesignApproved = false` al pedir rediseño).
       copy.status = 'DESIGN_APPROVED'
       repairCounts[id] = 0
     } else if (

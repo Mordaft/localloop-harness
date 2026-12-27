@@ -1456,6 +1456,100 @@ export function validateComponentSpecLevel1(
     }
   }
 
+  // 3d. Coherencia determinista (100 % agnóstica) entre `summary.sharedConventions[]`, literales
+  //     fijos en `fields[].type` y rangos declarados en `businessConstants[]`:
+  //     - Evita contradicciones internas como `TableDefinition.unit: 'wu'` frente a `sharedConventions: ['px']`
+  //     - Evita contradicciones de escala como `sharedConventions: 0..1` frente a `businessConstants: 0..100`
+  const componentConventions = spec.summary?.sharedConventions || []
+  if (componentConventions.length > 0) {
+    const tokenizeTopic = (text: string): Set<string> =>
+      new Set(
+        text
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9]+/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 4 && !['para', 'como', 'este', 'esta', 'todo', 'toda', 'solo', 'siempre', 'nunca', 'valor', 'valores', 'campo', 'tipo', 'with', 'from', 'that', 'this', 'must', 'only'].includes(w)),
+      )
+    const hasTopicOverlap = (a: Set<string>, b: Set<string>): boolean => {
+      for (const w of a) {
+        if (b.has(w)) return true
+        // Coincidencia por raíz común de 5+ caracteres (p. ej. unidad/unit, volumen/volume)
+        if (w.length >= 5) {
+          const stem = w.slice(0, 4)
+          for (const bw of b) {
+            if (bw.length >= 4 && bw.startsWith(stem)) return true
+          }
+        }
+      }
+      return false
+    }
+
+    for (const conv of componentConventions) {
+      const convTopic = tokenizeTopic(`${conv.name} ${conv.rule}`)
+      const canonicalVals = (conv.canonicalValues || []).map((v) => v.trim()).filter(Boolean)
+
+      // (a) Convención de valor literal único (p. ej. unidad canónica = ['px']) frente a `field.type: "'wu'"`
+      if (canonicalVals.length === 1 && !/^\d+(?:\.\d+)?$/.test(canonicalVals[0])) {
+        const expectedLit = canonicalVals[0]
+        for (const file of spec.files) {
+          if (file.kind === 'test') continue
+          for (const exp of file.exports) {
+            for (const field of exp.fields || []) {
+              const singleLitMatch = field.type.trim().match(/^['"]([A-Za-z0-9._:-]{1,32})['"]$/)
+              if (!singleLitMatch?.[1]) continue
+              const fieldLit = singleLitMatch[1]
+              if (fieldLit === expectedLit) continue
+              const fieldTopic = tokenizeTopic(`${field.name} ${field.description || ''} ${exp.name}`)
+              if (hasTopicOverlap(convTopic, fieldTopic)) {
+                pushIssue({
+                  code: 'INCONSISTENT_SHARED_CONVENTION',
+                  severity: 'ERROR',
+                  componentId: spec.componentId,
+                  filePath: file.path,
+                  symbolName: `${exp.name}.${field.name}`,
+                  message: `Contradicción interna en "${file.path}": el campo "${exp.name}.${field.name}" fija el literal '${fieldLit}', pero la convención compartida "${conv.name}" exige el valor canónico '${expectedLit}'.`,
+                  expected: `Referenciar la constante/tipo canónico o usar literalmente '${expectedLit}'`,
+                  actual: `'${fieldLit}'`,
+                  expectedImpact: 'Provoca errores de compilación (comparación de literales disjuntos) o fallos en cascada en tiempo de ejecución.',
+                })
+              }
+            }
+          }
+        }
+      }
+
+      // (b) Contradicción de escala normalizada 0..1 frente a porcentajes 0..100 en businessConstants[]
+      const convTextLower = `${conv.name} ${conv.rule}`.toLowerCase()
+      const convDeclaresUnitInterval =
+        (canonicalVals.includes('0') && canonicalVals.includes('1') && !canonicalVals.includes('100')) ||
+        /\b(?:0\s*(?:a|\.\.|-)\s*1\b|\[0\s*,\s*1\]|normalizad[ao]\s+de\s+0\s+a\s+1)/i.test(convTextLower)
+      if (convDeclaresUnitInterval) {
+        for (const file of spec.files) {
+          for (const bc of file.businessConstants || []) {
+            const bcText = `${bc.name} ${bc.valueOrRule} ${bc.purpose || ''}`
+            const bcTopic = tokenizeTopic(bcText)
+            const bcDeclaresPercentScale = /\b0\s*(?:\.\.|a|-)\s*100\b/.test(bc.valueOrRule)
+            if (bcDeclaresPercentScale && hasTopicOverlap(convTopic, bcTopic)) {
+              pushIssue({
+                code: 'INCONSISTENT_SHARED_CONVENTION',
+                severity: 'ERROR',
+                componentId: spec.componentId,
+                filePath: file.path,
+                symbolName: bc.name,
+                message: `Contradicción de escala en "${file.path}": businessConstant "${bc.name}" declara "${bc.valueOrRule}" (0..100), pero la convención compartida "${conv.name}" exige escala normalizada 0..1.`,
+                expected: 'Alinear la escala numérica entre sharedConventions[] y businessConstants[]',
+                actual: bc.valueOrRule,
+                expectedImpact: 'Provoca desajustes entre valores por defecto, clamping del servicio y aserciones de pruebas.',
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+
   // 4. Detección de ciclos intra-componente
   const intraAdj = new Map<string, string[]>()
   for (const file of spec.files) {

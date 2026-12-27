@@ -1448,7 +1448,8 @@ export function findConsumerImportedSymbols(
   const normTargetLower = normTarget.toLowerCase()
   const results: Array<{ consumerPath: string; symbols: string[] }> = []
 
-  const importRe = /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"](\.\.?\/[^'"]+)['"]/gm
+  // Nunca cruzar `;` ni comillas (`'`/`"`) de sentencias import anteriores (p. ej. `import { describe, it, expect } from 'vitest'`)
+  const importRe = /^\s*import\s+(?:type\s+)?([^;'"]*?)\s+from\s+['"](\.\.?\/[^'"]+)['"]/gm
   for (const pf of projectFiles) {
     if (!pf?.path || !pf.content) continue
     const normConsumer = normalizePosixDir(pf.path)
@@ -1460,6 +1461,7 @@ export function findConsumerImportedSymbols(
     importRe.lastIndex = 0
     while ((m = importRe.exec(pf.content)) !== null) {
       const clause = (m[1] || '').trim()
+      if (/\bfrom\b/.test(clause)) continue
       const spec = (m[2] || '').trim()
       const resolved = normalizePosixDir(resolveRelativePathFromFile(normConsumer, spec))
       const resolvedNoExt = resolved.replace(/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i, '').toLowerCase()
@@ -1558,6 +1560,7 @@ function buildSubagentPrompts(params: {
 - Respeta literalmente los nombres de tipos, constantes, propiedades, funciones, rutas de importación y valores exportados en [FIRMAS REALES EXPORTADAS Y CÓDIGO DE FICHEROS DEPENDIENTES YA GENERADOS]. NUNCA inventes propiedades, acciones, firmas ni enums inexistentes.
 - Implementa con fidelidad absoluta el contrato v2.0 del fichero: roles de datos (\`dataRole\`), \`storageContract\`, \`stateLifecycle\`, pasos ordenados (\`behaviorSteps\`), \`validations\`, \`failureModes\` exactos (mecanismo y tipo/código de error), \`sideEffects\`, \`mappingRules\` y \`collaboratorCalls\`.
 - Higiene estricta de declaraciones y dependencias: importa y declara ÚNICAMENTE símbolos (imports, variables locales, propiedades privadas o helpers internos) que realmente se lean o invoquen en el fichero. Si una firma, interfaz o callback exige un parámetro que no se utiliza en el cuerpo, aplica el mecanismo idiomático de descarte/ignorado del lenguaje objetivo.
+- En ficheros de pruebas unitarias, NUNCA escribas helpers de respaldo que simulen o fabriquen una excepción/resultado exitoso si la llamada real al código bajo prueba no lanzó el error o no cumplió la aserción; toda aserción debe validar exclusivamente el comportamiento real del código importado.
 - Si se indica entorno Node puro para tests (sin jsdom/happy-dom), NO uses \`document\`, \`window\` ni \`DOMParser\` fuera de bloques \`describe.skipIf(typeof document === "undefined")\`; verifica el HTML mediante aserciones sobre la cadena.`,
     rulesBlock,
     lessonsBlock,
@@ -3557,16 +3560,20 @@ export class ComponentSubagentPool {
       scopeSuffix: string,
       messages: ChatMessage[],
       promptCacheKey: string,
-    ) =>
-      streamChatCompletion({
+      profileOverride: LlmModelProfile = 'coding',
+    ) => {
+      const effectiveGate =
+        profileOverride === 'coding' ? gate : getConcurrencyGateForProfile(profileOverride)
+      return streamChatCompletion({
         scopeId: `subagent_${record.jobId}_${kind}${scopeSuffix}`,
-        modelProfile: 'coding',
+        modelProfile: profileOverride,
         promptCacheKey,
         messages,
-        concurrencyGate: gate,
+        concurrencyGate: effectiveGate,
         requestTimeoutMs,
         signal: this.enrichment.signal,
       })
+    }
 
     let activePrompts = initialPrompts
     let streamRes
@@ -3767,19 +3774,36 @@ export class ComponentSubagentPool {
         })
       }
 
-      const contractAudit = await auditGeneratedFileContractWithLlm({
-        jobId: record.jobId,
-        filePath: targetPath,
-        fileKind: effectiveFileKind,
-        mode: record.mode,
-        content: cand.content,
-        exportsToDefine: effectiveExportsToDefine,
-        consumedContracts: effectiveConsumedContracts,
-        resolvedDependencies: auditDependencies,
-        allowedExternalPackages: effectiveAllowedExternalPackages,
-        modelProfile: auditModelProfile,
-        signal: this.enrichment.signal,
-      })
+      // En `mode: 'fix'` sobre un fichero existente (ya auditado en `create`), omitir la re-auditoría
+      // semántica LLM completa (salvo override de test): el guardrail estático (anti-borrado de exports,
+      // imports, test_target_symbols, sintaxis) + `checkCommand` / `vitest` reales validan la corrección
+      // quirúrgica sin provocar rondas redundantes de 15–25 min en ficheros largos.
+      const skipRedundantFixAudit =
+        record.mode === 'fix' && Boolean(existingContent?.trim()) && !customContractAuditor
+      const contractAudit: SubagentContractAuditResult = skipRedundantFixAudit
+        ? {
+            verdict: 'PASS',
+            missingOrDriftedExports: [],
+            invalidInternalImports: [],
+            disallowedExternalPackages: [],
+            missingValidationsOrFailureModes: [],
+            issues: [],
+            auditedBy: 'skipped',
+            summary: 'Auditoría semántica LLM omitida en mode="fix" sobre fichero ya auditado (validado por guardrails estáticos + checkCommand).',
+          }
+        : await auditGeneratedFileContractWithLlm({
+            jobId: record.jobId,
+            filePath: targetPath,
+            fileKind: effectiveFileKind,
+            mode: record.mode,
+            content: cand.content,
+            exportsToDefine: effectiveExportsToDefine,
+            consumedContracts: effectiveConsumedContracts,
+            resolvedDependencies: auditDependencies,
+            allowedExternalPackages: effectiveAllowedExternalPackages,
+            modelProfile: auditModelProfile,
+            signal: this.enrichment.signal,
+          })
 
       const combinedIssues = Array.from(new Set([...staticVal.issues, ...contractAudit.issues]))
       return {
@@ -3840,17 +3864,27 @@ export class ComponentSubagentPool {
       ].join('\n')
 
       try {
+        // Escalado progresivo:
+        // - Pasada 1 + self_repair_1 -> `coding` (rápido y paralelo, p. ej. enableThinking: false, concurrencia 3),
+        //   resolviendo la mayoría de errores directos en ~30–60 s sin perder paralelismo.
+        // - self_repair_2 (solo si persiste el fallo) -> `primary` (enableThinking: true) para casos borde complejos,
+        //   salvo si el fallo anterior fue agotamiento de reasoning sin emitir código.
+        const repairModelProfile: LlmModelProfile =
+          repairAttempt >= MAX_SELF_REPAIR_ATTEMPTS && !(!candidate && streamRes.reasoningChars > 0)
+            ? 'primary'
+            : 'coding'
         const repairRes = await invokeOnce(
           `_self_repair_${repairAttempt}`,
           [
             { role: 'system', content: activePrompts.systemPrompt },
             { role: 'user', content: activePrompts.userPrompt },
             ...(candidate?.content
-              ? [{ role: 'assistant' as const, content: `<<<FILE:${targetPath}>>>\n${truncateForSubagentBudget(candidate.content, 10000)}\n<<<END_FILE>>>` }]
+              ? [{ role: 'assistant' as const, content: `<<<FILE:${targetPath}>>>\n${truncateForSubagentBudget(candidate.content, 36000)}\n<<<END_FILE>>>` }]
               : []),
             { role: 'user', content: repairPrompt },
           ],
           activePrompts.promptCacheKey,
+          repairModelProfile,
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
         if (repairedCandidate) {

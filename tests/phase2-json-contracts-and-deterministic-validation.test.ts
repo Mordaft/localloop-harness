@@ -2457,6 +2457,87 @@ async function runTests(): Promise<void> {
     console.log('✓ 13. Regresión Prueba 42: exclusión de enums no-error en UNDECLARED_ERROR_CODE y anti-regresión parcial verificados.')
   }
 
+  // ---------------------------------------------------------------------------
+  // 14. Coherencia determinista de sharedConventions (INCONSISTENT_SHARED_CONVENTION):
+  //     detecta contradicción literal ('wu' vs 'px') y contradicción de escala (0..1 vs 0..100)
+  // ---------------------------------------------------------------------------
+  {
+    const contradictorySpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Coherence',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Verificar coherencia de convenciones compartidas',
+        approachName: 'Contrato único',
+        invariants: ['Unidad única y escala normalizada'],
+        sharedConventions: [
+          {
+            name: 'Unidad de mundo canónica',
+            rule: 'Toda medida se expresa en la unidad canónica WORLD_UNIT.',
+            canonicalValues: ['px'],
+          },
+          {
+            name: 'Unidad de volumen',
+            rule: 'masterVolume y effectsVolume se expresan en escala lineal normalizada de 0 a 1; nunca en porcentajes.',
+            canonicalValues: ['0', '1'],
+          },
+        ],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/coherence/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos base',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'TableDefinition',
+              kind: 'interface',
+              dataRole: 'value_object',
+              signature: "interface TableDefinition { unit: 'wu' }",
+              description: 'Definición de mesa',
+              fields: [
+                {
+                  name: 'unit',
+                  type: "'wu'",
+                  required: true,
+                  description: 'Etiqueta de unidad canónica del tablero',
+                },
+              ],
+            },
+          ],
+          businessConstants: [
+            {
+              name: 'VOLUME_MIN / VOLUME_MAX',
+              valueOrRule: '0..100 (enteros)',
+              purpose: 'Rango permitido de volumen general',
+            },
+          ],
+        },
+      ],
+    }
+
+    const cohIssues = validateComponentSpecLevel1(contradictorySpec, { projectRootDir: 'demo-app' })
+    const sharedContradictions = cohIssues.filter((i) => i.code === 'INCONSISTENT_SHARED_CONVENTION')
+    assert.equal(
+      sharedContradictions.some((i) => i.symbolName === 'TableDefinition.unit' && i.actual === "'wu'"),
+      true,
+      'Debe detectar contradicción de literal fijo ("wu" vs "px") en fields[].type frente a sharedConventions',
+    )
+    assert.equal(
+      sharedContradictions.some((i) => i.symbolName === 'VOLUME_MIN / VOLUME_MAX'),
+      true,
+      'Debe detectar contradicción de escala (0..100 vs 0..1) en businessConstants frente a sharedConventions',
+    )
+    console.log('✓ 14. INCONSISTENT_SHARED_CONVENTION detecta contradicciones literales ("wu" vs "px") y de escala (0..1 vs 0..100).')
+  }
+
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
 }
 

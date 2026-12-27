@@ -22,6 +22,7 @@ import {
   auditGeneratedFileContractWithLlm,
   buildCompactCodingRulesBlock,
   buildCompactContractAuditPayload,
+  findConsumerImportedSymbols,
 } from '../src/agent/sdlc/execution/subagent-file-worker'
 import {
   compilePartialFileSpecJson,
@@ -1683,6 +1684,157 @@ async function runTests() {
       },
     })
     assert.equal(presentTargetPy.ok, true, 'Debe pasar cuando el símbolo objetivo sí se ejercita en Python')
+  }
+
+  // 12. Regresión Prueba 42 Fase 2.3:
+  //     (a) findConsumerImportedSymbols NO debe contaminar con imports externos previos (`describe, it, expect` de vitest)
+  //     (b) self_repair escala automáticamente a perfil `primary` cuando `codingModel` usa `enableThinking: false`
+  {
+    const refs = findConsumerImportedSymbols('kawaii/src/table-geometry/table-presets.ts', [
+      {
+        path: 'kawaii/tests/table-geometry/table-presets.test.ts',
+        content: [
+          "import { describe, it, expect } from 'vitest';",
+          "import {",
+          "  resolveTablePreset,",
+          "  validateTableDefinition,",
+          "  type TablePresetId,",
+          "} from '../../src/table-geometry/table-presets';",
+        ].join('\n'),
+      },
+      {
+        path: 'kawaii/src/table-geometry/index.ts',
+        content: [
+          "import 'side-effect-pkg';",
+          "import defaultPreset, { TABLE_PRESETS as PRESETS } from './table-presets.ts';",
+        ].join('\n'),
+      },
+    ])
+    const allSyms = refs.flatMap((r) => r.symbols)
+    assert.equal(allSyms.includes('describe'), false, 'NO debe atribuir describe de vitest al fichero fuente')
+    assert.equal(allSyms.includes('it'), false, 'NO debe atribuir it de vitest al fichero fuente')
+    assert.equal(allSyms.includes('expect'), false, 'NO debe atribuir expect de vitest al fichero fuente')
+    assert.ok(allSyms.includes('resolveTablePreset'), 'Debe extraer resolveTablePreset del import multilínea')
+    assert.ok(allSyms.includes('validateTableDefinition'), 'Debe extraer validateTableDefinition')
+    assert.ok(allSyms.includes('TablePresetId'), 'Debe extraer TablePresetId (type import)')
+    assert.ok(allSyms.includes('default'), 'Debe extraer default import')
+    assert.ok(allSyms.includes('TABLE_PRESETS'), 'Debe extraer nombre original antes de alias')
+
+    // 12b. Verificar escalado progresivo de self_repair:
+    //      Pasada 1 = `coding`, self_repair_1 = `coding` (rápido y paralelo), self_repair_2 = `primary` (thinking)
+    clearVirtualFiles()
+    setSubagentRunnerOverride(null)
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://primary.local/v1',
+      model: 'primary-thinking-model',
+      enableThinking: true,
+      maxConcurrency: 1,
+      codingModel: {
+        enabled: true,
+        baseUrl: 'http://coding.local/v1',
+        model: 'coding-fast-model',
+        enableThinking: false,
+        temperature: 0.2,
+        maxConcurrency: 3,
+      },
+    })
+    resetProfileConcurrencyGates()
+
+    const calledUrls: string[] = []
+    const origFetch12 = globalThis.fetch
+    let callIdx = 0
+    globalThis.fetch = (async (url: RequestInfo | URL, _init?: RequestInit) => {
+      callIdx++
+      calledUrls.push(String(url))
+      // Llamada 1 (coding): código roto -> dispara self_repair_1
+      // Llamada 2 (coding, self_repair_1): sigue roto -> dispara self_repair_2
+      // Llamada 3 (primary, self_repair_2): código válido
+      const content =
+        callIdx <= 2
+          ? "<<<FILE:demo/src/math.ts>>>\nimport { ghost } from './does-not-exist.ts'\nexport function add(a: number, b: number): number { return a + b + ghost }\n<<<END_FILE>>>"
+          : '<<<FILE:demo/src/math.ts>>>\nexport function add(a: number, b: number): number { return a + b }\n<<<END_FILE>>>'
+      const sse =
+        `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+        'data: [DONE]\n\n'
+      return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as typeof fetch
+
+    try {
+      const pool12 = new ComponentSubagentPool('Demo.Math', {
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+        enrichment: { projectRootDir: 'demo' },
+      })
+      pool12.enqueue({
+        id_componente: 'Demo.Math',
+        ruta_fichero: 'demo/src/math.ts',
+        especificacion_tecnica: 'Exportar add(a: number, b: number): number',
+      })
+      const drained12 = await pool12.drainAndCollectFiles()
+      assert.equal(drained12.failedJobs.length, 0, 'Debe reparar y completar sin errores')
+      assert.equal(calledUrls.length >= 3, true, 'Debe haber ejecutado pasada 1 + self_repair_1 + self_repair_2')
+      assert.ok(
+        calledUrls[0].startsWith('http://coding.local/'),
+        `La generación inicial debe usar perfil coding (obtenido: ${calledUrls[0]})`,
+      )
+      assert.ok(
+        calledUrls[1].startsWith('http://coding.local/'),
+        `self_repair_1 debe mantenerse en perfil coding rápido (obtenido: ${calledUrls[1]})`,
+      )
+      assert.ok(
+        calledUrls[2].startsWith('http://primary.local/'),
+        `self_repair_2 debe escalar a perfil primary con enableThinking (obtenido: ${calledUrls[2]})`,
+      )
+
+      // 12c. En mode='fix' sobre un fichero existente en disco, omitir re-auditoría semántica LLM redundante
+      const fixCalls: string[] = []
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const body = String(init?.body || '')
+        fixCalls.push(`${String(url)}::${body.includes('audit_generated_file_contract') ? 'AUDIT' : 'GEN'}`)
+        const content = '<<<FILE:demo/src/math.ts>>>\nexport function add(a: number, b: number): number { return a + b }\n<<<END_FILE>>>'
+        const sse =
+          `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+          'data: [DONE]\n\n'
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }) as typeof fetch
+
+      const pool12Fix = new ComponentSubagentPool('Demo.Math', {
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+        enrichment: { projectRootDir: 'demo', defaultMode: 'fix' },
+      })
+      pool12Fix.enqueue({
+        id_componente: 'Demo.Math',
+        mode: 'fix',
+        ruta_fichero: 'demo/src/math.ts',
+        especificacion_tecnica: 'Corregir error de compilación en add',
+        exports_to_define: [
+          {
+            name: 'add',
+            kind: 'function',
+            signature: 'export function add(a: number, b: number): number',
+            dataRole: 'service_or_logic',
+          },
+        ],
+      })
+      const drainedFix = await pool12Fix.drainAndCollectFiles()
+      assert.equal(drainedFix.failedJobs.length, 0, 'mode=fix debe completarse sin errores')
+      assert.equal(
+        fixCalls.some((c) => c.endsWith('::AUDIT')),
+        false,
+        `mode=fix sobre fichero ya existente NO debe relanzar auditoría semántica LLM (llamadas: ${fixCalls.join(', ')})`,
+      )
+    } finally {
+      globalThis.fetch = origFetch12
+      setWorkerLlmConfig(defaultLlmConfig)
+      resetProfileConcurrencyGates()
+      clearVirtualFiles()
+    }
   }
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')

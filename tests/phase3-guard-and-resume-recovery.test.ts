@@ -385,6 +385,73 @@ async function runTests() {
   assert.notEqual(phasesUi[3].status, 'completed', 'Fase 3 no puede estar completed si faltan componentes')
   assert.notEqual(phasesUi[4].status, 'completed', 'Fase 4 no puede estar completed si faltan componentes')
 
+  // 7. Regresión Prueba 42: si Fase 2.2 ya aprobó los contratos (`phase2DesignApproved: true`) y
+  //    los componentes tienen `specFilePath`, `FAILED` / `IN_DESIGN` / `READY` / `IN_BUILD` deben
+  //    recuperarse directamente a `DESIGN_APPROVED` (Fase 2.3) sin relanzar Fase 2.1 desde cero.
+  const approvedPausedState = {
+    ...makeIncompleteGraphState(),
+    phase2DesignApproved: true,
+    componentsGraph: {
+      'Kawaii.TableGeometry': {
+        id: 'Kawaii.TableGeometry',
+        name: 'TableGeometry',
+        description: 'Geometría',
+        dependsOn: [],
+        status: 'FAILED',
+        specFilePath: '.localloop/kawaii/doc/fase-2-diseno-tecnico/Kawaii.TableGeometry.spec.json',
+      },
+      'Kawaii.AppSettings': {
+        id: 'Kawaii.AppSettings',
+        name: 'AppSettings',
+        description: 'Ajustes',
+        dependsOn: [],
+        status: 'IN_DESIGN',
+        specFilePath: '.localloop/kawaii/doc/fase-2-diseno-tecnico/Kawaii.AppSettings.spec.json',
+      },
+      'Kawaii.Typography': {
+        id: 'Kawaii.Typography',
+        name: 'Typography',
+        description: 'Tipografía',
+        dependsOn: [],
+        status: 'READY',
+        specFilePath: '.localloop/kawaii/doc/fase-2-diseno-tecnico/Kawaii.Typography.spec.json',
+      },
+      'Kawaii.Done': {
+        id: 'Kawaii.Done',
+        name: 'Done',
+        description: 'Ya verificado',
+        dependsOn: [],
+        status: 'VERIFIED',
+        specFilePath: '.localloop/kawaii/doc/fase-2-diseno-tecnico/Kawaii.Done.spec.json',
+      },
+    },
+  }
+  const approvedRecovery = resolveStalledSdlcRecovery(
+    approvedPausedState as unknown as Record<string, any>,
+    '2_TECHNICAL_DESIGN_GATE',
+    { sessionId: 303, threadId: 'thread-approved-p23' },
+  )
+  assert.equal(
+    approvedRecovery.patch.componentsGraph['Kawaii.TableGeometry'].status,
+    'DESIGN_APPROVED',
+    'FAILED con spec aprobado debe volver directamente a DESIGN_APPROVED (Fase 2.3)',
+  )
+  assert.equal(
+    approvedRecovery.patch.componentsGraph['Kawaii.AppSettings'].status,
+    'DESIGN_APPROVED',
+    'IN_DESIGN accidental tras pausa con phase2DesignApproved=true debe volver a DESIGN_APPROVED',
+  )
+  assert.equal(
+    approvedRecovery.patch.componentsGraph['Kawaii.Typography'].status,
+    'DESIGN_APPROVED',
+    'READY con spec aprobado y phase2DesignApproved=true debe volver a DESIGN_APPROVED',
+  )
+  assert.equal(
+    approvedRecovery.patch.componentsGraph['Kawaii.Done'].status,
+    'VERIFIED',
+    'VERIFIED debe conservarse intacto',
+  )
+
   console.log('✅ phase3-guard-and-resume-recovery.test.ts PASSED')
 }
 
