@@ -45,6 +45,7 @@ import {
 } from '../execution/subagent-file-worker'
 import {
   PHASE1_PLAN_JSON_RELATIVE_PATH,
+  applyFixSpecPatchesToComponentSpec,
   autoCompleteRedundantSpecFields,
   autoCorrectTestToCodeSpecPaths,
   autoRelocateMovedExportImports,
@@ -3497,12 +3498,34 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
   // =========================================================================
   // CAMINO CANÓNICO (0 LLM ORQUESTADOR): Despacho 100% determinista desde `.spec.json`
   // =========================================================================
-  if (loadedSpec.specJson && !isCrossComponentRemediation) {
+  const effectiveSpecJson =
+    loadedSpec.specJson && loadedFixSpec?.fixSpecJson
+      ? applyFixSpecPatchesToComponentSpec(loadedSpec.specJson, loadedFixSpec.fixSpecJson)
+      : loadedSpec.specJson
+
+  if (effectiveSpecJson && !isCrossComponentRemediation) {
     trace(
       `[SDLCGraph] Fase 2.3 (100% Determinista desde ${specFilePath}): compilando [file].partial.spec.json y despachando sub-agentes para ${compId}...`,
     )
+    if (
+      isPhase5Remediation &&
+      loadedFixSpec?.fixSpecJson &&
+      loadedFixSpec.fixSpecJson.filePatches.some(
+        (p) =>
+          (p.updatedExports && p.updatedExports.length > 0) ||
+          (p.updatedImports && p.updatedImports.length > 0) ||
+          (p.addedTestCases && p.addedTestCases.length > 0),
+      )
+    ) {
+      try {
+        await writeWorkspaceFileDirect(specFilePath, JSON.stringify(effectiveSpecJson, null, 2))
+      } catch (specUpdateErr) {
+        trace(`[SDLCGraph] Aviso sincronizando parches de fixSpec en ${specFilePath}: ${specUpdateErr}`)
+      }
+    }
+
     const allSpecsByComponent: Record<string, ComponentTechnicalSpec> = {
-      [compId]: loadedSpec.specJson,
+      [compId]: effectiveSpecJson,
     }
     for (const [otherId, otherComp] of Object.entries(state.componentsGraph || {})) {
       if (otherId === compId) continue
@@ -3512,27 +3535,85 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       }
     }
 
-    const sortedFiles = topologicalSortSpecFiles(loadedSpec.specJson.files)
+    const sortedFiles = topologicalSortSpecFiles(effectiveSpecJson.files)
+    const combinedRemediationTargets = isPhase5Remediation
+      ? Array.from(
+          new Set(
+            [
+              ...(phase5RemediationTask?.targetFiles || []),
+              ...(loadedFixSpec?.fixSpecJson?.targetFiles || []),
+              ...(loadedFixSpec?.fixSpecJson?.filePatches || []).map((p) => p.filePath),
+            ]
+              .map((f) => normalizePosixDir(f))
+              .filter(Boolean),
+          ),
+        )
+      : []
+
+    // En remediación quirúrgica de Fase 5, verificar también qué ficheros del contrato aún no existen
+    // en disco/estado (p. ej. porque una iteración previa falló a mitad de componente) para crearlos
+    // automáticamente en `mode: 'create'` y no dejar huecos (`index.ts`, tests o módulos sin generar).
+    const existingCompFileKeys = new Set(
+      (comp.files || [])
+        .filter((cf) => Boolean(cf.content && cf.content.trim()))
+        .map((cf) => normalizePosixDir(cf.path).toLowerCase()),
+    )
+    const missingOnDiskKeys = new Set<string>()
+    if (isPhase5Remediation) {
+      // Paso 1: detectar siempre ficheros de producción (no-test) ausentes en disco/estado
+      // (p. ej. módulos o `index.ts` que nunca llegaron a generarse al fallar una pasada previa).
+      const missingNonTestKeys = new Set<string>()
+      for (const f of sortedFiles) {
+        if (f.kind === 'test') continue
+        const key = normalizePosixDir(f.path).toLowerCase()
+        if (existingCompFileKeys.has(key)) continue
+        const diskContent = await readWorkspaceFileSafe(f.path)
+        if (!diskContent) {
+          missingNonTestKeys.add(key)
+          missingOnDiskKeys.add(key)
+        }
+      }
+      // Paso 2: incluir también ficheros de test ausentes cuyo SUT tampoco existía aún en disco
+      // (o que estén explícitamente incluidos en `combinedRemediationTargets`).
+      const explicitTargetSet = new Set(combinedRemediationTargets.map((f) => f.toLowerCase()))
+      for (const f of sortedFiles) {
+        if (f.kind !== 'test') continue
+        const key = normalizePosixDir(f.path).toLowerCase()
+        const sutKey = f.sutPath ? normalizePosixDir(f.sutPath).toLowerCase() : ''
+        if (!explicitTargetSet.has(key) && (!sutKey || !missingNonTestKeys.has(sutKey))) {
+          continue
+        }
+        if (existingCompFileKeys.has(key)) continue
+        const diskContent = await readWorkspaceFileSafe(f.path)
+        if (!diskContent) {
+          missingOnDiskKeys.add(key)
+        }
+      }
+    }
+
     const targetFilesFilter =
-      isPhase5Remediation && phase5RemediationTask?.targetFiles?.length
-        ? new Set(phase5RemediationTask.targetFiles.map((f) => f.replace(/\\/g, '/').toLowerCase()))
+      isPhase5Remediation && (combinedRemediationTargets.length > 0 || missingOnDiskKeys.size > 0)
+        ? new Set([
+            ...combinedRemediationTargets.map((f) => f.toLowerCase()),
+            ...Array.from(missingOnDiskKeys),
+          ])
         : null
 
     const filesToBuild = targetFilesFilter
-      ? sortedFiles.filter((f) => targetFilesFilter.has(f.path.replace(/\\/g, '/').toLowerCase()))
+      ? sortedFiles.filter((f) => targetFilesFilter.has(normalizePosixDir(f.path).toLowerCase()))
       : sortedFiles
 
     // En remediación Fase 5, añadir cualquier fichero objetivo que no figurara en specJson.files
-    if (isPhase5Remediation && phase5RemediationTask?.targetFiles?.length) {
-      const coveredLower = new Set(filesToBuild.map((f) => f.path.replace(/\\/g, '/').toLowerCase()))
-      for (const tf of phase5RemediationTask.targetFiles) {
-        if (!coveredLower.has(tf.replace(/\\/g, '/').toLowerCase())) {
+    if (isPhase5Remediation && combinedRemediationTargets.length > 0) {
+      const coveredLower = new Set(filesToBuild.map((f) => normalizePosixDir(f.path).toLowerCase()))
+      for (const tf of combinedRemediationTargets) {
+        if (!coveredLower.has(tf.toLowerCase())) {
           const isTest = isTestFilePath(tf, testDir)
           filesToBuild.push({
             path: tf,
             kind: isTest ? 'test' : 'source',
             layer: isTest ? 'test' : isUiComp ? 'presentation' : 'domain',
-            responsibility: phase5RemediationTask.defectsSummary || `Corregir defectos en ${tf}`,
+            responsibility: phase5RemediationTask?.defectsSummary || `Corregir defectos en ${tf}`,
             dependsOnFiles: [],
             imports: [],
             exports: [],
@@ -3559,11 +3640,14 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     })
 
     for (const fileContract of filesToBuild) {
+      const fileKey = normalizePosixDir(fileContract.path).toLowerCase()
+      const fileMode: 'create' | 'fix' =
+        missingOnDiskKeys.has(fileKey) ? 'create' : useSurgicalFixMode ? 'fix' : 'create'
       const fileDefects = phase5Plan?.fileDefectsByPath?.[fileContract.path] || []
       const { partialJson, subagentTask } = compilePartialFileSpecJson({
-        spec: loadedSpec.specJson,
+        spec: effectiveSpecJson,
         file: fileContract,
-        mode: useSurgicalFixMode ? 'fix' : 'create',
+        mode: fileMode,
         allSpecsByComponent,
         verifiedDigestsByComponent: state.componentInterfaceDigests,
         fixSpec: loadedFixSpec?.fixSpecJson || undefined,
@@ -4186,7 +4270,7 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
   const componentDigest = extractComponentInterfaceDigest({
     component: updatedCompNode,
     approvedDesign: chosenProposalForDigest,
-    technicalSpec: loadedSpec.specJson || undefined,
+    technicalSpec: effectiveSpecJson || undefined,
   })
   try {
     await upsertScopedEngramArtifact({

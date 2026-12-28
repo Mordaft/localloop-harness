@@ -2434,6 +2434,77 @@ export function topologicalSortSpecFiles(files: SpecFileContract[]): SpecFileCon
  * para un fichero concreto a partir de `<compId>.spec.json`, inyectando las firmas exactas
  * de todos los símbolos importados desde el resto de especificaciones JSON o digests.
  */
+/**
+ * Aplica de forma determinista y conservadora los parches estructurales de un `ComponentFixSpec`
+ * (`updatedExports`, `updatedImports`, `addedTestCases`) sobre una copia del `ComponentTechnicalSpec`
+ * base. Conserva todos los exports/imports/tests no mencionados en el parche para respetar
+ * `preservedContracts` y asegurar que tanto el fichero parcheado como sus hermanos y consumidores
+ * vean el contrato actualizado (sin contradicciones entre `exportsToDefine` y `fixContext`).
+ */
+export function applyFixSpecPatchesToComponentSpec(
+  baseSpec: ComponentTechnicalSpec,
+  fixSpec?: ComponentFixSpec | null,
+): ComponentTechnicalSpec {
+  if (!fixSpec || !Array.isArray(fixSpec.filePatches) || fixSpec.filePatches.length === 0) {
+    return baseSpec
+  }
+  const patched: ComponentTechnicalSpec = structuredClone(baseSpec)
+  const fileByKey = new Map<string, SpecFileContract>()
+  for (const f of patched.files) {
+    fileByKey.set(normKey(f.path), f)
+  }
+
+  for (const patch of fixSpec.filePatches) {
+    const targetFile = fileByKey.get(normKey(patch.filePath))
+    if (!targetFile) continue
+
+    if (Array.isArray(patch.updatedExports) && patch.updatedExports.length > 0) {
+      const nextExports = [...targetFile.exports]
+      for (const upd of patch.updatedExports) {
+        const idx = nextExports.findIndex((e) => e.name === upd.name)
+        if (idx >= 0) {
+          nextExports[idx] = structuredClone(upd)
+        } else {
+          nextExports.push(structuredClone(upd))
+        }
+      }
+      targetFile.exports = nextExports
+    }
+
+    if (Array.isArray(patch.updatedImports) && patch.updatedImports.length > 0) {
+      const nextImports = [...targetFile.imports]
+      for (const updImp of patch.updatedImports) {
+        const impKey = `${updImp.sourceType}::${normKey(updImp.from)}`
+        const idx = nextImports.findIndex((i) => `${i.sourceType}::${normKey(i.from)}` === impKey)
+        if (idx >= 0) {
+          nextImports[idx] = structuredClone(updImp)
+        } else {
+          nextImports.push(structuredClone(updImp))
+        }
+      }
+      targetFile.imports = nextImports
+    }
+
+    if (Array.isArray(patch.addedTestCases) && patch.addedTestCases.length > 0) {
+      const existingTests = [...(targetFile.testCases || [])]
+      const seenIds = new Set(existingTests.map((tc) => tc.id.trim().toLowerCase()))
+      for (const tc of patch.addedTestCases) {
+        const idKey = tc.id.trim().toLowerCase()
+        const idx = existingTests.findIndex((e) => e.id.trim().toLowerCase() === idKey)
+        if (idx >= 0) {
+          existingTests[idx] = structuredClone(tc)
+        } else if (!seenIds.has(idKey)) {
+          seenIds.add(idKey)
+          existingTests.push(structuredClone(tc))
+        }
+      }
+      targetFile.testCases = existingTests
+    }
+  }
+
+  return patched
+}
+
 export function compilePartialFileSpecJson(params: {
   spec: ComponentTechnicalSpec
   file: SpecFileContract
@@ -2448,8 +2519,8 @@ export function compilePartialFileSpecJson(params: {
   subagentTask: SubagentFileTaskInput
 } {
   const {
-    spec,
-    file,
+    spec: rawSpec,
+    file: rawFile,
     mode,
     allSpecsByComponent = {},
     verifiedDigestsByComponent = {},
@@ -2457,6 +2528,14 @@ export function compilePartialFileSpecJson(params: {
     extraErrorsToFix,
     extraRepairInstructions,
   } = params
+
+  // Si existe `fixSpec`, proyectar sus `updatedExports`, `updatedImports` y `addedTestCases` sobre
+  // el spec y el fichero objetivo ANTES de construir `fileExportsMap` y `consumedContracts`,
+  // garantizando coherencia total entre `exportsToDefine`, contratos hermanos y `fixContext`.
+  const spec = fixSpec ? applyFixSpecPatchesToComponentSpec(rawSpec, fixSpec) : rawSpec
+  const file =
+    (fixSpec ? spec.files.find((sf) => normKey(sf.path) === normKey(rawFile.path)) : undefined) ||
+    rawFile
 
   // Construir mapa rápido de exports por fichero para enriquecer imports con firmas, fields y methods exactos
   // (incluyendo resolución transitiva a través de ficheros `barrel` si el barrel solo declara la cabecera)
@@ -2471,7 +2550,7 @@ export function compilePartialFileSpecJson(params: {
       exports: Map<string, SpecExport>
     }
   >()
-  for (const [cid, sp] of Object.entries({ [spec.componentId]: spec, ...allSpecsByComponent })) {
+  for (const [cid, sp] of Object.entries({ ...allSpecsByComponent, [spec.componentId]: spec })) {
     for (const sf of sp.files) {
       const em = new Map<string, SpecExport>()
       for (const e of sf.exports) em.set(e.name, e)

@@ -54,6 +54,7 @@ export {
 
 export {
   MAX_SOURCE_FILE_SPEC_BYTES,
+  applyFixSpecPatchesToComponentSpec,
   autoCorrectTestToCodeSpecPaths,
   autoRelocateMovedExportImports,
   computeRelativeImportFromTo,

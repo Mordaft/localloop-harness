@@ -19,6 +19,7 @@ import {
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
+  type ComponentFixSpec,
   type ComponentTechnicalSpec,
 } from '../src/agent/sdlc'
 import { validatePhase1ComponentsCompleteness } from '../src/agent/sdlc/nodes/phase1-plan'
@@ -2637,6 +2638,276 @@ async function runTests(): Promise<void> {
       'Un fichero source por debajo de 24 KB no debe disparar OVERSIZED_SOURCE_FILE',
     )
     console.log('✓ 15. OVERSIZED_SOURCE_FILE bloquea ficheros source comportamentales > 24 KB y permite catálogos puros y módulos compactos.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 16. Proyección determinista de parches de ComponentFixSpec (updatedExports /
+  //     updatedImports / addedTestCases) sobre partial.spec.json y ficheros hermanos
+  // ---------------------------------------------------------------------------
+  {
+    const baseTypoSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Typography',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Tipografía bitmap',
+        approachName: 'Contratos modulares',
+        invariants: ['Medidas exactas'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/typography/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos base',
+          dependsOnFiles: [],
+          imports: [],
+          exports: [
+            {
+              name: 'GlyphRowCell',
+              kind: 'interface',
+              dataRole: 'value_object',
+              signature: 'export interface GlyphRowCell',
+              description: 'Celda de glifo',
+              fields: [{ name: 'char', type: 'string', required: true, description: 'Carácter' }],
+            },
+            {
+              name: 'PreservedType',
+              kind: 'type',
+              dataRole: 'value_object',
+              signature: 'export type PreservedType = string',
+              description: 'Tipo intacto que debe preservarse',
+            },
+          ],
+          businessConstants: [],
+        },
+        {
+          path: 'demo-app/src/typography/measurer.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Mide texto',
+          dependsOnFiles: ['demo-app/src/typography/types.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/typography/types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Typography',
+              symbols: [{ name: 'GlyphRowCell', typeOnly: true }],
+            },
+          ],
+          exports: [
+            {
+              name: 'measureRow',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'measureRow(cell: GlyphRowCell): number',
+              description: 'Calcula baseline de celda',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Leer baselinePx de GlyphRowCell',
+                behaviorSteps: ['1. Devolver cell.baselinePx'],
+                usedDataEntities: [{ entityName: 'GlyphRowCell', role: 'value_object', usage: 'read' }],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/typography/measurer.test.ts',
+        },
+      ],
+    }
+
+    const fixSpec: ComponentFixSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Typography',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      cycleNumber: 1,
+      baseSpecPath: '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Typography.spec.json',
+      reason: 'Añadir baselinePx a GlyphRowCell manteniendo PreservedType',
+      targetFiles: ['demo-app/src/typography/types.ts', 'demo-app/src/typography/measurer.ts'],
+      preservedContracts: [
+        { filePath: 'demo-app/src/typography/types.ts', symbolName: 'PreservedType', consumerComponentIds: [] },
+      ],
+      filePatches: [
+        {
+          filePath: 'demo-app/src/typography/types.ts',
+          defects: ['GlyphRowCell carece de baselinePx'],
+          changesRequired: ['Añadir campo baselinePx: number a GlyphRowCell'],
+          updatedExports: [
+            {
+              name: 'GlyphRowCell',
+              kind: 'interface',
+              dataRole: 'value_object',
+              signature: 'export interface GlyphRowCell',
+              description: 'Celda de glifo con baselinePx',
+              fields: [
+                { name: 'char', type: 'string', required: true, description: 'Carácter' },
+                { name: 'baselinePx', type: 'number', required: true, description: 'Línea base en px' },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const typesPartial = compilePartialFileSpecJson({
+      spec: baseTypoSpec,
+      file: baseTypoSpec.files[0],
+      mode: 'fix',
+      fixSpec,
+    }).partialJson
+
+    const patchedGlyphCell = typesPartial.exportsToDefine.find((e) => e.name === 'GlyphRowCell')
+    assert.ok(
+      patchedGlyphCell?.fields?.some((f) => f.name === 'baselinePx'),
+      'compilePartialFileSpecJson debe fusionar updatedExports de fixSpec en exportsToDefine',
+    )
+    assert.ok(
+      typesPartial.exportsToDefine.some((e) => e.name === 'PreservedType'),
+      'compilePartialFileSpecJson debe preservar exports no tocados por updatedExports',
+    )
+
+    const measurerPartial = compilePartialFileSpecJson({
+      spec: baseTypoSpec,
+      file: baseTypoSpec.files[1],
+      mode: 'fix',
+      fixSpec,
+    }).partialJson
+    const consumedGlyphCell = measurerPartial.consumedContracts[0]?.symbols.find(
+      (s) => s.name === 'GlyphRowCell',
+    )
+    assert.ok(
+      consumedGlyphCell?.fields?.some((f) => f.name === 'baselinePx'),
+      'Los ficheros hermanos también deben ver los updatedExports del fixSpec en consumedContracts',
+    )
+    console.log('✓ 16. Proyección determinista de updatedExports del ComponentFixSpec sobre exportsToDefine y consumedContracts verificada.')
+
+    // 16b. Fase 2.3 durante remediación Fase 5 debe unir fixSpec.targetFiles + ficheros ausentes en disco (mode: 'create')
+    clearVirtualFiles()
+    const remSpec: ComponentTechnicalSpec = structuredClone(baseTypoSpec)
+    remSpec.files.push({
+      path: 'demo-app/src/typography/index.ts',
+      kind: 'barrel',
+      layer: 'domain',
+      responsibility: 'Barrel del módulo',
+      dependsOnFiles: ['demo-app/src/typography/types.ts', 'demo-app/src/typography/measurer.ts'],
+      imports: [
+        {
+          from: 'demo-app/src/typography/types.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'Demo.Typography',
+          symbols: [{ name: 'GlyphRowCell', typeOnly: true }],
+        },
+        {
+          from: 'demo-app/src/typography/measurer.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'Demo.Typography',
+          symbols: [{ name: 'measureRow', typeOnly: false }],
+        },
+      ],
+      exports: [
+        { name: 'GlyphRowCell', kind: 'interface', signature: 'export type { GlyphRowCell }' },
+        { name: 'measureRow', kind: 'function', signature: 'export { measureRow }' },
+      ],
+      businessConstants: [],
+    })
+    const specPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Typography.spec.json'
+    const fixPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Typography.fix.spec.json'
+    await writeWorkspaceFileDirect(specPath, JSON.stringify(remSpec, null, 2))
+    await writeWorkspaceFileDirect(fixPath, JSON.stringify(fixSpec, null, 2))
+    // Solo existen en disco types.ts y measurer.ts; index.ts falta en disco
+    await writeWorkspaceFileDirect('demo-app/src/typography/types.ts', 'export interface GlyphRowCell { char: string }\nexport type PreservedType = string\n')
+    await writeWorkspaceFileDirect('demo-app/src/typography/measurer.ts', 'export function measureRow(): number { return 0 }\n')
+
+    const dispatched: Array<{ path: string; mode: string }> = []
+    setSubagentRunnerOverride(async ({ task }) => {
+      const targetPath = task.ruta_codigo || task.ruta_test || ''
+      dispatched.push({ path: targetPath, mode: task.mode || 'create' })
+      if (targetPath.endsWith('types.ts')) {
+        return { sourceCode: 'export interface GlyphRowCell { char: string; baselinePx: number }\nexport type PreservedType = string\n' }
+      }
+      if (targetPath.endsWith('measurer.ts')) {
+        return { sourceCode: "import type { GlyphRowCell } from './types.ts'\nexport function measureRow(cell: GlyphRowCell): number { return cell.baselinePx }\n" }
+      }
+      return { sourceCode: "export type { GlyphRowCell } from './types.ts'\nexport { measureRow } from './measurer.ts'\n" }
+    })
+    setSubagentContractAuditorOverride(async () => ({ verdict: 'PASS', issues: [] }))
+    try {
+      const remState = makeState({
+        activeComponentId: 'Demo.Typography',
+        projects: [
+          {
+            projectId: 'demo-app',
+            name: 'Demo App',
+            rootDir: 'demo-app',
+            stack: 'TypeScript',
+            sourceDirectory: 'src',
+            testDirectory: 'tests',
+          } as any,
+        ],
+        componentsGraph: {
+          'Demo.Typography': {
+            id: 'Demo.Typography',
+            name: 'Typography',
+            description: 'Tipografía',
+            projectId: 'demo-app',
+            dependsOn: [],
+            status: 'IN_BUILD',
+            specFilePath: specPath,
+            fixSpecFilePath: fixPath,
+            files: [],
+          },
+        },
+        phase5RemediationPlan: {
+          cycleNumber: 1,
+          strategy: 'replan_phase2_then_phase3',
+          reason: 'Prueba de unión de targetFiles + ficheros ausentes',
+          totalDefectsDetected: 1,
+          affectedComponentIds: ['Demo.Typography'],
+          // Intencionadamente solo menciona types.ts (omite measurer.ts del fixSpec e index.ts ausente)
+          affectedFilePaths: ['demo-app/src/typography/types.ts'],
+          componentTasks: {
+            'Demo.Typography': {
+              componentId: 'Demo.Typography',
+              targetFiles: ['demo-app/src/typography/types.ts'],
+              defectsSummary: 'baselinePx faltante',
+              remediationInstructions: 'Añadir baselinePx',
+              preferFixMode: true,
+            },
+          },
+          createdAt: new Date().toISOString(),
+        },
+      })
+
+      await node_phase2_implement_component(remState)
+      const byPath = new Map(dispatched.map((d) => [d.path, d.mode]))
+      assert.equal(byPath.get('demo-app/src/typography/types.ts'), 'fix', 'types.ts existente debe ir en mode: fix')
+      assert.equal(
+        byPath.get('demo-app/src/typography/measurer.ts'),
+        'fix',
+        'measurer.ts de fixSpec.targetFiles debe ejecutarse aunque faltara en phase5RemediationTask.targetFiles',
+      )
+      assert.equal(
+        byPath.get('demo-app/src/typography/index.ts'),
+        'create',
+        'index.ts ausente en disco debe incluirse automáticamente en mode: create',
+      )
+      const persistedSpecRaw = getVirtualFile(specPath)
+      assert.ok(persistedSpecRaw && persistedSpecRaw.includes('baselinePx'), 'El .spec.json en disco debe sincronizarse con updatedExports del fixSpec')
+      console.log('✓ 16b. Fase 2.3 de remediación une fixSpec.targetFiles + ficheros ausentes en disco (create) y sincroniza .spec.json.')
+    } finally {
+      setSubagentRunnerOverride(null)
+      setSubagentContractAuditorOverride(null)
+    }
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
