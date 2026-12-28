@@ -26,7 +26,7 @@ import type {
   UniversalProjectScaffold,
 } from '../../sdlc-state'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
-import { messageContentToString, streamChatCompletion } from '../../../llm/llm-client'
+import { messageContentToString, streamChatCompletion, type OpenAiToolSpec } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 import { generateComponentDesign } from '../codegen/component-design'
 import { resolveLocalloopDocPath } from '../guardrails'
@@ -618,8 +618,16 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
 
   const designDoc = state.designDocument || state.phase0Data?.step1?.designDocument
 
-  const buildPhase1Context = (repairDirective = '') =>
-    assemblePhaseContext({
+  const buildPhase1Context = (
+    repairDirective = '',
+    options?: {
+      includeRoleMcp?: boolean
+      tools?: OpenAiToolSpec[]
+    },
+  ) => {
+    const includeMcp = options?.includeRoleMcp ?? true
+    const contextTools = options?.tools ?? resolvedSkill.tools
+    return assemblePhaseContext({
       state,
       sdlcPhase: '1_STRATEGY_AND_PLAN',
       roleId: 'GovernanceProject_Planner',
@@ -629,8 +637,8 @@ export async function node_phase1_strategy_and_plan(state: SDLCStateType): Promi
         `ESTÁ TERMINANTEMENTE PROHIBIDO en Fase 1: (1) definir contratos o interfaces técnicas (OpenAPI, AsyncAPI, JSON Schema, bloques YAML/JSON de contratos o firmas de código), (2) definir estructuras de datos técnicas, tipos de lenguaje o tablas de base de datos, (3) escribir código fuente o pseudocódigo, (4) crear o diseñar árboles de carpetas de proyectos o scripts de scaffolding, y (5) pedir al usuario cualquier ejecución de comandos. ` +
         `ENTREGA OBLIGATORIA MEDIANTE CONTRATO JSON: Invoca OBLIGATORIAMENTE \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\` entregando el contrato JSON completo (\`projects[]\` + \`components[]\` con \`purpose\`, \`functionalities[]\` completas \`F1..Fn\`, \`dependsOn[]\` acíclico y \`dependencyJustifications[]\` para cada dependencia). LocalLoop validará automáticamente el contrato con Zod y proyectará \`ARQUITECTURA_SOLUCION.md\` y el diagrama Mermaid exacto para aprobación humana HITL (no pierdas tokens redactando un Markdown kilométrico manual). ` +
         `REGLA DE IDENTIFICADORES DE COMPONENTES Y PROYECTOS (SIN DUPLICADOS): Para cada componente de cada proyecto define un identificador único compuesto en PascalCase con separador "." para espacios de nombres (ej. \`PersonalWorkboard.Core\`, \`PersonalWorkboard.Tasks\`, \`PersonalWorkboard.Ui\`). El identificador/nombre lógico del proyecto DEBE derivarse de ese mismo namespace raíz PascalCase adaptado a minúsculas con separador "-" (ej. \`PersonalWorkboard\` -> \`personal-workboard\`, \`Workboard\` -> \`workboard\`); NO uses alias genéricos como \`web\`, \`app\` o \`api\` cuando el proyecto tiene namespace propio. Está PROHIBIDO duplicar componentes ni incluir el proyecto contenedor como componente del DAG.`,
-      validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
-      allowedToolNames: resolvedSkill.tools.map((t) => t.function.name),
+      validatedMcpSupplement: includeMcp ? resolvedSkill.mcpPromptSupplement : undefined,
+      allowedToolNames: contextTools.map((t) => t.function.name),
       ephemeralTaskPrompt: `Propuesta Inicial de Componentes de Alto Nivel:
 ${Object.values(componentsGraph).map((c) => `- ${c.name} (${c.id}) [Estado: ${c.targetState || 'DESIRED'} | Depende de: ${c.dependsOn.join(', ') || 'Ninguno'}]: ${c.description}`).join('\n')}
 ${designDoc ? `\nNota Visual: Se adjunta el documento gráfico conceptual (${designDoc.name}, ${designDoc.mimeType}). Úsalo únicamente para identificar qué proyectos, módulos o componentes visuales deben planificarse.\n` : ''}
@@ -644,6 +652,7 @@ Formaliza la **Planificación de Solución de Fase 1** invocando OBLIGATORIAMENT
 
 IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de programación ni tablas SQL, NO incluyas árboles de carpetas, y NO escribas código fuente ni pseudocódigo.${repairDirective}`,
     })
+  }
 
   let validatedPhase1Plan: Phase1SolutionPlan | null = null
   let lastParsedPhase1Plan: Phase1SolutionPlan | null = null
@@ -864,16 +873,21 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
       const retryTools = resolvedSkill.tools.filter((t) =>
         formalizationToolNames.has(t.function.name),
       )
+      const effectiveRetryTools = retryTools.length > 0 ? retryTools : resolvedSkill.tools
+      const retryIncludeRoleMcp = retryTools.length === 0
       const draftExcerpt = lastParsedPhase1Plan
         ? `\n\nBorrador JSON de Fase 1 que ya emitiste (consérvalo íntegro y corrige únicamente los puntos indicados arriba antes de volver a invocar \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\`):\n\`\`\`json\n${JSON.stringify(lastParsedPhase1Plan).slice(0, 18000)}\n\`\`\``
         : llmPlan.content && llmPlan.content.trim().length > 80
           ? `\n\nPlanificación en borrador que ya redactaste (formalízala íntegra en \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\` sin perder ninguna funcionalidad ni dependencia):\n${llmPlan.content.slice(0, 14000)}`
           : ''
       const repairDirective =
-        `\n\n⛔ FORMALIZACIÓN OBLIGATORIA FASE 1 (Contrato JSON Determinista): Tu turno anterior no superó todas las validaciones del contrato JSON. Corrige TODOS estos puntos e invoca AHORA \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\`:\n` +
+        `\n\n⛔ FORMALIZACIÓN OBLIGATORIA FASE 1 (Contrato JSON Determinista — 0 EXPLORACIÓN / SIN MCP): Tu turno anterior no superó todas las validaciones del contrato JSON. NO invoques herramientas externas ni MCP (Context7, búsquedas o memoria): en este ajuste SOLO están habilitadas ${effectiveRetryTools.map((t) => `\`${t.function.name}\``).join(', ')}. Corrige TODOS estos puntos e invoca AHORA \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\`:\n` +
         completenessIssues.map((i) => `- ${i}`).join('\n') +
         draftExcerpt
-      const retryAssembled = buildPhase1Context(repairDirective)
+      const retryAssembled = buildPhase1Context(repairDirective, {
+        includeRoleMcp: retryIncludeRoleMcp,
+        tools: effectiveRetryTools,
+      })
       const retryPlan = await streamLlmPhase({
         sessionId: state.sessionId,
         phaseName: `Fase 1: Formalización de Contrato JSON y Completitud (Ajuste #1)`,
@@ -885,8 +899,9 @@ IMPORTANTE: NO incluyas contratos/interfaces técnicas, NO incluyas tipos de pro
         assembledContext: retryAssembled,
         systemPrompt: retryAssembled.systemPrompt,
         userPrompt: retryAssembled.userPrompt,
-        tools: retryTools.length > 0 ? retryTools : resolvedSkill.tools,
-        includeRoleMcp: false,
+        tools: effectiveRetryTools,
+        includeRoleMcp: retryIncludeRoleMcp,
+        stableToolCatalog: false,
         defaultFallback: () => ({ content: llmPlan.content, thought: llmPlan.thought }),
       })
       if (!retryPlan.usedFallback) {
@@ -1177,6 +1192,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
         `FASE 1 (AJUSTES HITL — SOLO PLANIFICACIÓN): Aplica únicamente los ajustes solicitados por el usuario sobre proyectos, tecnología específica, módulos, componentes, relaciones u orden lógico. ` +
         `Usa \`${SUBMIT_PHASE1_PLAN_TOOL_NAME}\` (preferido) o \`declare_solution_projects\` / \`create_components_dag\` si corresponde. ` +
         `NO definas contratos, estructuras de datos, carpetas ni código, y NO pidas ejecuciones. Devuelve solo una confirmación formal breve de que la planificación actualizada es coherente y completa.`,
+      validatedMcpSupplement: undefined,
       allowedToolNames: confirmTools.map((t) => t.function.name),
       ephemeralTaskPrompt:
         `Proyectos planificados en Fase 1:\n${currentProjectsSummary}\n\n` +
@@ -1196,6 +1212,7 @@ export async function node_phase1_confirm_framework(state: SDLCStateType): Promi
       userPrompt: confirmAssembled.userPrompt,
       tools: confirmTools,
       includeRoleMcp: false,
+      stableToolCatalog: false,
       defaultFallback: () => ({
         content: '',
         thought: 'Aplicando ajustes solicitados y delegando el encargo de proyectos a Fase 1.5...',

@@ -224,6 +224,19 @@ export function computeToolCallFingerprint(
   return `${toolName}::${trimmedRaw || '{}'}`
 }
 
+function stripRoleMcpPromptSupplement(prompt: string): string {
+  if (!prompt.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]')) {
+    return prompt
+  }
+  return prompt
+    .replace(
+      /\n*\[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL\][\s\S]*?(?=\n\n---\n\n|\n\n\[HERRAMIENTAS AUTORIZADAS|$)/g,
+      '',
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /**
  * Ordena determinísticamente las herramientas por nombre y garantiza que las integraciones
  * basadas en configuración (Tether y Context7) solo se incluyan si están configuradas y validadas.
@@ -528,7 +541,16 @@ export async function streamLlmPhase(params: {
     ...getWebGuidanceToolSpecs(),
     ...(getAllMasterToolSpecs().has('engram_search') ? [getAllMasterToolSpecs().get('engram_search')!] : []),
   ]
-  const baseTools = params.tools ? [...params.tools] : [...defaultTools]
+  const rawBaseTools = params.tools ? [...params.tools] : [...defaultTools]
+  const baseTools = includeRoleMcp
+    ? rawBaseTools
+    : rawBaseTools.filter(
+        (spec) =>
+          !spec.function.name.startsWith('mcp_') &&
+          !mcpReport.registry.has(spec.function.name) &&
+          !isContext7ToolName(spec.function.name) &&
+          !isTetherToolName(spec.function.name),
+      )
 
   const { publishedTools, allowedRoleToolNames } = buildDeterministicValidatedTools({
     baseTools,
@@ -546,6 +568,12 @@ export async function streamLlmPhase(params: {
   }
 
   let enrichedSystemPrompt = systemPrompt
+  if (!includeRoleMcp) {
+    userPrompt = stripRoleMcpPromptSupplement(userPrompt)
+    if (!assembledContext) {
+      enrichedSystemPrompt = stripRoleMcpPromptSupplement(enrichedSystemPrompt)
+    }
+  }
   if (assembledContext) {
     // MODO CACHE-FIRST: MESSAGE 0 (`enrichedSystemPrompt`) permanece 100% INMUTABLE.
     // Si tras syncMcpCapabilities aparecen capacidades MCP validadas no presentes aún en [U1],

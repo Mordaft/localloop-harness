@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { assemblePhaseContext } from '../src/agent/context/context-assembler'
 import { streamLlmPhase } from '../src/agent/sdlc/execution/llm-phase-streamer'
+import { node_phase1_strategy_and_plan } from '../src/agent/sdlc/nodes/phase1-plan'
 import type { SDLCStateType } from '../src/agent/sdlc-state'
+import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 import {
   getAllMasterToolSpecs,
   isWebUiProjectContext,
@@ -326,11 +329,184 @@ async function runToolRationalizationTests(): Promise<void> {
 
     const sentToolsB = (capturedBodies[1].tools as unknown[]) || []
     assert.equal(sentToolsB.length, 0, 'Pasar tools:[] no debe inyectar tools MCP del rol')
+
+    // Caso C: defensa en profundidad — si includeRoleMcp:false recibe un assembledContext con
+    // suplemento MCP residual o una tool mcp_* en baseTools, debe purgar ambos del payload HTTP.
+    const plannerSkillWithMcp = RuntimeSkillLoader.resolveContext(
+      makeBaseState({ activeSkill: 'GovernanceProject_Planner' }),
+    )
+    assert.ok(
+      plannerSkillWithMcp.mcpPromptSupplement.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]'),
+      'El rol GovernanceProject_Planner debe tener suplemento MCP en el estado de prueba',
+    )
+    const leakyAssembled = assemblePhaseContext({
+      state: makeBaseState({ activeSkill: 'GovernanceProject_Planner' }),
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      rolePrologue: plannerSkillWithMcp.rolePrologue,
+      validatedMcpSupplement: plannerSkillWithMcp.mcpPromptSupplement,
+      allowedToolNames: ['submit_phase1_plan'],
+      ephemeralTaskPrompt: 'Formaliza el plan sin MCP.',
+    })
+    await streamLlmPhase({
+      sessionId: undefined,
+      phaseName: 'Fase 1: Formalización sin MCP (defensa)',
+      sdlcPhase: '1_STRATEGY_AND_PLAN',
+      roleId: 'GovernanceProject_Planner',
+      assembledContext: leakyAssembled,
+      systemPrompt: leakyAssembled.systemPrompt,
+      userPrompt: leakyAssembled.userPrompt,
+      tools: plannerSkillWithMcp.tools,
+      includeRoleMcp: false,
+      defaultFallback: () => ({ content: 'fallback' }),
+    })
+    const sentToolsC = ((capturedBodies[2].tools as Array<{ function: { name: string } }>) || []).map(
+      (t) => t.function.name,
+    )
+    assert.ok(
+      !sentToolsC.some((n) => n.startsWith('mcp_') || n.includes('context7')),
+      `includeRoleMcp:false debe purgar tools MCP residuales de baseTools (obtenido: ${sentToolsC.join(', ')})`,
+    )
+    const sentMessagesC = (capturedBodies[2].messages as Array<{ role: string; content: string }>) || []
+    const userPromptC = sentMessagesC.find((m) => m.role === 'user')?.content || ''
+    assert.ok(
+      !userPromptC.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]') &&
+        !userPromptC.includes('mcp_context7_query_docs'),
+      'includeRoleMcp:false debe purgar el suplemento MCP residual de userPrompt',
+    )
+
+    // Caso D: End-to-end Fase 1 (Ajuste #1) — con Context7 activo y stableToolCatalog=false,
+    // el reintento de formalización NO debe publicar Context7 ni mencionar MCP en el prompt.
+    setWorkerLlmConfig({
+      ...defaultLlmConfig,
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      model: 'test-qwen-model',
+      stableToolCatalog: false,
+    })
+    const phase1Bodies: Array<Record<string, unknown>> = []
+    let phase1CallIdx = 0
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      phase1CallIdx += 1
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+      phase1Bodies.push(parsedBody)
+      if (phase1CallIdx <= 2) {
+        // Turno 1 (+ su ronda de transición _contract_submit): no entrega submit_phase1_plan válido -> fuerza "Ajuste #1"
+        return new Response(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: 'Borrador narrativo sin invocar submit_phase1_plan todavía.',
+                },
+                finish_reason: 'stop',
+              },
+            ],
+          })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        )
+      }
+      // Turno 3 (Ajuste #1): entrega contrato válido
+      const validPlanArgs = {
+        architectureSummary: 'Arquitectura modular para pruebas de Fase 1.',
+        projects: [
+          {
+            projectId: 'demo-app',
+            name: 'DemoApp',
+            purpose: 'Aplicación web offline-first de prueba.',
+            frameworkTitle: 'Vite + TypeScript',
+            runtime: 'browser',
+            archetype: 'WEB_SPA',
+            hasUI: true,
+          },
+        ],
+        components: [
+          {
+            id: 'DemoApp.Core',
+            name: 'Core de Dominio',
+            module: 'Core',
+            projectId: 'demo-app',
+            purpose: 'Gestiona entidades y validaciones principales del dominio.',
+            dependsOn: [],
+            dependencyJustifications: [],
+            functionalities: [
+              {
+                id: 'F1',
+                name: 'Crear tarea',
+                description: 'Permite registrar una tarea con título obligatorio.',
+                validations: ['El título no puede estar vacío.'],
+                dataUsage: [
+                  {
+                    info: 'Título de la tarea',
+                    howUsed: 'Se valida y se guarda como entidad activa',
+                    whyRequired: 'Identifica unívocamente la tarea para el usuario',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      return new Response(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_p1_retry_submit',
+                    type: 'function',
+                    function: {
+                      name: 'submit_phase1_plan',
+                      arguments: JSON.stringify(validPlanArgs),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      )
+    }) as typeof fetch
+
+    await node_phase1_strategy_and_plan(
+      makeBaseState({
+        sessionId: undefined,
+        phase1FrameworkAgreed: false,
+        phase0Data: {
+          step1: {
+            featureTitle: 'DemoApp',
+            rawBusinessLanguageText: 'Aplicación web offline-first con tareas.',
+            needsList: [{ id: 'N1', description: 'Gestionar tareas offline', expectedImpact: 'Alto' }],
+          },
+        } as SDLCStateType['phase0Data'],
+      }),
+    )
+
+    assert.ok(phase1Bodies.length >= 3, `Se esperaban al menos 3 llamadas HTTP en Fase 1 (obtenidas: ${phase1Bodies.length})`)
+    const retryBody = phase1Bodies[2]
+    const retryToolsSent = ((retryBody.tools as Array<{ function: { name: string } }>) || []).map(
+      (t) => t.function.name,
+    )
+    assert.deepEqual(
+      retryToolsSent,
+      ['create_components_dag', 'declare_solution_projects', 'submit_phase1_plan'],
+      `Ajuste #1 de Fase 1 debe publicar exclusivamente las 3 tools de formalización (obtenido: ${retryToolsSent.join(', ')})`,
+    )
+    const retryUserContent =
+      ((retryBody.messages as Array<{ role: string; content: string }>) || []).find((m) => m.role === 'user')
+        ?.content || ''
+    assert.ok(
+      !retryUserContent.includes('[CAPACIDADES MCP ASIGNADAS DINÁMICAMENTE A TU ROL]') &&
+        !retryUserContent.includes('mcp_context7_query_docs'),
+      'Ajuste #1 de Fase 1 no debe incluir instrucciones MCP de Context7 en el prompt de usuario',
+    )
   } finally {
     globalThis.fetch = originalFetch
     clearMcpCapabilityCache()
   }
-  console.log('✓ Opt-out de MCP en streamLlmPhase (includeRoleMcp:false y tools:[]) verificado.')
+  console.log('✓ Opt-out de MCP en streamLlmPhase y aislamiento de Ajuste #1 en Fase 1 verificados.')
   console.log('=== Todas las pruebas de Racionalización de Tools pasaron exitosamente ===')
 }
 
