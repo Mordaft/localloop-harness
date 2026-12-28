@@ -52,6 +52,7 @@ import {
   buildDefaultComponentFixSpec,
   buildDefaultComponentTechnicalSpec,
   buildPhase1ComponentTaskSlice,
+  collectClosedErrorCatalogFromFiles,
   compilePartialFileSpecJson,
   deepUnwrapStringifiedJson,
   deriveFileInventoryFromSpec,
@@ -78,11 +79,13 @@ import {
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
+  validateStagedFileAgainstDraft,
   type ComponentFixSpec,
   type ComponentTechnicalSpec,
   type DesignCoordinationReportJson,
   type Phase1SolutionPlan,
   type SpecFileContract,
+  type SpecSharedConvention,
 } from '../contracts'
 import { estimateToolsTokens } from '../../../llm/llm-client'
 import { resolveEffectiveLlmConfig } from '../../../llm/llm-config'
@@ -125,6 +128,44 @@ export {
 export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
 export const MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS = 2
 export const MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS = 2
+export const MAX_PHASE21_CONVERGENCE_BONUS_ATTEMPTS = 1
+
+/**
+ * Calcula dinámicamente el presupuesto de iteraciones de herramientas de Fase 2.1
+ * (100 % agnóstico a tecnología) en función de la complejidad funcional declarada en Fase 1.
+ */
+export function computePhase21MaxToolIterations(
+  expectedFeaturesCount: number,
+  isPhase5Remediation: boolean,
+): number {
+  if (isPhase5Remediation) return 4
+  return Math.min(30, Math.max(20, expectedFeaturesCount * 4 + 4))
+}
+
+/**
+ * Determina si corresponde conceder 1 intento adicional acotado de convergencia en Fase 2.1
+ * cuando el último intento base ya cubrió todas las funcionalidades de Fase 1 y demostró
+ * progreso verificable (errores acotados a ≤2 ficheros o reducción estricta de errores).
+ */
+export function shouldGrantPhase21ConvergenceBonus(params: {
+  isPhase5Remediation: boolean
+  bonusAlreadyUsed: boolean
+  prevBlockingErrorCount: number | null
+  currentBlockingErrorCount: number
+  currentAffectedFilesCount: number
+  hasUncoveredPhase1Features: boolean
+  hasZodValidSpec: boolean
+}): boolean {
+  if (params.isPhase5Remediation || params.bonusAlreadyUsed) return false
+  if (!params.hasZodValidSpec || params.currentBlockingErrorCount <= 0) return false
+  if (params.hasUncoveredPhase1Features) return false
+  const narrowAffectedScope =
+    params.currentAffectedFilesCount > 0 && params.currentAffectedFilesCount <= 2
+  const reducedErrors =
+    params.prevBlockingErrorCount !== null &&
+    params.currentBlockingErrorCount < params.prevBlockingErrorCount
+  return narrowAffectedScope || reducedErrors
+}
 
 export type Phase2IncrementalCheckRunnerOverride = (params: {
   componentId: string
@@ -979,6 +1020,15 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
                 (f) =>
                   `- \`${f.path}\` (${f.kind}/${f.layer}) | exports: [${f.exports.map((e) => e.name).join(', ') || '—'}]${f.pairedTestPath ? ` | test: \`${f.pairedTestPath}\`` : ''}${f.sutPath ? ` | sut: \`${f.sutPath}\`` : ''}`,
               )
+              const hitlErrorCat = collectClosedErrorCatalogFromFiles(
+                prevDraft.files,
+                prevDraft.summary.sharedConventions,
+              )
+              if (hitlErrorCat.codes.size >= 2) {
+                inventoryLines.push(
+                  `- **Catálogo cerrado de errores (${hitlErrorCat.sourceSymbols.join(', ')}):** [${Array.from(hitlErrorCat.codes).join(', ')}]`,
+                )
+              }
               const prevErrorsLower = (activePhase21HitlFeedback.previousErrors || []).map((e) =>
                 e.toLowerCase(),
               )
@@ -1146,6 +1196,10 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     : null
 
   const MAX_SPEC_REPAIR_ATTEMPTS = 2
+  let effectiveMaxAttemptIndex = MAX_SPEC_REPAIR_ATTEMPTS
+  let convergenceBonusUsed = false
+  let prevBlockingErrorCount: number | null = null
+  let attemptsExecuted = 0
   let validatedSpecJson: ComponentTechnicalSpec | null = null
   let lastZodValidSpecJson: ComponentTechnicalSpec | null = null
   let validatedFixSpecJson: ComponentFixSpec | null = null
@@ -1240,11 +1294,25 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     ...(stagedDraft.uiComponents.length > 0 ? { uiComponents: stagedDraft.uiComponents } : {}),
   })
 
-  const buildCompactStagedInventoryLines = (): string[] =>
-    Array.from(stagedDraft.filesByPath.values()).map(
+  const getStagedSharedConventions = (): SpecSharedConvention[] | undefined => {
+    const raw = stagedDraft.summary?.sharedConventions
+    return Array.isArray(raw) ? (raw as SpecSharedConvention[]) : undefined
+  }
+
+  const buildCompactStagedInventoryLines = (): string[] => {
+    const files = Array.from(stagedDraft.filesByPath.values())
+    const lines = files.map(
       (f) =>
         `- \`${f.path}\` (${f.kind}/${f.layer}) | exports: [${f.exports.map((e) => e.name).join(', ') || '—'}]${f.pairedTestPath ? ` | test: \`${f.pairedTestPath}\`` : ''}${f.sutPath ? ` | sut: \`${f.sutPath}\`` : ''}`,
     )
+    const errCatalog = collectClosedErrorCatalogFromFiles(files, getStagedSharedConventions())
+    if (errCatalog.codes.size >= 2) {
+      lines.push(
+        `- **Catálogo cerrado de errores ya registrado (${errCatalog.sourceSymbols.join(', ')}):** [${Array.from(errCatalog.codes).join(', ')}]`,
+      )
+    }
+    return lines
+  }
 
   const extractAffectedFilePathsFromErrors = (errors: string[]): string[] => {
     const matched = new Set<string>()
@@ -1450,7 +1518,13 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     }
   }
 
-  for (let attempt = 0; attempt <= MAX_SPEC_REPAIR_ATTEMPTS; attempt++) {
+  const dynamicMaxToolIterations = computePhase21MaxToolIterations(
+    expectedPhase1Features?.length ?? 0,
+    isPhase5Remediation,
+  )
+
+  for (let attempt = 0; attempt <= effectiveMaxAttemptIndex; attempt++) {
+    attemptsExecuted = attempt + 1
     // En reintentos (`attempt > 0`), rediseños de Fase 2.2 o reanudaciones HITL con borrador ya
     // cargado en memoria, toda la información de exploración y dependencias ya está en `[U3]`:
     // publicamos ÚNICAMENTE las herramientas de contrato y desactivamos MCP de exploración para
@@ -1464,7 +1538,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 
     const repairDirective =
       attempt > 0 && lastValidationErrors.length > 0
-        ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${MAX_SPEC_REPAIR_ATTEMPTS}): tu llamada anterior a \`${requiredToolName}\` falló la validación determinista (Zod / Nivel 1). Corrige ÚNICAMENTE estos errores preservando el resto del diseño y vuelve a invocar \`${requiredToolName}\`:\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
+        ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${effectiveMaxAttemptIndex}): tu llamada anterior a \`${requiredToolName}\` falló la validación determinista (Zod / Nivel 1). Corrige ÚNICAMENTE estos errores preservando el resto del diseño y vuelve a invocar \`${requiredToolName}\`:\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
         : ''
 
     // En reintentos externos (`attempt > 0`), inyectar el inventario compacto de ficheros ya
@@ -1606,7 +1680,8 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       userPrompt: phase2DesignAssembled.userPrompt,
       tools: attemptTools,
       includeRoleMcp: attemptIncludeRoleMcp,
-      maxToolIterations: isPhase5Remediation ? 4 : 20,
+      maxToolIterations: dynamicMaxToolIterations,
+      maxConsecutiveValidationErrors: isPhase5Remediation ? 3 : 6,
       maxExplorationIterations: isRepairOrStagedAttempt ? 0 : 4,
       requiredTerminalToolName: requiredToolName,
       acceptedTerminalToolNames: isPhase5Remediation
@@ -1720,9 +1795,15 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
               const savedPaths: string[] = []
               const exportsByPath: Record<string, string[]> = {}
               const rejectedFiles: Array<{ index: number; path?: string; errors: string[] }> = []
+              const batchCoherenceAlerts: string[] = []
+              const structuralRejectedSourceKeysInBatch = new Set<string>()
+              let hitOversizeInBatch = false
 
-              for (let idx = 0; idx < rawFilesList.length; idx++) {
-                const candidate = rawFilesList[idx]
+              // Pre-parsear y ordenar el lote de forma que los ficheros no-test (`types`, `source`, `barrel`)
+              // se validen ANTES que los `test` del mismo lote: así un `source` rechazado (p. ej. >24 KB)
+              // bloquea atómicamente el guardado huérfano de su `test` emparejado, y un `source` aceptado
+              // queda ya disponible para validar su `test` en el mismo lote.
+              const indexedBatch = rawFilesList.map((candidate, idx) => {
                 const candidatePath =
                   candidate && typeof candidate === 'object' && !Array.isArray(candidate)
                     ? String((candidate as Record<string, unknown>).path || '')
@@ -1732,16 +1813,51 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                   projectRootDir: scopedProjectRoot || '.',
                   sourceDir: baseDir,
                 })
+                const isTest = parsedFile.ok
+                  ? parsedFile.data.kind === 'test'
+                  : Boolean(
+                      candidate &&
+                        typeof candidate === 'object' &&
+                        !Array.isArray(candidate) &&
+                        (candidate as Record<string, unknown>).kind === 'test',
+                    )
+                return { idx, candidatePath, parsedFile, isTest }
+              })
+              const orderedBatch = [
+                ...indexedBatch.filter((e) => !e.isTest),
+                ...indexedBatch.filter((e) => e.isTest),
+              ]
+
+              const batchPathsLower = new Set(
+                indexedBatch
+                  .map((e) =>
+                    e.parsedFile.ok
+                      ? normalizePosixDir(e.parsedFile.data.path).toLowerCase()
+                      : e.candidatePath
+                        ? normalizePosixDir(e.candidatePath).toLowerCase()
+                        : '',
+                  )
+                  .filter(Boolean),
+              )
+
+              for (const entry of orderedBatch) {
+                const { idx, candidatePath, parsedFile } = entry
                 if (parsedFile.ok) {
                   // Validación temprana por fichero (evita descubrir olvidos de functionBehavior /
-                  // pairedTestPath / testCases recién al llegar a finalize_component_spec).
+                  // pairedTestPath / testCases / UNDECLARED_ERROR_CODE / desalineación source<->test
+                  // recién al llegar a finalize_component_spec).
                   const earlyFileErrors: string[] = []
                   const fData = parsedFile.data
+                  const candidateKey = normalizePosixDir(fData.path).toLowerCase()
+                  let isOversizedSource = false
+
                   if (fData.kind === 'source') {
                     const oversize = measureSourceFileSpecOversize(fData)
                     if (oversize.oversized) {
+                      hitOversizeInBatch = true
+                      isOversizedSource = true
                       earlyFileErrors.push(
-                        `Fichero source "${fData.path}" supera el límite de ${(oversize.maxBytes / 1024).toFixed(0)} KB de contrato JSON (${(oversize.specBytes / 1024).toFixed(1)} KB). Divídelo en 2 o más módulos cohesivos (objetivo <= 12 KB por fichero) con sus respectivos tests emparejados.`,
+                        `Fichero source "${fData.path}" supera el límite de ${(oversize.maxBytes / 1024).toFixed(0)} KB de contrato JSON (${(oversize.specBytes / 1024).toFixed(1)} KB). Divídelo en 2 o más módulos cohesivos (objetivo <= 12 KB por fichero) y envía 1 solo fichero por llamada a upsert_component_file_spec con sus respectivos tests emparejados.`,
                       )
                     }
                     if (!fData.pairedTestPath?.trim()) {
@@ -1768,6 +1884,12 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                       earlyFileErrors.push(
                         `Fichero test "${fData.path}" debe declarar sutPath apuntando al fichero fuente bajo prueba.`,
                       )
+                    } else if (
+                      structuralRejectedSourceKeysInBatch.has(normalizePosixDir(fData.sutPath).toLowerCase())
+                    ) {
+                      earlyFileErrors.push(
+                        `Atomicidad de par source+test: el fichero fuente bajo prueba "${fData.sutPath}" fue rechazado estructuralmente en este mismo lote (tamaño >24 KB o esquema inválido), por lo que no se persiste el test huérfano "${fData.path}". Corrige o divide "${fData.sutPath}" primero y reenvía el test alineado con sus exports finales.`,
+                      )
                     }
                     if (!fData.testCases || fData.testCases.length === 0) {
                       earlyFileErrors.push(
@@ -1778,9 +1900,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
 
                   // Anti-regresión inmediata en upsert_component_file_spec: si el parche sobrescribe un
                   // fichero ya guardado eliminando exports aún consumidos o probados por otros ficheros
-                  // del borrador (o borrando su catálogo allowedValues[]), rechazar en el acto sin perder
-                  // la versión sana previa para reconducir al LLM en el mismo intento.
-                  const candidateKey = normalizePosixDir(fData.path).toLowerCase()
+                  // del borrador, rechazar en el acto sin perder la versión sana previa para reconducir al LLM.
                   const prevStaged = stagedDraft.filesByPath.get(candidateKey)
                   if (
                     prevStaged &&
@@ -1792,15 +1912,6 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                       .map((e) => e.name)
                       .filter((name) => !nextExportNames.has(name))
                     if (removedExports.length > 0) {
-                      const batchPathsLower = new Set(
-                        rawFilesList
-                          .map((rf) =>
-                            rf && typeof rf === 'object' && !Array.isArray(rf)
-                              ? normalizePosixDir(String((rf as Record<string, unknown>).path || '')).toLowerCase()
-                              : '',
-                          )
-                          .filter(Boolean),
-                      )
                       const referencedRemoved = new Set<string>()
                       for (const [otherKey, otherFile] of stagedDraft.filesByPath.entries()) {
                         if (otherKey === candidateKey || batchPathsLower.has(otherKey)) continue
@@ -1833,7 +1944,28 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                     }
                   }
 
+                  // Validación temprana contra el borrador actual: UNDECLARED_ERROR_CODE y coherencia
+                  // bidireccional de símbolos entre ficheros ya guardados y el fichero recién enviado.
+                  const earlyCoherence = validateStagedFileAgainstDraft({
+                    componentId: compId,
+                    file: fData,
+                    stagedFiles: Array.from(stagedDraft.filesByPath.values()),
+                    dependsOnComponents:
+                      stagedDraft.dependsOnComponents.length > 0
+                        ? stagedDraft.dependsOnComponents
+                        : comp.dependsOn || [],
+                    sharedConventions: getStagedSharedConventions(),
+                    projectRootDir: scopedProjectRoot || '.',
+                    sourceDir: baseDir,
+                  })
+                  for (const bErr of earlyCoherence.blockingErrors) {
+                    earlyFileErrors.push(bErr)
+                  }
+
                   if (earlyFileErrors.length > 0) {
+                    if (fData.kind !== 'test' && isOversizedSource) {
+                      structuralRejectedSourceKeysInBatch.add(candidateKey)
+                    }
                     rejectedFiles.push({
                       index: idx,
                       path: fData.path,
@@ -1843,8 +1975,14 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                     stagedDraft.filesByPath.set(candidateKey, fData)
                     savedPaths.push(fData.path)
                     exportsByPath[fData.path] = fData.exports.map((e) => e.name)
+                    for (const alert of earlyCoherence.coherenceAlerts) {
+                      batchCoherenceAlerts.push(alert)
+                    }
                   }
                 } else {
+                  if (!entry.isTest && candidatePath) {
+                    structuralRejectedSourceKeysInBatch.add(normalizePosixDir(candidatePath).toLowerCase())
+                  }
                   rejectedFiles.push({
                     index: idx,
                     path: candidatePath || undefined,
@@ -1855,11 +1993,23 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
 
               await persistStagedDraftToDisk()
 
-              const stagedInventory = Array.from(stagedDraft.filesByPath.values()).map((f) => ({
+              const stagedFilesArr = Array.from(stagedDraft.filesByPath.values())
+              const stagedInventory = stagedFilesArr.map((f) => ({
                 path: f.path,
                 kind: f.kind,
                 exports: f.exports.map((e) => e.name),
               }))
+              const stagedErrCat = collectClosedErrorCatalogFromFiles(
+                stagedFilesArr,
+                getStagedSharedConventions(),
+              )
+              const errorCodeCatalogPayload =
+                stagedErrCat.codes.size >= 2
+                  ? {
+                      symbols: stagedErrCat.sourceSymbols,
+                      allowedValues: Array.from(stagedErrCat.codes),
+                    }
+                  : undefined
 
               const hasErrors = rejectedFiles.length > 0
               const upsertStatus = hasErrors
@@ -1867,6 +2017,23 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                   ? 'partial_validation_error'
                   : 'file_validation_error'
                 : 'staged'
+              const instructionParts: string[] = [
+                hasErrors
+                  ? savedPaths.length > 0
+                    ? 'Los ficheros listados en savedPaths quedaron persistidos. Corrige únicamente los ficheros de rejectedFiles y sigue registrando el resto; cuando estén todos, invoca finalize_component_spec.'
+                    : 'Ningún fichero de este lote fue guardado. Corrige los errores de rejectedFiles antes de reenviar; los ficheros previos del borrador siguen intactos.'
+                  : 'Fichero(s) validados y guardados en el borrador. Continúa registrando los ficheros pendientes en lotes de 1-3 o invoca finalize_component_spec si ya están todos (código + tests).',
+              ]
+              if (hitOversizeInBatch) {
+                instructionParts.push(
+                  'Uno o más ficheros superaron 24 KB: divide el módulo y envía únicamente 1 fichero por llamada a upsert_component_file_spec hasta estabilizar.',
+                )
+              }
+              if (batchCoherenceAlerts.length > 0) {
+                instructionParts.push(
+                  'ATENCIÓN — revisa coherenceAlerts[] y actualiza los ficheros hermanos desalineados con upsert_component_file_spec antes de invocar finalize_component_spec.',
+                )
+              }
               return {
                 isIterative: true,
                 compactAssistantArgsSummary:
@@ -1883,13 +2050,11 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                   tool: toolName,
                   savedPaths,
                   rejectedFiles,
+                  ...(batchCoherenceAlerts.length > 0 ? { coherenceAlerts: batchCoherenceAlerts } : {}),
+                  ...(errorCodeCatalogPayload ? { errorCodeCatalog: errorCodeCatalogPayload } : {}),
                   stagedFilesCount: stagedDraft.filesByPath.size,
                   stagedFiles: stagedInventory,
-                  instruction: hasErrors
-                    ? savedPaths.length > 0
-                      ? 'Los ficheros listados en savedPaths quedaron persistidos. Corrige únicamente los ficheros de rejectedFiles y sigue registrando el resto; cuando estén todos, invoca finalize_component_spec.'
-                      : 'Ningún fichero de este lote fue guardado. Corrige los errores de rejectedFiles antes de reenviar; los ficheros previos del borrador siguen intactos.'
-                    : 'Fichero(s) validados y guardados en el borrador. Continúa registrando los ficheros pendientes en lotes de 1-3 o invoca finalize_component_spec si ya están todos (código + tests).',
+                  instruction: instructionParts.join(' '),
                 }),
               }
             }
@@ -2156,7 +2321,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         timestamp: new Date().toISOString(),
         componentId: compId,
         attempt: attempt + 1,
-        maxAttempts: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+        maxAttempts: effectiveMaxAttemptIndex + 1,
         mode: debugMode,
         contextBudget: baseDebugContextBudget,
         execution: {
@@ -2191,6 +2356,35 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         break
       }
       lastValidationErrors = evalRes.allBlockingErrors
+
+      // Si se agotó el último intento base pero hay convergencia demostrable (todas las
+      // funcionalidades F1..Fn cubiertas y errores acotados a <=2 ficheros o en reducción),
+      // conceder +1 intento bonus acotado para cerrar el ajuste final sin disparar HITL.
+      if (
+        attempt === effectiveMaxAttemptIndex &&
+        shouldGrantPhase21ConvergenceBonus({
+          isPhase5Remediation,
+          bonusAlreadyUsed: convergenceBonusUsed,
+          prevBlockingErrorCount,
+          currentBlockingErrorCount: evalRes.allBlockingErrors.length,
+          currentAffectedFilesCount: extractAffectedFilePathsFromErrors(evalRes.allBlockingErrors).length,
+          hasUncoveredPhase1Features: evalRes.allBlockingErrors.some((e) =>
+            e.includes('[UNCOVERED_PHASE1_FEATURE]'),
+          ),
+          hasZodValidSpec: true,
+        })
+      ) {
+        convergenceBonusUsed = true
+        effectiveMaxAttemptIndex += MAX_PHASE21_CONVERGENCE_BONUS_ATTEMPTS
+        trace('phase2.design.convergence_bonus_granted', {
+          componentId: compId,
+          attempt: attempt + 1,
+          newMaxAttempts: effectiveMaxAttemptIndex + 1,
+          remainingErrors: evalRes.allBlockingErrors.length,
+          affectedFilesCount: extractAffectedFilePathsFromErrors(evalRes.allBlockingErrors).length,
+        })
+      }
+      prevBlockingErrorCount = evalRes.allBlockingErrors.length
     }
   }
 
@@ -2208,13 +2402,14 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       : !validatedSpecJson && !existingLoadedSpec?.specJson)
 
   if (liveSpecValidationExhausted) {
+    const totalAttemptsUsed = Math.max(attemptsExecuted, MAX_SPEC_REPAIR_ATTEMPTS + 1)
     const errorsList =
       lastValidationErrors.length > 0
         ? lastValidationErrors
-        : [`El modelo no invocó \`${requiredToolName}\` con un contrato JSON válido tras ${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s).`]
+        : [`El modelo no invocó \`${requiredToolName}\` con un contrato JSON válido tras ${totalAttemptsUsed} intento(s).`]
     trace('phase2.design.validation_exhausted', {
       componentId: compId,
-      attemptsUsed: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+      attemptsUsed: totalAttemptsUsed,
       hasZodDraft: Boolean(lastZodValidSpecJson),
       errors: errorsList,
     })
@@ -2231,10 +2426,10 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       componentName: comp.name,
       origin: 'phase2_1_design',
       hasRecoverableDraft: Boolean(lastZodValidSpecJson || existingLoadedSpec?.specJson),
-      attemptsUsed: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+      attemptsUsed: totalAttemptsUsed,
       conflicts,
       summary:
-        `Fase 2.1 agotó ${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s) para \`${compId}\` sin superar la validación determinista (Zod / Nivel 1). ` +
+        `Fase 2.1 agotó ${totalAttemptsUsed} intento(s) para \`${compId}\` sin superar la validación determinista (Zod / Nivel 1). ` +
         `No se ha guardado ningún stub genérico. Revisa los errores, proporciona indicaciones o reintenta Fase 2.1.`,
       createdAt: new Date().toISOString(),
     }
@@ -2243,7 +2438,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       role: 'assistant' as const,
       content:
         `### ⚠️ Fase 2.1 (Pausa HITL): Contrato JSON de \`${compId}\` no superó la validación determinista\n\n` +
-        `Se agotaron **${MAX_SPEC_REPAIR_ATTEMPTS + 1} intento(s)** de \`${requiredToolName}\` sin cumplir las reglas de esquema/Nivel 1. **No se ha sustituido silenciosamente por un stub genérico**.\n\n` +
+        `Se agotaron **${totalAttemptsUsed} intento(s)** de \`${requiredToolName}\` sin cumplir las reglas de esquema/Nivel 1. **No se ha sustituido silenciosamente por un stub genérico**.\n\n` +
         `**Diagnóstico detallado por intento:** \`${debugSummaryPath}\`\n\n` +
         `**Errores detectados (${errorsList.length}):**\n` +
         errorsList.map((e) => `- ${e}`).join('\n') +

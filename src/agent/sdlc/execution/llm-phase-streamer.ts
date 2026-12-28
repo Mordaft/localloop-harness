@@ -383,6 +383,12 @@ export async function streamLlmPhase(params: {
   includeRoleMcp?: boolean
   toolChoice?: 'auto' | 'required' | 'none'
   maxToolIterations?: number
+  /**
+   * Límite de rondas consecutivas con errores de validación distintos (sin guardar ficheros)
+   * antes de cortar el intento. Por defecto es `6` con entrega incremental (`customToolHandler`)
+   * y `3` en el resto de fases; las repeticiones idénticas bloqueadas siguen cortándose rápido.
+   */
+  maxConsecutiveValidationErrors?: number
   /** Permite iteraciones sin límite artificial para rondas con progreso de `sub_agent` / `sub_agent_working` (Fase 2 y Fase 5). */
   unlimitedSubagentIterations?: boolean
   /** Exige que se ejecute al menos un `sub_agent` antes de cerrar el turno; inyecta recordatorio automático si el modelo agota lecturas o cierra solo con prosa. */
@@ -477,7 +483,8 @@ export async function streamLlmPhase(params: {
   let userPrompt = assembledContext ? assembledContext.userPrompt : params.userPrompt
   const callbacks = sessionId ? getSessionCallbacks(sessionId) : undefined
   const config = getLlmConfig()
-  const maxToolIterations = Math.min(24, Math.max(1, params.maxToolIterations ?? 4))
+  const maxIterationsHardCap = params.customToolHandler ? 32 : 24
+  const maxToolIterations = Math.min(maxIterationsHardCap, Math.max(1, params.maxToolIterations ?? 4))
   const mustUseLiveLlm = Boolean(
     params.requireLiveLlm ?? callbacks?.requireLiveLlm ?? globalRequireLiveLlm,
   )
@@ -727,8 +734,13 @@ export async function streamLlmPhase(params: {
     let pureExplorationIterations = 0
     let consecutiveValidationErrors = 0
     let consecutiveBlockedToolRounds = 0
-    const MAX_CONSECUTIVE_VALIDATION_ERRORS = 3
+    let consecutiveDuplicateFailedRounds = 0
+    const MAX_CONSECUTIVE_VALIDATION_ERRORS = Math.max(
+      1,
+      params.maxConsecutiveValidationErrors ?? (params.customToolHandler ? 6 : 3),
+    )
     const MAX_CONSECUTIVE_BLOCKED_TOOL_ROUNDS = 3
+    const MAX_CONSECUTIVE_DUPLICATE_FAILED_ROUNDS = 2
     const maxExplorationIterations = params.maxExplorationIterations
     const acceptedTerminalTargets = new Set<string>(
       [
@@ -890,6 +902,7 @@ export async function streamLlmPhase(params: {
       let roundHadAcceptedStagedFile = false
       let roundHadAnyUnblockedTool = false
       let roundHadBlockedTool = false
+      let roundHadDuplicateFailedCall = false
 
       for (const tc of response.toolCalls) {
         if (
@@ -926,10 +939,14 @@ export async function streamLlmPhase(params: {
           if (truncatedToolCallIds.has(tc.id)) {
             hasIterativeQueryTool = true
             roundHadValidationError = true
+            const singleFileHint =
+              tc.name === UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME
+                ? ' Envía únicamente 1 fichero por llamada a upsert_component_file_spec hasta estabilizar.'
+                : ''
             toolResultOutput = JSON.stringify({
               status: 'truncated_arguments',
               tool: tc.name,
-              message: `Error: los argumentos JSON de esta llamada a "${tc.name}" quedaron truncados por límite de salida (finish_reason="${response.finishReason || 'length'}"). Las demás llamadas válidas del turno ya se ejecutaron correctamente; vuelve a invocar únicamente esta llamada pendiente con una descripción más concisa.`,
+              message: `Error: los argumentos JSON de esta llamada a "${tc.name}" quedaron truncados por límite de salida (finish_reason="${response.finishReason || 'length'}"). Las demás llamadas válidas del turno ya se ejecutaron correctamente; vuelve a invocar únicamente esta llamada pendiente con una descripción más concisa.${singleFileHint}`,
             })
           } else if (!activeAllowedToolNames.has(tc.name)) {
             hasIterativeQueryTool = true
@@ -977,6 +994,7 @@ export async function streamLlmPhase(params: {
             roundHadContractTool = true
             roundHadValidationError = true
             roundHadBlockedTool = true
+            roundHadDuplicateFailedCall = true
             hasIterativeQueryTool = true
             trace('tool.execute.duplicate_failed_contract_blocked', {
               toolName: tc.name,
@@ -1646,6 +1664,19 @@ export async function streamLlmPhase(params: {
 
       if (hasSatisfiedRequiredTerminal()) {
         break
+      }
+
+      if (roundHadDuplicateFailedCall && !roundHadAnyUnblockedTool) {
+        consecutiveDuplicateFailedRounds++
+        if (consecutiveDuplicateFailedRounds >= MAX_CONSECUTIVE_DUPLICATE_FAILED_ROUNDS) {
+          trace('llm.phase.duplicate_failed_loop_cap_reached', {
+            phaseName,
+            consecutiveDuplicateFailedRounds,
+          })
+          break
+        }
+      } else if (roundHadAnyUnblockedTool) {
+        consecutiveDuplicateFailedRounds = 0
       }
 
       if (roundHadBlockedTool && !roundHadAnyUnblockedTool) {

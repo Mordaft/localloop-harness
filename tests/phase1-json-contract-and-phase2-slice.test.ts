@@ -2480,6 +2480,226 @@ graph TD
         'Borrador HITL compactado NO debe volcar el texto masivo de ficheros sanos no afectados',
       )
       console.log('✓ Test 13: Scoping de tools en reintentos/HITL, compactación de borrador HITL >16 KB y corta-bucles determinista verificados.')
+
+      // -----------------------------------------------------------------------
+      // Test 14 (Regresión Prueba 43 end-to-end en node_phase2_design_component):
+      //  - 14a: Lote [source >24 KB, test emparejado] rechaza atómicamente ambos (sin test huérfano),
+      //         tolera 4 errores de validación DISTINTOS en el mismo intento (sin corte prematuro a 3),
+      //         expone errorCodeCatalog en upsert y bloquea UNDECLARED_ERROR_CODE en caliente.
+      //  - 14b: Bono de convergencia (+1 intento) cierra el componente en el intento 4 cuando
+      //         el intento 3 cubrió F1..Fn y solo dejó 1 fichero con error.
+      // -----------------------------------------------------------------------
+      clearVirtualFiles()
+      const typesWithErrors = {
+        path: 'work-board-app/src/shared/shared.types.ts',
+        kind: 'types',
+        layer: 'domain',
+        responsibility: 'Catálogo cerrado de códigos de error compartidos.',
+        dependsOnFiles: [],
+        imports: [],
+        exports: [
+          {
+            name: 'SharedErrorCode',
+            kind: 'type',
+            dataRole: 'error_type',
+            signature: "type SharedErrorCode = 'INVALID_INPUT' | 'LIMIT_EXCEEDED'",
+            allowedValues: ['INVALID_INPUT', 'LIMIT_EXCEEDED'],
+            description: 'Catálogo cerrado de errores.',
+          },
+          {
+            name: 'SharedError',
+            kind: 'class',
+            dataRole: 'error_type',
+            signature: 'class SharedError extends Error { code: SharedErrorCode }',
+            fields: [{ name: 'code', type: 'SharedErrorCode', required: true, description: 'Código.' }],
+            description: 'Excepción tipada.',
+          },
+        ],
+      }
+      const hugePadding = 'Validación exhaustiva determinista sin efectos colaterales. '.repeat(12)
+      const oversizedSourceBatch = {
+        ...testSourceValid,
+        exports: Array.from({ length: 14 }, (_, i) => ({
+          name: `computeItem${i}`,
+          kind: 'function',
+          dataRole: 'service_or_logic',
+          signature: `computeItem${i}(value: string): string`,
+          description: `Calcula el elemento ${i}.`,
+          functionBehavior: {
+            implementsFeatures: ['F1'],
+            purpose: `Procesar elemento ${i}.`,
+            behaviorSteps: [`1. ${hugePadding}`, `2. ${hugePadding}`, `3. ${hugePadding}`],
+            usedDataEntities: [],
+            validations: ['Valor no vacío'],
+            failureModes: [{ condition: 'Vacío', mechanism: 'throw', errorTypeOrCode: "SharedError('INVALID_INPUT')" }],
+            sideEffects: ['pure'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        })),
+      }
+      const sourceWithBadErrorCode = {
+        ...testSourceValid,
+        dependsOnFiles: ['work-board-app/src/shared/shared.types.ts'],
+        imports: [
+          {
+            from: 'work-board-app/src/shared/shared.types.ts',
+            sourceType: 'internal_file',
+            ownerComponentId: 'WorkBoardApp.Shared',
+            symbols: [{ name: 'SharedError', typeOnly: false }],
+          },
+        ],
+        exports: [
+          {
+            ...testSourceValid.exports[0],
+            functionBehavior: {
+              ...testSourceValid.exports[0].functionBehavior,
+              failureModes: [
+                {
+                  condition: 'Modo inválido',
+                  mechanism: 'throw',
+                  errorTypeOrCode: "SharedError('INVENTED_CODE')",
+                },
+              ],
+            },
+          },
+        ],
+      }
+
+      let step14a = 0
+      let sawAtomicPairRejection = false
+      let sawErrorCodeCatalogInUpsert = false
+      let sawEarlyUndeclaredErrorCode = false
+      let survived4DistinctValidationErrorsInSingleAttempt = false
+
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        step14a++
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          messages?: Array<{ role: string; content?: string }>
+        }
+        const toolOutputs = (body.messages || [])
+          .filter((m) => m.role === 'tool')
+          .map((m) => String(m.content || ''))
+        if (toolOutputs.some((o) => o.includes('Atomicidad de par source+test') && !o.includes('"savedPaths":["work-board-app/tests/shared/helpers.test.ts"]'))) {
+          sawAtomicPairRejection = true
+        }
+        if (toolOutputs.some((o) => o.includes('"errorCodeCatalog"') && o.includes('INVALID_INPUT'))) {
+          sawErrorCodeCatalogInUpsert = true
+        }
+        if (toolOutputs.some((o) => o.includes('UNDECLARED_ERROR_CODE') && o.includes('INVENTED_CODE'))) {
+          sawEarlyUndeclaredErrorCode = true
+        }
+
+        if (step14a === 1) {
+          // Sube types con catálogo cerrado
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            summary: { purpose: 'Utilidades compartidas', approachName: 'Modular', invariants: ['Determinista'] },
+            files: [typesWithErrors],
+          })
+        }
+        if (step14a === 2) {
+          // Error distinto #1: lote [source >24 KB, test] -> ambos deben rechazarse atómicamente (0 guardados)
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [oversizedSourceBatch, testUnitValid],
+          })
+        }
+        if (step14a === 3) {
+          // Error distinto #2: source con código de error inventado -> rechazado al instante por UNDECLARED_ERROR_CODE
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [sourceWithBadErrorCode],
+          })
+        }
+        if (step14a === 4) {
+          // Error distinto #3: source sin pairedTestPath
+          const noPaired = { ...testSourceValid, pairedTestPath: undefined }
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [noPaired],
+          })
+        }
+        if (step14a === 5) {
+          // Error distinto #4: test sin testCases (si el límite fuera 3, nunca llegaríamos aquí en el intento 0!)
+          const emptyTests = { ...testUnitValid, testCases: [] }
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [emptyTests],
+          })
+        }
+        if (step14a === 6) {
+          // Seguimos en intento 0 (la conversación aún contiene el tool output del paso 5)!
+          if (toolOutputs.some((o) => o.includes('testCases[]'))) {
+            survived4DistinctValidationErrorsInSingleAttempt = true
+          }
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [testSourceValid, testUnitValid],
+          })
+        }
+        return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }) as typeof fetch
+
+      const res14a = await node_phase2_design_component(state13)
+      assert.equal(res14a.componentsGraph?.['WorkBoardApp.Shared']?.status, 'DESIGN_PENDING_APPROVAL')
+      assert.equal(sawAtomicPairRejection, true, 'El lote [source >24 KB, test] debe rechazar el test huérfano atómicamente')
+      assert.equal(sawErrorCodeCatalogInUpsert, true, 'upsert_component_file_spec debe devolver errorCodeCatalog en su salida')
+      assert.equal(sawEarlyUndeclaredErrorCode, true, 'upsert_component_file_spec debe bloquear UNDECLARED_ERROR_CODE al instante')
+      assert.equal(
+        survived4DistinctValidationErrorsInSingleAttempt,
+        true,
+        '4 errores de validación distintos NO deben abortar el intento prematuramente en el 3º',
+      )
+
+      // 14b: Bono de convergencia (+1 intento) cuando el intento 3/3 cubre todas las features
+      // y solo queda 1 fichero con error (evitando HITL innecesario)
+      clearVirtualFiles()
+      let outerAttemptsSeen = 0
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          messages?: Array<{ role: string; content?: string }>
+        }
+        const msgs = body.messages || []
+        const isFirstCallOfAttempt = msgs.length === 2
+        if (isFirstCallOfAttempt) outerAttemptsSeen++
+
+        // Intentos 1, 2 y 3: submit_component_spec con F1 cubierta pero faltando el fichero test emparejado (1 solo fichero afectado)
+        // Nota: usamos texto sin tool_calls tras recibir validation_error en el mismo intento para simular agotamiento de iteraciones
+        const hasToolMsg = msgs.some((m) => m.role === 'tool')
+        if (outerAttemptsSeen <= 3) {
+          if (!hasToolMsg) {
+            return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+              componentId: 'WorkBoardApp.Shared',
+              summary: { purpose: 'Utilidades compartidas', approachName: 'Modular', invariants: ['Determinista'] },
+              files: [testSourceValid],
+            })
+          }
+          // Cierra el intento sin llamar a finalize -> el intento termina con 1 error (MISSING_PAIRED_TEST) y F1 cubierta
+          return createSseTextResponse('Pendiente de completar el fichero de prueba.')
+        }
+        // Intento 4 (bono de convergencia): añade el test faltante y finaliza
+        if (!hasToolMsg) {
+          return createSseToolCallResponse(UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME, {
+            componentId: 'WorkBoardApp.Shared',
+            files: [testUnitValid],
+          })
+        }
+        return createSseToolCallResponse(FINALIZE_COMPONENT_SPEC_TOOL_NAME, {
+          componentId: 'WorkBoardApp.Shared',
+        })
+      }) as typeof fetch
+
+      const res14b = await node_phase2_design_component(state13)
+      assert.equal(outerAttemptsSeen, 4, 'Debe ejecutar el intento 4 de bono de convergencia cuando solo queda 1 fichero afectado con F1..Fn cubiertas')
+      assert.equal(
+        res14b.componentsGraph?.['WorkBoardApp.Shared']?.status,
+        'DESIGN_PENDING_APPROVAL',
+        'El intento 4 de convergencia debe cerrar Fase 2.1 sin disparar HITL',
+      )
+      console.log('✓ Test 14: Atomicidad source+test, detección temprana UNDECLARED_ERROR_CODE, tolerancia a errores distintos y bono de convergencia (+1) verificados.')
     } finally {
       globalThis.fetch = originalFetch13
       clearVirtualFiles()

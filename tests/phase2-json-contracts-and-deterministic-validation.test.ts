@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import {
   autoCorrectTestToCodeSpecPaths,
   buildDefaultComponentTechnicalSpec,
+  collectClosedErrorCatalogFromFiles,
   compilePartialFileSpecJson,
+  computePhase21MaxToolIterations,
   node_phase2_coordinate_designs,
   node_phase2_coordination_hitl,
   node_phase2_design_component,
@@ -14,11 +16,13 @@ import {
   setPhase2IncrementalCheckRunnerOverride,
   setSubagentContractAuditorOverride,
   setSubagentRunnerOverride,
+  shouldGrantPhase21ConvergenceBonus,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
+  validateStagedFileAgainstDraft,
   type ComponentFixSpec,
   type ComponentTechnicalSpec,
 } from '../src/agent/sdlc'
@@ -2908,6 +2912,336 @@ async function runTests(): Promise<void> {
       setSubagentRunnerOverride(null)
       setSubagentContractAuditorOverride(null)
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 17. Regresión Prueba 43:
+  //     (a) sharedConventions de códigos de error divergentes NO deben enmascarar
+  //         UNDECLARED_ERROR_CODE y deben reportar INCONSISTENT_SHARED_CONVENTION
+  //     (b) validateStagedFileAgainstDraft detecta UNDECLARED_ERROR_CODE, tests
+  //         desalineados y alertas inversas (source reducido frente a test ya guardado)
+  //     (c) computePhase21MaxToolIterations + shouldGrantPhase21ConvergenceBonus
+  // ---------------------------------------------------------------------------
+  {
+    const persistenceTypesFile: ComponentTechnicalSpec['files'][number] = {
+      path: 'demo-app/src/persistence/persistence.types.ts',
+      kind: 'types',
+      layer: 'domain',
+      responsibility: 'Tipos y catálogo cerrado de códigos de error de persistencia.',
+      dependsOnFiles: [],
+      imports: [],
+      exports: [
+        {
+          name: 'PersistenceErrorCode',
+          kind: 'type',
+          dataRole: 'error_type',
+          signature: "type PersistenceErrorCode = 'DB_NOT_OPEN' | 'WRITE_WHILE_READONLY' | 'VALIDATION_FAILED'",
+          allowedValues: ['DB_NOT_OPEN', 'WRITE_WHILE_READONLY', 'VALIDATION_FAILED'],
+          description: 'Catálogo cerrado de códigos de error de persistencia.',
+        },
+        {
+          name: 'PersistenceError',
+          kind: 'class',
+          dataRole: 'error_type',
+          signature: 'class PersistenceError extends Error { code: PersistenceErrorCode }',
+          fields: [{ name: 'code', type: 'PersistenceErrorCode', required: true, description: 'Código de error.' }],
+          description: 'Excepción tipada de persistencia.',
+        },
+      ],
+      businessConstants: [],
+    }
+
+    const writeTxFile: ComponentTechnicalSpec['files'][number] = {
+      path: 'demo-app/src/persistence/write-transaction.ts',
+      kind: 'source',
+      layer: 'application',
+      responsibility: 'Ejecuta transacciones atómicas validando modo de escritura.',
+      dependsOnFiles: ['demo-app/src/persistence/persistence.types.ts'],
+      imports: [
+        {
+          from: 'demo-app/src/persistence/persistence.types.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'Demo.Persistence',
+          symbols: [
+            { name: 'PersistenceError', typeOnly: false },
+            { name: 'PersistenceErrorCode', typeOnly: true },
+          ],
+        },
+      ],
+      exports: [
+        {
+          name: 'assertWritable',
+          kind: 'function',
+          dataRole: 'service_or_logic',
+          signature: 'assertWritable(readOnly: boolean): void',
+          description: 'Verifica que la persistencia acepta escrituras.',
+          functionBehavior: {
+            implementsFeatures: ['F1'],
+            purpose: 'Bloquear escritura en modo solo lectura.',
+            behaviorSteps: ['1. Comprobar estado', '2. Lanzar error si es solo lectura'],
+            usedDataEntities: [{ entityName: 'PersistenceError', role: 'error_type', usage: 'validate' }],
+            validations: ['Si readOnly es true, rechazar'],
+            failureModes: [
+              {
+                condition: 'Modo solo lectura activo',
+                mechanism: 'throw',
+                errorTypeOrCode: "PersistenceError('READ_ONLY_MODE')",
+              },
+            ],
+            sideEffects: ['none'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        },
+      ],
+      businessConstants: [],
+      pairedTestPath: 'demo-app/tests/persistence/write-transaction.test.ts',
+    }
+
+    const writeTxTestFile: ComponentTechnicalSpec['files'][number] = {
+      path: 'demo-app/tests/persistence/write-transaction.test.ts',
+      kind: 'test',
+      layer: 'test',
+      responsibility: 'Pruebas unitarias de write-transaction.',
+      dependsOnFiles: ['demo-app/src/persistence/write-transaction.ts'],
+      imports: [
+        {
+          from: 'demo-app/src/persistence/write-transaction.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'Demo.Persistence',
+          symbols: [{ name: 'assertWritable', typeOnly: false }],
+        },
+      ],
+      exports: [],
+      businessConstants: [],
+      sutPath: 'demo-app/src/persistence/write-transaction.ts',
+      testCases: [
+        {
+          id: 'WT-1',
+          targetSymbol: 'assertWritable',
+          scenario: 'Rechaza escritura en solo lectura',
+          expectedOutcome: 'Lanza PersistenceError',
+          category: 'nominal',
+        },
+      ],
+    }
+
+    // 17a: sharedConventions con códigos divergentes NO debe enmascarar UNDECLARED_ERROR_CODE
+    const maskedSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Persistence',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: ['Demo.PlatformCore'],
+      summary: {
+        purpose: 'Capa de persistencia local',
+        approachName: 'Adaptador modular',
+        invariants: ['Solo códigos cerrados de PersistenceErrorCode'],
+        sharedConventions: [
+          {
+            name: 'Códigos de error de persistencia',
+            rule: 'Toda falla usa PersistenceError con un código del catálogo cerrado.',
+            canonicalValues: ['DB_NOT_OPEN', 'READ_ONLY_MODE', 'DOMAIN_VALIDATION_FAILED'],
+          },
+          {
+            name: 'Zonas de datos',
+            rule: 'Zonas canónicas de notificación.',
+            canonicalValues: ['BOARDS_ZONE', 'NOTES_ZONE'],
+          },
+        ],
+      },
+      externalDependencies: [],
+      files: [persistenceTypesFile, writeTxFile, writeTxTestFile],
+    }
+
+    const maskedIssues = validateComponentSpecLevel1(maskedSpec, { projectRootDir: 'demo-app' })
+    assert.ok(
+      maskedIssues.some(
+        (i) =>
+          i.code === 'UNDECLARED_ERROR_CODE' &&
+          i.filePath === 'demo-app/src/persistence/write-transaction.ts' &&
+          i.actual === 'READ_ONLY_MODE',
+      ),
+      'READ_ONLY_MODE debe reportarse como UNDECLARED_ERROR_CODE aunque figure en una sharedConvention de códigos de error divergente',
+    )
+    assert.ok(
+      maskedIssues.some(
+        (i) =>
+          i.code === 'INCONSISTENT_SHARED_CONVENTION' &&
+          i.symbolName === 'Códigos de error de persistencia',
+      ),
+      'Una sharedConvention de códigos de error divergente del tipo cerrado debe reportar INCONSISTENT_SHARED_CONVENTION',
+    )
+    const errCat = collectClosedErrorCatalogFromFiles(maskedSpec.files, maskedSpec.summary.sharedConventions)
+    assert.equal(errCat.knownNonErrorIdentifiers.has('BOARDS_ZONE'), true, 'Convenciones no-error siguen protegidas')
+    assert.equal(errCat.knownNonErrorIdentifiers.has('READ_ONLY_MODE'), false, 'Convenciones de error NO se añaden a knownNonErrorIdentifiers')
+
+    // 17b: validateStagedFileAgainstDraft — detección temprana directa e inversa
+    const earlyErrCheck = validateStagedFileAgainstDraft({
+      componentId: 'Demo.Persistence',
+      file: writeTxFile,
+      stagedFiles: [persistenceTypesFile],
+      dependsOnComponents: ['Demo.PlatformCore'],
+      projectRootDir: 'demo-app',
+    })
+    assert.ok(
+      earlyErrCheck.blockingErrors.some((e) => e.includes('UNDECLARED_ERROR_CODE') && e.includes('READ_ONLY_MODE')),
+      'validateStagedFileAgainstDraft debe bloquear UNDECLARED_ERROR_CODE en el momento del upsert',
+    )
+    assert.deepEqual(
+      earlyErrCheck.errorCatalog?.codes,
+      ['DB_NOT_OPEN', 'WRITE_WHILE_READONLY', 'VALIDATION_FAILED'],
+      'Debe exponer el catálogo cerrado ya registrado',
+    )
+
+    // Detección inversa: backup-coordinator.test.ts ya en borrador, se guarda backup-coordinator.ts más compacto sin listBackups
+    const orphanTestFile: ComponentTechnicalSpec['files'][number] = {
+      path: 'demo-app/tests/persistence/backup-coordinator.test.ts',
+      kind: 'test',
+      layer: 'test',
+      responsibility: 'Pruebas de respaldo.',
+      dependsOnFiles: ['demo-app/src/persistence/backup-coordinator.ts'],
+      imports: [
+        {
+          from: 'demo-app/src/persistence/backup-coordinator.ts',
+          sourceType: 'internal_file',
+          ownerComponentId: 'Demo.Persistence',
+          symbols: [
+            { name: 'createBackup', typeOnly: false },
+            { name: 'listBackups', typeOnly: false },
+          ],
+        },
+      ],
+      exports: [],
+      businessConstants: [],
+      sutPath: 'demo-app/src/persistence/backup-coordinator.ts',
+      testCases: [
+        {
+          id: 'BC-1',
+          targetSymbol: 'createBackup',
+          scenario: 'Crea respaldo',
+          expectedOutcome: 'Devuelve resumen',
+          category: 'nominal',
+        },
+        {
+          id: 'BC-2',
+          targetSymbol: 'listBackups',
+          scenario: 'Lista respaldos',
+          expectedOutcome: 'Devuelve lista',
+          category: 'nominal',
+        },
+      ],
+    }
+    const slimmerSourceFile: ComponentTechnicalSpec['files'][number] = {
+      path: 'demo-app/src/persistence/backup-coordinator.ts',
+      kind: 'source',
+      layer: 'application',
+      responsibility: 'Coordina creación y poda de respaldos.',
+      dependsOnFiles: [],
+      imports: [],
+      exports: [
+        {
+          name: 'createBackup',
+          kind: 'function',
+          dataRole: 'service_or_logic',
+          signature: 'createBackup(): Promise<void>',
+          description: 'Crea un respaldo.',
+          functionBehavior: {
+            implementsFeatures: ['F4'],
+            purpose: 'Crear respaldo local.',
+            behaviorSteps: ['1. Capturar instantánea', '2. Guardar respaldo'],
+            usedDataEntities: [],
+            validations: [],
+            failureModes: [],
+            sideEffects: ['writes_storage'],
+            mappingRules: [],
+            collaboratorCalls: [],
+          },
+        },
+      ],
+      businessConstants: [],
+      pairedTestPath: 'demo-app/tests/persistence/backup-coordinator.test.ts',
+    }
+
+    const reverseCheck = validateStagedFileAgainstDraft({
+      componentId: 'Demo.Persistence',
+      file: slimmerSourceFile,
+      stagedFiles: [orphanTestFile],
+      dependsOnComponents: [],
+      projectRootDir: 'demo-app',
+    })
+    assert.equal(reverseCheck.blockingErrors.length, 0, 'Guardar el source compacto no debe quedar atrapado por el test obsoleto')
+    assert.ok(
+      reverseCheck.coherenceAlerts.some(
+        (a) => a.includes('SIBLING_ALIGNMENT_REQUIRED') && a.includes('listBackups') && a.includes('backup-coordinator.test.ts'),
+      ),
+      'Debe emitir alerta temprana de desalineación del test hermano para parchearlo antes de finalize',
+    )
+
+    // Detección directa: subir un test que referencia símbolos inexistentes cuando el source ya está en borrador -> blockingError
+    const forwardTestCheck = validateStagedFileAgainstDraft({
+      componentId: 'Demo.Persistence',
+      file: orphanTestFile,
+      stagedFiles: [slimmerSourceFile],
+      dependsOnComponents: [],
+      projectRootDir: 'demo-app',
+    })
+    assert.ok(
+      forwardTestCheck.blockingErrors.some((e) => e.includes('MISSING_EXPORTED_SYMBOL') && e.includes('listBackups')),
+      'Subir un test contra un source ya guardado sin ese export debe bloquearse inmediatamente',
+    )
+    assert.ok(
+      forwardTestCheck.blockingErrors.some((e) => e.includes('TEST_TARGET_SYMBOL_NOT_EXPORTED') && e.includes('BC-2')),
+      'Subir un test con targetSymbol inexistente contra un source ya guardado debe bloquearse inmediatamente',
+    )
+
+    // 17c: Presupuesto dinámico y bono de convergencia
+    assert.equal(computePhase21MaxToolIterations(2, false), 20)
+    assert.equal(computePhase21MaxToolIterations(6, false), 28)
+    assert.equal(computePhase21MaxToolIterations(10, false), 30)
+    assert.equal(computePhase21MaxToolIterations(6, true), 4)
+
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: false,
+        bonusAlreadyUsed: false,
+        prevBlockingErrorCount: 13,
+        currentBlockingErrorCount: 9,
+        currentAffectedFilesCount: 1,
+        hasUncoveredPhase1Features: false,
+        hasZodValidSpec: true,
+      }),
+      true,
+      'Debe conceder +1 intento de convergencia cuando todas las F1..Fn están cubiertas y solo queda 1 fichero con error',
+    )
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: false,
+        bonusAlreadyUsed: false,
+        prevBlockingErrorCount: 13,
+        currentBlockingErrorCount: 13,
+        currentAffectedFilesCount: 4,
+        hasUncoveredPhase1Features: true,
+        hasZodValidSpec: true,
+      }),
+      false,
+      'NO debe conceder bono si siguen faltando funcionalidades de Fase 1',
+    )
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: false,
+        bonusAlreadyUsed: true,
+        prevBlockingErrorCount: 9,
+        currentBlockingErrorCount: 3,
+        currentAffectedFilesCount: 1,
+        hasUncoveredPhase1Features: false,
+        hasZodValidSpec: true,
+      }),
+      false,
+      'NO debe conceder más de un intento bonus',
+    )
+    console.log('✓ 17. Regresión Prueba 43: no enmascaramiento de error codes, coherencia temprana bidireccional en upsert y bono de convergencia verificados.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

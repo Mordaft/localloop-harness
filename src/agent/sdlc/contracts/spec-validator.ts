@@ -386,25 +386,48 @@ export function extractClosedAllowedValuesFromExport(exp: SpecExport): string[] 
   return out
 }
 
-function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): {
+const ERROR_CONVENTION_TOPIC_RE =
+  /\b(error(?:es|s)?|fallo(?:s)?|failure(?:s)?|fault(?:s)?|c[oó]digos?\s+de\s+error|error\s*codes?)\b/i
+
+function isErrorCodeSharedConvention(
+  conv: SpecSharedConvention,
+  knownErrorCodes: Set<string>,
+  errorSourceSymbols: Set<string>,
+  localErrorClassNames: Set<string>,
+): boolean {
+  const headerAndRule = `${conv.name || ''} ${conv.rule || ''}`
+  if (ERROR_CONVENTION_TOPIC_RE.test(headerAndRule)) return true
+  for (const sym of errorSourceSymbols) {
+    if (sym && headerAndRule.includes(sym)) return true
+  }
+  for (const cls of localErrorClassNames) {
+    if (cls && headerAndRule.includes(cls)) return true
+  }
+  if (knownErrorCodes.size >= 2 && Array.isArray(conv.canonicalValues)) {
+    let overlap = 0
+    for (const cv of conv.canonicalValues) {
+      if (knownErrorCodes.has(cv.trim())) overlap++
+      if (overlap >= 2) return true
+    }
+  }
+  return false
+}
+
+export interface ClosedErrorCodeCatalog {
   codes: Set<string>
   sourceSymbols: string[]
   localErrorClassNames: Set<string>
   knownNonErrorIdentifiers: Set<string>
-} {
+}
+
+function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): ClosedErrorCodeCatalog {
   const codes = new Set<string>()
   const sourceSymbolsSet = new Set<string>()
   const localErrorClassNames = new Set<string>()
   const knownNonErrorIdentifiers = new Set<string>()
 
+  // Paso 1: recopilar el catálogo cerrado real (`error_type`) e identificadores no-error de ficheros.
   for (const sp of specs) {
-    // Valores canónicos de convenciones compartidas no son códigos de error no declarados
-    for (const conv of sp.summary?.sharedConventions || []) {
-      for (const cv of conv.canonicalValues || []) {
-        const trimmed = cv.trim()
-        if (trimmed) knownNonErrorIdentifiers.add(trimmed)
-      }
-    }
     for (const f of sp.files) {
       for (const c of f.businessConstants || []) {
         knownNonErrorIdentifiers.add(c.name.trim())
@@ -436,11 +459,283 @@ function collectClosedErrorCodeCatalog(specs: ComponentTechnicalSpec[]): {
     }
   }
 
+  // Paso 2: añadir valores canónicos de convenciones compartidas que NO traten sobre códigos de error.
+  // Si una convención compartida enumera códigos de error divergentes del catálogo cerrado `error_type`,
+  // NO debe enmascarar `UNDECLARED_ERROR_CODE` en `failureModes[]` ni en `testCases[]`.
+  for (const sp of specs) {
+    for (const conv of sp.summary?.sharedConventions || []) {
+      if (isErrorCodeSharedConvention(conv, codes, sourceSymbolsSet, localErrorClassNames)) {
+        continue
+      }
+      for (const cv of conv.canonicalValues || []) {
+        const trimmed = cv.trim()
+        if (trimmed) knownNonErrorIdentifiers.add(trimmed)
+      }
+    }
+  }
+
   return {
     codes,
     sourceSymbols: Array.from(sourceSymbolsSet),
     localErrorClassNames,
     knownNonErrorIdentifiers,
+  }
+}
+
+export function collectClosedErrorCatalogFromFiles(
+  files: SpecFileContract[],
+  sharedConventions?: SpecSharedConvention[],
+): ClosedErrorCodeCatalog {
+  return collectClosedErrorCodeCatalog([
+    {
+      schemaVersion: SPEC_SCHEMA_VERSION,
+      componentId: '__staged__',
+      projectId: 'default',
+      projectRootDir: '.',
+      archStandard: 'MODULAR_SOLUTION',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'staged',
+        approachName: 'staged',
+        invariants: [],
+        ...(sharedConventions && sharedConventions.length > 0 ? { sharedConventions } : {}),
+      },
+      externalDependencies: [],
+      files,
+    },
+  ])
+}
+
+export interface StagedFileCoherenceResult {
+  blockingErrors: string[]
+  coherenceAlerts: string[]
+  errorCatalog: {
+    sourceSymbols: string[]
+    codes: string[]
+  } | null
+}
+
+/**
+ * Validación temprana determinista (100 % agnóstica a tecnología) de un fichero recién enviado
+ * mediante `upsert_component_file_spec` frente al resto de ficheros ya guardados en el borrador:
+ * - Detecta al instante `UNDECLARED_ERROR_CODE` contra el catálogo cerrado `error_type` ya registrado.
+ * - Si el fichero es `test`, valida inmediatamente sus imports y `testCases[].targetSymbol` contra
+ *   los ficheros ya guardados (bloqueando tests desalineados antes de persistirlos).
+ * - Si el fichero es `source`/`types`/`barrel`, avisa mediante `coherenceAlerts` de cualquier desajuste
+ *   con ficheros hermanos (tests o consumidores) ya presentes en el borrador para alinearlos sin
+ *   esperar hasta `finalize_component_spec`.
+ */
+export function validateStagedFileAgainstDraft(params: {
+  componentId: string
+  file: SpecFileContract
+  stagedFiles: SpecFileContract[]
+  dependsOnComponents: string[]
+  sharedConventions?: SpecSharedConvention[]
+  projectRootDir?: string
+  sourceDir?: string
+}): StagedFileCoherenceResult {
+  const {
+    componentId,
+    file,
+    stagedFiles,
+    dependsOnComponents,
+    sharedConventions,
+    projectRootDir = '',
+    sourceDir,
+  } = params
+  const blockingErrors: string[] = []
+  const coherenceAlerts: string[] = []
+  const fileKey = normKey(file.path)
+  const otherStaged = stagedFiles.filter((f) => normKey(f.path) !== fileKey)
+  const allFiles = [...otherStaged, file]
+
+  const stagedLookup = new Map<string, SpecFileContract>()
+  for (const sf of otherStaged) {
+    stagedLookup.set(normKey(sf.path), sf)
+  }
+
+  // 1. Validar códigos de error contra catálogo cerrado ya registrado en el borrador (o en este fichero)
+  const catalog = collectClosedErrorCatalogFromFiles(allFiles, sharedConventions)
+  const errorCatalogSummary =
+    catalog.codes.size >= 2
+      ? {
+          sourceSymbols: catalog.sourceSymbols,
+          codes: Array.from(catalog.codes),
+        }
+      : null
+
+  if (catalog.codes.size >= 2) {
+    const allowedPreview = Array.from(catalog.codes).join(', ')
+    const canValidateUnscopedCodes = dependsOnComponents.length === 0
+    const mentionsLocalErrorClass = (text: string): boolean =>
+      Array.from(catalog.localErrorClassNames).some((cls) => text.includes(cls))
+
+    if (file.kind === 'source' || file.kind === 'entrypoint' || file.kind === 'types') {
+      const checkFms = (
+        ownerLabel: string,
+        fms: Array<{ condition: string; mechanism: string; errorTypeOrCode: string }> | undefined,
+      ) => {
+        for (const fm of fms || []) {
+          if (!canValidateUnscopedCodes && !mentionsLocalErrorClass(fm.errorTypeOrCode)) continue
+          const refs = extractReferencedErrorCodes(
+            fm.errorTypeOrCode,
+            catalog.knownNonErrorIdentifiers,
+          )
+          for (const codeRef of refs) {
+            if (!catalog.codes.has(codeRef)) {
+              blockingErrors.push(
+                `[UNDECLARED_ERROR_CODE] "${ownerLabel}" en "${file.path}" declara failureMode con código "${codeRef}", pero no existe en el catálogo cerrado de errores de "${componentId}" (${catalog.sourceSymbols.join(', ')}: [${allowedPreview}]). Usa exactamente uno de esos códigos (o actualiza primero el tipo de error cerrado).`,
+              )
+            }
+          }
+        }
+      }
+      for (const exp of file.exports) {
+        if (exp.functionBehavior) checkFms(exp.name, exp.functionBehavior.failureModes)
+        for (const m of exp.methods || []) checkFms(`${exp.name}.${m.name}`, m.failureModes)
+      }
+    } else if (file.kind === 'test' && canValidateUnscopedCodes) {
+      for (const tc of file.testCases || []) {
+        if (tc.category !== 'error') continue
+        const refs = extractReferencedErrorCodes(tc.expectedOutcome, catalog.knownNonErrorIdentifiers)
+        for (const codeRef of refs) {
+          if (!catalog.codes.has(codeRef)) {
+            blockingErrors.push(
+              `[UNDECLARED_ERROR_CODE] El caso de prueba "${tc.id}" en "${file.path}" espera el código de error "${codeRef}", pero no existe en el catálogo cerrado de errores de "${componentId}" (${catalog.sourceSymbols.join(', ')}: [${allowedPreview}]).`,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  const rootDir = normalizePosixDir(projectRootDir)
+  const resolveInLookup = (
+    rawTarget: string,
+    fromFile: SpecFileContract,
+    lookup: Map<string, SpecFileContract>,
+  ) =>
+    resolveInternalSpecPath({
+      rawTarget,
+      fromFilePath: fromFile.path,
+      fromFileKind: fromFile.kind,
+      sutPath: fromFile.sutPath,
+      projectRootDir: rootDir,
+      sourceDir,
+      lookup,
+      isBarrel: (e) => e.kind === 'barrel',
+      isTestEntry: (e) => e.kind === 'test',
+    })
+
+  // 2. Comprobación directa: imports internos (y targetSymbol si es test) contra ficheros ya guardados
+  const resolvedImportedStaged: SpecFileContract[] = []
+  let hasUnresolvedInternalImport = false
+  for (const imp of file.imports) {
+    if (imp.sourceType !== 'internal_file') continue
+    const match = resolveInLookup(imp.from, file, stagedLookup)
+    if (!match) {
+      hasUnresolvedInternalImport = true
+      continue
+    }
+    resolvedImportedStaged.push(match.entry)
+    const targetExportNames = match.entry.exports.map((e) => e.name)
+    const targetExportSet = new Set(targetExportNames)
+    for (const sym of imp.symbols) {
+      if (sym.name === '*') continue
+      if (!targetExportSet.has(sym.name)) {
+        const preview = formatAvailableExportsPreview(targetExportNames, sym.name)
+        const msg = `[MISSING_EXPORTED_SYMBOL] "${file.path}" importa el símbolo "${sym.name}" desde "${match.entry.path}", pero sus exports actuales son [${preview}].`
+        if (file.kind === 'test') {
+          blockingErrors.push(msg)
+        } else {
+          coherenceAlerts.push(
+            `${msg} Ajusta el import o añade "${sym.name}" en "${match.entry.path}" antes de invocar finalize_component_spec.`,
+          )
+        }
+      }
+    }
+  }
+
+  if (file.kind === 'test' && file.sutPath) {
+    const sutMatch = resolveInLookup(file.sutPath, file, stagedLookup)
+    if (sutMatch && !hasUnresolvedInternalImport) {
+      const candidateExports =
+        resolvedImportedStaged.length > 0
+          ? resolvedImportedStaged.flatMap((f) => f.exports)
+          : sutMatch.entry.exports
+      const availableNames = Array.from(new Set(candidateExports.map((e) => e.name)))
+      const allKnownExports = allFiles.flatMap((f) => f.exports)
+      for (const tc of file.testCases || []) {
+        if (!matchesExportTargetSymbol(tc.targetSymbol, candidateExports, allKnownExports)) {
+          const preview = formatAvailableExportsPreview(availableNames, tc.targetSymbol)
+          blockingErrors.push(
+            `[TEST_TARGET_SYMBOL_NOT_EXPORTED] El caso de prueba "${tc.id}" en "${file.path}" apunta al símbolo "${tc.targetSymbol}", pero los ficheros importados solo exportan [${preview}].`,
+          )
+        }
+      }
+    }
+  }
+
+  // 3. Comprobación inversa: cuando se guarda un source/types/barrel, detectar tests o hermanos
+  //    ya presentes en el borrador que importen o prueben símbolos ausentes en esta nueva versión.
+  if (file.kind === 'source' || file.kind === 'types' || file.kind === 'barrel') {
+    const selfLookup = new Map<string, SpecFileContract>([[fileKey, file]])
+    const fileExportNames = file.exports.map((e) => e.name)
+    const fileExportSet = new Set(fileExportNames)
+    const fullLookup = new Map<string, SpecFileContract>(stagedLookup)
+    fullLookup.set(fileKey, file)
+    const allKnownExports = allFiles.flatMap((f) => f.exports)
+
+    for (const other of otherStaged) {
+      const missingImported = new Set<string>()
+      const missingTested = new Set<string>()
+      for (const imp of other.imports) {
+        if (imp.sourceType !== 'internal_file') continue
+        const m = resolveInLookup(imp.from, other, selfLookup)
+        if (!m) continue
+        for (const sym of imp.symbols) {
+          if (sym.name !== '*' && !fileExportSet.has(sym.name)) {
+            missingImported.add(sym.name)
+          }
+        }
+      }
+      if (other.kind === 'test' && other.sutPath) {
+        const sutM = resolveInLookup(other.sutPath, other, selfLookup)
+        if (sutM) {
+          const otherImported: SpecFileContract[] = []
+          let otherHasUnresolved = false
+          for (const imp of other.imports) {
+            if (imp.sourceType !== 'internal_file') continue
+            const m = resolveInLookup(imp.from, other, fullLookup)
+            if (m) otherImported.push(m.entry)
+            else otherHasUnresolved = true
+          }
+          if (!otherHasUnresolved) {
+            const candidateExps =
+              otherImported.length > 0 ? otherImported.flatMap((f) => f.exports) : file.exports
+            for (const tc of other.testCases || []) {
+              if (!matchesExportTargetSymbol(tc.targetSymbol, candidateExps, allKnownExports)) {
+                missingTested.add(tc.targetSymbol)
+              }
+            }
+          }
+        }
+      }
+
+      const combinedMissing = Array.from(new Set([...missingImported, ...missingTested]))
+      if (combinedMissing.length > 0) {
+        const preview = formatAvailableExportsPreview(fileExportNames, combinedMissing[0])
+        coherenceAlerts.push(
+          `[SIBLING_ALIGNMENT_REQUIRED] El fichero ya guardado "${other.path}" referencia símbolo(s) inexistentes en "${file.path}": [${combinedMissing.join(', ')}] (exports actuales de "${file.path}": [${preview}]). Actualiza "${other.path}" con upsert_component_file_spec antes de invocar finalize_component_spec.`,
+        )
+      }
+    }
+  }
+
+  return {
+    blockingErrors,
+    coherenceAlerts,
+    errorCatalog: errorCatalogSummary,
   }
 }
 
@@ -1506,6 +1801,45 @@ export function validateComponentSpecLevel1(
             }
           }
         }
+      }
+    }
+    // Validar también que ninguna sharedConvention de códigos de error contradiga al catálogo cerrado
+    const errorSourceSymbolsSet = new Set(localErrorCatalog.sourceSymbols)
+    for (const conv of spec.summary?.sharedConventions || []) {
+      if (
+        !isErrorCodeSharedConvention(
+          conv,
+          localErrorCatalog.codes,
+          errorSourceSymbolsSet,
+          localErrorCatalog.localErrorClassNames,
+        )
+      ) {
+        continue
+      }
+      const divergentCodes: string[] = []
+      for (const cv of conv.canonicalValues || []) {
+        const clean = cv.trim()
+        if (
+          /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(clean) &&
+          !localErrorCatalog.codes.has(clean) &&
+          !localErrorCatalog.knownNonErrorIdentifiers.has(clean) &&
+          !GENERIC_NON_CATALOG_UPPER_TOKENS.has(clean)
+        ) {
+          divergentCodes.push(clean)
+        }
+      }
+      if (divergentCodes.length > 0) {
+        pushIssue({
+          code: 'INCONSISTENT_SHARED_CONVENTION',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          symbolName: conv.name,
+          message: `Contradicción entre summary.sharedConventions["${conv.name}"] y el catálogo cerrado de errores (${localErrorCatalog.sourceSymbols.join(', ')}): declara código(s) inexistentes [${divergentCodes.join(', ')}].`,
+          expected: `Alinear canonicalValues con [${allowedPreview}]`,
+          actual: `[${divergentCodes.join(', ')}]`,
+          expectedImpact:
+            'Induce a los ficheros hermanos y pruebas a usar códigos de error que no existen en el tipo cerrado del componente.',
+        })
       }
     }
   }
