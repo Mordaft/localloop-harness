@@ -60,6 +60,7 @@ import {
   getPhase2DesignToolSpecs,
   getPhase2IncrementalDesignToolSpecs,
   hasPhase2ReconcilerRunnerOverride,
+  measureSourceFileSpecOversize,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
   parsePhase1SolutionPlan,
@@ -1534,7 +1535,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
    - \`imports[]\`: usa rutas exactas relativas a la raíz del workspace (mismo formato que \`files[].path\`) para \`sourceType: "internal_file"\` (con \`ownerComponentId\` exacto). Usa \`sourceType: "stdlib"\` para biblioteca estándar y \`sourceType: "external_package"\` ÚNICAMENTE para paquetes de terceros listados en \`allowedExternalPackages\` de Fase 1.5.
    - \`exports[]\`: firma exacta (\`signature\`), \`description\` (1 frase sin código), \`kind\`, y \`dataRole\` (\`domain_entity | value_object | persistence_entity | transport_dto | presentation_view_model | service_or_logic | error_type | config_or_constant\`). En tipos compuestos declara \`fields[]\` y/o \`methods[]\` salvo \`isMarker: true\`. Para enums, uniones cerradas y tipos \`dataRole: "error_type"\`, declara \`allowedValues[]\` con la lista exacta de valores/códigos permitidos (todos los códigos citados en \`failureModes[].errorTypeOrCode\` y \`testCases[]\` DEBEN existir exactamente en ese catálogo cerrado).
    - \`summary.sharedConventions[]\`: declara aquí las convenciones y valores canónicos compartidos entre ficheros hermanos del componente o hacia consumidores (prefijos de IDs, prefijos de variables/claves, unidades canónicas, catálogos cerrados de identificadores) para evitar divergencias entre módulos. Si una dependencia ya declara \`sharedConventions\` en \`[U3]\`, respeta sus valores literalmente.
-   - **Fuente única de verdad y granularidad saludable:** nunca fijes un literal mágico en \`fields[].type\` (ej. \`'wu'\`) que contradiga una constante o \`sharedConventions[]\` (ej. \`WORLD_UNIT = 'px'\`): referencia el tipo/constante canónica única o usa exactamente el mismo valor. Verifica que los rangos numéricos de \`businessConstants[]\`, \`sharedConventions[]\` y \`testCases[]\` sean aritméticamente coherentes entre sí (sin mezclar \`0..1\` con \`0..100\` ni desigualdades imposibles). Evita ficheros monolíticos grandes (>5–6 funciones/métodos complejos): reparte la lógica en módulos cohesivos de ~150–300 líneas.
+   - **Fuente única de verdad y tamaño saludable por fichero:** nunca fijes un literal mágico en \`fields[].type\` (ej. \`'wu'\`) que contradiga una constante o \`sharedConventions[]\` (ej. \`WORLD_UNIT = 'px'\`): referencia el tipo/constante canónica única o usa exactamente el mismo valor. Verifica que los rangos numéricos de \`businessConstants[]\`, \`sharedConventions[]\` y \`testCases[]\` sean aritméticamente coherentes entre sí (sin mezclar \`0..1\` con \`0..100\` ni desigualdades imposibles). Mantén cada fichero \`source\` cohesivo y preferiblemente por debajo de ~12 KB de contrato JSON; el validador bloqueará como error cualquier fichero \`source\` cuyo contrato JSON supere 24 KB para evitar módulos monolíticos.
    - **Semántica obligatoria por método (en \`methods[]\`) y por función top-level (en \`functionBehavior\` si \`kind === "function"\`):** declara SIEMPRE de forma telegráfica y 0 código: \`implementsFeatures[]\` (cubriendo TODAS las funcionalidades \`F1..Fn\` de Fase 1), \`purpose\`, \`behaviorSteps[]\` (2-6 pasos ordenados), \`usedDataEntities[]\`, \`validations[]\`, \`failureModes[]\` (condición + mecanismo + código/error), \`sideEffects[]\`, \`mappingRules[]\` y \`collaboratorCalls[]\`.
    - En \`uiComponents[]\` (si aplica UI): incluye \`viewModelType\`, \`dataBindings[]\` (campos + estados empty/loading/error) y \`testSelectors[]\` (\`data-testid\` / ARIA).${projectScopeInstruction}`,
       validatedMcpSupplement: attemptIncludeRoleMcp ? resolvedSkill.mcpPromptSupplement : undefined,
@@ -1736,6 +1737,12 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                   const earlyFileErrors: string[] = []
                   const fData = parsedFile.data
                   if (fData.kind === 'source') {
+                    const oversize = measureSourceFileSpecOversize(fData)
+                    if (oversize.oversized) {
+                      earlyFileErrors.push(
+                        `Fichero source "${fData.path}" supera el límite de ${(oversize.maxBytes / 1024).toFixed(0)} KB de contrato JSON (${(oversize.specBytes / 1024).toFixed(1)} KB). Divídelo en 2 o más módulos cohesivos (objetivo <= 12 KB por fichero) con sus respectivos tests emparejados.`,
+                      )
+                    }
                     if (!fData.pairedTestPath?.trim()) {
                       earlyFileErrors.push(
                         `Fichero source "${fData.path}" debe declarar pairedTestPath apuntando a su fichero de pruebas unitarias.`,

@@ -2538,6 +2538,107 @@ async function runTests(): Promise<void> {
     console.log('✓ 14. INCONSISTENT_SHARED_CONVENTION detecta contradicciones literales ("wu" vs "px") y de escala (0..1 vs 0..100).')
   }
 
+  // ---------------------------------------------------------------------------
+  // 15. Límite determinista de tamaño por fichero source (OVERSIZED_SOURCE_FILE > 24 KB)
+  // ---------------------------------------------------------------------------
+  {
+    const longStep = 'Validar invariantes de dominio, sincronizar estado interno y propagar métricas sin mutar referencias externas. '.repeat(6)
+    const makeOperation = (idx: number) => ({
+      name: `executeWorkflowStep${idx}`,
+      kind: 'function' as const,
+      dataRole: 'service_or_logic' as const,
+      signature: `executeWorkflowStep${idx}(input: StepInput): StepResult`,
+      description: `Ejecuta el paso ${idx} del flujo principal del componente con trazabilidad determinista.`,
+      functionBehavior: {
+        implementsFeatures: ['F1'],
+        purpose: `Procesar el sub-flujo ${idx} aplicando reglas de negocio y validaciones de borde.`,
+        behaviorSteps: [
+          `1. ${longStep}`,
+          `2. ${longStep}`,
+          `3. ${longStep}`,
+        ],
+        usedDataEntities: [{ entityName: 'StepInput', role: 'transport_dto' as const, usage: 'read' as const }],
+        validations: [`Verificar precondiciones obligatorias del paso ${idx} antes de ejecutar la transición.`],
+        failureModes: [
+          {
+            condition: `Entrada inválida en paso ${idx}`,
+            mechanism: 'throw' as const,
+            errorTypeOrCode: 'INVALID_STEP_INPUT',
+          },
+        ],
+        sideEffects: ['pure' as const],
+        mappingRules: [],
+        collaboratorCalls: [],
+      },
+    })
+
+    const oversizedSourceSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Oversized',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'MODULAR_MONOLITH',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Verificar límite determinista de 24 KB por fichero source',
+        approachName: 'Módulos cohesivos',
+        invariants: ['Todo fichero source debe mantenerse acotado'],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/oversized/monolith.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Módulo monolítico sobredimensionado intencionalmente para test.',
+          dependsOnFiles: [],
+          imports: [],
+          exports: Array.from({ length: 14 }, (_, i) => makeOperation(i + 1)),
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/oversized/monolith.test.ts',
+        },
+        {
+          path: 'demo-app/src/oversized/catalog.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Catálogo puramente declarativo de constantes (exento del límite de lógica).',
+          dependsOnFiles: [],
+          imports: [],
+          exports: Array.from({ length: 60 }, (_, i) => ({
+            name: `PRESET_ENTRY_${i + 1}`,
+            kind: 'const' as const,
+            dataRole: 'config_or_constant' as const,
+            signature: `PRESET_ENTRY_${i + 1}: Readonly<PresetEntry>`,
+            description: `Entrada estática de catálogo número ${i + 1}. ${longStep}`,
+          })),
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/oversized/catalog.test.ts',
+        },
+      ],
+    }
+
+    const sizeIssues = validateComponentSpecLevel1(oversizedSourceSpec, { projectRootDir: 'demo-app' })
+    const oversizedErrors = sizeIssues.filter((i) => i.code === 'OVERSIZED_SOURCE_FILE')
+    assert.equal(
+      oversizedErrors.length,
+      1,
+      'Solo el fichero source comportamental > 24 KB debe disparar OVERSIZED_SOURCE_FILE (no el catálogo puro de constantes)',
+    )
+    assert.equal(oversizedErrors[0].severity, 'ERROR')
+    assert.equal(oversizedErrors[0].filePath, 'demo-app/src/oversized/monolith.ts')
+
+    // Reduciendo a 3 operaciones (< 24 KB) no debe disparar el error
+    const compactSpec: ComponentTechnicalSpec = structuredClone(oversizedSourceSpec)
+    compactSpec.files[0].exports = compactSpec.files[0].exports.slice(0, 3)
+    const compactIssues = validateComponentSpecLevel1(compactSpec, { projectRootDir: 'demo-app' })
+    assert.equal(
+      compactIssues.some((i) => i.code === 'OVERSIZED_SOURCE_FILE'),
+      false,
+      'Un fichero source por debajo de 24 KB no debe disparar OVERSIZED_SOURCE_FILE',
+    )
+    console.log('✓ 15. OVERSIZED_SOURCE_FILE bloquea ficheros source comportamentales > 24 KB y permite catálogos puros y módulos compactos.')
+  }
+
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')
 }
 

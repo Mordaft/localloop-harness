@@ -599,6 +599,41 @@ function detectFileGraphCycles(
  * Verifica completitud interna, convenciones de rutas/plataforma (Fase 1.5), ausencia de código fuente
  * embebido, emparejamiento código <-> tests, símbolos bajo prueba y aciclicidad intra-componente.
  */
+const utf8Encoder = new TextEncoder()
+
+/**
+ * Umbral máximo (en bytes UTF-8 del objeto JSON de `files[]`) para un fichero `kind === 'source'`
+ * con lógica comportamental. En las pruebas empíricas, los ficheros por debajo de ~12 KB de spec
+ * se generan sin fallos; superar 24 KB produce ficheros monolíticos (>36-48 KB de código) que
+ * disparan ciclos lentos de auto-reparación. 100 % agnóstico a tecnología y sin contar métodos.
+ */
+export const MAX_SOURCE_FILE_SPEC_BYTES = 24 * 1024
+
+export function measureSourceFileSpecOversize(
+  file: SpecFileContract,
+  maxBytes: number = MAX_SOURCE_FILE_SPEC_BYTES,
+): { oversized: boolean; specBytes: number; maxBytes: number } {
+  if (file.kind !== 'source') {
+    return { oversized: false, specBytes: 0, maxBytes }
+  }
+  const isPureDeclarativeCatalog =
+    file.exports.length > 0 &&
+    file.exports.every(
+      (exp) =>
+        exp.dataRole === 'config_or_constant' ||
+        exp.dataRole === 'error_type' ||
+        exp.kind === 'const' ||
+        exp.kind === 'type' ||
+        exp.kind === 'interface' ||
+        exp.kind === 'enum',
+    )
+  if (isPureDeclarativeCatalog) {
+    return { oversized: false, specBytes: 0, maxBytes }
+  }
+  const specBytes = utf8Encoder.encode(JSON.stringify(file)).length
+  return { oversized: specBytes > maxBytes, specBytes, maxBytes }
+}
+
 export function validateComponentSpecLevel1(
   spec: ComponentTechnicalSpec,
   ctx: ComponentSpecValidationContext = {},
@@ -966,6 +1001,25 @@ export function validateComponentSpecLevel1(
           expected: 'exports.length > 0',
           actual: 'exports: []',
           expectedImpact: 'Un contrato vacío impide verificar consumidores y provoca deriva silenciosa en sub-agentes.',
+        })
+      }
+    }
+
+    // B.3b: Límite determinista de tamaño por fichero `source` (agnóstico a tecnología, sin contar métodos)
+    if (file.kind === 'source') {
+      const oversize = measureSourceFileSpecOversize(file)
+      if (oversize.oversized) {
+        const actualKb = (oversize.specBytes / 1024).toFixed(1)
+        const maxKb = (oversize.maxBytes / 1024).toFixed(0)
+        pushIssue({
+          code: 'OVERSIZED_SOURCE_FILE',
+          severity: 'ERROR',
+          componentId: spec.componentId,
+          filePath: file.path,
+          message: `El contrato JSON del fichero source "${file.path}" ocupa ${actualKb} KB (${oversize.specBytes} bytes), superando el límite máximo de ${maxKb} KB (${oversize.maxBytes} bytes). Divide este fichero en 2 o más módulos cohesivos (recomendado <= 12 KB de spec por fichero) y actualiza sus imports/dependsOnFiles y tests emparejados.`,
+          expected: `<= ${maxKb} KB (${oversize.maxBytes} bytes) de contrato JSON por fichero source`,
+          actual: `${actualKb} KB (${oversize.specBytes} bytes)`,
+          expectedImpact: 'Un fichero source sobredimensionado genera archivos monolíticos difíciles de sintetizar y auditar, disparando ciclos costosos de auto-reparación en Fase 2.3.',
         })
       }
     }

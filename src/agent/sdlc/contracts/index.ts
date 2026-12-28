@@ -53,10 +53,12 @@ export {
 } from './technical-spec-schema'
 
 export {
+  MAX_SOURCE_FILE_SPEC_BYTES,
   autoCorrectTestToCodeSpecPaths,
   autoRelocateMovedExportImports,
   computeRelativeImportFromTo,
   formatAvailableExportsPreview,
+  measureSourceFileSpecOversize,
   scoreSymbolNameSimilarity,
   validateComponentSpecLevel1,
   validateGlobalSpecsCoherence,
