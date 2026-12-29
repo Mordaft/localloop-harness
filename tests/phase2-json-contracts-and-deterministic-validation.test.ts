@@ -13,6 +13,7 @@ import {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
+  sanitizeAndEnrichFixSpecPreservedContracts,
   setPhase2IncrementalCheckRunnerOverride,
   setSubagentContractAuditorOverride,
   setSubagentRunnerOverride,
@@ -20,6 +21,7 @@ import {
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
   validateComponentSpecLevel1,
+  validateFixSpecAgainstBaseSpec,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
   validateStagedFileAgainstDraft,
@@ -3242,6 +3244,872 @@ async function runTests(): Promise<void> {
       'NO debe conceder más de un intento bonus',
     )
     console.log('✓ 17. Regresión Prueba 43: no enmascaramiento de error codes, coherencia temprana bidireccional en upsert y bono de convergencia verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 18. Regresión Prueba 43 (Remediación Fase 5 -> Fase 2.1/2.2):
+  //     - sanitizeAndEnrichFixSpecPreservedContracts elimina prosa, rutas fantasma
+  //       de Fase 1 y normaliza kinds estructurales compatibles (type <-> interface)
+  //       enriqueciendo automáticamente los contratos consumidos reales.
+  //     - validateFixSpecAgainstBaseSpec rechaza en Fase 2.1 rutas fantasma en
+  //       targetFiles/filePatches que no existen en baseSpec.files.
+  //     - validateGlobalSpecsCoherence no emite falsos positivos FIX_BROKEN_PRESERVED_CONTRACT
+  //       pero sigue bloqueando si realmente se elimina un símbolo consumido por otro componente.
+  // ---------------------------------------------------------------------------
+  {
+    const domainRulesSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'WorkBoardApp.DomainRules',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Reglas de dominio puras', approachName: 'Functional Core', invariants: [] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/domain/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos base del tablero.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'ValidationIssue',
+              kind: 'type',
+              dataRole: 'value_object',
+              description: 'Incidencia de validación.',
+              signature: 'type ValidationIssue = { code: string; message: string }',
+              fields: [
+                { name: 'code', type: 'string', required: true, description: 'Código de error' },
+                { name: 'message', type: 'string', required: true, description: 'Mensaje' },
+              ],
+            },
+            {
+              name: 'Board',
+              kind: 'type',
+              dataRole: 'domain_entity',
+              description: 'Entidad de tablero.',
+              signature: 'type Board = { id: string; name: string }',
+              fields: [
+                { name: 'id', type: 'string', required: true, description: 'Identificador' },
+                { name: 'name', type: 'string', required: true, description: 'Nombre' },
+              ],
+            },
+          ],
+        },
+        {
+          path: 'work-board-app/src/domain/validator.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Valida tableros.',
+          dependsOnFiles: ['work-board-app/src/domain/types.ts'],
+          imports: [
+            {
+              from: 'work-board-app/src/domain/types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.DomainRules',
+              symbols: [
+                { name: 'Board', typeOnly: true },
+                { name: 'ValidationIssue', typeOnly: true },
+              ],
+            },
+          ],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'validateBoard',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              description: 'Valida un tablero.',
+              signature: 'validateBoard(board: Board): ValidationIssue[]',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Comprobar invariantes del tablero.',
+                behaviorSteps: ['1. Validar nombre no vacío'],
+                usedDataEntities: [{ entityName: 'Board', role: 'domain_entity', usage: 'input' }],
+                validations: ['name.trim().length > 0'],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const persistenceSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'WorkBoardApp.Persistence',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: ['WorkBoardApp.DomainRules'],
+      summary: { purpose: 'Persistencia local', approachName: 'Adapter', invariants: [] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/persistence/storage.ts',
+          kind: 'source',
+          layer: 'infrastructure',
+          responsibility: 'Guarda tableros validados.',
+          dependsOnFiles: [
+            'work-board-app/src/domain/types.ts',
+            'work-board-app/src/domain/validator.ts',
+          ],
+          imports: [
+            {
+              from: 'work-board-app/src/domain/types.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.DomainRules',
+              symbols: [{ name: 'Board', typeOnly: true }],
+            },
+            {
+              from: 'work-board-app/src/domain/validator.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'WorkBoardApp.DomainRules',
+              symbols: [{ name: 'validateBoard', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'saveBoard',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              description: 'Persiste el tablero.',
+              signature: 'saveBoard(board: Board): void',
+              functionBehavior: {
+                implementsFeatures: ['F2'],
+                purpose: 'Guardar tablero.',
+                behaviorSteps: ['1. Validar con validateBoard', '2. Guardar en almacenamiento'],
+                usedDataEntities: [{ entityName: 'Board', role: 'domain_entity', usage: 'input' }],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['writes_storage'],
+                mappingRules: [],
+                collaboratorCalls: [{ target: 'validateBoard', purpose: 'Validar antes de guardar' }],
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const domainFixSpec: ComponentFixSpec = {
+      schemaVersion: '2.0-fix',
+      componentId: 'WorkBoardApp.DomainRules',
+      baseSpecPath: '.localloop/work-board-app/doc/fase-2-diseno-tecnico/WorkBoardApp.DomainRules.spec.json',
+      remediationCycle: 1,
+      rootCauseSummary: 'Ajustar mensaje de validación en validateBoard.',
+      targetFiles: ['work-board-app/src/domain/validator.ts'],
+      preservedContracts: [
+        {
+          filePath: 'work-board-app/src/domain/types.ts',
+          symbolName: 'ValidationIssue',
+          kind: 'interface', // Discrepancia estructural con 'type' en baseSpec
+          consumerComponentIds: [],
+        },
+        {
+          filePath: 'work-board-app/src/domain/index.ts',
+          symbolName: 'barrel WorkBoardApp.DomainRules', // Prosa no-identificador
+          kind: 'module',
+          consumerComponentIds: [],
+        },
+      ],
+      filePatches: [
+        {
+          filePath: 'work-board-app/src/domain/validator.ts',
+          defectSummary: 'Mensaje de validación incompleto.',
+          behaviorChanges: ['Incluir código de error en el mensaje devuelto.'],
+        },
+      ],
+      addedInvariants: ['ValidationIssue siempre incluye código no vacío.'],
+    }
+
+    const persistenceGhostFixSpec: ComponentFixSpec = {
+      schemaVersion: '2.0-fix',
+      componentId: 'WorkBoardApp.Persistence',
+      baseSpecPath: '.localloop/work-board-app/doc/fase-2-diseno-tecnico/WorkBoardApp.Persistence.spec.json',
+      remediationCycle: 1,
+      rootCauseSummary: 'Corregir guardado.',
+      targetFiles: ['work-board-app/src/WorkBoardApp.Persistence.ts'], // Ruta fantasma de Fase 1
+      preservedContracts: [
+        {
+          filePath: 'work-board-app/src/WorkBoardApp.Persistence.ts',
+          symbolName: 'IWorkBoardAppPersistenceService',
+          kind: 'interface',
+          consumerComponentIds: [],
+        },
+      ],
+      filePatches: [
+        {
+          filePath: 'work-board-app/src/WorkBoardApp.Persistence.ts',
+          defectSummary: 'Defecto sobre ruta fantasma.',
+          behaviorChanges: ['Ajustar método execute.'],
+        },
+      ],
+      addedInvariants: [],
+    }
+
+    // 18a. validateFixSpecAgainstBaseSpec rechaza rutas fantasma y acepta rutas reales
+    const ghostTargetCheck = validateFixSpecAgainstBaseSpec({
+      fixSpec: persistenceGhostFixSpec,
+      baseSpec: persistenceSpec,
+    })
+    assert.equal(ghostTargetCheck.ok, false)
+    assert.ok(
+      ghostTargetCheck.errors.some(
+        (e) =>
+          e.includes('INVALID_FIX_TARGET_FILE') &&
+          e.includes('work-board-app/src/WorkBoardApp.Persistence.ts') &&
+          e.includes('work-board-app/src/persistence/storage.ts'),
+      ),
+      'validateFixSpecAgainstBaseSpec debe rechazar rutas fantasma y mostrar rutas reales del baseSpec',
+    )
+    const validTargetCheck = validateFixSpecAgainstBaseSpec({
+      fixSpec: domainFixSpec,
+      baseSpec: domainRulesSpec,
+    })
+    assert.equal(validTargetCheck.ok, true)
+    assert.equal(validTargetCheck.errors.length, 0, 'validateFixSpecAgainstBaseSpec debe aceptar targetFiles existentes en baseSpec')
+
+    // 18b. sanitizeAndEnrichFixSpecPreservedContracts depura prosa, rutas fantasma, normaliza kind y enriquece consumidores reales
+    const sanitizedDomain = sanitizeAndEnrichFixSpecPreservedContracts({
+      fixSpec: domainFixSpec,
+      baseSpec: domainRulesSpec,
+      allSpecsByComponent: {
+        'WorkBoardApp.DomainRules': domainRulesSpec,
+        'WorkBoardApp.Persistence': persistenceSpec,
+      },
+      preserveExistingNonGhostEntries: true,
+    })
+    assert.ok(
+      !sanitizedDomain.fixSpec.preservedContracts.some((c) => c.symbolName.includes(' ')),
+      'Debe eliminar entradas de prosa como "barrel WorkBoardApp.DomainRules"',
+    )
+    const normalizedIssue = sanitizedDomain.fixSpec.preservedContracts.find(
+      (c) => c.symbolName === 'ValidationIssue',
+    )
+    assert.equal(normalizedIssue?.kind, 'type', 'Debe normalizar kind interface -> type según el baseSpec')
+    assert.ok(
+      sanitizedDomain.fixSpec.preservedContracts.some(
+        (c) =>
+          c.symbolName === 'validateBoard' &&
+          c.consumerComponentIds.includes('WorkBoardApp.Persistence'),
+      ),
+      'Debe enriquecer automáticamente preservedContracts con los símbolos realmente consumidos por otros componentes',
+    )
+
+    const sanitizedPersistence = sanitizeAndEnrichFixSpecPreservedContracts({
+      fixSpec: persistenceGhostFixSpec,
+      baseSpec: persistenceSpec,
+      allSpecsByComponent: {
+        'WorkBoardApp.DomainRules': domainRulesSpec,
+        'WorkBoardApp.Persistence': persistenceSpec,
+      },
+      preserveExistingNonGhostEntries: true,
+    })
+    assert.equal(
+      sanitizedPersistence.fixSpec.preservedContracts.length,
+      0,
+      'Debe descartar rutas fantasma de Fase 1 que no existen en baseSpec ni son consumidas por terceros',
+    )
+
+    // 18c. validateGlobalSpecsCoherence: sin falsos positivos tras saneamiento, pero SÍ bloquea si falta un símbolo consumido real
+    const globalOk = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'WorkBoardApp.DomainRules': domainRulesSpec,
+        'WorkBoardApp.Persistence': persistenceSpec,
+      },
+      fixSpecsByComponent: {
+        'WorkBoardApp.DomainRules': domainFixSpec,
+        'WorkBoardApp.Persistence': {
+          ...persistenceGhostFixSpec,
+          targetFiles: ['work-board-app/src/persistence/storage.ts'],
+          filePatches: [
+            {
+              filePath: 'work-board-app/src/persistence/storage.ts',
+              defectSummary: 'Corregir guardado.',
+              behaviorChanges: ['Guardar estado actualizado.'],
+            },
+          ],
+        },
+      },
+      componentsGraph: {
+        'WorkBoardApp.DomainRules': {
+          id: 'WorkBoardApp.DomainRules',
+          projectId: 'work-board-app',
+          dependencies: [],
+          targetPath: 'work-board-app/src/domain/types.ts',
+        },
+        'WorkBoardApp.Persistence': {
+          id: 'WorkBoardApp.Persistence',
+          projectId: 'work-board-app',
+          dependencies: ['WorkBoardApp.DomainRules'],
+          targetPath: 'work-board-app/src/persistence/storage.ts',
+        },
+      },
+    })
+    assert.equal(
+      globalOk.issues.filter((e) => e.code === 'FIX_BROKEN_PRESERVED_CONTRACT').length,
+      0,
+      'No debe emitir falsos positivos FIX_BROKEN_PRESERVED_CONTRACT por type/interface, prosa ni rutas fantasma',
+    )
+
+    // Ruptura real A: si updatedExports cambia incompatiblemente el kind de validateBoard (function -> type),
+    // debe detectarse como FIX_BROKEN_PRESERVED_CONTRACT sobre el contrato enriquecido desde baseSpec
+    const brokenKindFixSpec: ComponentFixSpec = {
+      ...domainFixSpec,
+      filePatches: [
+        {
+          filePath: 'work-board-app/src/domain/validator.ts',
+          defectSummary: 'Cambiar erróneamente kind de validateBoard a type.',
+          behaviorChanges: ['Cambiar símbolo a tipo puro.'],
+          updatedExports: [
+            {
+              name: 'validateBoard',
+              kind: 'type',
+              dataRole: 'value_object',
+              description: 'Símbolo convertido erróneamente en tipo.',
+              signature: 'type validateBoard = ValidationIssue[]',
+              fields: [],
+            },
+          ],
+        },
+      ],
+    }
+    const globalBrokenKind = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'WorkBoardApp.DomainRules': domainRulesSpec,
+        'WorkBoardApp.Persistence': persistenceSpec,
+      },
+      fixSpecsByComponent: {
+        'WorkBoardApp.DomainRules': brokenKindFixSpec,
+      },
+      componentsGraph: {
+        'WorkBoardApp.DomainRules': {
+          id: 'WorkBoardApp.DomainRules',
+          projectId: 'work-board-app',
+          dependencies: [],
+          targetPath: 'work-board-app/src/domain/types.ts',
+        },
+        'WorkBoardApp.Persistence': {
+          id: 'WorkBoardApp.Persistence',
+          projectId: 'work-board-app',
+          dependencies: ['WorkBoardApp.DomainRules'],
+          targetPath: 'work-board-app/src/persistence/storage.ts',
+        },
+      },
+    })
+    assert.ok(
+      globalBrokenKind.issues.some(
+        (e) =>
+          e.code === 'FIX_BROKEN_PRESERVED_CONTRACT' &&
+          e.message.includes('validateBoard'),
+      ),
+      'Debe bloquear con FIX_BROKEN_PRESERVED_CONTRACT si updatedExports cambia incompatiblemente el kind de un símbolo consumido',
+    )
+
+    // Ruptura real B: si activeSpec eliminó validateBoard mientras WorkBoardApp.Persistence sigue consumiéndolo
+    const domainSpecMissingValidateBoard: ComponentTechnicalSpec = {
+      ...domainRulesSpec,
+      files: domainRulesSpec.files.map((f) =>
+        f.path.endsWith('validator.ts') ? { ...f, exports: [] } : f,
+      ),
+    }
+    const globalMissingConsumed = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'WorkBoardApp.DomainRules': domainSpecMissingValidateBoard,
+        'WorkBoardApp.Persistence': persistenceSpec,
+      },
+      fixSpecsByComponent: {
+        'WorkBoardApp.DomainRules': domainFixSpec,
+      },
+      componentsGraph: {
+        'WorkBoardApp.DomainRules': {
+          id: 'WorkBoardApp.DomainRules',
+          projectId: 'work-board-app',
+          dependencies: [],
+          targetPath: 'work-board-app/src/domain/types.ts',
+        },
+        'WorkBoardApp.Persistence': {
+          id: 'WorkBoardApp.Persistence',
+          projectId: 'work-board-app',
+          dependencies: ['WorkBoardApp.DomainRules'],
+          targetPath: 'work-board-app/src/persistence/storage.ts',
+        },
+      },
+    })
+    assert.ok(
+      globalMissingConsumed.issues.some(
+        (e) =>
+          e.code === 'FIX_BROKEN_PRESERVED_CONTRACT' &&
+          e.message.includes('validateBoard'),
+      ),
+      'Debe bloquear con FIX_BROKEN_PRESERVED_CONTRACT si falta un símbolo realmente consumido por otro componente',
+    )
+    console.log('✓ 18. Regresión Prueba 43 (Remediación Fase 5 -> 2.1/2.2): saneamiento preservedContracts, validación targetFiles y detección de rotura real verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 19. Regresión Prueba 43 (Fase 2.1/2.3 calidad de código y pruebas):
+  //     - INCOMPLETE_INTERFACE_IMPLEMENTATION bloquea clases que omiten métodos de su interfaz
+  //     - INCONSISTENT_ENUM_CATALOG_CONSTANT bloquea contradicciones tipo unión <-> constante catálogo
+  //     - compilePartialFileSpecJson propaga fields[] de constantes tipadas a través de barrels hacia tests
+  // ---------------------------------------------------------------------------
+  {
+    const mkMethod = (name: string) => ({
+      name,
+      params: [],
+      returnType: 'void',
+      async: false,
+      implementsFeatures: ['F1'],
+      purpose: `Ejecuta ${name}.`,
+      behaviorSteps: [`1. Ejecutar ${name}`],
+      usedDataEntities: [],
+      validations: [],
+      failureModes: [],
+      sideEffects: ['pure' as const],
+      mappingRules: [],
+      collaboratorCalls: [],
+    })
+
+    // 19a. INCOMPLETE_INTERFACE_IMPLEMENTATION (caso PlatformCoreService sin listItems/getSnapshot)
+    const incompleteImplSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.PlatformCore',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Plataforma', approachName: 'Adapter', invariants: ['Estado consistente'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/platform/ports.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Puertos de plataforma.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'IPlatformCoreService',
+              kind: 'type',
+              dataRole: 'service_or_logic',
+              description: 'Contrato de plataforma.',
+              signature: 'type IPlatformCoreService = { execute: () => void; listItems: () => string[]; getSnapshot: () => object }',
+              fields: [
+                { name: 'execute', type: '() => void', required: true, description: 'Ejecuta comando' },
+                { name: 'listItems', type: '() => string[]', required: true, description: 'Lista avisos' },
+                { name: 'getSnapshot', type: '() => object', required: true, description: 'Instantánea' },
+              ],
+            },
+          ],
+        },
+        {
+          path: 'demo-app/src/platform/PlatformCoreService.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Implementación del servicio.',
+          dependsOnFiles: ['demo-app/src/platform/ports.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/platform/ports.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.PlatformCore',
+              symbols: [{ name: 'IPlatformCoreService', typeOnly: true }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/platform/PlatformCoreService.test.ts',
+          exports: [
+            {
+              name: 'PlatformCoreService',
+              kind: 'class',
+              dataRole: 'service_or_logic',
+              description: 'Servicio principal.',
+              signature: 'export class PlatformCoreService implements IPlatformCoreService',
+              methods: [mkMethod('execute')],
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/platform/PlatformCoreService.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Tests del servicio.',
+          dependsOnFiles: ['demo-app/src/platform/PlatformCoreService.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/platform/PlatformCoreService.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.PlatformCore',
+              symbols: [{ name: 'PlatformCoreService', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/platform/PlatformCoreService.ts',
+          testCases: [
+            {
+              id: 'PC-1',
+              targetSymbol: 'PlatformCoreService.execute',
+              scenario: 'Ejecuta',
+              expectedOutcome: 'OK',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const implIssues = validateComponentSpecLevel1(incompleteImplSpec, { projectRootDir: 'demo-app' })
+    assert.ok(
+      implIssues.some(
+        (i) =>
+          i.code === 'INCOMPLETE_INTERFACE_IMPLEMENTATION' &&
+          i.message.includes('listItems') &&
+          i.message.includes('getSnapshot'),
+      ),
+      'Debe bloquear con INCOMPLETE_INTERFACE_IMPLEMENTATION cuando una clase omite métodos de su interfaz',
+    )
+
+    // Al añadir listItems y getSnapshot, desaparece el error
+    incompleteImplSpec.files[1].exports[0].methods!.push(mkMethod('listItems'), mkMethod('getSnapshot'))
+    const implIssuesFixed = validateComponentSpecLevel1(incompleteImplSpec, { projectRootDir: 'demo-app' })
+    assert.equal(
+      implIssuesFixed.filter((i) => i.code === 'INCOMPLETE_INTERFACE_IMPLEMENTATION').length,
+      0,
+      'Con todos los métodos de la interfaz declarados, no debe emitir INCOMPLETE_INTERFACE_IMPLEMENTATION',
+    )
+
+    // 19b. INCONSISTENT_ENUM_CATALOG_CONSTANT (casos LinkKind <-> LINK_KINDS y CardPriority <-> CARD_PRIORITIES)
+    const inconsistentCatalogSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.DomainRules',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Reglas de dominio', approachName: 'Pure', invariants: ['Catálogos cerrados'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/domain/types.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Tipos cerrados.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'LinkKind',
+              kind: 'type',
+              dataRole: 'value_object',
+              description: 'Tipos de enlace.',
+              signature: "export type LinkKind = 'related' | 'blocks' | 'blockedBy' | 'parent' | 'child' | 'reference'",
+              allowedValues: ['related', 'blocks', 'blockedBy', 'parent', 'child', 'reference'],
+            },
+            {
+              name: 'CardPriority',
+              kind: 'type',
+              dataRole: 'value_object',
+              description: 'Prioridades.',
+              signature: "export type CardPriority = 'none' | 'low' | 'medium' | 'high' | 'urgent'",
+              allowedValues: ['none', 'low', 'medium', 'high', 'urgent'],
+            },
+          ],
+        },
+        {
+          path: 'demo-app/src/domain/constants.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Constantes de catálogo.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'LINK_KINDS',
+              kind: 'const',
+              dataRole: 'config_or_constant',
+              description: 'Lista de enlaces.',
+              signature: "export const LINK_KINDS: readonly ['related', 'blocks', 'copies-to', 'references']",
+            },
+            {
+              name: 'CARD_PRIORITIES',
+              kind: 'const',
+              dataRole: 'config_or_constant',
+              description: 'Lista de prioridades.',
+              signature: "export const CARD_PRIORITIES: readonly ['low', 'medium', 'high', 'urgent']",
+            },
+          ],
+        },
+      ],
+    }
+
+    const catalogIssues = validateComponentSpecLevel1(inconsistentCatalogSpec, { projectRootDir: 'demo-app' })
+    const catErrs = catalogIssues.filter((i) => i.code === 'INCONSISTENT_ENUM_CATALOG_CONSTANT')
+    assert.equal(
+      catErrs.length,
+      2,
+      `Debe detectar contradicción tanto en LINK_KINDS como en CARD_PRIORITIES (detectados: ${catErrs.length})`,
+    )
+
+    // Al alinear ambos catálogos, desaparecen los errores
+    inconsistentCatalogSpec.files[1].exports[0].signature =
+      "export const LINK_KINDS: readonly ['related', 'blocks', 'blockedBy', 'parent', 'child', 'reference']"
+    inconsistentCatalogSpec.files[1].exports[1].signature =
+      "export const CARD_PRIORITIES: readonly ['none', 'low', 'medium', 'high', 'urgent']"
+    const catalogIssuesFixed = validateComponentSpecLevel1(inconsistentCatalogSpec, { projectRootDir: 'demo-app' })
+    assert.equal(
+      catalogIssuesFixed.filter((i) => i.code === 'INCONSISTENT_ENUM_CATALOG_CONSTANT').length,
+      0,
+      'Con catálogos alineados no debe emitir INCONSISTENT_ENUM_CATALOG_CONSTANT',
+    )
+
+    // 19c. Propagación de claves reales (`fields[]`) de constantes tipadas a través de un barrel hacia tests
+    const barrelTokensSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.DesignTokens',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Tokens visuales', approachName: 'Static Tokens', invariants: ['WCAG AA'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/tokens/palette.ts',
+          kind: 'types',
+          layer: 'presentation',
+          responsibility: 'Paleta de colores.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'CvColorBaseTokens',
+              kind: 'interface',
+              dataRole: 'config_or_constant',
+              description: 'Estructura de colores base.',
+              signature: 'export interface CvColorBaseTokens { bgBase: string; inkPrimary: string }',
+              fields: [
+                { name: 'bgBase', type: 'string', required: true, description: 'Fondo base' },
+                { name: 'inkPrimary', type: 'string', required: true, description: 'Tinta principal' },
+              ],
+            },
+            {
+              name: 'CV_COLOR_BASE',
+              kind: 'const',
+              dataRole: 'config_or_constant',
+              description: 'Mapa de colores base.',
+              signature: 'export const CV_COLOR_BASE: CvColorBaseTokens',
+            },
+          ],
+        },
+        {
+          path: 'demo-app/src/tokens/index.ts',
+          kind: 'barrel',
+          layer: 'presentation',
+          responsibility: 'Barrel público de tokens.',
+          dependsOnFiles: ['demo-app/src/tokens/palette.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/tokens/palette.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.DesignTokens',
+              symbols: [{ name: 'CV_COLOR_BASE', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'CV_COLOR_BASE',
+              kind: 'const',
+              dataRole: 'config_or_constant',
+              description: 'Re-export de paleta.',
+              signature: 'export { CV_COLOR_BASE }',
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/tokens/index.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas del barrel.',
+          dependsOnFiles: ['demo-app/src/tokens/index.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/tokens/index.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.DesignTokens',
+              symbols: [{ name: 'CV_COLOR_BASE', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/tokens/index.ts',
+          testCases: [
+            {
+              id: 'IDX-1',
+              targetSymbol: 'CV_COLOR_BASE',
+              scenario: 'Comprueba claves reales del mapa base',
+              expectedOutcome: 'Contiene bgBase e inkPrimary',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const { partialJson: barrelTestPartial } = compilePartialFileSpecJson({
+      spec: barrelTokensSpec,
+      file: barrelTokensSpec.files[2],
+      mode: 'create',
+    })
+    const colorSym = barrelTestPartial.consumedContracts[0]?.symbols.find((s) => s.name === 'CV_COLOR_BASE')
+    assert.ok(
+      colorSym?.fields?.some((f) => f.name === 'bgBase') &&
+        colorSym?.fields?.some((f) => f.name === 'inkPrimary'),
+      'compilePartialFileSpecJson debe propagar los fields reales (bgBase, inkPrimary) de constantes tipadas a través de barrels hacia tests',
+    )
+
+    // 19d. Validación 100 % estructural `implementsContracts[]` (agnóstica a sintaxis de lenguaje, p. ej. Go/Python)
+    //      tanto en Nivel 1 como entre componentes en Nivel 2 (`validateGlobalSpecsCoherence`)
+    const portComponentSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Ports',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Contratos de almacenamiento', approachName: 'Hexagonal', invariants: ['Puertos puros'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/ports.py',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Protocolo agnóstico de repositorio.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'StoragePort',
+              kind: 'protocol',
+              dataRole: 'service_or_logic',
+              description: 'Puerto de almacenamiento.',
+              signature: 'class StoragePort(Protocol): ...',
+              methods: [mkMethod('save'), mkMethod('load'), mkMethod('delete')],
+            },
+          ],
+        },
+      ],
+    }
+    const adapterComponentSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Adapter',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: ['Demo.Ports'],
+      summary: { purpose: 'Adaptador', approachName: 'Hexagonal', invariants: ['Implementa StoragePort'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/adapter.py',
+          kind: 'source',
+          layer: 'infrastructure',
+          responsibility: 'Adaptador concreto (sin keyword implements en la firma).',
+          dependsOnFiles: ['demo-app/src/ports.py'],
+          imports: [
+            {
+              from: 'demo-app/src/ports.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Ports',
+              symbols: [{ name: 'StoragePort', typeOnly: true }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/test_adapter.py',
+          exports: [
+            {
+              name: 'LocalStorageAdapter',
+              kind: 'class',
+              dataRole: 'service_or_logic',
+              description: 'Implementación estructural del puerto.',
+              signature: 'class LocalStorageAdapter:', // Sin keyword implements: 100 % estructural vía implementsContracts[]
+              implementsContracts: ['StoragePort'],
+              methods: [mkMethod('save'), mkMethod('load')], // Falta `delete`
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/test_adapter.py',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas del adaptador.',
+          dependsOnFiles: ['demo-app/src/adapter.py'],
+          imports: [
+            {
+              from: 'demo-app/src/adapter.py',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Adapter',
+              symbols: [{ name: 'LocalStorageAdapter', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/adapter.py',
+          testCases: [
+            {
+              id: 'AD-1',
+              targetSymbol: 'LocalStorageAdapter.save',
+              scenario: 'Guarda',
+              expectedOutcome: 'OK',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const crossImplCheck = validateGlobalSpecsCoherence({
+      specsByComponent: {
+        'Demo.Ports': portComponentSpec,
+        'Demo.Adapter': adapterComponentSpec,
+      },
+      componentsGraph: {
+        'Demo.Ports': { id: 'Demo.Ports', projectId: 'demo-app', dependsOn: [], targetPath: 'demo-app/src/ports.py' },
+        'Demo.Adapter': {
+          id: 'Demo.Adapter',
+          projectId: 'demo-app',
+          dependsOn: ['Demo.Ports'],
+          targetPath: 'demo-app/src/adapter.py',
+        },
+      },
+    })
+    assert.ok(
+      crossImplCheck.issues.some(
+        (i) =>
+          i.code === 'INCOMPLETE_INTERFACE_IMPLEMENTATION' &&
+          i.componentId === 'Demo.Adapter' &&
+          i.message.includes('delete'),
+      ),
+      'validateGlobalSpecsCoherence debe detectar métodos faltantes en implementsContracts[] entre componentes sin depender de sintaxis de lenguaje',
+    )
+
+    console.log('✓ 19. Regresión Prueba 43 (Fase 2.1/2.3): INCOMPLETE_INTERFACE_IMPLEMENTATION (L1+L2 estructural), INCONSISTENT_ENUM_CATALOG_CONSTANT y propagación de fields en barrels verificados.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

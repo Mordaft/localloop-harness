@@ -137,6 +137,8 @@ export interface ProjectCodingRulesProfile {
   allowedExternalPackages?: string[]
   /** Comando agnóstico de verificación/compilación rápida del stack (ej. tsc --noEmit, cargo check, go vet, mypy) */
   checkCommand?: string
+  /** Comando agnóstico de ejecución única (sin watch) de pruebas unitarias observado en los manifiestos reales del proyecto */
+  testCommand?: string
   /** True si el compilador del proyecto exige diferenciar imports de solo-tipo (ej. verbatimModuleSyntax) */
   requiresExplicitTypeOnlyImports?: boolean
 }

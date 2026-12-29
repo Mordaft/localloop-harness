@@ -487,6 +487,112 @@ async function runTests() {
     setQaBuilderRunnerOverride(null)
   }
 
+  // 5. Regresión Prueba 43: cuando comp.files está vacío y comp.targetPath es un placeholder
+  //    obsoleto de Fase 1, analyzePhase5DefectsScope debe priorizar las rutas reales del
+  //    .spec.json en technicalSpecArtifacts en lugar de propagar la ruta fantasma.
+  {
+    const baseState = makeMultiComponentState()
+    const ghostTargetState: SDLCStateType = {
+      ...baseState,
+      componentsGraph: {
+        'WorkBoardApp.Persistence': {
+          id: 'WorkBoardApp.Persistence',
+          name: 'WorkBoardApp.Persistence',
+          projectId: 'work-board-app',
+          description: 'Persistencia local',
+          targetPath: 'work-board-app/src/WorkBoardApp.Persistence.ts', // Placeholder obsoleto de Fase 1
+          files: [],
+          dependsOn: [],
+          status: 'FAILED',
+        },
+      },
+      technicalSpecArtifacts: {
+        'WorkBoardApp.Persistence': {
+          componentId: 'WorkBoardApp.Persistence',
+          specFilePath: '.localloop/work-board-app/doc/fase-2-diseno-tecnico/WorkBoardApp.Persistence.spec.json',
+          specJson: {
+            schemaVersion: '2.0',
+            componentId: 'WorkBoardApp.Persistence',
+            projectId: 'work-board-app',
+            projectRootDir: 'work-board-app',
+            archStandard: 'CLEAN_ARCHITECTURE',
+            dependsOnComponents: [],
+            summary: { purpose: 'Persistencia local', approachName: 'Adapter', invariants: [] },
+            externalDependencies: [],
+            files: [
+              {
+                path: 'work-board-app/src/persistence/persistence.types.ts',
+                kind: 'types',
+                layer: 'infrastructure',
+                responsibility: 'Tipos de persistencia',
+                dependsOnFiles: [],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+              {
+                path: 'work-board-app/src/persistence/storage.adapter.ts',
+                kind: 'source',
+                layer: 'infrastructure',
+                responsibility: 'Adaptador de almacenamiento',
+                dependsOnFiles: ['work-board-app/src/persistence/persistence.types.ts'],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+              {
+                path: 'work-board-app/tests/persistence/storage.adapter.test.ts',
+                kind: 'test',
+                layer: 'test',
+                responsibility: 'Pruebas de persistencia',
+                dependsOnFiles: ['work-board-app/src/persistence/storage.adapter.ts'],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+            ],
+          },
+          fileInventory: [],
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      qaBuildReport: null,
+      unitEvidences: {
+        'WorkBoardApp.Persistence': {
+          exito: false,
+          error: 'Storage quota error unhandled',
+          salida_estandar: '',
+        },
+      },
+    }
+
+    const ghostRca = deriveRcaFromEvidence(ghostTargetState)
+    const scope = analyzePhase5DefectsScope({
+      state: ghostTargetState,
+      derivedRca: ghostRca,
+      stakeholderFeedback: 'Falló la persistencia en WorkBoardApp.Persistence tras recargar.',
+    })
+    assert.ok(
+      !scope.affectedFilePaths.includes('work-board-app/src/WorkBoardApp.Persistence.ts'),
+      'analyzePhase5DefectsScope NO debe propagar el placeholder targetPath cuando existen ficheros reales en technicalSpecArtifacts',
+    )
+    assert.ok(
+      scope.affectedFilePaths.includes('work-board-app/src/persistence/persistence.types.ts') ||
+        scope.affectedFilePaths.includes('work-board-app/src/persistence/storage.adapter.ts'),
+      'analyzePhase5DefectsScope debe resolver una ruta real del .spec.json del componente',
+    )
+    assert.ok(
+      !Object.keys(scope.fileDefectsByPath).includes('work-board-app/src/WorkBoardApp.Persistence.ts'),
+      'fileDefectsByPath no debe contener el placeholder fantasma de Fase 1',
+    )
+    assert.ok(
+      !(scope.componentFilesMap['WorkBoardApp.Persistence'] || []).includes(
+        'work-board-app/src/WorkBoardApp.Persistence.ts',
+      ),
+      'componentFilesMap no debe contener el placeholder fantasma de Fase 1',
+    )
+  }
+
   console.log('ALL PHASE 5 AUTO-REPLANNING TESTS PASSED!')
 }
 

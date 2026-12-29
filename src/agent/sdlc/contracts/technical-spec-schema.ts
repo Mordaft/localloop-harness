@@ -169,6 +169,7 @@ export const SpecExportSchema = z.object({
   signature: z.string().trim().min(1, 'La firma exacta del símbolo exportado es obligatoria'),
   dataRole: SpecDataRoleSchema.optional(),
   isMarker: z.boolean().optional(),
+  implementsContracts: z.array(z.string().trim().min(1)).optional(),
   allowedValues: z.array(z.string().trim().min(1)).optional(),
   fields: z.array(SpecFieldSchema).optional(),
   methods: z.array(SpecMethodSchema).optional(),
@@ -388,6 +389,8 @@ export interface DesignValidationIssue {
     | 'EMPTY_BARREL_CONTRACT'
     | 'BARREL_EXPORT_NOT_IMPORTED'
     | 'INCOMPLETE_COMPOUND_EXPORT'
+    | 'INCOMPLETE_INTERFACE_IMPLEMENTATION'
+    | 'INCONSISTENT_ENUM_CATALOG_CONSTANT'
     | 'MISSING_DATA_ROLE'
     | 'INCOMPLETE_METHOD_BEHAVIOR'
     | 'MISSING_FAILURE_SEMANTICS'
@@ -1790,6 +1793,12 @@ const FLAT_SPEC_PARAMETERS_SCHEMA: Record<string, unknown> = {
                   type: 'boolean',
                   description: 'true solo para interfaces/traits/tipos marcador intencionalmente vacíos sin fields ni methods.',
                 },
+                implementsContracts: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description:
+                    'Recomendado (agnóstico a lenguaje) cuando una clase/struct/record implementa una o más interfaces, traits, protocols o contratos de servicio: nombres exactos de esos contratos para validar que todos sus métodos obligatorios existan en methods[].',
+                },
                 allowedValues: {
                   type: 'array',
                   items: { type: 'string' },
@@ -1974,6 +1983,8 @@ export function getPhase2DesignToolSpecs(
               targetFiles: { type: 'array', items: { type: 'string' } },
               preservedContracts: {
                 type: 'array',
+                description:
+                  'Opcional. Símbolos exportados reales del contrato base (.spec.json) que deben preservarse (usa únicamente identificadores exactos existentes en .spec.json, nunca frases descriptivas ni rutas inexistentes; se enriquece automáticamente desde el grafo).',
                 items: {
                   type: 'object',
                   properties: {
@@ -1993,9 +2004,30 @@ export function getPhase2DesignToolSpecs(
                 items: {
                   type: 'object',
                   properties: {
-                    filePath: { type: 'string' },
+                    filePath: {
+                      type: 'string',
+                      description: 'Ruta exacta de un fichero existente en el contrato base (.spec.json) del componente.',
+                    },
                     defects: { type: 'array', items: { type: 'string' } },
                     changesRequired: { type: 'array', items: { type: 'string' } },
+                    updatedExports: {
+                      type: 'array',
+                      description:
+                        'Opcional. Exports nuevos o actualizados (esquema SpecExport) que se fusionan de forma conservadora sobre el contrato base.',
+                      items: { type: 'object' },
+                    },
+                    updatedImports: {
+                      type: 'array',
+                      description:
+                        'Opcional. Imports nuevos o actualizados (esquema SpecFileImport) que se fusionan sobre el fichero.',
+                      items: { type: 'object' },
+                    },
+                    addedTestCases: {
+                      type: 'array',
+                      description:
+                        'Opcional. Casos de prueba adicionales (esquema SpecTestCase) para cubrir la corrección.',
+                      items: { type: 'object' },
+                    },
                   },
                   required: ['filePath', 'defects', 'changesRequired'],
                 },

@@ -62,8 +62,10 @@ export {
   computeRelativeImportFromTo,
   formatAvailableExportsPreview,
   measureSourceFileSpecOversize,
+  sanitizeAndEnrichFixSpecPreservedContracts,
   scoreSymbolNameSimilarity,
   validateComponentSpecLevel1,
+  validateFixSpecAgainstBaseSpec,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
   validateStagedFileAgainstDraft,
@@ -73,6 +75,7 @@ export {
   type ComponentSpecValidationContext,
   type GlobalValidationResult,
   type MovedExportImportRelocation,
+  type SanitizedFixSpecResult,
   type StagedFileCoherenceResult,
   type TestToCodePathCorrection,
 } from './spec-validator'

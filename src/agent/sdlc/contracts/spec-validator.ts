@@ -63,6 +63,89 @@ const COMPOUND_EXPORT_KINDS = new Set<SpecExportKind>([
   'record',
 ])
 
+function isCallableFieldType(t: string): boolean {
+  return /=>|\([^)]*\)\s*(?::|->)|^(?:Function|Callable|Func<|Action<|Fn\()/i.test(t.trim())
+}
+
+function collectInterfaceRequiredMembers(
+  files: SpecFileContract[],
+): Map<string, { filePath: string; requiredMembers: string[] }> {
+  const map = new Map<string, { filePath: string; requiredMembers: string[] }>()
+  for (const file of files) {
+    if (file.kind === 'test' || file.kind === 'barrel') continue
+    for (const exp of file.exports) {
+      if (
+        exp.kind !== 'interface' &&
+        exp.kind !== 'trait' &&
+        exp.kind !== 'protocol' &&
+        exp.kind !== 'type'
+      ) {
+        continue
+      }
+      const reqMembers = new Set<string>()
+      for (const m of exp.methods || []) {
+        if (m.name?.trim()) reqMembers.add(m.name.trim())
+      }
+      for (const f of exp.fields || []) {
+        if (f.required !== false && f.name?.trim() && isCallableFieldType(f.type || '')) {
+          reqMembers.add(f.name.trim())
+        }
+      }
+      if (reqMembers.size > 0) {
+        map.set(exp.name, {
+          filePath: file.path,
+          requiredMembers: Array.from(reqMembers),
+        })
+      }
+    }
+  }
+  return map
+}
+
+function extractImplementedContractsForExport(exp: SpecExport): string[] {
+  const found = new Set<string>()
+  // 1. Fuente canónica 100 % estructural y agnóstica a lenguaje
+  for (const raw of exp.implementsContracts || []) {
+    const clean = raw.trim().replace(/<[^>]*>/g, '')
+    if (clean && clean !== exp.name) found.add(clean)
+  }
+  // 2. Respaldo desde `signature` para contratos heredados sin `implementsContracts[]`
+  const sig = String(exp.signature || '')
+  const implClause = /\bimplements\s+([^{;]+)/.exec(sig)
+  if (implClause?.[1]) {
+    for (const raw of implClause[1].split(',')) {
+      const clean = raw.trim().replace(/<[^>]*>/g, '').split(/\s+/)[0]?.trim()
+      if (clean && clean !== exp.name && /^[A-Za-z_][A-Za-z0-9_]*$/.test(clean)) {
+        found.add(clean)
+      }
+    }
+  }
+  const rustImpl =
+    /\bimpl(?:<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s+for\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
+      sig,
+    )
+  if (rustImpl?.[1] && rustImpl[2] === exp.name) {
+    found.add(rustImpl[1])
+  }
+  const colonImpl = new RegExp(
+    `\\b(?:class|struct|record)\\s+${exp.name}(?:<[^>]*>)?\\s*:\\s*([^{\\n]+)`,
+  ).exec(sig)
+  if (colonImpl?.[1]) {
+    for (const raw of colonImpl[1].split(',')) {
+      const clean = raw
+        .trim()
+        .replace(/<[^>]*>/g, '')
+        .replace(/\([^)]*\)/g, '')
+        .split(/\s+/)[0]
+        ?.trim()
+      if (clean && clean !== exp.name && /^[A-Za-z_][A-Za-z0-9_]*$/.test(clean)) {
+        found.add(clean)
+      }
+    }
+  }
+  return Array.from(found)
+}
+
 const DATA_ROLE_REQUIRED_KINDS = new Set<SpecExportKind>([
   'interface',
   'type',
@@ -1938,6 +2021,138 @@ export function validateComponentSpecLevel1(
     }
   }
 
+  // 3e. Completitud de implementación de interfaces/traits/protocols (100 % agnóstico):
+  //     Fuente canónica estructural `implementsContracts[]` (más detección de respaldo en `signature`).
+  //     Si una `class`/`struct`/`record` declara implementar una interfaz/trait/protocol/type del
+  //     componente, todos los métodos obligatorios de dicha interfaz deben existir en la clase implementadora.
+  {
+    const interfaceContractsByName = collectInterfaceRequiredMembers(spec.files)
+
+    for (const file of spec.files) {
+      if (file.kind === 'test' || file.kind === 'barrel') continue
+      for (const exp of file.exports) {
+        if (exp.kind !== 'class' && exp.kind !== 'struct' && exp.kind !== 'record') continue
+        const contracts = extractImplementedContractsForExport(exp)
+        if (contracts.length === 0) continue
+        const implementedMembers = new Set<string>([
+          ...(exp.methods || []).map((m) => m.name.trim()),
+          ...(exp.fields || []).map((f) => f.name.trim()),
+        ])
+        for (const ifaceName of contracts) {
+          const iface = interfaceContractsByName.get(ifaceName)
+          if (!iface) continue
+          const missing = iface.requiredMembers.filter((m) => !implementedMembers.has(m))
+          if (missing.length > 0) {
+            pushIssue({
+              code: 'INCOMPLETE_INTERFACE_IMPLEMENTATION',
+              severity: 'ERROR',
+              componentId: spec.componentId,
+              filePath: file.path,
+              symbolName: exp.name,
+              message: `La implementación "${exp.name}" en "${file.path}" declara implementar "${ifaceName}" (${iface.filePath}), pero omite método(s) obligatorio(s) en methods[]: [${missing.join(', ')}].`,
+              expected: `Declarar en "${exp.name}.methods[]" todos los métodos de "${ifaceName}": [${iface.requiredMembers.join(', ')}]`,
+              actual: `faltan: [${missing.join(', ')}]`,
+              expectedImpact:
+                'Error garantizado de compilación (interfaz/contrato no implementado) y fallos en pruebas que invocan esos métodos.',
+            })
+          }
+        }
+      }
+    }
+  }
+
+  // 3f. Coherencia entre tipos unión cerrados (`allowedValues[]` / literales en firma) y constantes de
+  //     catálogo hermanas (`LINK_KINDS` ↔ `LinkKind`, `CARD_PRIORITIES` ↔ `CardPriority`) dentro del componente.
+  {
+    const normalizeCatalogStem = (rawName: string): string => {
+      let s = rawName.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
+      s = s.replace(/(?:values|catalog|list|items)$/, '')
+      if (s.endsWith('ies') && s.length > 4) {
+        s = `${s.slice(0, -3)}y`
+      } else if (s.endsWith('es') && s.length > 4 && /(?:ch|sh|x|z|ss)es$/.test(s)) {
+        s = s.slice(0, -2)
+      } else if (s.endsWith('s') && s.length > 3 && !s.endsWith('ss')) {
+        s = s.slice(0, -1)
+      }
+      return s
+    }
+
+    const extractQuotedLiteralsFromUnion = (sig: string): string[] => {
+      if (!sig.includes('|')) return []
+      const matches = Array.from(sig.matchAll(/['"]([^'"\n]{1,64})['"]/g)).map((m) => m[1])
+      return Array.from(new Set(matches))
+    }
+
+    const extractQuotedLiteralsFromConstArray = (sig: string): string[] => {
+      const arrMatch = /\[([^\]]+)\]/.exec(sig)
+      if (!arrMatch?.[1]) return []
+      const matches = Array.from(arrMatch[1].matchAll(/['"]([^'"\n]{1,64})['"]/g)).map((m) => m[1])
+      return Array.from(new Set(matches))
+    }
+
+    const unionCatalogsByStem = new Map<
+      string,
+      Array<{ name: string; filePath: string; values: string[] }>
+    >()
+
+    for (const file of spec.files) {
+      if (file.kind === 'test' || file.kind === 'barrel') continue
+      for (const exp of file.exports) {
+        if (exp.kind !== 'type' && exp.kind !== 'enum') continue
+        const vals =
+          exp.allowedValues && exp.allowedValues.length >= 2
+            ? Array.from(new Set(exp.allowedValues.map((v) => v.trim()).filter(Boolean)))
+            : extractQuotedLiteralsFromUnion(exp.signature || '')
+        if (vals.length < 2) continue
+        const stem = normalizeCatalogStem(exp.name)
+        if (stem.length < 4) continue
+        const list = unionCatalogsByStem.get(stem) || []
+        list.push({ name: exp.name, filePath: file.path, values: vals })
+        unionCatalogsByStem.set(stem, list)
+      }
+    }
+
+    for (const file of spec.files) {
+      if (file.kind === 'test' || file.kind === 'barrel') continue
+      for (const exp of file.exports) {
+        if (exp.kind !== 'const') continue
+        const constVals =
+          exp.allowedValues && exp.allowedValues.length >= 2
+            ? Array.from(new Set(exp.allowedValues.map((v) => v.trim()).filter(Boolean)))
+            : extractQuotedLiteralsFromConstArray(exp.signature || '')
+        if (constVals.length < 2) continue
+        const stem = normalizeCatalogStem(exp.name)
+        const matchingUnions = unionCatalogsByStem.get(stem)
+        if (!matchingUnions || matchingUnions.length !== 1) continue
+        const unionEntry = matchingUnions[0]
+        const unionSet = new Set(unionEntry.values)
+        const constSet = new Set(constVals)
+        const extraInConst = constVals.filter((v) => !unionSet.has(v))
+        const missingInConst = unionEntry.values.filter((v) => !constSet.has(v))
+        if (extraInConst.length > 0 || missingInConst.length > 0) {
+          pushIssue({
+            code: 'INCONSISTENT_ENUM_CATALOG_CONSTANT',
+            severity: 'ERROR',
+            componentId: spec.componentId,
+            filePath: file.path,
+            symbolName: exp.name,
+            message: `Contradicción de catálogo cerrado entre la constante "${exp.name}" (${file.path}) y el tipo "${unionEntry.name}" (${unionEntry.filePath}): la constante declara [${constVals.join(', ')}] pero el tipo declara [${unionEntry.values.join(', ')}].`,
+            expected: `Alinear exactamente los valores literales de "${exp.name}" y "${unionEntry.name}"`,
+            actual:
+              [
+                extraInConst.length > 0 ? `sobran en constante: [${extraInConst.join(', ')}]` : '',
+                missingInConst.length > 0 ? `faltan en constante: [${missingInConst.join(', ')}]` : '',
+              ]
+                .filter(Boolean)
+                .join('; '),
+            expectedImpact:
+              'Crea una contradicción irresoluble en Fase 2.3 (cualquier implementación contradice o bien al tipo o bien a la constante).',
+          })
+        }
+      }
+    }
+  }
+
   // 4. Detección de ciclos intra-componente
   const intraAdj = new Map<string, string[]>()
   for (const file of spec.files) {
@@ -2657,19 +2872,34 @@ export function validateGlobalSpecsCoherence(params: {
   }
 
   // 5. Validar preservación de contratos en fixSpecs (Fase 5)
-  for (const [compId, fixSpec] of Object.entries(fixSpecsByComponent)) {
+  for (const [compId, rawFixSpec] of Object.entries(fixSpecsByComponent)) {
     const activeSpec = specsByComponent[compId]
     if (!activeSpec) continue
+    const { fixSpec } = sanitizeAndEnrichFixSpecPreservedContracts({
+      fixSpec: rawFixSpec,
+      baseSpec: activeSpec,
+      allSpecsByComponent: specsByComponent,
+      preserveExistingNonGhostEntries: true,
+    })
+    const patchedSpec = applyFixSpecPatchesToComponentSpec(activeSpec, fixSpec)
+    const patchedFilesByKey = new Map<string, SpecFileContract>()
+    for (const f of patchedSpec.files) {
+      patchedFilesByKey.set(normKey(f.path), f)
+    }
+
     for (const preserved of fixSpec.preservedContracts || []) {
-      const resolvedPreserved = resolveInternalSpecPath({
+      if (!VALID_CONTRACT_SYMBOL_RE.test(preserved.symbolName.trim())) continue
+      const resolvedPatched = resolveInternalSpecPath({
         rawTarget: preserved.filePath,
         projectRootDir: activeSpec.projectRootDir,
-        lookup: globalIndex,
+        lookup: patchedFilesByKey,
         isBarrel: (e) => e.kind === 'barrel',
       })
-      const target = resolvedPreserved?.entry
-      const exp = target?.exportsByName.get(preserved.symbolName)
-      if (!exp || (preserved.kind && exp.kind && exp.kind !== preserved.kind)) {
+      const target = resolvedPatched?.entry
+      const exp = target?.exports.find((e) => e.name === preserved.symbolName)
+      const kindMismatch =
+        Boolean(exp && preserved.kind && exp.kind && !areCompatiblePreservedKinds(preserved.kind, exp.kind))
+      if (!exp || kindMismatch) {
         pushIssue({
           code: 'FIX_BROKEN_PRESERVED_CONTRACT',
           severity: 'ERROR',
@@ -2681,6 +2911,64 @@ export function validateGlobalSpecsCoherence(params: {
           actual: exp ? `${exp.name} (${exp.kind || 'unknown'})` : 'eliminado',
           expectedImpact: 'Rompe componentes VERIFIED consumidores en Fase 3.',
         })
+      }
+    }
+  }
+
+  // 5b. Validar implementación completa de contratos (implementsContracts[]) entre componentes del DAG
+  {
+    const globalInterfacesByName = new Map<
+      string,
+      { componentId: string; filePath: string; requiredMembers: string[] }
+    >()
+    for (const [cid, sp] of Object.entries(specsByComponent)) {
+      const localMap = collectInterfaceRequiredMembers(sp.files)
+      for (const [ifaceName, info] of localMap.entries()) {
+        if (!globalInterfacesByName.has(ifaceName)) {
+          globalInterfacesByName.set(ifaceName, {
+            componentId: cid,
+            filePath: info.filePath,
+            requiredMembers: info.requiredMembers,
+          })
+        }
+      }
+    }
+
+    for (const [compId, sp] of Object.entries(specsByComponent)) {
+      for (const file of sp.files) {
+        if (file.kind === 'test' || file.kind === 'barrel') continue
+        for (const exp of file.exports) {
+          if (exp.kind !== 'class' && exp.kind !== 'struct' && exp.kind !== 'record') continue
+          const contracts = extractImplementedContractsForExport(exp)
+          if (contracts.length === 0) continue
+          const implementedMembers = new Set<string>([
+            ...(exp.methods || []).map((m) => m.name.trim()),
+            ...(exp.fields || []).map((f) => f.name.trim()),
+          ])
+          for (const ifaceName of contracts) {
+            const iface = globalInterfacesByName.get(ifaceName)
+            if (!iface || iface.componentId === compId) continue
+            const missing = iface.requiredMembers.filter((m) => !implementedMembers.has(m))
+            if (
+              missing.length > 0 &&
+              !hasIssueAlready('INCOMPLETE_INTERFACE_IMPLEMENTATION', compId, file.path, exp.name)
+            ) {
+              pushIssue({
+                code: 'INCOMPLETE_INTERFACE_IMPLEMENTATION',
+                severity: 'ERROR',
+                componentId: compId,
+                targetComponentId: iface.componentId,
+                filePath: file.path,
+                symbolName: exp.name,
+                message: `La implementación "${exp.name}" en "${file.path}" (${compId}) declara implementar "${ifaceName}" de "${iface.componentId}" (${iface.filePath}), pero omite método(s) obligatorio(s): [${missing.join(', ')}].`,
+                expected: `Declarar en "${exp.name}.methods[]" todos los métodos de "${ifaceName}": [${iface.requiredMembers.join(', ')}]`,
+                actual: `faltan: [${missing.join(', ')}]`,
+                expectedImpact:
+                  'Error de compilación o contrato incompleto entre componentes del DAG.',
+              })
+            }
+          }
+        }
       }
     }
   }
@@ -2768,6 +3056,335 @@ export function topologicalSortSpecFiles(files: SpecFileContract[]): SpecFileCon
  * para un fichero concreto a partir de `<compId>.spec.json`, inyectando las firmas exactas
  * de todos los símbolos importados desde el resto de especificaciones JSON o digests.
  */
+const VALID_CONTRACT_SYMBOL_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+const STRUCTURAL_TYPE_EXPORT_KINDS = new Set<SpecExportKind>([
+  'type',
+  'interface',
+  'record',
+  'struct',
+])
+
+function areCompatiblePreservedKinds(
+  expectedKind: SpecExportKind,
+  actualKind: SpecExportKind,
+): boolean {
+  if (expectedKind === actualKind) return true
+  return (
+    STRUCTURAL_TYPE_EXPORT_KINDS.has(expectedKind) &&
+    STRUCTURAL_TYPE_EXPORT_KINDS.has(actualKind)
+  )
+}
+
+export interface SanitizedFixSpecResult {
+  fixSpec: ComponentFixSpec
+  sanitizationNotes: string[]
+}
+
+/**
+ * Sanea y enriquece determinísticamente (0 LLM, 100 % agnóstico a tecnología)
+ * `ComponentFixSpec.preservedContracts[]` frente al `.spec.json` base y a los consumidores reales
+ * del grafo:
+ * - Descarta entradas en prosa (no-identificadores, ej. `"barrel ..."`) y rutas fantasma inexistentes
+ *   que no son consumidas por ningún otro componente.
+ * - Normaliza `filePath` y `kind` al contrato real de `baseSpec` (evitando falsos positivos `interface` vs `type`).
+ * - Añade automáticamente los exports reales de `baseSpec` que son importados por otros componentes
+ *   del grafo para garantizar la protección determinista de contratos consumidos.
+ */
+export function sanitizeAndEnrichFixSpecPreservedContracts(params: {
+  fixSpec: ComponentFixSpec
+  baseSpec?: ComponentTechnicalSpec | null
+  allSpecsByComponent?: Record<string, ComponentTechnicalSpec>
+  /**
+   * Cuando es `true` (en Fase 2.2), conserva entradas con identificador válido sobre ficheros reales
+   * que figuren como consumidos por otros componentes o que ya existan en `baseSpec`, para detectar
+   * eliminaciones reales de símbolos preservados.
+   */
+  preserveExistingNonGhostEntries?: boolean
+}): SanitizedFixSpecResult {
+  const { fixSpec, baseSpec, allSpecsByComponent, preserveExistingNonGhostEntries = false } = params
+  if (!baseSpec || baseSpec.files.length === 0) {
+    return { fixSpec, sanitizationNotes: [] }
+  }
+
+  const sanitizationNotes: string[] = []
+  const baseFilesByKey = new Map<string, SpecFileContract>()
+  const symbolLocations = new Map<
+    string,
+    Array<{ filePath: string; kind: SpecExportKind; isBarrel: boolean }>
+  >()
+
+  for (const f of baseSpec.files) {
+    baseFilesByKey.set(normKey(f.path), f)
+    if (f.kind === 'test') continue
+    for (const exp of f.exports) {
+      const list = symbolLocations.get(exp.name) || []
+      list.push({ filePath: f.path, kind: exp.kind, isBarrel: f.kind === 'barrel' })
+      symbolLocations.set(exp.name, list)
+    }
+  }
+
+  // Recopilar qué ficheros y símbolos de este componente son consumidos realmente por otros componentes
+  const consumedByOtherComponents = new Map<string, Set<string>>() // `${normPath}::${symbol}` -> consumerCompIds
+  const consumedFileKeys = new Set<string>()
+  if (allSpecsByComponent) {
+    for (const [otherCompId, otherSpec] of Object.entries(allSpecsByComponent)) {
+      if (otherCompId === fixSpec.componentId) continue
+      for (const otherFile of otherSpec.files) {
+        for (const imp of otherFile.imports) {
+          if (imp.sourceType !== 'internal_file') continue
+          const resolved = resolveInternalSpecPath({
+            rawTarget: imp.from,
+            fromFilePath: otherFile.path,
+            fromFileKind: otherFile.kind,
+            sutPath: otherFile.sutPath,
+            projectRootDir: otherSpec.projectRootDir,
+            lookup: baseFilesByKey,
+            isBarrel: (e) => e.kind === 'barrel',
+            isTestEntry: (e) => e.kind === 'test',
+          })
+          if (!resolved) continue
+          consumedFileKeys.add(resolved.key)
+          const targetFile = resolved.entry
+          for (const sym of imp.symbols) {
+            if (sym.name === '*') {
+              for (const exp of targetFile.exports) {
+                const k = `${resolved.key}::${exp.name}`
+                const set = consumedByOtherComponents.get(k) || new Set<string>()
+                set.add(otherCompId)
+                consumedByOtherComponents.set(k, set)
+              }
+            } else {
+              const k = `${resolved.key}::${sym.name}`
+              const set = consumedByOtherComponents.get(k) || new Set<string>()
+              set.add(otherCompId)
+              consumedByOtherComponents.set(k, set)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const dedupMap = new Map<
+    string,
+    {
+      filePath: string
+      symbolName: string
+      kind?: SpecExportKind
+      consumerComponentIds: Set<string>
+    }
+  >()
+
+  const upsertPreserved = (entry: {
+    filePath: string
+    symbolName: string
+    kind?: SpecExportKind
+    consumerComponentIds?: string[]
+  }) => {
+    const key = `${normKey(entry.filePath)}::${entry.symbolName}`
+    const existing = dedupMap.get(key)
+    if (existing) {
+      if (!existing.kind && entry.kind) existing.kind = entry.kind
+      for (const cid of entry.consumerComponentIds || []) existing.consumerComponentIds.add(cid)
+      return
+    }
+    dedupMap.set(key, {
+      filePath: entry.filePath,
+      symbolName: entry.symbolName,
+      ...(entry.kind ? { kind: entry.kind } : {}),
+      consumerComponentIds: new Set(entry.consumerComponentIds || []),
+    })
+  }
+
+  for (const preserved of fixSpec.preservedContracts || []) {
+    const symName = (preserved.symbolName || '').trim()
+    if (!VALID_CONTRACT_SYMBOL_RE.test(symName)) {
+      sanitizationNotes.push(
+        `preservedContracts: descartada entrada descriptiva no-identificador "${symName}" en "${preserved.filePath}"`,
+      )
+      continue
+    }
+
+    const resolvedFile = resolveInternalSpecPath({
+      rawTarget: preserved.filePath,
+      projectRootDir: baseSpec.projectRootDir,
+      lookup: baseFilesByKey,
+      isBarrel: (e) => e.kind === 'barrel',
+    })
+
+    if (resolvedFile) {
+      const realExp = resolvedFile.entry.exports.find((e) => e.name === symName)
+      if (realExp) {
+        if (preserved.kind && preserved.kind !== realExp.kind) {
+          sanitizationNotes.push(
+            `preservedContracts: normalizado kind de "${symName}" en "${resolvedFile.entry.path}" (${preserved.kind} -> ${realExp.kind})`,
+          )
+        }
+        upsertPreserved({
+          filePath: resolvedFile.entry.path,
+          symbolName: realExp.name,
+          kind: realExp.kind,
+          consumerComponentIds: preserved.consumerComponentIds,
+        })
+        continue
+      }
+      // Si el símbolo fue reubicado inequívocamente a otro fichero de baseSpec, normalizar su ruta
+      const locs = symbolLocations.get(symName) || []
+      const nonBarrelLocs = locs.filter((l) => !l.isBarrel)
+      const uniqueLoc =
+        nonBarrelLocs.length === 1
+          ? nonBarrelLocs[0]
+          : nonBarrelLocs.length === 0 && locs.length === 1
+            ? locs[0]
+            : null
+      if (uniqueLoc) {
+        sanitizationNotes.push(
+          `preservedContracts: reubicado "${symName}" desde "${preserved.filePath}" a "${uniqueLoc.filePath}" (${uniqueLoc.kind})`,
+        )
+        upsertPreserved({
+          filePath: uniqueLoc.filePath,
+          symbolName: symName,
+          kind: uniqueLoc.kind,
+          consumerComponentIds: preserved.consumerComponentIds,
+        })
+        continue
+      }
+
+      // El fichero existe en baseSpec pero el símbolo NO existe en baseSpec:
+      // solo conservar si un consumidor externo lo importa realmente (para detectar rotura real).
+      const consumedKey = `${resolvedFile.key}::${symName}`
+      const hasExternalConsumer =
+        preserveExistingNonGhostEntries &&
+        ((consumedByOtherComponents.get(consumedKey)?.size || 0) > 0 ||
+          (preserved.consumerComponentIds?.length || 0) > 0)
+      if (hasExternalConsumer) {
+        upsertPreserved({
+          filePath: resolvedFile.entry.path,
+          symbolName: symName,
+          kind: preserved.kind,
+          consumerComponentIds: preserved.consumerComponentIds,
+        })
+      } else {
+        sanitizationNotes.push(
+          `preservedContracts: descartado símbolo inexistente en contrato base "${symName}" en "${resolvedFile.entry.path}"`,
+        )
+      }
+      continue
+    }
+
+    // Ruta no encontrada en baseSpec: comprobar si el símbolo existe inequívocamente en baseSpec
+    const locs = symbolLocations.get(symName) || []
+    const nonBarrelLocs = locs.filter((l) => !l.isBarrel)
+    const uniqueLoc =
+      nonBarrelLocs.length === 1
+        ? nonBarrelLocs[0]
+        : nonBarrelLocs.length === 0 && locs.length === 1
+          ? locs[0]
+          : null
+    if (uniqueLoc) {
+      sanitizationNotes.push(
+        `preservedContracts: resuelta ruta fantasma "${preserved.filePath}" -> "${uniqueLoc.filePath}" para "${symName}"`,
+      )
+      upsertPreserved({
+        filePath: uniqueLoc.filePath,
+        symbolName: symName,
+        kind: uniqueLoc.kind,
+        consumerComponentIds: preserved.consumerComponentIds,
+      })
+      continue
+    }
+
+    sanitizationNotes.push(
+      `preservedContracts: descartada ruta fantasma inexistente en contrato base "${preserved.filePath}" (símbolo "${symName}")`,
+    )
+  }
+
+  // Enriquecer determinísticamente con todos los símbolos de ficheros existentes en baseSpec
+  // consumidos por otros componentes (incluso si el símbolo faltase en baseFile, para señalar la rotura en el proveedor)
+  for (const [k, consumers] of consumedByOtherComponents.entries()) {
+    const sepIdx = k.indexOf('::')
+    if (sepIdx <= 0) continue
+    const fileKey = k.slice(0, sepIdx)
+    const symName = k.slice(sepIdx + 2)
+    const baseFile = baseFilesByKey.get(fileKey)
+    if (!baseFile) continue
+    const realExp = baseFile.exports.find((e) => e.name === symName)
+    upsertPreserved({
+      filePath: baseFile.path,
+      symbolName: realExp ? realExp.name : symName,
+      kind: realExp?.kind,
+      consumerComponentIds: Array.from(consumers),
+    })
+  }
+
+  const sanitizedPreserved = Array.from(dedupMap.values()).map((e) => ({
+    filePath: e.filePath,
+    symbolName: e.symbolName,
+    ...(e.kind ? { kind: e.kind } : {}),
+    consumerComponentIds: Array.from(e.consumerComponentIds),
+  }))
+
+  return {
+    fixSpec: {
+      ...fixSpec,
+      preservedContracts: sanitizedPreserved,
+    },
+    sanitizationNotes,
+  }
+}
+
+/**
+ * Valida determinísticamente (0 LLM, 100 % agnóstico) un `ComponentFixSpec` frente al `.spec.json`
+ * base en Fase 2.1 antes de aceptarlo: rechaza rutas fantasma (`targetFiles` / `filePatches`) que no
+ * existan en `baseSpec.files` (p. ej. el placeholder obsoleto `src/<ComponentId>.<ext>`) y devuelve
+ * la lista exacta de rutas reales del contrato base para corrección inmediata en el mismo turno.
+ */
+export function validateFixSpecAgainstBaseSpec(params: {
+  fixSpec: ComponentFixSpec
+  baseSpec?: ComponentTechnicalSpec | null
+}): { ok: boolean; errors: string[] } {
+  const { fixSpec, baseSpec } = params
+  if (!baseSpec || baseSpec.files.length === 0) {
+    return { ok: true, errors: [] }
+  }
+
+  const baseFilesByKey = new Map<string, SpecFileContract>()
+  for (const f of baseSpec.files) {
+    baseFilesByKey.set(normKey(f.path), f)
+  }
+  const availablePathsPreview = baseSpec.files.map((f) => f.path).join(', ')
+  const errors: string[] = []
+  const seenInvalid = new Set<string>()
+
+  const checkPath = (rawPath: string, fieldLabel: string) => {
+    const resolved = resolveInternalSpecPath({
+      rawTarget: rawPath,
+      projectRootDir: baseSpec.projectRootDir,
+      lookup: baseFilesByKey,
+      isBarrel: (e) => e.kind === 'barrel',
+      isTestEntry: (e) => e.kind === 'test',
+    })
+    if (!resolved) {
+      const k = `${fieldLabel}::${normKey(rawPath)}`
+      if (seenInvalid.has(k)) return
+      seenInvalid.add(k)
+      errors.push(
+        `[INVALID_FIX_TARGET_FILE] ${fieldLabel} referencia la ruta "${rawPath}", que no existe en el contrato base "${fixSpec.baseSpecPath}" de "${fixSpec.componentId}". Usa únicamente rutas reales del contrato base: [${availablePathsPreview}].`,
+      )
+    }
+  }
+
+  for (const tf of fixSpec.targetFiles || []) {
+    checkPath(tf, 'targetFiles[]')
+  }
+  for (const fp of fixSpec.filePatches || []) {
+    checkPath(fp.filePath, 'filePatches[].filePath')
+  }
+
+  return { ok: errors.length === 0, errors }
+}
+
 /**
  * Aplica de forma determinista y conservadora los parches estructurales de un `ComponentFixSpec`
  * (`updatedExports`, `updatedImports`, `addedTestCases`) sobre una copia del `ComponentTechnicalSpec`
@@ -2965,6 +3582,54 @@ export function compilePartialFileSpecJson(params: {
   const consumedContracts: ResolvedConsumedContract[] = []
   const externalImports = file.imports.filter((i) => i.sourceType !== 'internal_file')
 
+  const typeExportsByName = new Map<string, SpecExport>()
+  for (const entry of fileExportsMap.values()) {
+    if (entry.kind === 'barrel' || entry.kind === 'test') continue
+    for (const exp of entry.exports.values()) {
+      if (
+        (exp.kind === 'interface' ||
+          exp.kind === 'type' ||
+          exp.kind === 'struct' ||
+          exp.kind === 'record') &&
+        ((exp.fields && exp.fields.length > 0) ||
+          (exp.allowedValues && exp.allowedValues.length > 0))
+      ) {
+        if (!typeExportsByName.has(exp.name)) {
+          typeExportsByName.set(exp.name, exp)
+        }
+      }
+    }
+  }
+
+  const resolveConstReferencedTypeFields = (
+    resolvedExp: SpecExport,
+  ): Array<{ name: string; type: string; required: boolean }> | undefined => {
+    if (resolvedExp.fields && resolvedExp.fields.length > 0) {
+      return resolvedExp.fields.map((f) => ({
+        name: f.name,
+        type: f.type,
+        required: f.required,
+      }))
+    }
+    if (resolvedExp.kind !== 'const' || !resolvedExp.signature) return undefined
+    const colonIdx = resolvedExp.signature.indexOf(':')
+    if (colonIdx < 0) return undefined
+    const typePart = resolvedExp.signature.slice(colonIdx + 1)
+    const typeTokens = typePart.match(/\b[A-Z][A-Za-z0-9_]*\b/g) || []
+    for (const tok of typeTokens) {
+      if (tok === 'Readonly' || tok === 'Record' || tok === 'Partial' || tok === 'Required') continue
+      const typeExp = typeExportsByName.get(tok)
+      if (typeExp?.fields && typeExp.fields.length > 0) {
+        return typeExp.fields.map((f) => ({
+          name: f.name,
+          type: f.type,
+          required: f.required,
+        }))
+      }
+    }
+    return undefined
+  }
+
   const projectConsumedSymbolForFileKind = (params: {
     name: string
     alias?: string
@@ -2987,26 +3652,25 @@ export function compilePartialFileSpecJson(params: {
       }
     }
 
-    // 2) `test`: el sub-agente de pruebas recibe el código real del SUT en el prompt;
-    //    basta con la referencia de importación y firma compacta (sin functionBehavior ni miembros verbosos).
+    // 2) `test`: proyectar firma + catálogo `allowedValues` + `fields` compactos (incluyendo resolución
+    //    de campos de constantes tipadas como `CV_COLOR_BASE: CvColorBaseTokens` re-exportadas por barrels),
+    //    para que los tests nunca inventen claves literales ausentes del código real.
     if (file.kind === 'test') {
+      const testFields = resolveConstReferencedTypeFields(resolvedExp)
       return {
         ...base,
         kind: resolvedExp.kind,
         signature: resolvedExp.signature,
+        ...(resolvedExp.allowedValues && resolvedExp.allowedValues.length > 0
+          ? { allowedValues: resolvedExp.allowedValues }
+          : {}),
+        ...(testFields ? { fields: testFields } : {}),
       }
     }
 
     // 3) `source` / `entrypoint` / `types` / `asset`: proyectar únicamente la superficie pública
     //    consumible (firma + campos/métodos sin prosa ni behaviorSteps internos del colaborador).
-    const slimFields =
-      resolvedExp.fields && resolvedExp.fields.length > 0
-        ? resolvedExp.fields.map((f) => ({
-            name: f.name,
-            type: f.type,
-            required: f.required,
-          }))
-        : undefined
+    const slimFields = resolveConstReferencedTypeFields(resolvedExp)
     const slimMethods =
       resolvedExp.methods && resolvedExp.methods.length > 0
         ? resolvedExp.methods.map((m) => ({

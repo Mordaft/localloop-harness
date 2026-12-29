@@ -10,6 +10,7 @@ import {
   node_phase2_implement_component,
   parseSubagentOutputFiles,
   resolveSubagentTargetPath,
+  setSubagentContractAuditorOverride,
   setSubagentRunnerOverride,
   setSubagentWorkingTimeoutOverride,
   SUB_AGENT_TOOL_NAME,
@@ -33,7 +34,7 @@ import { extractComponentInterfaceDigest } from '../src/agent/context/interface-
 import type { ComponentTechnicalSpec } from '../src/agent/sdlc/contracts/technical-spec-schema'
 import { defaultLlmConfig, setWorkerLlmConfig } from '../src/llm/llm-config'
 import { resetProfileConcurrencyGates } from '../src/llm/llm-client'
-import { clearVirtualFiles, readWorkspaceFile } from '../src/fs/workspace-fs'
+import { clearVirtualFiles, readWorkspaceFile, writeWorkspaceFileDirect } from '../src/fs/workspace-fs'
 
 async function runTests() {
   console.log('=== Test: sub_agent / sub_agent_working & Unified Phase 2 Implementation ===')
@@ -1833,6 +1834,197 @@ async function runTests() {
       globalThis.fetch = origFetch12
       setWorkerLlmConfig(defaultLlmConfig)
       resetProfileConcurrencyGates()
+      clearVirtualFiles()
+    }
+  }
+
+  // 13. Regresión Prueba 43 (Auditor determinista en tests, guardrails sintácticos TS1005/await
+  //     y enriquecimiento automático de imports en disco para mode='fix' y barrels transitivos)
+  {
+    // 13a. Auditor contractual: filtrar determinísticamente missingValidationsOrFailureModes en fileKind='test'
+    //      y omitir auditoría LLM en tests cuando no hay override
+    setSubagentContractAuditorOverride(async () => ({
+      verdict: 'FAIL',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [
+        {
+          targetMethod: 'buildBackup',
+          missingCheckOrFailureMode: 'STORE_NOT_OPEN',
+          reason: 'Falso positivo de criterio #4 en fichero de test',
+        },
+      ],
+      summary: 'Solo criterio #4 sobre un fichero test',
+    }))
+    try {
+      const filteredTestAudit = await auditGeneratedFileContractWithLlm({
+        jobId: 'job-test-filter',
+        filePath: 'work-board-app/tests/persistence/backup-coordinator.test.ts',
+        fileKind: 'test',
+        mode: 'create',
+        content: "import { describe, it, expect } from 'vitest'; describe('ok', () => { it('ok', () => expect(1).toBe(1)) })",
+        exportsToDefine: [],
+        consumedContracts: [],
+        resolvedDependencies: [],
+        modelProfile: 'coding',
+      })
+      assert.equal(
+        filteredTestAudit.verdict,
+        'PASS',
+        'finalizeContractAuditResult debe ignorar missingValidationsOrFailureModes en fileKind="test" y devolver PASS',
+      )
+      assert.equal(filteredTestAudit.issues.length, 0)
+    } finally {
+      setSubagentContractAuditorOverride(null)
+    }
+
+    const detTestAudit = await auditGeneratedFileContractWithLlm({
+      jobId: 'job-test-det',
+      filePath: 'work-board-app/tests/persistence/backup-coordinator.test.ts',
+      fileKind: 'test',
+      mode: 'create',
+      content: "import { describe, it, expect } from 'vitest'; describe('ok', () => { it('ok', () => expect(1).toBe(1)) })",
+      exportsToDefine: [],
+      consumedContracts: [],
+      resolvedDependencies: [],
+      modelProfile: 'coding',
+    })
+    assert.equal(detTestAudit.auditedBy, 'deterministic')
+    assert.equal(detTestAudit.verdict, 'PASS')
+
+    // 13b. Guardrails estáticos de sintaxis: `readonly key: 'val';` en objeto literal y `await` en test síncrono
+    const badConstObj = validateGeneratedSubagentCode({
+      filePath: 'work-board-app/src/persistence/persistence.constants.ts',
+      kind: 'source',
+      content: [
+        'export const PERSISTENCE_TABLE_KEYS = {',
+        "  readonly boards: 'boards';",
+        "  readonly columns: 'columns';",
+        '} as const;',
+      ].join('\n'),
+    })
+    assert.equal(badConstObj.ok, false)
+    assert.ok(
+      badConstObj.issues.some((i) => i.includes('TS1005') && i.includes('readonly')),
+      'Debe bloquear sintaxis de interfaz (`readonly key: val;`) dentro de un objeto literal',
+    )
+
+    const badSyncAwaitTest = validateGeneratedSubagentCode({
+      filePath: 'work-board-app/tests/platform/InstallPromptCoordinator.test.ts',
+      kind: 'test',
+      content: [
+        "import { describe, it, expect } from 'vitest';",
+        "describe('Install', () => {",
+        "  it('calls requestInstall', () => {",
+        '    const out = await coordinator.requestInstall();',
+        '    expect(out).toBeDefined();',
+        '  });',
+        '});',
+      ].join('\n'),
+    })
+    assert.equal(badSyncAwaitTest.ok, false)
+    assert.ok(
+      badSyncAwaitTest.issues.some((i) => i.includes('PARSE_ERROR') && i.includes('await')),
+      'Debe bloquear `await` dentro de un callback de test no-async',
+    )
+
+    const goodAsyncAwaitTest = validateGeneratedSubagentCode({
+      filePath: 'work-board-app/tests/platform/InstallPromptCoordinator.test.ts',
+      kind: 'test',
+      content: [
+        "import { describe, it, expect } from 'vitest';",
+        "describe('Install', () => {",
+        "  it('calls requestInstall', async () => {",
+        '    const out = await coordinator.requestInstall();',
+        '    expect(out).toBeDefined();',
+        '  });',
+        '});',
+      ].join('\n'),
+    })
+    assert.equal(
+      goodAsyncAwaitTest.issues.some((i) => i.includes('PARSE_ERROR')),
+      false,
+      'No debe emitir falso positivo cuando el callback de test SÍ es async',
+    )
+
+    // 13c. En mode='fix' con depends_on_files vacío, enriquecer resolvedDependencies con imports reales en disco
+    //      y resolver dependencias transitivas de 1 salto detrás de un barrel en tests
+    clearVirtualFiles()
+    await writeWorkspaceFileDirect(
+      'demo/src/domain/types.ts',
+      "export type ValidationCode = 'EMPTY_NAME' | 'BOARD_NOT_FOUND';\n",
+    )
+    await writeWorkspaceFileDirect(
+      'demo/src/domain/constants.ts',
+      "import type { ValidationCode } from './types.ts';\nexport const MSG: Record<ValidationCode, string> = { EMPTY_NAME: 'x', BOARD_NOT_FOUND: 'y' };\n",
+    )
+    await writeWorkspaceFileDirect(
+      'demo/src/tokens/palette.ts',
+      "export const CV_COLOR_BASE = { bgBase: '#14120F', inkPrimary: '#F5EFE3' } as const;\n",
+    )
+    await writeWorkspaceFileDirect(
+      'demo/src/tokens/index.ts',
+      "export { CV_COLOR_BASE } from './palette.ts';\n",
+    )
+
+    let capturedFixPrompt = ''
+    let capturedBarrelTestPrompt = ''
+    setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+      if (task.ruta_codigo === 'demo/src/domain/constants.ts') {
+        capturedFixPrompt = userPrompt
+        return {
+          sourceCode:
+            "import type { ValidationCode } from './types.ts';\nexport const MSG: Record<ValidationCode, string> = { EMPTY_NAME: 'a', BOARD_NOT_FOUND: 'b' };\n",
+        }
+      }
+      capturedBarrelTestPrompt = userPrompt
+      return {
+        testCode:
+          "import { describe, it, expect } from 'vitest';\nimport { CV_COLOR_BASE } from '../../src/tokens/index.ts';\ndescribe('idx', () => { it('ok', () => expect(CV_COLOR_BASE.bgBase).toBe('#14120F')); });\n",
+      }
+    })
+    try {
+      const fixPool = new ComponentSubagentPool({
+        defaultComponentId: 'Demo.Domain',
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+        defaultMode: 'fix',
+      })
+      fixPool.enqueue({
+        id_componente: 'Demo.Domain',
+        mode: 'fix',
+        ruta_codigo: 'demo/src/domain/constants.ts',
+        depends_on_files: [], // Vacío a propósito (como en domain-rules.constants.ts de Prueba 43)
+        errores_a_corregir: 'TS2561',
+      })
+      await fixPool.drainAndCollectFiles('Demo.Domain')
+      assert.ok(
+        capturedFixPrompt.includes('BOARD_NOT_FOUND') && capturedFixPrompt.includes('demo/src/domain/types.ts'),
+        'mode=fix debe cargar automáticamente `./types.ts` desde los imports reales del fichero existente en disco',
+      )
+
+      const barrelTestPool = new ComponentSubagentPool({
+        defaultComponentId: 'Demo.Tokens',
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+        defaultMode: 'create',
+      })
+      barrelTestPool.enqueue({
+        id_componente: 'Demo.Tokens',
+        mode: 'create',
+        ruta_test: 'demo/tests/tokens/index.test.ts',
+        depends_on_files: ['demo/src/tokens/index.ts'],
+      })
+      await barrelTestPool.drainAndCollectFiles('Demo.Tokens')
+      assert.ok(
+        capturedBarrelTestPrompt.includes('bgBase') && capturedBarrelTestPrompt.includes('demo/src/tokens/palette.ts'),
+        'Tests que dependen de un barrel deben recibir transitivamente el módulo origen real (palette.ts con bgBase/inkPrimary)',
+      )
+    } finally {
+      setSubagentRunnerOverride(null)
       clearVirtualFiles()
     }
   }

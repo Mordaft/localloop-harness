@@ -359,6 +359,7 @@ function finalizeContractAuditResult(
   parsed: z.infer<typeof SubagentContractAuditResultSchema>,
   auditedBy: SubagentContractAuditResult['auditedBy'],
   modelProfile?: LlmModelProfile,
+  fileKind?: SpecFileKind,
 ): SubagentContractAuditResult {
   const issues: string[] = []
   for (const exp of parsed.missingOrDriftedExports) {
@@ -377,17 +378,27 @@ function finalizeContractAuditResult(
   for (const pkg of parsed.disallowedExternalPackages) {
     issues.push(`Paquete externo no permitido ("${pkg.packageName}"): ${pkg.reason}`)
   }
-  for (const vm of parsed.missingValidationsOrFailureModes || []) {
+  // Criterio #4 (`missingValidationsOrFailureModes`) aplica EXCLUSIVAMENTE a `fileKind === 'source'`.
+  // Filtrarlo determinísticamente en código evita falsos positivos sobre ficheros `test`, `types`, `barrel` o `entrypoint`.
+  const effectiveMissingValidations =
+    fileKind && fileKind !== 'source' ? [] : parsed.missingValidationsOrFailureModes || []
+  for (const vm of effectiveMissingValidations) {
     issues.push(
       `Validación/error contractual ausente en "${vm.targetMethod}" ("${vm.missingCheckOrFailureMode}"): ${vm.reason}`,
     )
   }
-  const effectiveVerdict: 'PASS' | 'FAIL' = issues.length > 0 ? 'FAIL' : parsed.verdict
+  const hadOnlyFilteredValidationFindings =
+    Boolean(fileKind && fileKind !== 'source') &&
+    (parsed.missingValidationsOrFailureModes?.length || 0) > 0 &&
+    issues.length === 0
+  const effectiveVerdict: 'PASS' | 'FAIL' =
+    issues.length > 0 ? 'FAIL' : hadOnlyFilteredValidationFindings ? 'PASS' : parsed.verdict
   if (effectiveVerdict === 'FAIL' && issues.length === 0) {
     issues.push(parsed.summary || 'El auditor contractual marcó el fichero como FAIL.')
   }
   return {
     ...parsed,
+    missingValidationsOrFailureModes: effectiveMissingValidations,
     verdict: effectiveVerdict,
     issues,
     auditedBy,
@@ -609,7 +620,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
     if (raw) {
       const parsed = SubagentContractAuditResultSchema.safeParse(raw)
       if (parsed.success) {
-        return finalizeContractAuditResult(parsed.data, 'custom_override', modelProfile)
+        return finalizeContractAuditResult(parsed.data, 'custom_override', modelProfile, fileKind)
       }
     }
     return {
@@ -641,6 +652,35 @@ export async function auditGeneratedFileContractWithLlm(params: {
       missingExports: barrelRes.missingOrDriftedExports.length,
     })
     return barrelRes
+  }
+
+  // Los ficheros `test` no exportan símbolos y el criterio #4 (`missingValidationsOrFailureModes`)
+  // solo aplica a `source`; sus imports internos, paquetes permitidos, `test_target_symbols` y
+  // sintaxis ya se validan determinísticamente en `validateGeneratedSubagentCode` (y en ejecución real).
+  if (fileKind === 'test') {
+    trace('subagent.contract_audit.completed', {
+      jobId,
+      filePath,
+      fileKind,
+      modelProfile,
+      auditedBy: 'deterministic',
+      verdict: 'PASS',
+      missingExports: 0,
+      invalidImports: 0,
+      disallowedPkgs: 0,
+    })
+    return {
+      verdict: 'PASS',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+      missingValidationsOrFailureModes: [],
+      issues: [],
+      auditedBy: 'deterministic',
+      modelProfile,
+      summary:
+        'Fichero kind="test" validado determinísticamente (imports, paquetes, targetSymbols y sintaxis; exento de auditoría LLM de criterio #4).',
+    }
   }
 
   const hasContractToVerify =
@@ -716,7 +756,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
         invalidImports: parsed.data.invalidInternalImports.length,
         disallowedPkgs: parsed.data.disallowedExternalPackages.length,
       })
-      return finalizeContractAuditResult(parsed.data, 'llm', modelProfile)
+      return finalizeContractAuditResult(parsed.data, 'llm', modelProfile, fileKind)
     }
   } catch (auditErr) {
     trace('subagent.contract_audit.error', {
@@ -2455,6 +2495,7 @@ export function validateGeneratedSubagentCode(params: {
     const codeNoStrings = stripJsTsCommentsAndStrings(content)
 
     // Detectar error de sintaxis típico de LLM al copiar tipos TS en objetos literales: `{ file: false; passphrase: false }`
+    // o propiedades con `readonly key: 'value';` dentro de un objeto literal en tiempo de ejecución (`= { ... } as const;`).
     if (
       /(?:return|=|:)\s*\{[^}\n]{1,180}:\s*(?:false|true|null|undefined|\d+|['"][^'"]*['"])\s*;\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*:/.test(
         content,
@@ -2463,6 +2504,53 @@ export function validateGeneratedSubagentCode(params: {
       issues.push(
         'Error de sintaxis en objeto literal: usaste punto y coma `;` en lugar de coma `,` para separar propiedades de un objeto (ej. `{ file: false, passphrase: false }`).',
       )
+    }
+
+    if (
+      /=\s*\{[\s\S]{0,1600}?\breadonly\s+[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*(?:['"`][^'"`\n]*['"`]|\d+|true|false|null)\s*;/.test(
+        content,
+      )
+    ) {
+      issues.push(
+        'Error de sintaxis en objeto literal (TS1005): no uses el modificador `readonly` ni `;` dentro de un valor de objeto `{ ... } as const;` (usa `clave: valor,` separados por comas; `as const` ya hace todas las propiedades `readonly`).',
+      )
+    }
+
+    // Detectar `await` usado dentro de un callback de test/hook síncrono (`it('...', () => { ... await ... })`)
+    if (kind === 'test' && /\bawait\b/.test(codeNoStrings)) {
+      const syncTestCallbackRe =
+        /\b(?:it|test|beforeEach|afterEach|beforeAll|afterAll)(?:\.(?:only|skip|concurrent))?\s*\(\s*(?:(?:['"`][^'"`\n]*['"`]|[^,\n]+)\s*,\s*)?(?!async\b)(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{/g
+      let cbMatch: RegExpExecArray | null
+      while ((cbMatch = syncTestCallbackRe.exec(codeNoStrings)) !== null) {
+        const openBraceIdx = cbMatch.index + cbMatch[0].length - 1
+        let depth = 0
+        let endIdx = -1
+        for (let i = openBraceIdx; i < codeNoStrings.length; i++) {
+          const ch = codeNoStrings[i]
+          if (ch === '{') depth++
+          else if (ch === '}') {
+            depth--
+            if (depth === 0) {
+              endIdx = i
+              break
+            }
+          }
+        }
+        if (endIdx > openBraceIdx) {
+          const body = codeNoStrings.slice(openBraceIdx + 1, endIdx)
+          // Eliminar funciones/arrow `async` anidadas para comprobar únicamente `await` al nivel del callback síncrono
+          const bodyWithoutNestedAsync = body.replace(
+            /\basync\s+(?:function\b[^{]*|\([^)]*\)\s*=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)\s*\{[^}]*\}/g,
+            ' ',
+          )
+          if (/\bawait\b/.test(bodyWithoutNestedAsync)) {
+            issues.push(
+              'Error de sintaxis (PARSE_ERROR): se usa `await` dentro de un callback de prueba (`it`/`test`/hook) no declarado como `async`. Añade `async` antes de `() => {` en esa prueba.',
+            )
+            break
+          }
+        }
+      }
     }
 
     // Detectar asignación a optional chaining en lado izquierdo (TS2779): `this.btn?.disabled = true`
@@ -3865,32 +3953,50 @@ export class ComponentSubagentPool {
 
       try {
         // Escalado progresivo:
-        // - Pasada 1 + self_repair_1 -> `coding` (rápido y paralelo, p. ej. enableThinking: false, concurrencia 3),
-        //   resolviendo la mayoría de errores directos en ~30–60 s sin perder paralelismo.
-        // - self_repair_2 (solo si persiste el fallo) -> `primary` (enableThinking: true) para casos borde complejos,
-        //   salvo si el fallo anterior fue agotamiento de reasoning sin emitir código.
+        // - Pasada 1 + self_repair_1 -> `coding` (rápido y paralelo, concurrencia 3).
+        // - Ficheros `test` y `barrel` permanecen siempre en `coding` para evitar colas seriales
+        //   de 10+ min en `primary` (`maxConcurrency: 1`, thinking) sobre pruebas/barriles.
+        // - `self_repair_2` en `source`/`types` -> `primary` con prompt compacto (`compactMode: true`)
+        //   e instrucción de concisión para evitar prompts de >70 KB y razonamientos desbocados.
+        const canEscalateToPrimary =
+          kind !== 'test' &&
+          effectiveFileKind !== 'test' &&
+          effectiveFileKind !== 'barrel' &&
+          !(!candidate && streamRes.reasoningChars > 0)
         const repairModelProfile: LlmModelProfile =
-          repairAttempt >= MAX_SELF_REPAIR_ATTEMPTS && !(!candidate && streamRes.reasoningChars > 0)
-            ? 'primary'
-            : 'coding'
+          repairAttempt >= MAX_SELF_REPAIR_ATTEMPTS && canEscalateToPrimary ? 'primary' : 'coding'
+        const repairBasePrompts =
+          repairModelProfile === 'primary' ? buildPromptsForStep(true) : activePrompts
+        const assistantDraftCap = repairModelProfile === 'primary' ? 20000 : 36000
+        const primaryConciseHint =
+          repairModelProfile === 'primary'
+            ? '\nIMPORTANTE: Sé conciso en tu razonamiento interno (sin divagar); aplica directamente las correcciones enumeradas y emite el fichero completo.'
+            : ''
         const repairRes = await invokeOnce(
           `_self_repair_${repairAttempt}`,
           [
-            { role: 'system', content: activePrompts.systemPrompt },
-            { role: 'user', content: activePrompts.userPrompt },
+            { role: 'system', content: repairBasePrompts.systemPrompt },
+            { role: 'user', content: repairBasePrompts.userPrompt },
             ...(candidate?.content
-              ? [{ role: 'assistant' as const, content: `<<<FILE:${targetPath}>>>\n${truncateForSubagentBudget(candidate.content, 36000)}\n<<<END_FILE>>>` }]
+              ? [
+                  {
+                    role: 'assistant' as const,
+                    content: `<<<FILE:${targetPath}>>>\n${truncateForSubagentBudget(candidate.content, assistantDraftCap)}\n<<<END_FILE>>>`,
+                  },
+                ]
               : []),
-            { role: 'user', content: repairPrompt },
+            { role: 'user', content: `${repairPrompt}${primaryConciseHint}` },
           ],
-          activePrompts.promptCacheKey,
+          repairBasePrompts.promptCacheKey,
           repairModelProfile,
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
         if (repairedCandidate) {
-          // Escalar auditoría a `primary` solo en el último reintento si persiste el mismo error
+          // Escalar auditoría a `primary` solo para `source` en el último reintento si persiste el mismo error
           const auditProfile: LlmModelProfile =
-            repairAttempt === MAX_SELF_REPAIR_ATTEMPTS && previousIssueSig.length > 0
+            effectiveFileKind === 'source' &&
+            repairAttempt === MAX_SELF_REPAIR_ATTEMPTS &&
+            previousIssueSig.length > 0
               ? 'primary'
               : 'coding'
           const nextEval = await evaluateCandidate(
@@ -4039,7 +4145,7 @@ export class ComponentSubagentPool {
 
       record.status = 'running'
 
-      // 2. En modo 'fix' (Fase 5), leer automáticamente el contenido actual del fichero en disco
+      // 2. En modo 'fix' (Fase 5 / incrementalCheck), leer automáticamente el contenido actual del fichero en disco
       let existingSourceContent: string | undefined
       let existingTestContent: string | undefined
       if (record.mode === 'fix') {
@@ -4050,6 +4156,136 @@ export class ComponentSubagentPool {
         if (record.testPath) {
           const readRes = await readWorkspaceFile(record.testPath).catch(() => null)
           if (readRes?.content) existingTestContent = readRes.content
+        }
+
+        // 2b. Enriquecer `resolvedDependencies` con los imports locales reales que el fichero existente
+        // ya usa en disco (p. ej. `domain-rules.constants.ts` importando `./domain-rules.types.ts` aunque
+        // el `.spec.json` original tuviese `dependsOnFiles: []`).
+        const extractLocalRelativeSpecifiers = (code: string): string[] => {
+          const specs: string[] = []
+          const jsImportRe = /(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"](\.[^'"]+)['"]/g
+          let m: RegExpExecArray | null
+          while ((m = jsImportRe.exec(code)) !== null) {
+            if (m[1]) specs.push(m[1].trim())
+          }
+          const pyRelImportRe = /^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\b/gm
+          while ((m = pyRelImportRe.exec(code)) !== null) {
+            if (m[1]) {
+              const dots = m[1].match(/^\.+/)?.[0].length || 1
+              const modPart = m[1].slice(dots).replace(/\./g, '/')
+              const prefix = dots === 1 ? './' : '../'.repeat(dots - 1)
+              if (modPart) specs.push(`${prefix}${modPart}.py`)
+            }
+          }
+          return Array.from(new Set(specs))
+        }
+
+        const existingPairs: Array<{ filePath: string; content: string }> = []
+        if (record.sourcePath && existingSourceContent) {
+          existingPairs.push({ filePath: record.sourcePath, content: existingSourceContent })
+        }
+        if (record.testPath && existingTestContent) {
+          existingPairs.push({ filePath: record.testPath, content: existingTestContent })
+        }
+        for (const pair of existingPairs) {
+          const localSpecs = extractLocalRelativeSpecifiers(pair.content)
+          for (const spec of localSpecs) {
+            const rawResolved = resolveRelativePathFromFile(pair.filePath, spec)
+            const candidates = [
+              rawResolved,
+              `${rawResolved}.ts`,
+              `${rawResolved}.tsx`,
+              rawResolved.replace(/\.js$/i, '.ts'),
+              `${rawResolved}/index.ts`,
+            ]
+            for (const cand of candidates) {
+              const normCand = normalizePosixDir(cand)
+              if (seenDepPaths.has(normCand.toLowerCase())) break
+              const depDisk = await readWorkspaceFile(normCand).catch(() => null)
+              if (depDisk?.content) {
+                seenDepPaths.add(normCand.toLowerCase())
+                const miniDigest = extractComponentInterfaceDigest({
+                  component: {
+                    id: record.componentId,
+                    name: record.componentId,
+                    description: '',
+                    dependsOn: [],
+                    status: 'IN_BUILD',
+                    files: [{ path: normCand, content: depDisk.content }],
+                  },
+                })
+                resolvedDependencies.push({
+                  path: normCand,
+                  exports: miniDigest.files.flatMap((df) => df.exports || []).slice(0, 120),
+                  content: depDisk.content,
+                })
+                if (!record.dependsOnFiles.some((d) => d.toLowerCase() === normCand.toLowerCase())) {
+                  record.dependsOnFiles.push(normCand)
+                }
+                break
+              }
+            }
+          }
+        }
+      }
+
+      // 2c. Resolución transitiva de 1 salto para dependencias que son `barrel` (p. ej. `tests/.../index.test.ts`
+      // importando únicamente `src/.../index.ts`): si una dependencia solo re-exporta símbolos desde módulos
+      // hermanos locales, cargar esos módulos origen (hasta 4 ficheros) para que el sub-agente de tests
+      // vea claves reales de constantes y formas exactas en lugar de inferirlas a ciegas.
+      if (record.testPath && resolvedDependencies.length > 0) {
+        const barrelReExportRe = /(?:export|import)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"](\.[^'"]+)['"]/g
+        const extraBarrelDeps: ResolvedDependencyContext[] = []
+        const MAX_TRANSITIVE_BARREL_DEPS = 6
+        for (const dep of resolvedDependencies) {
+          if (extraBarrelDeps.length >= MAX_TRANSITIVE_BARREL_DEPS) break
+          const depContent = dep.content || ''
+          if (!depContent.trim()) continue
+          const isLikelyBarrel =
+            /(?:^|\/)(?:index|__init__|mod)\.[a-z0-9]+$/i.test(dep.path) ||
+            /^\s*export\s+(?:type\s+)?(?:\*|\{[^}]+\})\s+from\s+['"]\./m.test(depContent)
+          if (!isLikelyBarrel) continue
+          barrelReExportRe.lastIndex = 0
+          let bm: RegExpExecArray | null
+          while ((bm = barrelReExportRe.exec(depContent)) !== null) {
+            if (extraBarrelDeps.length >= MAX_TRANSITIVE_BARREL_DEPS) break
+            const spec = (bm[1] || '').trim()
+            if (!spec) continue
+            const rawResolved = resolveRelativePathFromFile(dep.path, spec)
+            const candidates = [
+              rawResolved,
+              `${rawResolved}.ts`,
+              `${rawResolved}.tsx`,
+              rawResolved.replace(/\.js$/i, '.ts'),
+            ]
+            for (const cand of candidates) {
+              const normCand = normalizePosixDir(cand)
+              if (seenDepPaths.has(normCand.toLowerCase())) break
+              const originDisk = await readWorkspaceFile(normCand).catch(() => null)
+              if (originDisk?.content) {
+                seenDepPaths.add(normCand.toLowerCase())
+                const miniDigest = extractComponentInterfaceDigest({
+                  component: {
+                    id: record.componentId,
+                    name: record.componentId,
+                    description: '',
+                    dependsOn: [],
+                    status: 'IN_BUILD',
+                    files: [{ path: normCand, content: originDisk.content }],
+                  },
+                })
+                extraBarrelDeps.push({
+                  path: normCand,
+                  exports: miniDigest.files.flatMap((df) => df.exports || []).slice(0, 80),
+                  content: originDisk.content,
+                })
+                break
+              }
+            }
+          }
+        }
+        if (extraBarrelDeps.length > 0) {
+          resolvedDependencies.push(...extraBarrelDeps)
         }
       }
 

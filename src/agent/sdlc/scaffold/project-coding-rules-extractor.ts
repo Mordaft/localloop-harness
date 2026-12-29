@@ -532,6 +532,7 @@ export function extractProjectCodingRulesDeterministic(
   const observedToolchain: string[] = []
   const allowedExternalPackages: string[] = []
   let checkCommand: string | undefined
+  let testCommand: string | undefined
   let requiresExplicitTypeOnlyImports: boolean | undefined
   let sawTsConfig = false
   const sourceConfigFiles = snapshot.files.map((f) => f.path)
@@ -667,6 +668,13 @@ export function extractProjectCodingRulesDeterministic(
             /\btsc\b/i.test(scripts.build)
           ) {
             checkCommand = pm === 'pnpm' ? 'pnpm exec tsc --noEmit' : 'npx tsc --noEmit'
+          }
+        }
+        if (!testCommand) {
+          if (scripts && typeof scripts.test === 'string' && scripts.test.trim() && !/no test specified/i.test(scripts.test)) {
+            testCommand = `${runPrefix} test`
+          } else if (project.testCmd && project.testCmd.trim() && project.testCmd.trim() !== 'test') {
+            testCommand = project.testCmd.trim()
           }
         }
       }
@@ -832,6 +840,7 @@ export function extractProjectCodingRulesDeterministic(
       ? { allowedExternalPackages: dedupedAllowedPkgs }
       : {}),
     ...(checkCommand ? { checkCommand } : {}),
+    ...(testCommand ? { testCommand } : {}),
     ...(requiresExplicitTypeOnlyImports !== undefined ? { requiresExplicitTypeOnlyImports } : {}),
   }
 }
@@ -861,6 +870,7 @@ interface RawLlmCodingRulesResponse {
   observedToolchain?: string[]
   allowedExternalPackages?: string[]
   checkCommand?: string | null
+  testCommand?: string | null
   requiresExplicitTypeOnlyImports?: boolean
 }
 
@@ -927,6 +937,10 @@ export function mergeProjectCodingRulesProfiles(
     (typeof llmProfile.checkCommand === 'string' && llmProfile.checkCommand.trim()) ||
     deterministicProfile.checkCommand ||
     undefined
+  const testCommand =
+    (typeof llmProfile.testCommand === 'string' && llmProfile.testCommand.trim()) ||
+    deterministicProfile.testCommand ||
+    undefined
   const requiresExplicitTypeOnlyImports =
     deterministicProfile.requiresExplicitTypeOnlyImports !== undefined
       ? deterministicProfile.requiresExplicitTypeOnlyImports
@@ -962,6 +976,7 @@ export function mergeProjectCodingRulesProfiles(
     ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
     ...(hasAllowedPkgsField ? { allowedExternalPackages } : {}),
     ...(checkCommand ? { checkCommand } : {}),
+    ...(testCommand ? { testCommand } : {}),
     ...(requiresExplicitTypeOnlyImports !== undefined ? { requiresExplicitTypeOnlyImports } : {}),
   }
 }
@@ -998,7 +1013,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
     '3. Incluye patrones explícitamente PROHIBIDOS en `forbiddenPatterns` cuando una opción del compilador/linter bloquee construcciones concretas, acompañando CADA prohibición con la alternativa idiomática válida en el lenguaje del proyecto (por ejemplo, cómo sustituir sintaxis bloqueada o cómo descartar/ignorar idiomáticamente un parámetro exigido por una firma/interfaz que no se lee en el cuerpo cuando el compilador prohíbe símbolos o parámetros sin usar).\n' +
     '4. Si los tests están incluidos en el chequeo de tipos/compilación o usan globals específicos (ej. `vitest/globals`, `jest`, `pytest`), indícalo explícitamente en `testingRules`.\n' +
     '5. Extrae SIEMPRE `allowedExternalPackages`: lista exhaustiva de los paquetes/módulos de terceros REALMENTE declarados/instalados en los manifiestos proporcionados (incluyendo dependencias de desarrollo/tests como el test runner), expresados con el identificador importable en el lenguaje del proyecto (sin incluir librerías estándar `stdlib`). Si no hay paquetes de terceros en los manifiestos, devuelve `[]`.\n' +
-    '6. Extrae `checkCommand`: el comando rápido de verificación estática o compilación ligera observado para este stack (p. ej. `pnpm exec tsc --noEmit`, `cargo check`, `go vet ./...`, `dotnet build --no-restore`, `mypy .`) o `null` si no aplica. NO cambies los comandos de build/test/setup ya establecidos.\n' +
+    '6. Extrae `checkCommand` (comando rápido de verificación estática o compilación ligera observado para este stack) y `testCommand` (comando de ejecución única sin modo watch para correr pruebas unitarias usando el script o test runner realmente instalado en los manifiestos del proyecto, o `null` si no existe ninguno). NO cambies los comandos de build/setup ya establecidos.\n' +
     '7. Indica `requiresExplicitTypeOnlyImports: true` únicamente si el compilador del proyecto exige diferenciar imports de solo-tipo (ej. `verbatimModuleSyntax: true`); en caso contrario devuelve `false`.\n' +
     '8. Reglas breves, imperativas y de alta señal (1 línea por regla, máx. 8 por categoría).\n' +
     '9. Responde ÚNICAMENTE con un objeto JSON válido con esta estructura:\n' +
@@ -1013,6 +1028,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
     '  "observedToolchain": ["..."],\n' +
     '  "allowedExternalPackages": ["..."],\n' +
     '  "checkCommand": "comando rápido de verificación o null",\n' +
+    '  "testCommand": "comando único de pruebas unitarias sin watch o null",\n' +
     '  "requiresExplicitTypeOnlyImports": true | false\n' +
     '}'
 
@@ -1060,6 +1076,10 @@ export async function extractProjectCodingRulesWithLlm(params: {
         typeof parsed.checkCommand === 'string' && parsed.checkCommand.trim()
           ? parsed.checkCommand.trim()
           : undefined
+      const testCommand =
+        typeof parsed.testCommand === 'string' && parsed.testCommand.trim()
+          ? parsed.testCommand.trim()
+          : undefined
       const requiresExplicitTypeOnlyImports =
         typeof parsed.requiresExplicitTypeOnlyImports === 'boolean'
           ? parsed.requiresExplicitTypeOnlyImports
@@ -1096,6 +1116,7 @@ export async function extractProjectCodingRulesWithLlm(params: {
         ...(observedToolchain.length > 0 ? { observedToolchain } : {}),
         ...(allowedExternalPackages !== undefined ? { allowedExternalPackages } : {}),
         ...(checkCommand ? { checkCommand } : {}),
+        ...(testCommand ? { testCommand } : {}),
         ...(requiresExplicitTypeOnlyImports !== undefined
           ? { requiresExplicitTypeOnlyImports }
           : {}),
@@ -1169,6 +1190,9 @@ export function renderProjectCodingRulesMarkdown(profile: ProjectCodingRulesProf
   }
   if (profile.checkCommand) {
     lines.push('', '## Comando de Verificación Rápida (`checkCommand`)', '', `- \`${profile.checkCommand}\``)
+  }
+  if (profile.testCommand) {
+    lines.push('', '## Comando de Pruebas Unitarias (`testCommand`)', '', `- \`${profile.testCommand}\``)
   }
 
   return lines.join('\n')

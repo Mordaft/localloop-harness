@@ -292,6 +292,7 @@ async function persistProjectCodingRulesDoc(
       sourceConfigFiles: profile.sourceConfigFiles,
       allowedExternalPackages: profile.allowedExternalPackages || [],
       ...(profile.checkCommand ? { checkCommand: profile.checkCommand } : {}),
+      ...(profile.testCommand ? { testCommand: profile.testCommand } : {}),
       ...(profile.requiresExplicitTypeOnlyImports !== undefined
         ? { requiresExplicitTypeOnlyImports: profile.requiresExplicitTypeOnlyImports }
         : {}),
@@ -1205,6 +1206,9 @@ export async function runPhase1_5Scaffolding(
       }
       if (profile.checkCommand && !project.checkCmd) {
         project.checkCmd = profile.checkCommand
+      }
+      if (profile.testCommand && !project.testCmd) {
+        project.testCmd = profile.testCommand
       }
       project.scaffoldingEvidences = {
         ...(project.scaffoldingEvidences || {}),

@@ -3,6 +3,7 @@ import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engr
 import {
   MAX_PHASE5_RCA_CYCLES,
   type ComponentInterfaceDigest,
+  type ComponentNode,
   type GeneratedComponentFile,
   type PendingManualResolutionHitl,
   type Phase5ComponentRemediationTask,
@@ -65,6 +66,40 @@ export function analyzePhase5DefectsScope(params: {
   const qaReport = state.qaBuildReport
   const productionGate = (state.e2eEvidences as any)?.productionReadinessGate
 
+function getComponentRealFilePaths(comp: ComponentNode | undefined, state: SDLCStateType): string[] {
+  if (!comp) return []
+  const specFiles = state.technicalSpecArtifacts?.[comp.id]?.specJson?.files || []
+  const specNonTestPaths = specFiles
+    .filter((f) => f.kind !== 'test')
+    .map((f) => normalizePosixPath(f.path))
+    .filter(Boolean)
+  const specAllPaths = specFiles.map((f) => normalizePosixPath(f.path)).filter(Boolean)
+  const inventoryPaths = (comp.fileInventory || [])
+    .map((f) => normalizePosixPath(f.path))
+    .filter(Boolean)
+  const generatedPaths = (comp.files || [])
+    .map((f) => normalizePosixPath(f.path))
+    .filter(Boolean)
+  const targetPaths = (comp.targetPaths || [])
+    .map((p) => normalizePosixPath(p))
+    .filter(Boolean)
+
+  // Priorizar ficheros reales generados o aprobados en el contrato .spec.json antes que el
+  // placeholder sintético `comp.targetPath` de Fase 1 (ej. `src/<ComponentId>.ts`).
+  const authoritative = Array.from(
+    new Set([
+      ...generatedPaths,
+      ...specNonTestPaths,
+      ...specAllPaths,
+      ...inventoryPaths,
+      ...targetPaths,
+    ]),
+  )
+  if (authoritative.length > 0) return authoritative
+  const fallback = normalizePosixPath(comp.targetPath || '')
+  return fallback ? [fallback] : []
+}
+
   // 1. Índice de ficheros conocidos del proyecto -> componente propietario
   const knownFiles: Array<{ canonicalPath: string; lowerPath: string; componentId: string }> = []
   const seenKnown = new Set<string>()
@@ -80,9 +115,11 @@ export function analyzePhase5DefectsScope(params: {
   for (const cid of dagOrder) {
     const comp = graph[cid]
     if (!comp) continue
-    for (const f of comp.files || []) registerKnownFile(f.path, cid)
-    for (const p of comp.targetPaths || []) registerKnownFile(p, cid)
-    registerKnownFile(comp.targetPath, cid)
+    for (const p of getComponentRealFilePaths(comp, state)) registerKnownFile(p, cid)
+    // Registrar targetPath solo si no existían rutas reales del .spec.json o disco
+    if (!state.technicalSpecArtifacts?.[cid]?.specJson?.files?.length) {
+      registerKnownFile(comp.targetPath, cid)
+    }
   }
   for (const [specPath, spec] of Object.entries(state.fileTaskSpecsByPath || {})) {
     if (spec?.id_componente) {
@@ -173,7 +210,7 @@ export function analyzePhase5DefectsScope(params: {
       const errText = ev.error || `Fallo en pruebas unitarias del componente ${cid}`
       distinctDefectKeys.add(`unit::${cid}::${errText.slice(0, 100).toLowerCase()}`)
       const comp = graph[cid]
-      const primary = comp.targetPath || comp.files?.[0]?.path || comp.targetPaths?.[0]
+      const primary = getComponentRealFilePaths(comp, state)[0]
       if (primary) addFileDefect(primary, errText)
     }
   }
@@ -182,7 +219,7 @@ export function analyzePhase5DefectsScope(params: {
     if (comp?.status === 'FAILED') {
       affectedComponentSet.add(cid)
       distinctDefectKeys.add(`comp_failed::${cid}`)
-      const primary = comp.targetPath || comp.files?.[0]?.path || comp.targetPaths?.[0]
+      const primary = getComponentRealFilePaths(comp, state)[0]
       if (primary) addFileDefect(primary, derivedRca.failureSummary)
     }
   }
@@ -236,11 +273,7 @@ export function analyzePhase5DefectsScope(params: {
       const mentionsName = comp.name && comp.name.length >= 4 && lowerFb.includes(comp.name.toLowerCase())
       if (mentionsId || mentionsName) {
         affectedComponentSet.add(cid)
-        const compFiles = [
-          ...(comp.files?.map((f) => f.path) || []),
-          ...(comp.targetPaths || []),
-          ...(comp.targetPath ? [comp.targetPath] : []),
-        ].filter(Boolean)
+        const compFiles = getComponentRealFilePaths(comp, state)
         const hasAnyFileAlready = compFiles.some((p) => Boolean(fileDefectsByPath[normalizePosixPath(p)]))
         if (!hasAnyFileAlready && compFiles[0]) {
           addFileDefect(compFiles[0], stakeholderFeedback.slice(0, 400))
@@ -263,16 +296,7 @@ export function analyzePhase5DefectsScope(params: {
       componentFilesMap[cid] = ownedPaths
     } else {
       const comp = graph[cid]
-      const fallbackFiles = Array.from(
-        new Set(
-          [
-            ...(comp?.files?.map((f) => normalizePosixPath(f.path)) || []),
-            ...(comp?.targetPaths?.map((p) => normalizePosixPath(p)) || []),
-            ...(comp?.targetPath ? [normalizePosixPath(comp.targetPath)] : []),
-          ].filter(Boolean),
-        ),
-      )
-      componentFilesMap[cid] = fallbackFiles
+      componentFilesMap[cid] = getComponentRealFilePaths(comp, state)
     }
   }
 
@@ -549,10 +573,13 @@ export function identifyTargetComponentForRemediation(
   ].join(' ')
 
   for (const comp of Object.values(graph)) {
+    const specPaths = (state.technicalSpecArtifacts?.[comp.id]?.specJson?.files || []).map((f) => f.path)
     const allFiles = [
-      comp.targetPath,
-      ...(comp.targetPaths || []),
       ...(comp.files?.map((f) => f.path) || []),
+      ...specPaths,
+      ...(comp.fileInventory?.map((f) => f.path) || []),
+      ...(comp.targetPaths || []),
+      ...(specPaths.length === 0 && comp.targetPath ? [comp.targetPath] : []),
     ].filter(Boolean) as string[]
 
     for (const f of allFiles) {

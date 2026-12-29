@@ -641,6 +641,10 @@ export function formatPlatformScaffoldingRequirementsMarkdown(
       if (checkCmd) {
         lines.push(`- **Comando de verificación rápida (\`checkCommand\`):** \`${checkCmd}\``)
       }
+      const testCmd = rules.testCommand || proj.testCmd
+      if (testCmd) {
+        lines.push(`- **Comando de pruebas unitarias (\`testCommand\`):** \`${testCmd}\``)
+      }
     } else if (Array.isArray(proj.allowedExternalPackages)) {
       lines.push(
         `- **Paquetes externos permitidos (Fase 1.5 — lista cerrada):** ${proj.allowedExternalPackages.length > 0 ? proj.allowedExternalPackages.map((p) => `\`${p}\``).join(', ') : '(ninguno; usar solo stdlib/ficheros internos)'}`,
@@ -758,6 +762,9 @@ export function renderProjectCodingRulesSection(
     }
     if (profile.checkCommand) {
       projLines.push(`- Comando de verificación rápida: \`${profile.checkCommand}\``)
+    }
+    if (profile.testCommand) {
+      projLines.push(`- Comando de pruebas unitarias: \`${profile.testCommand}\``)
     }
 
     blocks.push(projLines.join('\n'))

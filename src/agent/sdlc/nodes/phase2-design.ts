@@ -71,12 +71,14 @@ import {
   renderComponentSpecToMarkdown,
   renderCoordinationReportToMarkdown,
   renderFixSpecToMarkdown,
+  sanitizeAndEnrichFixSpecPreservedContracts,
   SPEC_SCHEMA_VERSION,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
   UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
   validateComponentSpecLevel1,
+  validateFixSpecAgainstBaseSpec,
   validateGlobalSpecsCoherence,
   validateSpecAntiRegression,
   validateStagedFileAgainstDraft,
@@ -2139,15 +2141,23 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
             cycleNumber: phase5Plan?.cycleNumber ?? 1,
             baseSpecPath: specFilePath,
           })
-          return parsedFix.ok
-            ? {
-                ok: true,
-                summary: {
-                  componentId: parsedFix.data.componentId,
-                  targetFilesCount: parsedFix.data.targetFiles.length,
-                },
-              }
-            : { ok: false, errors: parsedFix.errors }
+          if (!parsedFix.ok) {
+            return { ok: false, errors: parsedFix.errors }
+          }
+          const baseCheck = validateFixSpecAgainstBaseSpec({
+            fixSpec: parsedFix.data,
+            baseSpec: existingLoadedSpec?.specJson,
+          })
+          if (!baseCheck.ok) {
+            return { ok: false, errors: baseCheck.errors }
+          }
+          return {
+            ok: true,
+            summary: {
+              componentId: parsedFix.data.componentId,
+              targetFilesCount: parsedFix.data.targetFiles.length,
+            },
+          }
         }
         if (!isPhase5Remediation && toolName === SUBMIT_COMPONENT_SPEC_TOOL_NAME) {
           const evalRes = evaluateComponentSpecCandidate(args)
@@ -2255,11 +2265,29 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         cycleNumber: phase5Plan?.cycleNumber ?? 1,
         baseSpecPath: specFilePath,
       })
+      const baseCheck = parsedFix.ok
+        ? validateFixSpecAgainstBaseSpec({
+            fixSpec: parsedFix.data,
+            baseSpec: existingLoadedSpec?.specJson,
+          })
+        : { ok: false, errors: [] as string[] }
+      const sanitizedFixRes =
+        parsedFix.ok && baseCheck.ok
+          ? sanitizeAndEnrichFixSpecPreservedContracts({
+              fixSpec: parsedFix.data,
+              baseSpec: existingLoadedSpec?.specJson,
+            })
+          : null
+      const fixVerdict: Phase21AttemptDebugRecord['validation']['verdict'] = !parsedFix.ok
+        ? 'REJECTED_ZOD'
+        : baseCheck.ok
+          ? 'ACCEPTED'
+          : 'REJECTED_LEVEL1'
       await persistAttemptDebugFiles({
         timestamp: new Date().toISOString(),
         componentId: compId,
         attempt: attempt + 1,
-        maxAttempts: MAX_SPEC_REPAIR_ATTEMPTS + 1,
+        maxAttempts: effectiveMaxAttemptIndex + 1,
         mode: debugMode,
         contextBudget: baseDebugContextBudget,
         execution: {
@@ -2274,19 +2302,19 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         validation: {
           zodOk: parsedFix.ok,
           zodErrors: parsedFix.ok ? [] : parsedFix.errors,
-          autoCompletionsApplied: [],
-          level1Errors: [],
+          autoCompletionsApplied: sanitizedFixRes?.sanitizationNotes || [],
+          level1Errors: baseCheck.ok ? [] : baseCheck.errors,
           level1Warnings: [],
           antiRegressionErrors: [],
-          verdict: parsedFix.ok ? 'ACCEPTED' : 'REJECTED_ZOD',
+          verdict: fixVerdict,
         },
       })
-      if (parsedFix.ok) {
-        validatedFixSpecJson = parsedFix.data
+      if (parsedFix.ok && baseCheck.ok && sanitizedFixRes) {
+        validatedFixSpecJson = sanitizedFixRes.fixSpec
         lastValidationErrors = []
         break
       }
-      lastValidationErrors = parsedFix.errors
+      lastValidationErrors = !parsedFix.ok ? parsedFix.errors : baseCheck.errors
     } else {
       const specCalls = llmDesign.toolCalls.filter(
         (tc) =>
@@ -2862,6 +2890,32 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
       specsByComponent[id] = loadedVerified.specJson
     } else if (state.componentInterfaceDigests?.[id]) {
       verifiedDigestsByComponent[id] = state.componentInterfaceDigests[id]
+    }
+  }
+
+  // En coordinación de remediación (Fase 5): sanear/enriquecer `preservedContracts[]` de cada
+  // `fixSpec` contra su `.spec.json` base y consumidores reales del grafo, y proyectar los parches
+  // estructurales (`updatedExports`/`updatedImports`/`addedTestCases`) antes de validar Nivel 2.
+  if (isRemediationCoordination) {
+    for (const [cid, loadedFix] of Object.entries(fixSpecsByComponent)) {
+      const baseSpec = specsByComponent[cid]
+      if (!baseSpec) continue
+      const { fixSpec: sanitizedFix, sanitizationNotes } =
+        sanitizeAndEnrichFixSpecPreservedContracts({
+          fixSpec: loadedFix,
+          baseSpec,
+          allSpecsByComponent: specsByComponent,
+        })
+      fixSpecsByComponent[cid] = sanitizedFix
+      if (sanitizationNotes.length > 0 && graph[cid]) {
+        const fixPath = resolveComponentFixSpecFilePath(graph[cid], state)
+        try {
+          await writeWorkspaceFileDirect(fixPath, JSON.stringify(sanitizedFix, null, 2))
+        } catch {
+          // non-blocking
+        }
+      }
+      specsByComponent[cid] = applyFixSpecPatchesToComponentSpec(baseSpec, sanitizedFix)
     }
   }
 
@@ -3884,11 +3938,13 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       failedJobsCount = 0
     }
 
-    // C.3 (Decisión 3): Verificación incremental agnóstica con `checkCommand` al cierre del componente
+    // C.3 (Decisión 3): Verificación incremental agnóstica con `checkCommand` (+ `testCommand`/`testCmd` si está configurado) al cierre del componente
     const checkCmd = (ownerCodingRules?.checkCommand || ownerProject?.checkCmd || '').trim()
-    if (!buildUsedFallback && failedJobsCount === 0 && implementedFiles.length > 0 && checkCmd) {
+    const scopedTestCmd = (ownerCodingRules?.testCommand || ownerProject?.testCmd || '').trim()
+    if (!buildUsedFallback && implementedFiles.length > 0 && checkCmd) {
       let executeCheckCmd: ((attempt: number) => Promise<{ ok: boolean; exitCode: number; output: string }>) | null =
         null
+      let executeTestCmd: (() => Promise<{ ok: boolean; exitCode: number; output: string }>) | null = null
       if (phase2IncrementalCheckRunnerOverride) {
         executeCheckCmd = (attempt) =>
           phase2IncrementalCheckRunnerOverride!({
@@ -3910,11 +3966,27 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
           const interpreter = ownerProject?.interpreter || detectHostInterpreter()
           const scopedCheckCmd = wrapCommandInProjectDir(scopedProjectRoot || '.', checkCmd, interpreter)
           executeCheckCmd = async () => executeCliViaMcp(scopedCheckCmd, { ...authContext, shell: interpreter }, cliTool)
+          if (scopedTestCmd) {
+            const wrappedTest = wrapCommandInProjectDir(scopedProjectRoot || '.', scopedTestCmd, interpreter)
+            executeTestCmd = async () => executeCliViaMcp(wrappedTest, { ...authContext, shell: interpreter }, cliTool)
+          }
         }
       }
 
       if (executeCheckCmd) {
-        const compFilePaths = implementedFiles.map((f) => normalizePosixDir(f.path))
+        // Incluir TODOS los ficheros del componente (`effectiveSpecJson.files` + `comp.files` + `implementedFiles`),
+        // no solo el subconjunto parcial de una oleada de remediación: así si cambia `types.ts`, los hermanos
+        // afectados (`card-rules.ts`, `note-rules.ts`, etc.) se detectan y reparan automáticamente en este mismo cierre.
+        const specFilesByLower = new Map(
+          (effectiveSpecJson.files || []).map((sf) => [normalizePosixDir(sf.path).toLowerCase(), sf] as const),
+        )
+        const compFilePaths = Array.from(
+          new Set([
+            ...implementedFiles.map((f) => normalizePosixDir(f.path)),
+            ...(effectiveSpecJson.files || []).map((f) => normalizePosixDir(f.path)),
+            ...(comp.files || []).map((f) => normalizePosixDir(f.path)),
+          ].filter(Boolean)),
+        )
         const compFileSetLower = new Set(compFilePaths.map((p) => p.toLowerCase()))
         const allKnownPaths = Array.from(
           new Set([
@@ -3927,10 +3999,11 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
 
         const extractComponentAttributableErrors = async (
           output: string,
+          stage: 'build' | 'tests' = 'build',
         ): Promise<Record<string, string[]>> => {
           const classified = await classifyBuildDiagnostics({
             sessionId: state.sessionId,
-            stage: 'build',
+            stage,
             output,
             knownPaths: allKnownPaths,
             projectRootDir: scopedProjectRoot || undefined,
@@ -3953,14 +4026,145 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
           }
           if (Object.keys(rawByFile).length === 0) {
             const parsed = parseBuildAndTestErrorsByFile({
-              stage: 'build',
+              stage,
               output,
               knownPaths: allKnownPaths,
               projectRootDir: scopedProjectRoot || undefined,
             })
             mergeMap(parsed.errorsByFile)
           }
+          // Fallback 100 % agnóstico de tecnología: buscar menciones directas de cualquier ruta conocida
+          // del componente (completa o relativa a `scopedProjectRoot`) en las líneas de salida del comando,
+          // sin depender del formato concreto del compilador o runner de tests.
+          if (Object.keys(rawByFile).length === 0 && output.trim()) {
+            const rootPrefixLower =
+              scopedProjectRoot && scopedProjectRoot !== '.'
+                ? `${normalizePosixDir(scopedProjectRoot).replace(/\/+$/, '').toLowerCase()}/`
+                : ''
+            const pathMatchers = compFilePaths.map((fullPath) => {
+              const normFull = normalizePosixDir(fullPath)
+              const fullLower = normFull.toLowerCase()
+              const relLower =
+                rootPrefixLower && fullLower.startsWith(rootPrefixLower)
+                  ? fullLower.slice(rootPrefixLower.length)
+                  : fullLower
+              return { canonical: normFull, fullLower, relLower }
+            })
+            const outLines = output.replace(/\r\n/g, '\n').split('\n')
+            for (const rawLine of outLines) {
+              const trimmed = rawLine.trim()
+              if (!trimmed) continue
+              const normLineLower = trimmed.replace(/\\/g, '/').toLowerCase()
+              for (const pm of pathMatchers) {
+                if (
+                  normLineLower.includes(pm.fullLower) ||
+                  (pm.relLower.length >= 4 && normLineLower.includes(pm.relLower))
+                ) {
+                  rawByFile[pm.canonical] = Array.from(
+                    new Set([...(rawByFile[pm.canonical] || []), trimmed.slice(0, 400)]),
+                  )
+                }
+              }
+            }
+          }
           return rawByFile
+        }
+
+        const isUpstreamContractFile = (fp: string): boolean => {
+          const sf = specFilesByLower.get(normalizePosixDir(fp).toLowerCase())
+          if (sf?.kind === 'types') return true
+          if (sf?.kind === 'test' || sf?.kind === 'barrel') return false
+          const base = normalizePosixDir(fp).split('/').pop()?.toLowerCase() || ''
+          return /(?:^|[._-])(types|constants|ports|enums|models|schema)\.[a-z0-9]+$/i.test(base)
+        }
+
+        const runTopologicalRepairWave = async (params: {
+          affectedFiles: string[]
+          errorsByFile: Record<string, string[]>
+          commandLabel: string
+          attemptLabel: string
+        }): Promise<{ failedCount: number; repairedCount: number; failedErrors: string[] }> => {
+          const upstreamWave = params.affectedFiles.filter((fp) => isUpstreamContractFile(fp))
+          const downstreamWave = params.affectedFiles.filter((fp) => !isUpstreamContractFile(fp))
+          // Si conviven ficheros de contrato upstream (types/constants/ports) y consumidores en la misma oleada,
+          // drenar primero upstream a disco y luego consumidores para eliminar el efecto ping-pong en paralelo.
+          const waves =
+            upstreamWave.length > 0 && downstreamWave.length > 0
+              ? [upstreamWave, downstreamWave]
+              : [params.affectedFiles]
+
+          let totalRepaired = 0
+          let totalFailed = 0
+          const failedErrors: string[] = []
+
+          for (const waveFiles of waves) {
+            const repairPool = new ComponentSubagentPool({
+              sessionId: state.sessionId,
+              defaultComponentId: compId,
+              projectRootDir: scopedProjectRoot || undefined,
+              sourceDir: baseDir || undefined,
+              testDir: testDir || undefined,
+              knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+              projectId: ownerProject?.projectId || comp.projectId,
+              codingRules: ownerCodingRules,
+              allowedExternalPackages,
+              learnedGuardrails: state.learnedGuardrails,
+              persistedFileTaskSpecs: { ...(state.fileTaskSpecsByPath || {}), ...collectedTaskSpecsByPath },
+              projectFiles: [
+                ...Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
+                ...implementedFiles,
+              ],
+              defaultMode: 'fix',
+            })
+
+            for (const targetFp of waveFiles) {
+              let existingTask = collectedTaskSpecsByPath[targetFp]
+              const specFile = specFilesByLower.get(normalizePosixDir(targetFp).toLowerCase())
+              if (!existingTask && specFile) {
+                const compiledSibling = compilePartialFileSpecJson({
+                  spec: effectiveSpecJson,
+                  file: specFile,
+                  mode: 'fix',
+                  allSpecsByComponent,
+                  verifiedDigestsByComponent: state.componentInterfaceDigests,
+                  fixSpec: loadedFixSpec?.fixSpecJson || undefined,
+                })
+                existingTask = compiledSibling.subagentTask
+                if (allowedExternalPackages) {
+                  existingTask.allowed_external_packages = [...allowedExternalPackages]
+                }
+                collectedTaskSpecsByPath[targetFp] = existingTask
+              }
+              const isTest = existingTask?.file_kind === 'test' || isTestFilePath(targetFp, testDir)
+              const isSharedTypes = specFile?.kind === 'types' || isUpstreamContractFile(targetFp)
+              const sharedTypesGuardrail = isSharedTypes
+                ? ' IMPORTANTE (contrato compartido): NO elimines miembros existentes de uniones, interfaces ni constantes que puedan estar en uso por ficheros hermanos; amplía o unifica aditivamente.'
+                : ''
+              repairPool.enqueue({
+                ...(existingTask || { id_componente: compId }),
+                id_componente: compId,
+                mode: 'fix',
+                ...(isTest ? { ruta_test: targetFp, ruta_codigo: undefined } : { ruta_codigo: targetFp, ruta_test: undefined }),
+                errores_a_corregir: params.errorsByFile[targetFp].join('\n'),
+                instrucciones_reparacion: `Verificación incremental Fase 2.3 (${params.commandLabel}, ${params.attemptLabel}): corrige TODOS los errores reportados preservando el contrato exacto en exportsToDefine.${sharedTypesGuardrail}`,
+              })
+            }
+
+            const drainedRepair = await repairPool.drainAndCollectFiles(compId)
+            totalRepaired += drainedRepair.files.length
+            totalFailed += drainedRepair.failedJobs.length
+            for (const fj of drainedRepair.failedJobs) failedErrors.push(fj.error)
+            for (const rf of drainedRepair.files) {
+              const idx = implementedFiles.findIndex(
+                (f) => f.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
+              )
+              if (idx >= 0) implementedFiles[idx] = rf
+              else implementedFiles.push(rf)
+            }
+            for (const l of drainedRepair.executionLogPaths) executionLogPaths.add(l)
+          }
+
+          return { failedCount: totalFailed, repairedCount: totalRepaired, failedErrors }
         }
 
         for (let checkAttempt = 0; checkAttempt <= MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS; checkAttempt++) {
@@ -3971,7 +4175,7 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
             break
           }
 
-          const compErrorsByFile = await extractComponentAttributableErrors(checkRes.output || '')
+          const compErrorsByFile = await extractComponentAttributableErrors(checkRes.output || '', 'build')
           const affectedCompFiles = Object.keys(compErrorsByFile)
           if (affectedCompFiles.length === 0) {
             // Los fallos de checkCommand no pertenecen a ficheros de este componente (p. ej. stubs del scaffold o componentes aún pendientes)
@@ -4000,53 +4204,55 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
             affectedFiles: affectedCompFiles,
           })
 
-          const repairPool = new ComponentSubagentPool({
-            sessionId: state.sessionId,
-            defaultComponentId: compId,
-            projectRootDir: scopedProjectRoot || undefined,
-            sourceDir: baseDir || undefined,
-            testDir: testDir || undefined,
-            knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
-            projectId: ownerProject?.projectId || comp.projectId,
-            codingRules: ownerCodingRules,
-            allowedExternalPackages,
-            learnedGuardrails: state.learnedGuardrails,
-            persistedFileTaskSpecs: { ...(state.fileTaskSpecsByPath || {}), ...collectedTaskSpecsByPath },
-            projectFiles: [
-              ...Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
-              ...implementedFiles,
-            ],
-            defaultMode: 'fix',
+          const repairStats = await runTopologicalRepairWave({
+            affectedFiles: affectedCompFiles,
+            errorsByFile: compErrorsByFile,
+            commandLabel: checkCmd,
+            attemptLabel: `intento ${checkAttempt + 1}/${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS}`,
           })
-
-          for (const targetFp of affectedCompFiles) {
-            const existingTask = collectedTaskSpecsByPath[targetFp]
-            const isTest = existingTask?.file_kind === 'test' || isTestFilePath(targetFp, testDir)
-            repairPool.enqueue({
-              ...(existingTask || { id_componente: compId }),
-              id_componente: compId,
-              mode: 'fix',
-              ...(isTest ? { ruta_test: targetFp, ruta_codigo: undefined } : { ruta_codigo: targetFp, ruta_test: undefined }),
-              errores_a_corregir: compErrorsByFile[targetFp].join('\n'),
-              instrucciones_reparacion: `Verificación incremental Fase 2.3 (${checkCmd}, intento ${checkAttempt + 1}/${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS}): corrige TODOS los errores del compilador preservando el contrato exacto en exportsToDefine.`,
-            })
-          }
-
-          const drainedRepair = await repairPool.drainAndCollectFiles(compId)
-          for (const rf of drainedRepair.files) {
-            const idx = implementedFiles.findIndex(
-              (f) => f.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
-            )
-            if (idx >= 0) implementedFiles[idx] = rf
-            else implementedFiles.push(rf)
-          }
-          for (const l of drainedRepair.executionLogPaths) executionLogPaths.add(l)
-          if (drainedRepair.failedJobs.length > 0 && drainedRepair.files.length === 0) {
+          if (repairStats.failedCount > 0 && repairStats.repairedCount === 0) {
             incrementalCheckPassed = false
             summaryLines.push(
-              `Auto-reparación incremental (\`${checkCmd}\`) falló en ${compId}: ${drainedRepair.failedJobs.map((fj) => fj.error).join(' | ')}`,
+              `Auto-reparación incremental (\`${checkCmd}\`) falló en ${compId}: ${repairStats.failedErrors.join(' | ')}`,
             )
             break
+          }
+        }
+
+        // C.3b: Si `checkCommand` pasó y el proyecto tiene `testCmd` agnóstico configurado en Fase 1.5,
+        // ejecutar pruebas unitarias al cierre del componente con hasta 1 oleada de reparación quirúrgica
+        // sobre ficheros del propio componente para detectar fallos de tests antes de Fase 3.
+        if (incrementalCheckPassed && executeTestCmd) {
+          const testRes = await executeTestCmd()
+          if (testRes.ok && testRes.exitCode === 0) {
+            summaryLines.push(`Pruebas incrementales (\`${scopedTestCmd}\`) superadas para ${compId}.`)
+          } else {
+            const testErrorsByFile = await extractComponentAttributableErrors(testRes.output || '', 'tests')
+            const affectedTestFiles = Object.keys(testErrorsByFile)
+            if (affectedTestFiles.length > 0) {
+              trace('phase2_3.incremental_test.local_repair', {
+                componentId: compId,
+                command: scopedTestCmd,
+                affectedFiles: affectedTestFiles,
+              })
+              await runTopologicalRepairWave({
+                affectedFiles: affectedTestFiles,
+                errorsByFile: testErrorsByFile,
+                commandLabel: scopedTestCmd,
+                attemptLabel: 'reparación pruebas 1/1',
+              })
+              const retestRes = await executeTestCmd()
+              if (retestRes.ok && retestRes.exitCode === 0) {
+                summaryLines.push(`Pruebas incrementales (\`${scopedTestCmd}\`) superadas tras reparación para ${compId}.`)
+              } else {
+                const postErrors = await extractComponentAttributableErrors(retestRes.output || '', 'tests')
+                if (Object.keys(postErrors).length > 0) {
+                  summaryLines.push(
+                    `Aviso pruebas incrementales (\`${scopedTestCmd}\`) en ${compId}: persisten fallos en [${Object.keys(postErrors).join(', ')}] (se consolidarán en Fase 3).`,
+                  )
+                }
+              }
+            }
           }
         }
       }
