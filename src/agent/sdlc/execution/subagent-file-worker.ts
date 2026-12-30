@@ -477,11 +477,31 @@ export function buildCompactContractAuditPayload(params: {
   const compactConsumed = consumedContracts.map((c) => ({
     fromPath: c.fromPath,
     relativeImportPath: c.relativeImportPath,
-    symbols: c.symbols.map((s) => (s.alias ? `${s.name} as ${s.alias}` : s.name)),
+    symbols: c.symbols.map((s) => ({
+      name: s.alias ? `${s.name} as ${s.alias}` : s.name,
+      ...(s.kind ? { kind: s.kind } : {}),
+      ...(s.kind === 'const' || s.kind === 'enum' || (!s.fields?.length && !s.methods?.length)
+        ? s.signature
+          ? { signature: s.signature }
+          : {}
+        : {}),
+      ...(s.allowedValues && s.allowedValues.length > 0 ? { allowedValues: s.allowedValues } : {}),
+      ...(s.fields && s.fields.length > 0
+        ? { fields: s.fields.map((f) => `${f.name}${f.required === false ? '?' : ''}: ${f.type}`) }
+        : {}),
+      ...(s.methods && s.methods.length > 0
+        ? {
+            methods: s.methods.map(
+              (m) =>
+                `${m.name}(${(m.params || []).map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ')}): ${m.returnType}`,
+            ),
+          }
+        : {}),
+    })),
   }))
 
   const depsEvidence = resolvedDependencies.slice(0, 12).map((d) => {
-    const outline = d.content ? extractAgnosticDeclarationOutline(d.content, 1600) : ''
+    const outline = d.content ? extractAgnosticDeclarationOutline(d.content, 2400) : ''
     return {
       path: d.path,
       relativeImportPath: computeRelativeImportPath(filePath, d.path),
@@ -707,7 +727,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
     'Eres un Auditor Determinista de Contratos de Ficheros (100% agnóstico a lenguaje). ' +
     'NO reescribas código ni hagas recomendaciones de estilo. Evalúa EXCLUSIVAMENTE estos 4 criterios objetivos sobre la evidencia cerrada proporcionada e invoca obligatoriamente la herramienta `audit_generated_file_contract`:\n' +
     '1. `missingOrDriftedExports`: si `exportsToDefine` no está vacío, comprueba que TODOS los símbolos declarados están realmente definidos y expuestos/exportados en el fichero generado. Para símbolos compuestos (`interface`, `class`, `struct`, `trait`, `protocol`, `record`) con `fields[]` o `methods[]` y sin `isMarker: true`, comprueba que cada `field` y `method` declarado existe en su definición (en el lenguaje correspondiente, incluyendo bloques `impl` o métodos con receptor cuando aplique).\n' +
-    '2. `invalidInternalImports`: comprueba que TODO import interno del fichero (tanto en código fuente como en pruebas) apunta a un fichero real listado en `consumedContracts` o `resolvedDependencies` y que todos los símbolos importados existen en dicho módulo destino.\n' +
+    '2. `invalidInternalImports`: comprueba que TODO import interno del fichero (tanto en código fuente como en pruebas) apunta a un fichero real listado en `consumedContracts` o `resolvedDependencies`, que todos los símbolos importados existen en dicho módulo destino, Y que los métodos, campos, propiedades o claves invocados/accedidos sobre símbolos o tipos importados de `consumedContracts`/`resolvedDependencies` existen realmente en su contrato o `declarationOutline` (si el código invoca un método o propiedad inexistente en un colaborador o tipo importado, repórtalo aquí indicando el símbolo/miembro inexistente en `missingSymbols`, ej. `StorageChangeHub.publish`).\n' +
     '3. `disallowedExternalPackages`: si se proporciona `allowedExternalPackages`, comprueba que TODO paquete de terceros importado figura en dicha lista (los módulos de la biblioteca estándar / `stdlib` / `builtin` del lenguaje SIEMPRE están permitidos y NO deben marcarse como prohibidos).\n' +
     '4. `missingValidationsOrFailureModes`: si `fileKind === "source"` y `exportsToDefine` declara `validations[]` o `failureModes[]` en métodos o `functionBehavior`, comprueba que cada validación obligatoria está implementada y que el mecanismo de fallo (`throw`, `return_result`, `return_null`, `http_status`, `ui_error_state`) coincide con el contrato.\n' +
     'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 4 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
@@ -1673,6 +1693,7 @@ function buildSubagentPrompts(params: {
   }
 
   const hasResolvedDeps = Boolean(resolvedDependencies && resolvedDependencies.length > 0)
+  const resolvedDepsCount = resolvedDependencies?.length || 0
   const consumedText =
     !isFixingExistingFile && !hasResolvedDeps && !isBarrelTask
       ? formatStringOrList(task.interfaces_consumidas)
@@ -1681,6 +1702,49 @@ function buildSubagentPrompts(params: {
     userParts.push(
       `\n[INTERFACES CONSUMIDAS POR ESTE FICHERO (REFERENCIA OPCIONAL — IMPORTA SOLO LO QUE USES)]\n${truncateForSubagentBudget(consumedText, maxFieldChars)}`,
     )
+  }
+
+  // Cuando el fichero tiene >6 dependencias (ej. servicios orquestadores/fachadas) o dependencias
+  // sin código en disco, inyectar el catálogo compacto de métodos/campos/claves exactos de
+  // `consumed_contracts` para evitar que el sub-agente adivine nombres de miembros al recortarse los ficheros.
+  if (
+    !isBarrelTask &&
+    task.consumed_contracts &&
+    task.consumed_contracts.length > 0 &&
+    (resolvedDepsCount > 6 || !hasResolvedDeps)
+  ) {
+    const memberLines: string[] = []
+    for (const cc of task.consumed_contracts) {
+      const symSummaries: string[] = []
+      for (const s of cc.symbols) {
+        const parts: string[] = []
+        if (s.fields && s.fields.length > 0) {
+          parts.push(`fields: { ${s.fields.map((f) => `${f.name}${f.required === false ? '?' : ''}: ${f.type}`).join('; ')} }`)
+        }
+        if (s.methods && s.methods.length > 0) {
+          parts.push(
+            `methods: [ ${s.methods.map((m) => `${m.name}(${(m.params || []).map((p) => `${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ')}): ${m.returnType}`).join('; ')} ]`,
+          )
+        }
+        if (s.allowedValues && s.allowedValues.length > 0) {
+          parts.push(`allowedValues: [${s.allowedValues.join(', ')}]`)
+        }
+        if (parts.length === 0 && (s.kind === 'const' || s.kind === 'enum') && s.signature) {
+          parts.push(s.signature)
+        }
+        if (parts.length > 0) {
+          symSummaries.push(`  * ${s.name}: ${parts.join(' | ')}`)
+        }
+      }
+      if (symSummaries.length > 0) {
+        memberLines.push(`- ${cc.fromPath} ("${cc.relativeImportPath}"):\n${symSummaries.join('\n')}`)
+      }
+    }
+    if (memberLines.length > 0) {
+      userParts.push(
+        `\n[MIEMBROS EXACTOS DE CONTRATOS CONSUMIDOS (USA LITERALMENTE ESTOS MÉTODOS, CAMPOS Y CLAVES)]\n${truncateForSubagentBudget(memberLines.join('\n'), Math.min(maxFieldChars * 2, 10_000))}`,
+      )
+    }
   }
 
   const testCasesList: string[] = Array.isArray(task.casos_prueba_clave)
@@ -1816,15 +1880,13 @@ function buildSubagentPrompts(params: {
         remainingBudget = Math.max(0, remainingBudget - sliced.length)
         codeSnippet = `  [CÓDIGO REAL DE ${dep.path}]\n${sliced}`
       } else if (dep.content && dep.content.trim() && remainingBudget > 400) {
-        // Cuando hay >6 dependencias (p.ej. barrel index.ts), inyectar únicamente un extracto acotado de declaraciones exportadas
-        const exportLines = dep.content
-          .split('\n')
-          .filter((l) => /^\s*export\b/.test(l))
-          .join('\n')
-        if (exportLines.trim()) {
-          const sliced = truncateForSubagentBudget(exportLines, Math.min(perDepBudget, 1200))
-          remainingBudget = Math.max(0, remainingBudget - sliced.length)
-          codeSnippet = `  [EXPORTACIONES DE ${dep.path}]\n${sliced}`
+        // Cuando hay >6 dependencias (p.ej. servicios orquestadores o fachadas), extraer la
+        // superficie declarativa pública completa (interfaces, campos, cabeceras de métodos y
+        // constantes cerradas) en lugar de cortar solo líneas que empiezan por `export`.
+        const outline = extractAgnosticDeclarationOutline(dep.content, Math.min(perDepBudget, 2200))
+        if (outline.trim()) {
+          remainingBudget = Math.max(0, remainingBudget - outline.length)
+          codeSnippet = `  [SUPERFICIE PÚBLICA REAL DE ${dep.path}]\n${outline}`
         }
       }
       depBlocks.push([header, exportsSummary, codeSnippet].filter(Boolean).join('\n'))
@@ -2864,6 +2926,160 @@ export function validateGeneratedSubagentCode(params: {
             parts.push(`tipos [${missingTypeSyms.join(', ')}] con \`import type { ${missingTypeSyms.join(', ')} } from "${relImport}"\``)
           }
           issues.push(`Símbolo(s) usado(s) sin importar (TS2304): importa ${parts.join(' y ')}.`)
+        }
+      }
+    }
+
+    // Validación determinista (0 LLM, 100 % agnóstica) de accesos `CONSTANTE.propiedad` sobre
+    // constantes/enums con catálogo cerrado de claves importadas desde dependencias reales o `consumed_contracts`
+    // (ej. detecta al instante `STORAGE_BUSINESS_LIMITS.maxOpsPerTransaction` cuando la clave real es `MAX_TRANSACTION_OPS`).
+    const closedConstKeysBySymbol = new Map<string, { keys: Set<string>; sourceLabel: string }>()
+    const extractClosedKeysFromBracedBody = (body: string): Set<string> | null => {
+      // Si contiene spread `...` o firma dinámica de índice `[key: ...]`, el objeto no es cerrado
+      if (/\.\.\./.test(body) || /\[\s*[A-Za-z_$][A-Za-z0-9_$]*\s*:/.test(body)) return null
+      const keys = new Set<string>()
+      let depth = 0
+      let inQuote: string | null = null
+      let tokenStart = 0
+      const flushSegment = (seg: string) => {
+        const clean = seg.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim()
+        if (!clean) return
+        const m = clean.match(/^(?:readonly\s+)?['"]?([A-Za-z_$][A-Za-z0-9_$]*)['"]?\s*(?:\??\s*:|=|$)/)
+        if (m?.[1]) keys.add(m[1])
+      }
+      for (let i = 0; i < body.length; i++) {
+        const ch = body[i]
+        if (inQuote) {
+          if (ch === '\\') {
+            i++
+            continue
+          }
+          if (ch === inQuote) inQuote = null
+          continue
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+          inQuote = ch
+          continue
+        }
+        if (ch === '{' || ch === '[' || ch === '(') depth++
+        else if (ch === '}' || ch === ']' || ch === ')') depth = Math.max(0, depth - 1)
+        else if ((ch === ',' || ch === ';') && depth === 0) {
+          flushSegment(body.slice(tokenStart, i))
+          tokenStart = i + 1
+        }
+      }
+      flushSegment(body.slice(tokenStart))
+      return keys.size >= 2 ? keys : null
+    }
+    const extractBalancedBraceContent = (src: string, openBraceIdx: number): string | null => {
+      if (src[openBraceIdx] !== '{') return null
+      let depth = 0
+      let inQuote: string | null = null
+      const maxScan = Math.min(src.length, openBraceIdx + 8000)
+      for (let i = openBraceIdx; i < maxScan; i++) {
+        const ch = src[i]
+        if (inQuote) {
+          if (ch === '\\') {
+            i++
+            continue
+          }
+          if (ch === inQuote) inQuote = null
+          continue
+        }
+        if (ch === "'" || ch === '"' || ch === '`') {
+          inQuote = ch
+          continue
+        }
+        if (ch === '{') depth++
+        else if (ch === '}') {
+          depth--
+          if (depth === 0) return src.slice(openBraceIdx + 1, i)
+        }
+      }
+      return null
+    }
+
+    for (const dep of depsByLower.values()) {
+      const depCode = dep.content || ''
+      const constObjRe = /\b(?:export|pub|public)\s+(?:const|enum|readonly\s+class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b[^={]*=\s*\{|\b(?:export|pub|public)\s+enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\{/g
+      let cm: RegExpExecArray | null
+      while ((cm = constObjRe.exec(depCode)) !== null) {
+        const symName = cm[1] || cm[2]
+        if (!symName) continue
+        const openIdx = depCode.indexOf('{', cm.index + cm[0].length - 1)
+        if (openIdx < 0) continue
+        const body = extractBalancedBraceContent(depCode, openIdx)
+        if (!body) continue
+        const keys = extractClosedKeysFromBracedBody(body)
+        if (keys) {
+          closedConstKeysBySymbol.set(symName, { keys, sourceLabel: dep.path })
+        }
+      }
+    }
+    for (const cc of task?.consumed_contracts || []) {
+      for (const s of cc.symbols) {
+        if (closedConstKeysBySymbol.has(s.name)) continue
+        if ((s.kind === 'const' || s.kind === 'enum') && s.fields && s.fields.length >= 2) {
+          closedConstKeysBySymbol.set(s.name, {
+            keys: new Set(s.fields.map((f) => f.name)),
+            sourceLabel: cc.fromPath,
+          })
+        } else if (s.kind === 'const' && s.signature) {
+          const openIdx = s.signature.indexOf('{')
+          if (openIdx >= 0) {
+            const body = extractBalancedBraceContent(s.signature, openIdx)
+            const keys = body ? extractClosedKeysFromBracedBody(body) : null
+            if (keys) {
+              closedConstKeysBySymbol.set(s.name, { keys, sourceLabel: cc.fromPath })
+            }
+          }
+        }
+      }
+    }
+
+    if (closedConstKeysBySymbol.size > 0) {
+      const IGNORED_BUILTIN_OBJECT_PROPS = new Set([
+        'toString',
+        'valueOf',
+        'hasOwnProperty',
+        'constructor',
+        'prototype',
+        'length',
+        'keys',
+        'values',
+        'entries',
+        'includes',
+        'map',
+        'filter',
+        'forEach',
+        'some',
+        'every',
+        'find',
+        'slice',
+        'join',
+        'indexOf',
+        'reduce',
+        'flatMap',
+      ])
+      const bodyWithoutImports = codeNoStrings.replace(
+        /^\s*import\s+(?:type\s+)?[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm,
+        '',
+      )
+      const reportedInvalidProps = new Set<string>()
+      for (const [symName, info] of closedConstKeysBySymbol.entries()) {
+        if (!allImportedLocalNames.has(symName)) continue
+        const escSym = symName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const memberAccessRe = new RegExp(`(?<![.\\w$])${escSym}\\.([A-Za-z_$][A-Za-z0-9_$]*)`, 'g')
+        let mm: RegExpExecArray | null
+        while ((mm = memberAccessRe.exec(bodyWithoutImports)) !== null) {
+          const prop = mm[1]
+          if (!prop || IGNORED_BUILTIN_OBJECT_PROPS.has(prop) || info.keys.has(prop)) continue
+          const reportKey = `${symName}.${prop}`
+          if (reportedInvalidProps.has(reportKey)) continue
+          reportedInvalidProps.add(reportKey)
+          issues.push(
+            `Propiedad/clave inexistente "${symName}.${prop}" sobre el símbolo importado "${symName}" (${info.sourceLabel}). Claves reales disponibles: [${Array.from(info.keys).slice(0, 24).join(', ')}].`,
+          )
         }
       }
     }

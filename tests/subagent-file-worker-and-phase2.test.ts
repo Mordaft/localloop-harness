@@ -2029,6 +2029,178 @@ async function runTests() {
     }
   }
 
+  // 14. Regresión Prueba 44 (Fase 2.3):
+  //     - 14a. `extractAgnosticDeclarationOutline` y prompt con >6 dependencias preservan
+  //            métodos/campos/claves de colaboradores (elimina ceguera de `storage-service.ts`).
+  //     - 14b. `buildCompactContractAuditPayload` preserva `fields[]` y `methods[]` en `consumedContracts`.
+  //     - 14c. `validateGeneratedSubagentCode` detecta determinísticamente propiedades inexistentes
+  //            sobre constantes/enums cerrados importados (ej. `STORAGE_BUSINESS_LIMITS.maxOpsPerTransaction`).
+  {
+    const { buildCompactContractAuditPayload } = await import(
+      '../src/agent/sdlc/execution/subagent-file-worker'
+    )
+    const { extractAgnosticDeclarationOutline } = await import(
+      '../src/agent/context/interface-digest-extractor'
+    )
+
+    // 14a. Outline declarativo incluye métodos de interfaz y claves de constantes cerradas
+    const hubCode = [
+      'export interface StorageChangeHub {',
+      '  publishTableChange(table: string): void;',
+      '  subscribeTable(listener: () => void): () => void;',
+      '}',
+      'export const STORAGE_BUSINESS_LIMITS = {',
+      '  MAX_TRANSACTION_OPS: 200,',
+      '  DEFAULT_QUERY_LIMIT: 200,',
+      '} as const;',
+      'export function helperFn() {',
+      '  const internalOnly = 42;',
+      '  return internalOnly;',
+      '}',
+    ].join('\n')
+    const outline = extractAgnosticDeclarationOutline(hubCode, 2000)
+    assert.ok(
+      outline.includes('publishTableChange') && outline.includes('subscribeTable'),
+      'extractAgnosticDeclarationOutline debe preservar los métodos de interfaces exportadas',
+    )
+    assert.ok(
+      outline.includes('MAX_TRANSACTION_OPS') && !outline.includes('internalOnly'),
+      'extractAgnosticDeclarationOutline debe preservar claves de constantes cerradas y omitir cuerpos de funciones',
+    )
+
+    // 14b. Prompt con >6 dependencias (8 ficheros) incluye miembros exactos y superficie pública completa
+    clearVirtualFiles()
+    const depPaths: string[] = []
+    for (let i = 1; i <= 7; i++) {
+      const p = `demo/src/storage/dep-${i}.ts`
+      depPaths.push(p)
+      await writeWorkspaceFileDirect(p, `export interface Dep${i} { field${i}: string; run${i}(): void; }\n`)
+    }
+    const hubPath = 'demo/src/storage/storage-changes.ts'
+    depPaths.push(hubPath)
+    await writeWorkspaceFileDirect(hubPath, hubCode)
+
+    let capturedManyDepsPrompt = ''
+    setSubagentRunnerOverride(async ({ userPrompt }) => {
+      capturedManyDepsPrompt = userPrompt
+      return {
+        sourceCode:
+          "import { STORAGE_BUSINESS_LIMITS, type StorageChangeHub } from './storage-changes.ts';\n" +
+          'export function useHub(hub: StorageChangeHub): number { hub.publishTableChange("boards"); return STORAGE_BUSINESS_LIMITS.MAX_TRANSACTION_OPS; }\n',
+      }
+    })
+    try {
+      const manyDepsPool = new ComponentSubagentPool({
+        defaultComponentId: 'Demo.Storage',
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+        defaultMode: 'create',
+      })
+      manyDepsPool.enqueue({
+        id_componente: 'Demo.Storage',
+        mode: 'create',
+        ruta_codigo: 'demo/src/storage/storage-service.ts',
+        depends_on_files: depPaths,
+        consumed_contracts: [
+          {
+            fromPath: hubPath,
+            relativeImportPath: './storage-changes.ts',
+            symbols: [
+              {
+                name: 'StorageChangeHub',
+                typeOnly: true,
+                kind: 'interface',
+                methods: [
+                  { name: 'publishTableChange', params: [{ name: 'table', type: 'string', optional: false }], returnType: 'void', async: false },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      await manyDepsPool.drainAndCollectFiles('Demo.Storage')
+      assert.ok(
+        capturedManyDepsPrompt.includes('publishTableChange') &&
+          capturedManyDepsPrompt.includes('MAX_TRANSACTION_OPS') &&
+          capturedManyDepsPrompt.includes('[MIEMBROS EXACTOS DE CONTRATOS CONSUMIDOS'),
+        'Con >6 dependencias, el prompt del sub-agente debe mostrar los métodos/claves exactos de las dependencias y contratos consumidos',
+      )
+    } finally {
+      setSubagentRunnerOverride(null)
+      clearVirtualFiles()
+    }
+
+    // 14c. Payload de auditoría LLM preserva fields y methods de consumedContracts
+    const auditPayload = buildCompactContractAuditPayload({
+      filePath: 'demo/src/storage/storage-service.ts',
+      fileKind: 'source',
+      mode: 'create',
+      content: 'export const x = 1;',
+      exportsToDefine: [],
+      consumedContracts: [
+        {
+          fromPath: hubPath,
+          relativeImportPath: './storage-changes.ts',
+          symbols: [
+            {
+              name: 'StorageChangeHub',
+              typeOnly: true,
+              kind: 'interface',
+              methods: [
+                { name: 'publishTableChange', params: [{ name: 'table', type: 'string', optional: false }], returnType: 'void', async: false },
+              ],
+            },
+          ],
+        },
+      ],
+      resolvedDependencies: [{ path: hubPath, exports: ['StorageChangeHub', 'STORAGE_BUSINESS_LIMITS'], content: hubCode }],
+    }) as any
+    assert.ok(
+      auditPayload.consumedContracts[0]?.symbols[0]?.methods?.[0]?.includes('publishTableChange'),
+      'buildCompactContractAuditPayload debe preservar methods[] en consumedContracts',
+    )
+    assert.ok(
+      String(auditPayload.resolvedDependencies[0]?.declarationOutline || '').includes('publishTableChange'),
+      'buildCompactContractAuditPayload debe preservar miembros declarativos en declarationOutline',
+    )
+
+    // 14d. Auditor estático determinista (0 LLM) bloquea acceso a clave inexistente en constante cerrada importada
+    const badConstAccess = validateGeneratedSubagentCode({
+      filePath: 'demo/src/storage/storage-transaction.ts',
+      kind: 'source',
+      content:
+        "import { STORAGE_BUSINESS_LIMITS } from './storage-changes.ts';\n" +
+        'export function checkOps(n: number): boolean { return n <= STORAGE_BUSINESS_LIMITS.maxOpsPerTransaction; }\n',
+      dependencyContents: new Map([[hubPath, hubCode]]),
+    })
+    assert.equal(
+      badConstAccess.ok,
+      false,
+      'validateGeneratedSubagentCode debe bloquear determinísticamente STORAGE_BUSINESS_LIMITS.maxOpsPerTransaction',
+    )
+    assert.ok(
+      badConstAccess.issues.some(
+        (i) => i.includes('STORAGE_BUSINESS_LIMITS.maxOpsPerTransaction') && i.includes('MAX_TRANSACTION_OPS'),
+      ),
+      `Debe listar la clave inexistente y las claves reales: ${badConstAccess.issues.join(' | ')}`,
+    )
+
+    const goodConstAccess = validateGeneratedSubagentCode({
+      filePath: 'demo/src/storage/storage-transaction.ts',
+      kind: 'source',
+      content:
+        "import { STORAGE_BUSINESS_LIMITS } from './storage-changes.ts';\n" +
+        'export function checkOps(n: number): boolean { return n <= STORAGE_BUSINESS_LIMITS.MAX_TRANSACTION_OPS; }\n',
+      dependencyContents: new Map([[hubPath, hubCode]]),
+    })
+    assert.equal(
+      goodConstAccess.ok,
+      true,
+      `validateGeneratedSubagentCode debe aceptar clave real MAX_TRANSACTION_OPS: ${goodConstAccess.issues.join(' | ')}`,
+    )
+  }
+
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
 }
 

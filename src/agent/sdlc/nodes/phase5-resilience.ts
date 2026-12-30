@@ -1,5 +1,7 @@
 import { trace } from '../../../diagnostics'
+import { readWorkspaceFile } from '../../../fs/workspace-fs'
 import { getPersistentEngram, saveSdlcPhaseArtifact } from '../../../memory/engram-memory'
+import { topologicalSortSpecFiles } from '../contracts'
 import {
   MAX_PHASE5_RCA_CYCLES,
   type ComponentInterfaceDigest,
@@ -652,13 +654,63 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     stakeholderFeedback,
   })
 
+  const isCodeOnlyPhase3FailureWithApprovedSpecs = (scope: Phase5DefectScopeAnalysis): boolean => {
+    if (!isTechnicalFixMode) return false
+    if (qaReport?.passed !== false) return false
+    if (productionGate?.passed === false) return false
+    if (stakeholderFeedback.trim().length > 0) return false
+    // En Ciclo #1 reparamos código directamente sin reabrir Fase 2.1/2.2 si todos los
+    // componentes afectados ya cuentan con su contrato `.spec.json` aprobado. Si tras esa
+    // oleada directa persiste un fallo multi-componente (Ciclo #2+), escalamos a Fase 2.
+    if ((state.phase5RcaCycles ?? 0) > 0) return false
+    if (scope.affectedComponentIds.length === 0) return false
+    return scope.affectedComponentIds.every((cid) =>
+      Boolean(state.technicalSpecArtifacts?.[cid]?.specJson?.files?.length),
+    )
+  }
+
+  const collectMissingApprovedSpecFiles = async (
+    componentIds: string[],
+  ): Promise<Array<{ componentId: string; filePath: string }>> => {
+    const missing: Array<{ componentId: string; filePath: string }> = []
+    const seen = new Set<string>()
+    for (const cid of componentIds) {
+      const specJson = state.technicalSpecArtifacts?.[cid]?.specJson
+      if (!specJson?.files?.length) continue
+      const comp = state.componentsGraph?.[cid]
+      const materializedLower = new Set(
+        (comp?.files || [])
+          .filter((f) => typeof f.content === 'string' && f.content.trim().length > 0)
+          .map((f) => normalizePosixPath(f.path).toLowerCase()),
+      )
+      const orderedSpecFiles = topologicalSortSpecFiles(specJson.files)
+      for (const sf of orderedSpecFiles) {
+        const normPath = normalizePosixPath(sf.path)
+        const key = normPath.toLowerCase()
+        if (!normPath || seen.has(key) || materializedLower.has(key)) continue
+        const diskFile = await readWorkspaceFile(normPath).catch(() => null)
+        if (diskFile && typeof diskFile.content === 'string' && diskFile.content.trim().length > 0) {
+          continue
+        }
+        seen.add(key)
+        missing.push({ componentId: cid, filePath: normPath })
+      }
+    }
+    return missing
+  }
+
+  const initialCodeOnlyPhase3WithApprovedSpecs =
+    isCodeOnlyPhase3FailureWithApprovedSpecs(initialDefectScope)
+
   const shouldPreemptivelyReplanMultiComponent =
     isTechnicalFixMode &&
+    !initialCodeOnlyPhase3WithApprovedSpecs &&
     initialDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
   const shouldPreemptivelyReplanPhase3 =
     isTechnicalFixMode &&
     !shouldPreemptivelyReplanMultiComponent &&
-    (initialDefectScope.affectedFilePaths.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
+    (initialCodeOnlyPhase3WithApprovedSpecs ||
+      initialDefectScope.affectedFilePaths.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
       initialDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD)
   const isPreemptiveReplanMode =
     shouldPreemptivelyReplanMultiComponent || shouldPreemptivelyReplanPhase3
@@ -900,24 +952,49 @@ ${
   let pendingManualHitlFromPhase5: PendingManualResolutionHitl | null = null
 
   const fixedPathsLower = new Set(fixedFiles.map((f) => normalizePosixPath(f.path).toLowerCase()))
+  const missingApprovedSpecFiles = isTechnicalFixMode
+    ? await collectMissingApprovedSpecFiles(postDefectScope.affectedComponentIds)
+    : []
   const remainingFileDefects: Record<string, string[]> = {}
+  // Incluir primero (en orden topológico) cualquier fichero del `.spec.json` aprobado que falte en disco
+  // para que la oleada de reparación materialice primero los módulos faltantes antes de reparar consumidores.
+  for (const miss of missingApprovedSpecFiles) {
+    if (fixedPathsLower.has(miss.filePath.toLowerCase())) continue
+    const existingErrs = postDefectScope.fileDefectsByPath[miss.filePath] || []
+    remainingFileDefects[miss.filePath] = Array.from(
+      new Set([
+        `Fichero declarado en el contrato aprobado (.spec.json) de "${miss.componentId}" aún no materializado en disco; generarlo cumpliendo íntegramente el contrato.`,
+        ...existingErrs,
+      ]),
+    )
+  }
   for (const [fp, errs] of Object.entries(postDefectScope.fileDefectsByPath)) {
     if (!fixedPathsLower.has(normalizePosixPath(fp).toLowerCase())) {
-      remainingFileDefects[fp] = errs
+      remainingFileDefects[fp] = Array.from(new Set([...(remainingFileDefects[fp] || []), ...errs]))
     }
   }
   const remainingAffectedFiles = Object.keys(remainingFileDefects)
+  const postCodeOnlyPhase3WithApprovedSpecs =
+    isCodeOnlyPhase3FailureWithApprovedSpecs(postDefectScope)
 
   if (isTechnicalFixMode) {
     // 1. Replanificación Multi-Componente (Fase 2 en orden DAG -> Fase 3):
-    //    Cuando hay >= 2 componentes afectados y no se corrigieron directamente en Fase 5.
+    //    Solo cuando hay >= 2 componentes afectados Y el fallo requiere reabrir diseño/contratos
+    //    (fallo de Fase 4 E2E / feedback del stakeholder / ausencia de `.spec.json` aprobado /
+    //    o escalado en Ciclo #2+ tras una reparación directa previa en Fase 3).
     if (
+      !postCodeOnlyPhase3WithApprovedSpecs &&
       fixedFiles.length === 0 &&
       postDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
     ) {
       phase5RemediationPlan = buildPhase5RemediationPlan({
         state,
-        scope: postDefectScope,
+        scope: {
+          ...postDefectScope,
+          affectedFilePaths: remainingAffectedFiles.length > 0 ? remainingAffectedFiles : postDefectScope.affectedFilePaths,
+          fileDefectsByPath:
+            Object.keys(remainingFileDefects).length > 0 ? remainingFileDefects : postDefectScope.fileDefectsByPath,
+        },
         strategy: 'replan_phase2_then_phase3',
         cycleNumber: nextCycleCount,
         reason: `Fase 5 detectó ${postDefectScope.totalDefectsDetected} defecto(s) distribuidos en ${postDefectScope.affectedComponentIds.length} componentes (${postDefectScope.affectedComponentIds.join(', ')}). Replanificando su corrección en Fase 2 (orden DAG, modo fix) seguida de validación y auto-reparación en Fase 3.`,
@@ -932,17 +1009,18 @@ ${
       }
       trace('[SDLCGraph] Fase 5 activó replanificación multi-componente hacia Fase 2 -> Fase 3', {
         affectedComponentIds: postDefectScope.affectedComponentIds,
-        affectedFilePaths: postDefectScope.affectedFilePaths,
+        affectedFilePaths: phase5RemediationPlan.affectedFilePaths,
         totalDefectsDetected: postDefectScope.totalDefectsDetected,
       })
     } else if (
       // 2. Replanificación Directa a Fase 3 (oleada determinista de sub-agentes por fichero):
-      //    a) Cuando hay múltiples ficheros/defectos (>= umbral) en un mismo componente, O
-      //    b) Red de seguridad anti-bucle: Fase 5 solo identificó el problema sin modificar ficheros
-      //       (fixedFiles.length === 0) en ejecución real/con sub-agentes, O
-      //    c) Fase 5 corrigió solo parte de los ficheros implicados y quedaron ficheros pendientes.
+      //    a) Fallo de código/tests de Fase 3 sobre componentes con `.spec.json` ya aprobados
+      //       (evita reabrir Fase 2.1/2.2 innecesariamente y materializa ficheros faltantes), O
+      //    b) Múltiples ficheros/defectos (>= umbral) en un mismo componente, O
+      //    c) Red de seguridad anti-bucle cuando Fase 5 no modificó ficheros o dejó pendientes.
       remainingAffectedFiles.length > 0 &&
-      (shouldPreemptivelyReplanPhase3 ||
+      (postCodeOnlyPhase3WithApprovedSpecs ||
+        shouldPreemptivelyReplanPhase3 ||
         remainingAffectedFiles.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
         postDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
         !llmResilience.usedFallback ||
@@ -959,8 +1037,9 @@ ${
         scope: remainingScope,
         strategy: 'direct_phase3_subagent_repair',
         cycleNumber: nextCycleCount,
-        reason:
-          fixedFiles.length === 0
+        reason: postCodeOnlyPhase3WithApprovedSpecs
+          ? `Fase 5 aisló ${postDefectScope.totalDefectsDetected} fallo(s) de implementación/tests en ${postDefectScope.affectedComponentIds.length} componente(s) con contratos .spec.json ya aprobados (${missingApprovedSpecFiles.length} fichero(s) faltantes en disco). Reparando y materializando código directamente en Fase 3 sin reabrir ni mutar los contratos de Fase 2.`
+          : fixedFiles.length === 0
             ? `Fase 5 identificó ${postDefectScope.totalDefectsDetected} defecto(s) en ${remainingAffectedFiles.length} fichero(s) sin aplicar cambios directos; delegando oleada determinista de sub-agentes (modo fix) a Fase 3 para garantizar la modificación de ficheros y convergencia.`
             : `Fase 5 corrigió ${fixedFiles.length} fichero(s), pero restan ${remainingAffectedFiles.length} fichero(s) implicados; delegando su reparación dirigida a Fase 3.`,
         derivedRca,
@@ -968,6 +1047,8 @@ ${
       })
       trace('[SDLCGraph] Fase 5 delegó cola determinista de reparación por fichero hacia Fase 3', {
         strategy: phase5RemediationPlan.strategy,
+        codeOnlyBypassPhase2: postCodeOnlyPhase3WithApprovedSpecs,
+        missingApprovedSpecFilesCount: missingApprovedSpecFiles.length,
         remainingAffectedFiles,
         totalDefectsDetected: postDefectScope.totalDefectsDetected,
       })
@@ -995,7 +1076,9 @@ ${
 
   const allUpdatedComponents = Object.values(updatedGraph)
   const hasUnimplementedComponents =
-    allUpdatedComponents.length > 0 && allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
+    phase5RemediationPlan?.strategy !== 'direct_phase3_subagent_repair' &&
+    allUpdatedComponents.length > 0 &&
+    allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
   const nextTechnicalPhase: SDLCStateType['currentPhase'] = pendingManualHitlFromPhase5
     ? '4_E2E_BUSINESS_AUDIT'
     : isTechnicalFixMode

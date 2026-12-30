@@ -61,10 +61,12 @@ import {
 } from './subagent-file-worker'
 import {
   FINALIZE_COMPONENT_SPEC_TOOL_NAME,
+  FINALIZE_FIX_SPEC_TOOL_NAME,
   PATCH_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
   UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  UPSERT_FIX_FILE_PATCH_TOOL_NAME,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
 } from '../contracts/technical-spec-schema'
@@ -88,6 +90,7 @@ export const ITERATIVE_QUERY_TOOLS = new Set([
   'delegate_subagent_scope',
   PATCH_COMPONENT_SPEC_TOOL_NAME,
   UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  UPSERT_FIX_FILE_PATCH_TOOL_NAME,
   SUB_AGENT_TOOL_NAME,
   SUB_AGENT_WORKING_TOOL_NAME,
 ])
@@ -104,6 +107,7 @@ export const TERMINAL_DECISION_TOOLS = new Set([
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   FINALIZE_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
+  FINALIZE_FIX_SPEC_TOOL_NAME,
 ])
 
 let globalRequireLiveLlm = false
@@ -384,6 +388,12 @@ export async function streamLlmPhase(params: {
   toolChoice?: 'auto' | 'required' | 'none'
   maxToolIterations?: number
   /**
+   * Tope duro de iteraciones adicionales concedidas in-loop cuando el modelo demuestra progreso
+   * verificable (reducción estricta de errores de validación o guardado incremental de ficheros/parches).
+   * Por defecto es `4`.
+   */
+  maxProgressBonusIterations?: number
+  /**
    * Límite de rondas consecutivas con errores de validación distintos (sin guardar ficheros)
    * antes de cortar el intento. Por defecto es `6` con entrega incremental (`customToolHandler`)
    * y `3` en el resto de fases; las repeticiones idénticas bloqueadas siguen cortándose rápido.
@@ -423,12 +433,14 @@ export async function streamLlmPhase(params: {
         output: string
         isIterative?: boolean
         acceptedTerminal?: boolean
+        validationErrorCount?: number
         compactAssistantArgsSummary?: Record<string, unknown>
       } | null>
     | {
         output: string
         isIterative?: boolean
         acceptedTerminal?: boolean
+        validationErrorCount?: number
         compactAssistantArgsSummary?: Record<string, unknown>
       }
     | null
@@ -732,6 +744,13 @@ export async function streamLlmPhase(params: {
     let subagentFailureRetryNudges = 0
     let explorationBudgetReached = false
     let pureExplorationIterations = 0
+    let effectiveMaxToolIterations = maxToolIterations
+    const MAX_PROGRESS_BONUS_ITERATIONS = Math.max(
+      0,
+      params.maxProgressBonusIterations ?? 4,
+    )
+    let progressBonusIterationsGranted = 0
+    let prevRoundValidationErrorCount: number | null = null
     let consecutiveValidationErrors = 0
     let consecutiveBlockedToolRounds = 0
     let consecutiveDuplicateFailedRounds = 0
@@ -766,7 +785,7 @@ export async function streamLlmPhase(params: {
       let iteration = 0;
       allowUnlimitedSubagents
         ? iteration < ABSOLUTE_SUBAGENT_LOOP_CAP && stallSubagentRounds < 6
-        : iteration < maxToolIterations;
+        : iteration < effectiveMaxToolIterations;
       iteration++
     ) {
       // Compactación deslizante de tool outputs masivos de iteraciones antiguas (>= 2 atrás)
@@ -899,6 +918,7 @@ export async function streamLlmPhase(params: {
       let roundWaitingTimedOut = false
       let roundHadContractTool = false
       let roundHadValidationError = false
+      let roundValidationErrorCount = 0
       let roundHadAcceptedStagedFile = false
       let roundHadAnyUnblockedTool = false
       let roundHadBlockedTool = false
@@ -913,7 +933,7 @@ export async function streamLlmPhase(params: {
           hasIterativeQueryTool = true
         }
         trace(
-          `[SDLCGraph] Ejecutando herramienta invocada por el LLM (iteración ${iteration + 1}/${maxToolIterations}): ${tc.name}`,
+          `[SDLCGraph] Ejecutando herramienta invocada por el LLM (iteración ${iteration + 1}/${effectiveMaxToolIterations}): ${tc.name}`,
           tc.args,
         )
         const toolStartTime = Date.now()
@@ -926,7 +946,7 @@ export async function streamLlmPhase(params: {
         if (callbacks && sessionId) {
           callbacks.onThinking?.({
             sessionId,
-            thought: `Ejecutando herramienta ${tc.name} (paso ${iteration + 1}/${maxToolIterations})...`,
+            thought: `Ejecutando herramienta ${tc.name} (paso ${iteration + 1}/${effectiveMaxToolIterations})...`,
             phase: 'executing_tools',
             activeTool: tc.name,
             sdlcPhase,
@@ -942,7 +962,9 @@ export async function streamLlmPhase(params: {
             const singleFileHint =
               tc.name === UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME
                 ? ' Envía únicamente 1 fichero por llamada a upsert_component_file_spec hasta estabilizar.'
-                : ''
+                : tc.name === UPSERT_FIX_FILE_PATCH_TOOL_NAME
+                  ? ' Envía únicamente 1 fichero por llamada a upsert_fix_file_patch hasta estabilizar.'
+                  : ''
             toolResultOutput = JSON.stringify({
               status: 'truncated_arguments',
               tool: tc.name,
@@ -1037,6 +1059,22 @@ export async function streamLlmPhase(params: {
               const hasNonEmptySavedPaths = /"savedPaths"\s*:\s*\[[^\]]+\]/.test(toolResultOutput)
               if (isHardValidationError || (isPartialValidationError && !hasNonEmptySavedPaths)) {
                 roundHadValidationError = true
+                if (typeof customRes.validationErrorCount === 'number' && customRes.validationErrorCount > 0) {
+                  roundValidationErrorCount += customRes.validationErrorCount
+                } else {
+                  try {
+                    const parsedOut = JSON.parse(toolResultOutput) as { errors?: unknown[]; rejectedFiles?: unknown[]; rejectedPatches?: unknown[] }
+                    if (Array.isArray(parsedOut.errors) && parsedOut.errors.length > 0) {
+                      roundValidationErrorCount += parsedOut.errors.length
+                    } else if (Array.isArray(parsedOut.rejectedFiles) && parsedOut.rejectedFiles.length > 0) {
+                      roundValidationErrorCount += parsedOut.rejectedFiles.length
+                    } else if (Array.isArray(parsedOut.rejectedPatches) && parsedOut.rejectedPatches.length > 0) {
+                      roundValidationErrorCount += parsedOut.rejectedPatches.length
+                    }
+                  } catch {
+                    // Best-effort count only
+                  }
+                }
                 failedContractFingerprints.set(
                   tcFingerprint,
                   (failedContractFingerprints.get(tcFingerprint) || 0) + 1,
@@ -1199,6 +1237,7 @@ export async function streamLlmPhase(params: {
               } else {
                 hasIterativeQueryTool = true
                 roundHadValidationError = true
+                roundValidationErrorCount += unified.errors.length
                 toolResultOutput = JSON.stringify({
                   status: 'validation_error',
                   tool: tc.name,
@@ -1219,6 +1258,8 @@ export async function streamLlmPhase(params: {
                 })
               } else {
                 hasIterativeQueryTool = true
+                roundHadValidationError = true
+                roundValidationErrorCount += parsed.errors.length
                 toolResultOutput = JSON.stringify({
                   status: 'validation_error',
                   tool: tc.name,
@@ -1241,12 +1282,14 @@ export async function streamLlmPhase(params: {
                 })
               } else {
                 hasIterativeQueryTool = true
+                roundHadValidationError = true
+                roundValidationErrorCount += unified.errors.length
                 toolResultOutput = JSON.stringify({
                   status: 'validation_error',
                   tool: tc.name,
                   errors: unified.errors,
                   instruction:
-                    'El contrato JSON de remediación tiene errores de validación. Corrige los errores indicados y vuelve a invocar submit_fix_spec.',
+                    'El contrato JSON de remediación tiene errores de validación. Corrige los errores indicados y vuelve a invocar submit_fix_spec (o usa upsert_fix_file_patch + finalize_fix_spec para entregar los parches en lotes pequeños).',
                 })
               }
             } else {
@@ -1261,6 +1304,8 @@ export async function streamLlmPhase(params: {
                 })
               } else {
                 hasIterativeQueryTool = true
+                roundHadValidationError = true
+                roundValidationErrorCount += parsed.errors.length
                 toolResultOutput = JSON.stringify({
                   status: 'validation_error',
                   tool: tc.name,
@@ -1638,7 +1683,7 @@ export async function streamLlmPhase(params: {
         if (pureExplorationIterations >= maxExplorationIterations) {
           explorationBudgetReached = true
           const transitionInLoop = params.onExplorationBudgetReached?.(publishedTools) ?? null
-          if (transitionInLoop && transitionInLoop.tools.length > 0 && iteration < maxToolIterations - 1) {
+          if (transitionInLoop && transitionInLoop.tools.length > 0 && iteration < effectiveMaxToolIterations - 1) {
             activeAllowedToolNames = new Set(transitionInLoop.tools.map((t) => t.function.name))
             activeIterationTools = useStableToolCatalog ? publishedTools : transitionInLoop.tools
             conversationMessages.push({
@@ -1648,7 +1693,7 @@ export async function streamLlmPhase(params: {
             trace('llm.phase.exploration_transition_in_loop', {
               phaseName,
               pureExplorationIterations,
-              remainingIterations: maxToolIterations - iteration - 1,
+              remainingIterations: effectiveMaxToolIterations - iteration - 1,
               nextTools: transitionInLoop.tools.map((t) => t.function.name),
             })
             continue
@@ -1693,16 +1738,59 @@ export async function streamLlmPhase(params: {
       }
 
       if (roundHadValidationError && !roundHadAcceptedStagedFile) {
-        consecutiveValidationErrors++
-        if (consecutiveValidationErrors >= MAX_CONSECUTIVE_VALIDATION_ERRORS) {
-          trace('llm.phase.validation_error_cap_reached', {
-            phaseName,
-            consecutiveValidationErrors,
-          })
-          break
+        const reducedValidationErrors =
+          prevRoundValidationErrorCount !== null &&
+          roundValidationErrorCount > 0 &&
+          roundValidationErrorCount < prevRoundValidationErrorCount
+        if (reducedValidationErrors) {
+          // Progreso verificable: se solucionaron errores respecto a la ronda anterior.
+          consecutiveValidationErrors = 0
+          if (
+            !allowUnlimitedSubagents &&
+            iteration >= effectiveMaxToolIterations - 1 &&
+            progressBonusIterationsGranted < MAX_PROGRESS_BONUS_ITERATIONS
+          ) {
+            effectiveMaxToolIterations++
+            progressBonusIterationsGranted++
+            trace('llm.phase.validation_progress_bonus_granted', {
+              phaseName,
+              iteration: iteration + 1,
+              prevErrors: prevRoundValidationErrorCount,
+              currentErrors: roundValidationErrorCount,
+              effectiveMaxToolIterations,
+              progressBonusIterationsGranted,
+            })
+          }
+        } else {
+          consecutiveValidationErrors++
+          if (consecutiveValidationErrors >= MAX_CONSECUTIVE_VALIDATION_ERRORS) {
+            trace('llm.phase.validation_error_cap_reached', {
+              phaseName,
+              consecutiveValidationErrors,
+            })
+            break
+          }
+        }
+        if (roundValidationErrorCount > 0) {
+          prevRoundValidationErrorCount = roundValidationErrorCount
         }
       } else if (roundHadAcceptedStagedFile) {
         consecutiveValidationErrors = 0
+        prevRoundValidationErrorCount = null
+        if (
+          !allowUnlimitedSubagents &&
+          iteration >= effectiveMaxToolIterations - 1 &&
+          progressBonusIterationsGranted < MAX_PROGRESS_BONUS_ITERATIONS
+        ) {
+          effectiveMaxToolIterations++
+          progressBonusIterationsGranted++
+          trace('llm.phase.staged_progress_bonus_granted', {
+            phaseName,
+            iteration: iteration + 1,
+            effectiveMaxToolIterations,
+            progressBonusIterationsGranted,
+          })
+        }
       }
 
       // Si no se invocaron herramientas de lectura/consulta:
@@ -1712,7 +1800,7 @@ export async function streamLlmPhase(params: {
       // En Paso 3.1 (Component_Implementer) NO inyectamos un turno extra de Tether CLI tras fs_write_file:
       // toda la ejecución y validación de pruebas pertenece exclusivamente al Paso 3.2 (phase3_unit_tests).
       if (!hasIterativeQueryTool) {
-        if (hasNewConstructionWrite && iteration < maxToolIterations - 1) {
+        if (hasNewConstructionWrite && iteration < effectiveMaxToolIterations - 1) {
           continue
         }
         const currentPool = getActiveSubagentPool()

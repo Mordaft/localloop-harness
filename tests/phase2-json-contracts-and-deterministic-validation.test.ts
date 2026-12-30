@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict'
 import {
+  applyFixSpecPatchesToComponentSpec,
+  autoCompleteRedundantSpecFields,
   autoCorrectTestToCodeSpecPaths,
   buildDefaultComponentTechnicalSpec,
   collectClosedErrorCatalogFromFiles,
   compilePartialFileSpecJson,
   computePhase21MaxToolIterations,
+  FINALIZE_FIX_SPEC_TOOL_NAME,
+  getPhase2DesignToolSpecs,
+  getPhase2IncrementalFixToolSpecs,
   node_phase2_coordinate_designs,
   node_phase2_coordination_hitl,
   node_phase2_design_component,
   node_phase2_implement_component,
+  parseComponentFixSpec,
   parseComponentTechnicalSpec,
+  parseFixFilePatches,
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
@@ -20,6 +27,7 @@ import {
   shouldGrantPhase21ConvergenceBonus,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
+  UPSERT_FIX_FILE_PATCH_TOOL_NAME,
   validateComponentSpecLevel1,
   validateFixSpecAgainstBaseSpec,
   validateGlobalSpecsCoherence,
@@ -3202,7 +3210,9 @@ async function runTests(): Promise<void> {
     assert.equal(computePhase21MaxToolIterations(2, false), 20)
     assert.equal(computePhase21MaxToolIterations(6, false), 28)
     assert.equal(computePhase21MaxToolIterations(10, false), 30)
-    assert.equal(computePhase21MaxToolIterations(6, true), 4)
+    assert.equal(computePhase21MaxToolIterations(6, true), 8)
+    assert.equal(computePhase21MaxToolIterations(6, true, 3), 10)
+    assert.equal(computePhase21MaxToolIterations(6, true, 9), 18)
 
     assert.equal(
       shouldGrantPhase21ConvergenceBonus({
@@ -4110,6 +4120,806 @@ async function runTests(): Promise<void> {
     )
 
     console.log('✓ 19. Regresión Prueba 43 (Fase 2.1/2.3): INCOMPLETE_INTERFACE_IMPLEMENTATION (L1+L2 estructural), INCONSISTENT_ENUM_CATALOG_CONSTANT y propagación de fields en barrels verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 20. Regresión Prueba 44:
+  //     - 20a. `submit_fix_spec` publica el esquema anidado completo de `updatedExports`,
+  //            `updatedImports` y `addedTestCases`, y `parseComponentFixSpec` normaliza alias
+  //            en `collaboratorCalls` y `addedTestCases`.
+  //     - 20b. `autoCompleteRedundantSpecFields` auto-enlaza en `imports[]` y `dependsOnFiles[]`
+  //            clases/tipos de error del propio componente referenciados en `failureModes[]`
+  //            (evitando el Catch-22 de `storage-clock.ts` -> `StorageError`).
+  // ---------------------------------------------------------------------------
+  {
+    // 20a. Esquema completo de `submit_fix_spec` + normalización de alias
+    const fixTools = getPhase2DesignToolSpecs(true)
+    const fpProps = (fixTools[0]?.function?.parameters as any)?.properties?.filePatches?.items?.properties
+    assert.ok(
+      fpProps?.addedTestCases?.items?.properties?.targetSymbol &&
+        fpProps?.addedTestCases?.items?.properties?.expectedOutcome &&
+        fpProps?.updatedExports?.items?.properties?.functionBehavior &&
+        fpProps?.updatedImports?.items?.properties?.symbols,
+      'submit_fix_spec debe publicar el esquema anidado completo de updatedExports, updatedImports y addedTestCases',
+    )
+
+    const parsedFix = parseComponentFixSpec(
+      {
+        componentId: 'WorkBoardApp.DesignSystem',
+        reason: 'Corregir contraste en tema de alto contraste',
+        targetFiles: ['work-board-app/src/design-system/theme.ts'],
+        filePatches: [
+          {
+            filePath: 'work-board-app/src/design-system/theme.ts',
+            defects: ['Alto contraste devuelve mismos valores que estándar'],
+            changesRequired: ['Diferenciar variables de alto contraste'],
+            updatedExports: [
+              {
+                name: 'buildThemeDeclarations',
+                kind: 'function',
+                signature: 'buildThemeDeclarations(mode: string): Record<string, string>',
+                functionBehavior: {
+                  implementsFeatures: ['F1'],
+                  purpose: 'Construye mapa CSS.',
+                  behaviorSteps: ['1. Resolver paleta según modo'],
+                  usedDataEntities: [],
+                  validations: ['mode válido'],
+                  failureModes: [],
+                  sideEffects: ['pure'],
+                  mappingRules: [],
+                  collaboratorCalls: [{ callee: 'resolveTokens', purpose: 'Obtener tokens del modo' }],
+                },
+              },
+            ],
+            addedTestCases: [
+              {
+                symbol: 'buildThemeDeclarations',
+                description: 'Modo alto contraste difiere del estándar',
+                expected: 'Variables CSS distintas entre ambos modos',
+              },
+            ],
+          },
+        ],
+      },
+      {
+        projectId: 'work-board-app',
+        projectRootDir: 'work-board-app',
+        cycleNumber: 1,
+        baseSpecPath: '.localloop/work-board-app/doc/fase-2-diseno-tecnico/WorkBoardApp.DesignSystem.spec.json',
+      },
+    )
+    assert.equal(parsedFix.ok, true, `parseComponentFixSpec debe aceptar y normalizar alias en collaboratorCalls y addedTestCases: ${parsedFix.ok ? '' : parsedFix.errors.join('; ')}`)
+    if (parsedFix.ok) {
+      const call0 = parsedFix.data.filePatches[0].updatedExports?.[0]?.functionBehavior?.collaboratorCalls?.[0]
+      assert.equal(call0?.target, 'resolveTokens')
+      assert.equal(call0?.when, 'Obtener tokens del modo')
+      const tc0 = parsedFix.data.filePatches[0].addedTestCases?.[0]
+      assert.equal(tc0?.id, 'FIX-TC-1')
+      assert.equal(tc0?.targetSymbol, 'buildThemeDeclarations')
+    }
+
+    // 20b. Auto-enlace de `error_type` intra-componente referenciado en `failureModes[]` (caso `storage-clock.ts`)
+    const clockMissingErrSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'WorkBoardApp.Storage',
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Almacenamiento local', approachName: 'Modular', invariants: ['Timestamps ISO'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'work-board-app/src/storage/storage-errors.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Errores de almacenamiento.',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          pairedTestPath: 'work-board-app/tests/storage/storage-errors.test.ts',
+          exports: [
+            {
+              name: 'StorageError',
+              kind: 'class',
+              dataRole: 'error_type',
+              signature: 'export class StorageError extends Error',
+              fields: [{ name: 'code', type: 'string', required: true }],
+              methods: [],
+            },
+          ],
+        },
+        {
+          path: 'work-board-app/src/storage/storage-clock.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Reloj determinista.',
+          dependsOnFiles: [], // Falta storage-errors.ts a propósito
+          imports: [],
+          businessConstants: [],
+          pairedTestPath: 'work-board-app/tests/storage/storage-clock.test.ts',
+          exports: [
+            {
+              name: 'compareIsoTimestamps',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function compareIsoTimestamps(a: string, b: string): number',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Comparar marcas ISO.',
+                behaviorSteps: ['1. Validar ISO', '2. Comparar'],
+                usedDataEntities: [],
+                validations: ['Ambas cadenas deben ser ISO-8601 válidas'],
+                failureModes: [
+                  {
+                    condition: 'Timestamp inválido',
+                    mechanism: 'throw',
+                    errorTypeOrCode: 'StorageError(INVALID_TIMESTAMP)',
+                  },
+                ],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const completed = autoCompleteRedundantSpecFields(clockMissingErrSpec)
+    const clockFile = completed.spec.files.find((f) => f.path.endsWith('storage-clock.ts'))!
+    assert.ok(
+      clockFile.dependsOnFiles.includes('work-board-app/src/storage/storage-errors.ts'),
+      'autoCompleteRedundantSpecFields debe añadir storage-errors.ts a dependsOnFiles[] cuando failureModes referencia StorageError',
+    )
+    assert.ok(
+      clockFile.imports.some(
+        (i) =>
+          i.from === 'work-board-app/src/storage/storage-errors.ts' &&
+          i.symbols.some((s) => s.name === 'StorageError' && s.typeOnly === false),
+      ),
+      'autoCompleteRedundantSpecFields debe enlazar el import de StorageError desde storage-errors.ts',
+    )
+    console.log('✓ 20. Regresión Prueba 44: esquema completo submit_fix_spec, normalización de alias y auto-enlace de error_type en failureModes verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 21. Regresión Prueba 44 (WorkBoardApp.Storage HITL en remediación Fase 5):
+  //     - 21a. Bono de convergencia habilitado en remediación ante reducción real de
+  //            errores o pocos errores residuales (<= 3), acotado a 1 bono y rechazado
+  //            cuando hay estancamiento amplio.
+  //     - 21b. Saneamiento estructural recursivo en `parseComponentFixSpec` y
+  //            `parseFixFilePatches`: rescata `filePatches` hermanos anidados dentro
+  //            de `updatedExports` (por omisión de `]` en JSON largos) y eleva
+  //            `addedTestCases` desplazados dentro de un export o como objeto suelto.
+  //     - 21c. Herramientas incrementales de remediación (`upsert_fix_file_patch` +
+  //            `finalize_fix_spec`) + `submit_fix_spec` compacto (`compactFilesRef`).
+  // ---------------------------------------------------------------------------
+  {
+    // 21a. Bono de convergencia en remediación
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: true,
+        bonusAlreadyUsed: false,
+        prevBlockingErrorCount: 6,
+        currentBlockingErrorCount: 3,
+        currentAffectedFilesCount: 1,
+        hasUncoveredPhase1Features: false,
+        hasZodValidSpec: false,
+      }),
+      true,
+      'Remediación debe conceder bono cuando hay reducción de errores o <=3 errores residuales',
+    )
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: true,
+        bonusAlreadyUsed: false,
+        prevBlockingErrorCount: 5,
+        currentBlockingErrorCount: 5,
+        currentAffectedFilesCount: 4,
+        hasUncoveredPhase1Features: false,
+        hasZodValidSpec: false,
+      }),
+      false,
+      'Remediación NO debe conceder bono si está estancada (>=4 errores en >=3 ficheros)',
+    )
+    assert.equal(
+      shouldGrantPhase21ConvergenceBonus({
+        isPhase5Remediation: true,
+        bonusAlreadyUsed: true,
+        prevBlockingErrorCount: 4,
+        currentBlockingErrorCount: 1,
+        currentAffectedFilesCount: 1,
+        hasUncoveredPhase1Features: false,
+        hasZodValidSpec: true,
+      }),
+      false,
+      'Remediación NO debe conceder más de un bono',
+    )
+
+    // 21b. Saneamiento estructural recursivo (caso real WorkBoardApp.Storage.attempt-3.json)
+    const nestedBrokenFix = {
+      componentId: 'WorkBoardApp.Storage',
+      reason: 'Materializar módulos faltantes y desacoplar storage-service.ts',
+      targetFiles: [
+        'work-board-app/src/storage/storage-transaction.ts',
+        'work-board-app/src/storage/storage-changes.ts',
+        'work-board-app/src/storage/index.ts',
+      ],
+      filePatches: [
+        {
+          filePath: 'work-board-app/src/storage/storage-transaction.ts',
+          defects: ['Transacciones sin rollback atómico'],
+          changesRequired: ['Garantizar atomicidad'],
+          updatedExports: [
+            {
+              name: 'applyStorageUnitOfWork',
+              kind: 'function',
+              signature: 'export function applyStorageUnitOfWork(): Promise<void>',
+              // Desplazado dentro del export por omisión de cierre `]`
+              addedTestCases: [
+                {
+                  id: 'TX-1',
+                  targetSymbol: 'applyStorageUnitOfWork',
+                  scenario: 'Revierte en caso de error',
+                  expectedOutcome: 'Sin cambios parciales',
+                  category: 'error',
+                },
+              ],
+            },
+            // Parche hermano anidado recursivamente dentro de updatedExports
+            {
+              filePath: 'work-board-app/src/storage/storage-changes.ts',
+              defects: ['Falta notificación entre pestañas'],
+              changesRequired: ['Difundir mediante BroadcastChannel'],
+              updatedExports: [
+                {
+                  name: 'publishStorageChange',
+                  kind: 'function',
+                  signature: 'export function publishStorageChange(scope: string): void',
+                },
+                // Objeto huérfano solo con addedTestCases dentro de updatedExports
+                {
+                  addedTestCases: [
+                    {
+                      symbol: 'publishStorageChange',
+                      description: 'Notifica oyentes locales',
+                      expected: 'Invoca listeners registrados',
+                    },
+                  ],
+                },
+                // Segundo nivel de anidación recursiva
+                {
+                  filePath: 'work-board-app/src/storage/index.ts',
+                  defects: ['Barrel ausente'],
+                  changesRequired: ['Re-exportar API pública'],
+                  updatedImports: [
+                    {
+                      from: 'work-board-app/src/storage/storage-changes.ts',
+                      sourceType: 'internal_file',
+                      ownerComponentId: 'WorkBoardApp.Storage',
+                      symbols: [{ name: 'publishStorageChange', typeOnly: false }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    const rescued = parseComponentFixSpec(nestedBrokenFix, {
+      projectId: 'work-board-app',
+      projectRootDir: 'work-board-app',
+      cycleNumber: 2,
+      baseSpecPath: '.localloop/work-board-app/doc/fase-2-diseno-tecnico/WorkBoardApp.Storage.spec.json',
+    })
+    assert.equal(
+      rescued.ok,
+      true,
+      `parseComponentFixSpec debe rescatar filePatches anidados y addedTestCases desplazados: ${rescued.ok ? '' : rescued.errors.join('; ')}`,
+    )
+    if (rescued.ok) {
+      assert.equal(rescued.data.filePatches.length, 3, 'Debe elevar los 2 parches hermanos anidados al nivel raíz (total 3)')
+      assert.deepEqual(
+        rescued.data.filePatches.map((p) => p.filePath),
+        [
+          'work-board-app/src/storage/storage-transaction.ts',
+          'work-board-app/src/storage/storage-changes.ts',
+          'work-board-app/src/storage/index.ts',
+        ],
+      )
+      assert.equal(rescued.data.filePatches[0].updatedExports?.length, 1)
+      assert.equal(rescued.data.filePatches[0].addedTestCases?.length, 1)
+      assert.equal(rescued.data.filePatches[1].updatedExports?.length, 1)
+      assert.equal(rescued.data.filePatches[1].addedTestCases?.length, 1)
+      assert.equal(rescued.data.filePatches[2].updatedImports?.length, 1)
+    }
+
+    // 21c. Herramientas incrementales de remediación + parseFixFilePatches
+    const incFixTools = getPhase2IncrementalFixToolSpecs()
+    assert.deepEqual(
+      incFixTools.map((t) => t.function.name),
+      [UPSERT_FIX_FILE_PATCH_TOOL_NAME, FINALIZE_FIX_SPEC_TOOL_NAME],
+    )
+    const upsertFpProps = (incFixTools[0].function.parameters as any).properties.filePatches.items.properties
+    assert.ok(
+      upsertFpProps.updatedExports?.items?.properties?.functionBehavior &&
+        upsertFpProps.addedTestCases?.items?.properties?.targetSymbol,
+      'upsert_fix_file_patch debe publicar el esquema completo de updatedExports, updatedImports y addedTestCases',
+    )
+    const compactSubmitFix = getPhase2DesignToolSpecs(true, { compactFilesRef: true })
+    assert.equal(
+      (compactSubmitFix[0].function.parameters as any).properties.filePatches.items.properties,
+      undefined,
+      'submit_fix_spec con compactFilesRef=true no debe duplicar el esquema completo de filePatches',
+    )
+    const parsedIncBatch = parseFixFilePatches(nestedBrokenFix.filePatches[0], {
+      projectRootDir: 'work-board-app',
+    })
+    assert.equal(parsedIncBatch.ok, true)
+    if (parsedIncBatch.ok) {
+      assert.equal(parsedIncBatch.data.length, 3, 'parseFixFilePatches también debe rescatar parches hermanos anidados')
+    }
+
+    console.log('✓ 21. Regresión Prueba 44 (Storage HITL): presupuesto/bono flexible en remediación, saneamiento recursivo de filePatches anidados y herramientas incrementales de remediación verificados.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 22. Regresión Prueba 44 (Pipeline limpio: builtins + proyección conservadora):
+  //     - 22a. `compilePartialFileSpecJson` separa `sourceType: "builtin"` de
+  //            `externalImports` y emite restricción de API nativa del runtime
+  //            (evitando `import { BroadcastChannel } from 'dom'`).
+  //     - 22b. `applyFixSpecPatchesToComponentSpec` fusiona de forma estrictamente
+  //            conservadora `updatedExports` (`methods[]`, `fields[]`, `allowedValues[]`),
+  //            fusiona `updatedImports` + sincroniza `dependsOnFiles[]`, enruta
+  //            `addedTestCases` al `pairedTestPath` (`kind: "test"`) y limpia `testCases`
+  //            espurios en ficheros `source`.
+  // ---------------------------------------------------------------------------
+  {
+    // 22a. Separación de `sourceType: "builtin"` vs `externalImports`
+    const builtinSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Broadcast',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Notificación entre pestañas', approachName: 'Hub', invariants: ['No emitir si vacío'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/changes.ts',
+          kind: 'source',
+          layer: 'infrastructure',
+          responsibility: 'Difusión de cambios.',
+          dependsOnFiles: [],
+          imports: [
+            {
+              from: 'dom',
+              sourceType: 'builtin',
+              symbols: [{ name: 'BroadcastChannel', typeOnly: false }],
+            },
+            {
+              from: 'dexie',
+              sourceType: 'external_package',
+              symbols: [{ name: 'Dexie', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/changes.test.ts',
+          exports: [
+            {
+              name: 'publishChange',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function publishChange(scope: string): void',
+            },
+          ],
+        },
+      ],
+    }
+
+    const { partialJson: builtinPartial } = compilePartialFileSpecJson({
+      spec: builtinSpec,
+      file: builtinSpec.files[0],
+      mode: 'create',
+    })
+    assert.equal(
+      builtinPartial.externalImports.some((i) => i.from === 'dom'),
+      false,
+      'compilePartialFileSpecJson NO debe incluir sourceType="builtin" dentro de externalImports',
+    )
+    assert.equal(
+      builtinPartial.externalImports.some((i) => i.from === 'dexie'),
+      true,
+      'compilePartialFileSpecJson debe conservar external_package reales en externalImports',
+    )
+    assert.ok(
+      builtinPartial.constraints.some((c) => c.includes('BroadcastChannel') && c.includes('dom')),
+      'compilePartialFileSpecJson debe documentar los símbolos builtin en constraints[] indicando no emitir import externo inexistente',
+    )
+
+    // 22b. Proyección estrictamente conservadora en `applyFixSpecPatchesToComponentSpec`
+    const mkSvcMethod = (name: string) => ({
+      name,
+      params: [],
+      returnType: 'Promise<void>',
+      async: true,
+      implementsFeatures: ['F1'],
+      purpose: `Ejecuta ${name}`,
+      behaviorSteps: [`Paso ${name}`],
+      usedDataEntities: [],
+      validations: [],
+      failureModes: [],
+      sideEffects: ['pure'],
+      mappingRules: [],
+      collaboratorCalls: [],
+    })
+    const baseStorageSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Storage',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: { purpose: 'Almacenamiento', approachName: 'Modular', invariants: ['Contratos estables'] },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/storage-errors.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Errores',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          exports: [
+            {
+              name: 'StorageErrorCode',
+              kind: 'type',
+              dataRole: 'error_type',
+              signature: "export type StorageErrorCode = 'NOT_OPEN' | 'QUOTA_EXCEEDED'",
+              allowedValues: ['NOT_OPEN', 'QUOTA_EXCEEDED'],
+            },
+          ],
+        },
+        {
+          path: 'demo-app/src/storage-service.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Servicio',
+          dependsOnFiles: ['demo-app/src/storage-errors.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/storage-errors.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Storage',
+              symbols: [{ name: 'StorageErrorCode', typeOnly: true }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/storage-service.test.ts',
+          // Simular testCase espurio arrastrado en un source
+          testCases: [
+            {
+              id: 'STRAY-1',
+              targetSymbol: 'IStorageService.open',
+              scenario: 'Espurio',
+              expectedOutcome: 'Debe retirarse de source',
+              category: 'nominal',
+            },
+          ],
+          exports: [
+            {
+              name: 'IStorageService',
+              kind: 'interface',
+              dataRole: 'service_or_logic',
+              signature: 'export interface IStorageService',
+              fields: [
+                { name: 'status', type: 'string', required: true },
+                { name: 'version', type: 'number', required: true },
+              ],
+              methods: [mkSvcMethod('open'), mkSvcMethod('reset'), mkSvcMethod('close')],
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/storage-service.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Pruebas del servicio',
+          dependsOnFiles: ['demo-app/src/storage-service.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/storage-service.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Storage',
+              symbols: [{ name: 'IStorageService', typeOnly: true }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/storage-service.ts',
+          testCases: [
+            {
+              id: 'SVC-1',
+              targetSymbol: 'IStorageService.reset',
+              scenario: 'Resetea datos',
+              expectedOutcome: 'Limpia tablas',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const partialFix: ComponentFixSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Storage',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      cycleNumber: 1,
+      baseSpecPath: '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Storage.spec.json',
+      reason: 'Añadir nuevo código de error y actualizar open()',
+      targetFiles: ['demo-app/src/storage-errors.ts', 'demo-app/src/storage-service.ts'],
+      preservedContracts: [],
+      filePatches: [
+        {
+          filePath: 'demo-app/src/storage-errors.ts',
+          defects: ['Falta código TIMEOUT'],
+          changesRequired: ['Añadir TIMEOUT'],
+          updatedExports: [
+            {
+              name: 'StorageErrorCode',
+              kind: 'type',
+              signature: "export type StorageErrorCode = 'NOT_OPEN' | 'QUOTA_EXCEEDED' | 'TIMEOUT'",
+              allowedValues: ['TIMEOUT'], // Parcial: no debe borrar NOT_OPEN ni QUOTA_EXCEEDED
+            },
+          ],
+        },
+        {
+          filePath: 'demo-app/src/storage-service.ts',
+          defects: ['open() no documenta timeout'],
+          changesRequired: ['Actualizar open() y añadir test'],
+          updatedExports: [
+            {
+              name: 'IStorageService',
+              kind: 'interface',
+              signature: 'export interface IStorageService',
+              // Parcial: solo menciona open y status; NO debe borrar reset, close ni version
+              fields: [{ name: 'status', type: "'ready' | 'closed'", required: true }],
+              methods: [mkSvcMethod('open')],
+            },
+          ],
+          updatedImports: [
+            {
+              from: 'demo-app/src/storage-errors.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Storage',
+              // Parcial: añade StorageError sin repetir StorageErrorCode
+              symbols: [{ name: 'StorageError', typeOnly: false }],
+            },
+            {
+              from: 'demo-app/src/storage-clock.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Storage',
+              symbols: [{ name: 'nowIso', typeOnly: false }],
+            },
+          ],
+          addedTestCases: [
+            {
+              id: 'SVC-2',
+              targetSymbol: 'IStorageService.open',
+              scenario: 'Falla por timeout al abrir',
+              expectedOutcome: 'Devuelve StorageError(TIMEOUT)',
+              category: 'error',
+            },
+          ],
+        },
+      ],
+    }
+
+    const projected = applyFixSpecPatchesToComponentSpec(baseStorageSpec, partialFix)
+    const errExp = projected.files[0].exports.find((e) => e.name === 'StorageErrorCode')!
+    assert.deepEqual(
+      errExp.allowedValues,
+      ['NOT_OPEN', 'QUOTA_EXCEEDED', 'TIMEOUT'],
+      'updatedExports debe fusionar allowedValues[] sin borrar códigos existentes',
+    )
+    const svcFile = projected.files[1]
+    const svcExp = svcFile.exports.find((e) => e.name === 'IStorageService')!
+    assert.deepEqual(
+      svcExp.methods?.map((m) => m.name),
+      ['open', 'reset', 'close'],
+      'updatedExports debe conservar métodos existentes (reset, close) al parchear solo open',
+    )
+    assert.deepEqual(
+      svcExp.fields?.map((f) => f.name),
+      ['status', 'version'],
+      'updatedExports debe conservar campos existentes (version) al parchear solo status',
+    )
+    assert.equal(svcExp.dataRole, 'service_or_logic', 'Debe preservar dataRole base si el parche lo omite')
+    const errImp = svcFile.imports.find((i) => i.from === 'demo-app/src/storage-errors.ts')!
+    assert.deepEqual(
+      errImp.symbols.map((s) => s.name),
+      ['StorageErrorCode', 'StorageError'],
+      'updatedImports debe fusionar símbolos del mismo módulo sin perder los previos',
+    )
+    assert.ok(
+      svcFile.dependsOnFiles.includes('demo-app/src/storage-clock.ts'),
+      'updatedImports internos nuevos deben sincronizarse automáticamente en dependsOnFiles[]',
+    )
+    assert.equal(
+      svcFile.testCases,
+      undefined,
+      'applyFixSpecPatchesToComponentSpec NO debe dejar ni añadir testCases en ficheros source',
+    )
+    const svcTestFile = projected.files[2]
+    assert.deepEqual(
+      svcTestFile.testCases?.map((tc) => tc.id),
+      ['SVC-1', 'SVC-2'],
+      'addedTestCases de un parche source deben enrutarse al fichero test emparejado (pairedTestPath)',
+    )
+
+    console.log('✓ 22. Regresión Prueba 44: separación builtin/externalImports y fusión estrictamente conservadora en applyFixSpecPatchesToComponentSpec verificadas.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 23. Regresión Prueba 44 (Avisos endurecidos a ERROR sin falsos positivos):
+  //     - `MISSING_PERSISTENCE_CONTRACT` es ERROR bloqueante en entidades concretas
+  //       (BoardRecord), pero NO dispara falsos positivos en interfaces base extendidas
+  //       (StorageBaseRecord), uniones (`kind: "type"` StorageAnyRecord) ni callbacks
+  //       (`StorageTableListener`).
+  //     - `UNDECLARED_USED_DATA_ENTITY` es ERROR bloqueante si el símbolo no existe,
+  //       pero acepta constantes declaradas en `businessConstants[]` o `sharedConventions[]`.
+  // ---------------------------------------------------------------------------
+  {
+    const persistenceSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.PersistenceStrict',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_ARCHITECTURE',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Esquema persistente estricto',
+        approachName: 'Schema',
+        invariants: ['PK obligatoria'],
+        sharedConventions: [
+          { name: 'TOKEN_PREFIX', rule: 'Prefijo de tokens CSS', canonicalValues: ['--wb-'] },
+        ],
+      },
+      externalDependencies: [],
+      files: [
+        {
+          path: 'demo-app/src/schema.ts',
+          kind: 'types',
+          layer: 'domain',
+          responsibility: 'Registros persistentes',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [
+            { name: 'MAX_ITEMS', valueOrRule: '100', purpose: 'Límite máximo' },
+          ],
+          exports: [
+            {
+              name: 'StorageBaseRecord',
+              kind: 'interface',
+              dataRole: 'persistence_entity',
+              signature: 'export interface StorageBaseRecord { id: string }',
+              fields: [{ name: 'id', type: 'string', required: true }],
+            },
+            {
+              name: 'BoardRecord',
+              kind: 'interface',
+              dataRole: 'persistence_entity',
+              signature: 'export interface BoardRecord extends StorageBaseRecord { title: string }',
+              fields: [
+                { name: 'id', type: 'string', required: true },
+                { name: 'title', type: 'string', required: true },
+              ],
+              // Falta storageContract -> DEBE ser ERROR
+            },
+            {
+              name: 'StorageAnyRecord',
+              kind: 'type',
+              dataRole: 'persistence_entity',
+              signature: 'export type StorageAnyRecord = BoardRecord',
+            },
+            {
+              name: 'StorageTableListener',
+              kind: 'type',
+              dataRole: 'persistence_entity',
+              signature: 'export type StorageTableListener = (table: string) => void',
+            },
+          ],
+        },
+        {
+          path: 'demo-app/src/service.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Servicio de muestra',
+          dependsOnFiles: ['demo-app/src/schema.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/schema.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.PersistenceStrict',
+              symbols: [{ name: 'BoardRecord', typeOnly: true }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/service.test.ts',
+          exports: [
+            {
+              name: 'formatBoardKey',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function formatBoardKey(b: BoardRecord): string',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Formatea clave',
+                behaviorSteps: ['Prefija con TOKEN_PREFIX respetando MAX_ITEMS'],
+                usedDataEntities: [
+                  { entityName: 'BoardRecord', role: 'persistence_entity', usage: 'read' },
+                  { entityName: 'TOKEN_PREFIX', role: 'config_or_constant', usage: 'read' },
+                  { entityName: 'MAX_ITEMS', role: 'config_or_constant', usage: 'read' },
+                  { entityName: 'GHOST_SYMBOL', role: 'config_or_constant', usage: 'read' },
+                ],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/service.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Tests',
+          dependsOnFiles: ['demo-app/src/service.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/service.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.PersistenceStrict',
+              symbols: [{ name: 'formatBoardKey', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/service.ts',
+          testCases: [
+            {
+              id: 'S-1',
+              targetSymbol: 'formatBoardKey',
+              scenario: 'Formatea clave válida',
+              expectedOutcome: 'Devuelve clave prefijada',
+              category: 'nominal',
+            },
+          ],
+        },
+      ],
+    }
+
+    const strictIssues = validateComponentSpecLevel1(persistenceSpec, { projectRootDir: 'demo-app' })
+    const persistenceErrs = strictIssues.filter((i) => i.code === 'MISSING_PERSISTENCE_CONTRACT')
+    assert.equal(persistenceErrs.length, 1, `Solo BoardRecord debe disparar MISSING_PERSISTENCE_CONTRACT (obtenidos: ${persistenceErrs.map((e) => e.symbolName).join(', ')})`)
+    assert.equal(persistenceErrs[0].symbolName, 'BoardRecord')
+    assert.equal(persistenceErrs[0].severity, 'ERROR', 'MISSING_PERSISTENCE_CONTRACT debe ser ERROR bloqueante')
+
+    const undeclaredErrs = strictIssues.filter((i) => i.code === 'UNDECLARED_USED_DATA_ENTITY')
+    assert.equal(undeclaredErrs.length, 1, `Solo GHOST_SYMBOL debe disparar UNDECLARED_USED_DATA_ENTITY (obtenidos: ${undeclaredErrs.map((e) => e.actual).join(', ')})`)
+    assert.equal(undeclaredErrs[0].actual, 'GHOST_SYMBOL')
+    assert.equal(undeclaredErrs[0].severity, 'ERROR', 'UNDECLARED_USED_DATA_ENTITY debe ser ERROR bloqueante')
+
+    console.log('✓ 23. Regresión Prueba 44: MISSING_PERSISTENCE_CONTRACT y UNDECLARED_USED_DATA_ENTITY endurecidos a ERROR sin falsos positivos.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

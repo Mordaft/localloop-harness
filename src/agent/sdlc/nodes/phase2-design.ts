@@ -57,26 +57,31 @@ import {
   deepUnwrapStringifiedJson,
   deriveFileInventoryFromSpec,
   FINALIZE_COMPONENT_SPEC_TOOL_NAME,
+  FINALIZE_FIX_SPEC_TOOL_NAME,
   formatMalformedJsonDiagnostics,
   formatPhase1ComponentTaskSliceMarkdown,
   getPhase2DesignToolSpecs,
   getPhase2IncrementalDesignToolSpecs,
+  getPhase2IncrementalFixToolSpecs,
   hasPhase2ReconcilerRunnerOverride,
   measureSourceFileSpecOversize,
   parseComponentFixSpec,
   parseComponentTechnicalSpec,
+  parseFixFilePatches,
   parsePhase1SolutionPlan,
   parseSpecFileContract,
   reconcileCoherenceIssuesWithSubagent,
   renderComponentSpecToMarkdown,
   renderCoordinationReportToMarkdown,
   renderFixSpecToMarkdown,
+  requiresPersistenceStorageContract,
   sanitizeAndEnrichFixSpecPreservedContracts,
   SPEC_SCHEMA_VERSION,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
   topologicalSortSpecFiles,
   UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  UPSERT_FIX_FILE_PATCH_TOOL_NAME,
   validateComponentSpecLevel1,
   validateFixSpecAgainstBaseSpec,
   validateGlobalSpecsCoherence,
@@ -85,7 +90,9 @@ import {
   type ComponentFixSpec,
   type ComponentTechnicalSpec,
   type DesignCoordinationReportJson,
+  type FixFilePatch,
   type Phase1SolutionPlan,
+  type PreservedContractRef,
   type SpecFileContract,
   type SpecSharedConvention,
 } from '../contracts'
@@ -134,20 +141,27 @@ export const MAX_PHASE21_CONVERGENCE_BONUS_ATTEMPTS = 1
 
 /**
  * Calcula dinámicamente el presupuesto de iteraciones de herramientas de Fase 2.1
- * (100 % agnóstico a tecnología) en función de la complejidad funcional declarada en Fase 1.
+ * (100 % agnóstico a tecnología) en función de la complejidad funcional declarada en Fase 1
+ * o del número de ficheros objetivo en una remediación de Fase 5.
  */
 export function computePhase21MaxToolIterations(
   expectedFeaturesCount: number,
   isPhase5Remediation: boolean,
+  remediationTargetFilesCount = 0,
 ): number {
-  if (isPhase5Remediation) return 4
+  if (isPhase5Remediation) {
+    if (remediationTargetFilesCount > 0) {
+      return Math.min(18, Math.max(8, remediationTargetFilesCount * 2 + 4))
+    }
+    return 8
+  }
   return Math.min(30, Math.max(20, expectedFeaturesCount * 4 + 4))
 }
 
 /**
  * Determina si corresponde conceder 1 intento adicional acotado de convergencia en Fase 2.1
- * cuando el último intento base ya cubrió todas las funcionalidades de Fase 1 y demostró
- * progreso verificable (errores acotados a ≤2 ficheros o reducción estricta de errores).
+ * (tanto en diseño inicial como en remediación Fase 5) cuando el último intento base
+ * demostró progreso verificable (reducción estricta de errores o alcance residual acotado).
  */
 export function shouldGrantPhase21ConvergenceBonus(params: {
   isPhase5Remediation: boolean
@@ -158,14 +172,18 @@ export function shouldGrantPhase21ConvergenceBonus(params: {
   hasUncoveredPhase1Features: boolean
   hasZodValidSpec: boolean
 }): boolean {
-  if (params.isPhase5Remediation || params.bonusAlreadyUsed) return false
-  if (!params.hasZodValidSpec || params.currentBlockingErrorCount <= 0) return false
-  if (params.hasUncoveredPhase1Features) return false
+  if (params.bonusAlreadyUsed || params.currentBlockingErrorCount <= 0) return false
   const narrowAffectedScope =
     params.currentAffectedFilesCount > 0 && params.currentAffectedFilesCount <= 2
   const reducedErrors =
     params.prevBlockingErrorCount !== null &&
     params.currentBlockingErrorCount < params.prevBlockingErrorCount
+
+  if (params.isPhase5Remediation) {
+    return reducedErrors || narrowAffectedScope || params.currentBlockingErrorCount <= 3
+  }
+  if (!params.hasZodValidSpec) return false
+  if (params.hasUncoveredPhase1Features) return false
   return narrowAffectedScope || reducedErrors
 }
 
@@ -1134,8 +1152,10 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   // (`submit_component_spec`, o `submit_fix_spec` en remediación Fase 5). Quedan excluidos sub-agentes,
   // escritura de código (`fs_write_file`) y `propose_design_options`.
   const specSubmissionTools = [
-    ...getPhase2DesignToolSpecs(isPhase5Remediation, { compactFilesRef: !isPhase5Remediation }),
-    ...(isPhase5Remediation ? [] : getPhase2IncrementalDesignToolSpecs()),
+    ...getPhase2DesignToolSpecs(isPhase5Remediation, { compactFilesRef: true }),
+    ...(isPhase5Remediation
+      ? getPhase2IncrementalFixToolSpecs()
+      : getPhase2IncrementalDesignToolSpecs()),
   ]
   const designOnlyTools = resolvedSkill.tools.filter(
     (t) =>
@@ -1146,7 +1166,9 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       t.function.name !== SUBMIT_COMPONENT_SPEC_TOOL_NAME &&
       t.function.name !== UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME &&
       t.function.name !== FINALIZE_COMPONENT_SPEC_TOOL_NAME &&
-      t.function.name !== SUBMIT_FIX_SPEC_TOOL_NAME,
+      t.function.name !== SUBMIT_FIX_SPEC_TOOL_NAME &&
+      t.function.name !== UPSERT_FIX_FILE_PATCH_TOOL_NAME &&
+      t.function.name !== FINALIZE_FIX_SPEC_TOOL_NAME,
   )
   for (const st of specSubmissionTools) {
     designOnlyTools.push(st)
@@ -1339,6 +1361,95 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   let incrementalFinalizedSpec: ComponentTechnicalSpec | null = null
   let usedIncrementalUpsertTool = false
 
+  // Borrador incremental en curso para remediación Fase 5 (`upsert_fix_file_patch` + `finalize_fix_spec`),
+  // análogo a `stagedDraft` para evitar payloads monolíticos >30 KB al parchear múltiples ficheros.
+  const baseSpecFilePathSet = new Set<string>(
+    (existingLoadedSpec?.specJson?.files || []).map((f) => normalizePosixDir(f.path).toLowerCase()),
+  )
+  const baseSpecFilePathsCanonical = (existingLoadedSpec?.specJson?.files || []).map((f) => f.path)
+  const stagedFixDraft: {
+    reason?: string
+    targetFiles: Set<string>
+    preservedContracts: PreservedContractRef[]
+    patchesByPath: Map<string, FixFilePatch>
+  } = {
+    reason: phase5Plan?.reason || undefined,
+    targetFiles: new Set<string>(
+      (phase5RemediationTask?.targetFiles || [])
+        .map((p) => normalizePosixDir(p))
+        .filter((p) => p && (baseSpecFilePathSet.size === 0 || baseSpecFilePathSet.has(p.toLowerCase()))),
+    ),
+    preservedContracts: [],
+    patchesByPath: new Map<string, FixFilePatch>(),
+  }
+  let incrementalFinalizedFixSpec: ComponentFixSpec | null = null
+  let usedIncrementalFixUpsertTool = false
+
+  const seedStagedFixDraftFromFixSpec = (fixSpec: ComponentFixSpec): void => {
+    if (fixSpec.reason?.trim()) stagedFixDraft.reason = fixSpec.reason.trim()
+    if (Array.isArray(fixSpec.preservedContracts) && fixSpec.preservedContracts.length > 0) {
+      stagedFixDraft.preservedContracts = structuredClone(fixSpec.preservedContracts)
+    }
+    for (const tf of fixSpec.targetFiles || []) {
+      const norm = normalizePosixDir(tf)
+      if (norm && (baseSpecFilePathSet.size === 0 || baseSpecFilePathSet.has(norm.toLowerCase()))) {
+        stagedFixDraft.targetFiles.add(norm)
+      }
+    }
+    for (const patch of fixSpec.filePatches || []) {
+      const norm = normalizePosixDir(patch.filePath)
+      if (norm && (baseSpecFilePathSet.size === 0 || baseSpecFilePathSet.has(norm.toLowerCase()))) {
+        stagedFixDraft.patchesByPath.set(norm.toLowerCase(), structuredClone(patch))
+        stagedFixDraft.targetFiles.add(norm)
+      }
+    }
+  }
+
+  const buildStagedFixDraftCandidateObject = (overrides?: Record<string, unknown>): Record<string, unknown> => {
+    const patches = Array.from(stagedFixDraft.patchesByPath.values())
+    const overrideTargetFiles = Array.isArray(overrides?.targetFiles)
+      ? (overrides!.targetFiles as unknown[])
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          .map((p) => normalizePosixDir(p))
+      : []
+    const effectiveTargetFiles =
+      overrideTargetFiles.length > 0
+        ? Array.from(new Set([...overrideTargetFiles, ...patches.map((p) => p.filePath)]))
+        : Array.from(new Set([...Array.from(stagedFixDraft.targetFiles), ...patches.map((p) => p.filePath)]))
+    return {
+      componentId: compId,
+      projectId: ownerProject?.projectId || comp.projectId || 'default',
+      projectRootDir: scopedProjectRoot || '.',
+      cycleNumber: phase5Plan?.cycleNumber ?? 1,
+      baseSpecPath: specFilePath,
+      reason:
+        (typeof overrides?.reason === 'string' && overrides.reason.trim()) ||
+        stagedFixDraft.reason ||
+        phase5Plan?.reason ||
+        `Remediación Fase 5 de ${compId}`,
+      targetFiles: effectiveTargetFiles,
+      preservedContracts: Array.isArray(overrides?.preservedContracts)
+        ? overrides!.preservedContracts
+        : stagedFixDraft.preservedContracts,
+      filePatches: patches,
+    }
+  }
+
+  const buildCompactStagedFixInventoryLines = (): string[] => {
+    const patches = Array.from(stagedFixDraft.patchesByPath.values())
+    const lines = patches.map(
+      (p) =>
+        `- \`${p.filePath}\` | defects: ${p.defects.length} | changes: ${p.changesRequired.length} | updatedExports: ${p.updatedExports?.length ?? 0} | updatedImports: ${p.updatedImports?.length ?? 0} | addedTestCases: ${p.addedTestCases?.length ?? 0}`,
+    )
+    const remainingTargets = Array.from(stagedFixDraft.targetFiles).filter(
+      (tf) => !stagedFixDraft.patchesByPath.has(tf.toLowerCase()),
+    )
+    if (remainingTargets.length > 0) {
+      lines.push(`- **Ficheros objetivo pendientes de parchear:** ${remainingTargets.map((t) => `\`${t}\``).join(', ')}`)
+    }
+    return lines
+  }
+
   interface Phase21AttemptDebugRecord {
     timestamp: string
     componentId: string
@@ -1523,6 +1634,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   const dynamicMaxToolIterations = computePhase21MaxToolIterations(
     expectedPhase1Features?.length ?? 0,
     isPhase5Remediation,
+    phase5RemediationTask?.targetFiles.length ?? 0,
   )
 
   for (let attempt = 0; attempt <= effectiveMaxAttemptIndex; attempt++) {
@@ -1531,23 +1643,29 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
     // cargado en memoria, toda la información de exploración y dependencias ya está en `[U3]`:
     // publicamos ÚNICAMENTE las herramientas de contrato y desactivamos MCP de exploración para
     // ahorrar tokens de schema y dedicar el 100 % del presupuesto de iteraciones a corregir/cerrar.
-    const isRepairOrStagedAttempt =
-      !isPhase5Remediation &&
-      (attempt > 0 || isCoordinationRedesign || stagedDraft.filesByPath.size > 0)
+    const isRepairOrStagedAttempt = isPhase5Remediation
+      ? attempt > 0 || stagedFixDraft.patchesByPath.size > 0
+      : attempt > 0 || isCoordinationRedesign || stagedDraft.filesByPath.size > 0
     const attemptTools = isRepairOrStagedAttempt ? specSubmissionTools : designOnlyTools
     const attemptIncludeRoleMcp = !isRepairOrStagedAttempt
     const attemptEstimatedToolsTokens = estimateToolsTokens(attemptTools)
 
     const repairDirective =
       attempt > 0 && lastValidationErrors.length > 0
-        ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${effectiveMaxAttemptIndex}): tu llamada anterior a \`${requiredToolName}\` falló la validación determinista (Zod / Nivel 1). Corrige ÚNICAMENTE estos errores preservando el resto del diseño y vuelve a invocar \`${requiredToolName}\`:\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
+        ? `\n\n⛔ CORRECCIÓN OBLIGATORIA (Intento ${attempt}/${effectiveMaxAttemptIndex}): tu entrega anterior falló la validación determinista (Zod / Nivel 1). Corrige ÚNICAMENTE estos errores preservando el resto del diseño y cierra el contrato (${isPhase5Remediation ? `usa \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` + \`${FINALIZE_FIX_SPEC_TOOL_NAME}\`, o \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` si solo hay 1–2 ficheros` : `usa \`${UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME}\` + \`${FINALIZE_COMPONENT_SPEC_TOOL_NAME}\``}):\n${lastValidationErrors.map((e) => `- ${e}`).join('\n')}`
         : ''
 
-    // En reintentos externos (`attempt > 0`), inyectar el inventario compacto de ficheros ya
-    // registrados en `stagedDraft` + el JSON completo ÚNICAMENTE de los ficheros con error,
+    // En reintentos externos (`attempt > 0`), inyectar el inventario compacto de ficheros/parches ya
+    // registrados en borrador + el JSON completo ÚNICAMENTE de los ficheros con error,
     // acotado estrictamente al presupuesto restante bajo `maxInputTokens` para nunca disparar `input_trimmed`.
     let previousAttemptDraftMd = ''
-    if (attempt > 0 && !isPhase5Remediation && (stagedDraft.filesByPath.size > 0 || lastZodValidSpecJson)) {
+    if (attempt > 0 && isPhase5Remediation && stagedFixDraft.patchesByPath.size > 0) {
+      previousAttemptDraftMd = [
+        `[BORRADOR INCREMENTAL DE REMEDIACIÓN YA GUARDADO EN MEMORIA (${stagedFixDraft.patchesByPath.size} PARCHE(S)) — NO REGENERES TODO DESDE CERO]`,
+        `Los parches siguientes YA están guardados y validados contra el contrato base. Invoca \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` ÚNICAMENTE para añadir los ficheros pendientes o corregir un parche con error, y luego invoca \`${FINALIZE_FIX_SPEC_TOOL_NAME}\`:`,
+        buildCompactStagedFixInventoryLines().join('\n'),
+      ].join('\n\n')
+    } else if (attempt > 0 && !isPhase5Remediation && (stagedDraft.filesByPath.size > 0 || lastZodValidSpecJson)) {
       if (stagedDraft.filesByPath.size === 0 && lastZodValidSpecJson) {
         seedStagedDraftFromSpec(lastZodValidSpecJson)
       }
@@ -1600,7 +1718,10 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       roleAddendum: isPhase5Remediation
         ? `MODO FASE 2.1 — CONTRATO JSON DETERMINISTA DE REMEDIACIÓN (TOOL CALLING OBLIGATORIO):
 1. Este componente fue replanificado desde Fase 5 (Ciclo #${phase5Plan?.cycleNumber ?? 1}). El slice JSON de Fase 1 del componente (ruta real en disco: \`.localloop/doc/fase-1-arquitectura/plan-solucion.json\`), el contrato actual en disco y los defectos a remediar YA están pre-cargados en \`[U3]\`. Usa \`fs_read_file\`, \`engram_search\`, \`web_guidance\` o Context7 SOLO si necesitas contrastar un fichero real del scaffold, una API de librería o un contrato no incluido en \`[U3]\`. NO redactes prosa Markdown extensa ni código fuente.
-2. Invoca OBLIGATORIAMENTE la herramienta \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` entregando el contrato estructurado JSON (\`ComponentFixSpec\`) para los ficheros objetivo (\`${phase5RemediationTask!.targetFiles.join('`, `') || primaryPath}\`), preservando todos los contratos y símbolos consumidos.${projectScopeInstruction}`
+2. **FLUJO DE ENTREGA INCREMENTAL RECOMENDADO (evita errores de formato en JSON largos):**
+   - Si la remediación afecta a **3 o más ficheros**, entrega los parches en **lotes pequeños de 1 a 2 ficheros** invocando \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` (en la primera llamada incluye \`reason\` y \`targetFiles\`). Cada parche se valida al instante contra Zod y contra el contrato base (\`.spec.json\`) y queda persistido en el borrador: si un parche falla, los anteriores NO se pierden. Cuando todos los ficheros objetivo estén registrados, invoca \`${FINALIZE_FIX_SPEC_TOOL_NAME}\` para cerrar y validar el contrato completo.
+   - Alternativamente, si la remediación solo afecta a **1–2 ficheros**, puedes invocar directamente \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` en una sola llamada.
+3. Usa ÚNICAMENTE rutas reales existentes en el contrato base (\`.spec.json\`) de \`${compId}\` y preserva todos los contratos y símbolos consumidos.${projectScopeInstruction}`
         : `IMPORTANTE — FASE 2.1: CONTRATO TÉCNICO DETERMINISTA EN JSON v2.0 (TOOL CALLING OBLIGATORIO — 0 PROSA MD, 0 CÓDIGO):
 1. El slice JSON completo de Fase 1 para \`${compId}\` (guardado en \`.localloop/doc/fase-1-arquitectura/plan-solucion.json\`), las reglas/scaffolding de Fase 1.5 y la superficie pública de sus dependencias directas YA están pre-cargados arriba en \`[U3]\` (no hace falta releerlos ni buscar \`phase1_plan.json\`). Utiliza \`engram_search\`, \`search_web_guidance\` / \`read_web_guidance_doc\`, Context7 o \`fs_read_file\` / \`fs_list_dir\` **únicamente** cuando necesites contrastar APIs reales de librerías, ficheros existentes del scaffold o detalles concretos de otros diseños en disco que no aparezcan en \`[U3]\`. NO hagas preguntas, NO escribas prosa Markdown ni bloques de código fuente, y NO invoques sub-agentes todavía.
 2. **FLUJO DE ENTREGA INCREMENTAL RECOMENDADO (evita errores de formato en JSON largos):**
@@ -1628,7 +1749,10 @@ Ruta canónica de persistencia: \`${fixSpecFilePath}\`
 
 ${phase5RemediationTask!.remediationInstructions}
 
-Invoca \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` con el contrato JSON completo de remediación.`
+${(phase5RemediationTask?.targetFiles.length ?? 0) >= 3 ? `Entrega los parches en lotes pequeños de 1–2 ficheros usando \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` y cierra con \`${FINALIZE_FIX_SPEC_TOOL_NAME}\` (evita llamadas monolíticas gigantes).` : `Invoca \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` (o \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` + \`${FINALIZE_FIX_SPEC_TOOL_NAME}\`) con el contrato JSON completo de remediación.`}` +
+            (isRepairOrStagedAttempt
+              ? `\n\n🎯 MODO AJUSTE DIRECTO (0 EXPLORACIÓN): en este intento solo están habilitadas las herramientas de remediación (${attemptTools.map((t) => `\`${t.function.name}\``).join(', ')}). Ya tienes ${stagedFixDraft.patchesByPath.size} parche(s) guardados en memoria; no realices más lecturas y dedica todas las llamadas a subir/corregir los parches pendientes y cerrar con \`${FINALIZE_FIX_SPEC_TOOL_NAME}\`.`
+              : '')
           : `Componente objetivo (Fase 2.1 — Contrato JSON Determinista): ${comp.name} (\`${compId}\`)
 Descripción: ${comp.description}
 Dependencias Fin-Inicio: ${comp.dependsOn.length > 0 ? comp.dependsOn.join(', ') : 'Ninguna (Raíz)'}
@@ -1683,14 +1807,26 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
       tools: attemptTools,
       includeRoleMcp: attemptIncludeRoleMcp,
       maxToolIterations: dynamicMaxToolIterations,
-      maxConsecutiveValidationErrors: isPhase5Remediation ? 3 : 6,
-      maxExplorationIterations: isRepairOrStagedAttempt ? 0 : 4,
+      maxConsecutiveValidationErrors: isPhase5Remediation ? 5 : 6,
+      maxExplorationIterations: isRepairOrStagedAttempt ? 0 : isPhase5Remediation ? 3 : 4,
       requiredTerminalToolName: requiredToolName,
       acceptedTerminalToolNames: isPhase5Remediation
-        ? [SUBMIT_FIX_SPEC_TOOL_NAME]
+        ? [SUBMIT_FIX_SPEC_TOOL_NAME, FINALIZE_FIX_SPEC_TOOL_NAME]
         : [SUBMIT_COMPONENT_SPEC_TOOL_NAME, FINALIZE_COMPONENT_SPEC_TOOL_NAME],
       onExplorationBudgetReached: isPhase5Remediation
-        ? undefined
+        ? (published) => {
+            const upsertFixTool = published.find((t) => t.function.name === UPSERT_FIX_FILE_PATCH_TOOL_NAME)
+            const finalizeFixTool = published.find((t) => t.function.name === FINALIZE_FIX_SPEC_TOOL_NAME)
+            const submitFixTool = published.find((t) => t.function.name === SUBMIT_FIX_SPEC_TOOL_NAME)
+            const fixTools = [upsertFixTool, finalizeFixTool, submitFixTool].filter(
+              (t): t is NonNullable<typeof t> => Boolean(t),
+            )
+            if (fixTools.length === 0) return null
+            return {
+              tools: fixTools,
+              prompt: `Has completado las rondas de exploración previa. NO realices más búsquedas ni lecturas. Comienza AHORA a registrar los parches de remediación de \`${compId}\` en lotes pequeños de 1–2 ficheros invocando \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\` (usa únicamente rutas reales del contrato base) y cierra con \`${FINALIZE_FIX_SPEC_TOOL_NAME}\` (o \`${SUBMIT_FIX_SPEC_TOOL_NAME}\` si solo hay 1–2 ficheros).`,
+            }
+          }
         : (published) => {
             const upsertTool = published.find((t) => t.function.name === UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME)
             const finalizeTool = published.find((t) => t.function.name === FINALIZE_COMPONENT_SPEC_TOOL_NAME)
@@ -1705,7 +1841,19 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
             }
           },
       resolveFinalContractTransitionTools: isPhase5Remediation
-        ? undefined
+        ? (published) => {
+            if (!usedIncrementalFixUpsertTool || stagedFixDraft.patchesByPath.size === 0) return null
+            const finalizeFixTool = published.find((t) => t.function.name === FINALIZE_FIX_SPEC_TOOL_NAME)
+            const upsertFixTool = published.find((t) => t.function.name === UPSERT_FIX_FILE_PATCH_TOOL_NAME)
+            const chosen = [finalizeFixTool, upsertFixTool].filter(
+              (t): t is NonNullable<typeof t> => Boolean(t),
+            )
+            if (chosen.length === 0) return null
+            return {
+              tools: chosen,
+              prompt: `Ya tienes ${stagedFixDraft.patchesByPath.size} parche(s) registrados en el borrador incremental (\`${Array.from(stagedFixDraft.patchesByPath.values()).map((p) => p.filePath).join('`, `')}\`). NO realices más búsquedas ni lecturas. Si falta algún fichero objetivo súbelo ahora con \`${UPSERT_FIX_FILE_PATCH_TOOL_NAME}\`, o invoca AHORA \`${FINALIZE_FIX_SPEC_TOOL_NAME}\` para validar y cerrar la remediación.`,
+            }
+          }
         : (published) => {
             if (!usedIncrementalUpsertTool || stagedDraft.filesByPath.size === 0) return null
             const finalizeTool = published.find((t) => t.function.name === FINALIZE_COMPONENT_SPEC_TOOL_NAME)
@@ -1720,7 +1868,240 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
             }
           },
       customToolHandler: isPhase5Remediation
-        ? undefined
+        ? async (toolName, rawArgs) => {
+            if (toolName === UPSERT_FIX_FILE_PATCH_TOOL_NAME) {
+              usedIncrementalFixUpsertTool = true
+              const unwrappedArgs = deepUnwrapStringifiedJson(rawArgs)
+              if (unwrappedArgs.malformedFields.length > 0) {
+                const errs = formatMalformedJsonDiagnostics(unwrappedArgs.malformedFields)
+                return {
+                  isIterative: true,
+                  validationErrorCount: errs.length,
+                  output: JSON.stringify({
+                    status: 'file_validation_error',
+                    tool: toolName,
+                    stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                    errors: errs,
+                    instruction:
+                      'El lote recibido contenía JSON malformado. Los parches guardados previamente siguen intactos. Reenvía únicamente 1 parche afectado en JSON válido.',
+                  }),
+                }
+              }
+
+              const argsObj = unwrappedArgs.value as Record<string, unknown>
+              let updatedMetadata = false
+              if (typeof argsObj.reason === 'string' && argsObj.reason.trim().length >= 3) {
+                stagedFixDraft.reason = argsObj.reason.trim()
+                updatedMetadata = true
+              }
+              if (Array.isArray(argsObj.targetFiles)) {
+                for (const tf of argsObj.targetFiles) {
+                  if (typeof tf === 'string' && tf.trim()) {
+                    const norm = normalizePosixDir(tf.trim())
+                    if (baseSpecFilePathSet.size === 0 || baseSpecFilePathSet.has(norm.toLowerCase())) {
+                      stagedFixDraft.targetFiles.add(norm)
+                      updatedMetadata = true
+                    }
+                  }
+                }
+              }
+              if (Array.isArray(argsObj.preservedContracts)) {
+                stagedFixDraft.preservedContracts = argsObj.preservedContracts as PreservedContractRef[]
+                updatedMetadata = true
+              }
+              if (Array.isArray(argsObj.removeFilePaths)) {
+                for (const rm of argsObj.removeFilePaths) {
+                  if (typeof rm === 'string' && rm.trim()) {
+                    const key = normalizePosixDir(rm).toLowerCase()
+                    stagedFixDraft.patchesByPath.delete(key)
+                    updatedMetadata = true
+                  }
+                }
+              }
+
+              const rawPatchesList: unknown[] = []
+              if (Array.isArray(argsObj.filePatches)) {
+                rawPatchesList.push(...argsObj.filePatches)
+              }
+              if (argsObj.filePatch !== undefined) {
+                rawPatchesList.push(argsObj.filePatch)
+              }
+
+              if (rawPatchesList.length === 0 && !updatedMetadata) {
+                return {
+                  isIterative: true,
+                  validationErrorCount: 1,
+                  output: JSON.stringify({
+                    status: 'file_validation_error',
+                    tool: toolName,
+                    stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                    errors: [
+                      'La llamada a upsert_fix_file_patch no incluía ningún parche en `filePatches[]` ni metadatos.',
+                    ],
+                    instruction:
+                      'Incluye 1–2 parches válidos en `filePatches[]` (con filePath, defects, changesRequired) o invoca `finalize_fix_spec` si todos los ficheros objetivo ya están guardados.',
+                  }),
+                }
+              }
+
+              const savedPaths: string[] = []
+              const rejectedPatches: Array<{ index: number; filePath?: string; errors: string[] }> = []
+
+              for (let idx = 0; idx < rawPatchesList.length; idx++) {
+                const candidate = rawPatchesList[idx]
+                const candidatePath =
+                  candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+                    ? String((candidate as Record<string, unknown>).filePath || '')
+                    : undefined
+                const parsedBatch = parseFixFilePatches(candidate, {
+                  projectRootDir: scopedProjectRoot || '.',
+                })
+                if (!parsedBatch.ok) {
+                  rejectedPatches.push({ index: idx, filePath: candidatePath, errors: parsedBatch.errors })
+                  continue
+                }
+                for (const patch of parsedBatch.data) {
+                  const normPath = normalizePosixDir(patch.filePath)
+                  if (baseSpecFilePathSet.size > 0 && !baseSpecFilePathSet.has(normPath.toLowerCase())) {
+                    rejectedPatches.push({
+                      index: idx,
+                      filePath: normPath,
+                      errors: [
+                        `[INVALID_FIX_TARGET_FILE] "${normPath}" no existe en el contrato base "${specFilePath}" de "${compId}". Usa únicamente rutas reales del contrato base: [${baseSpecFilePathsCanonical.join(', ')}].`,
+                      ],
+                    })
+                    continue
+                  }
+                  const normalizedPatch: FixFilePatch = { ...patch, filePath: normPath }
+                  stagedFixDraft.patchesByPath.set(normPath.toLowerCase(), normalizedPatch)
+                  stagedFixDraft.targetFiles.add(normPath)
+                  savedPaths.push(normPath)
+                }
+              }
+
+              const remainingTargets = Array.from(stagedFixDraft.targetFiles).filter(
+                (tf) => !stagedFixDraft.patchesByPath.has(tf.toLowerCase()),
+              )
+              const totalRejectedErrors = rejectedPatches.reduce((acc, r) => acc + r.errors.length, 0)
+              const status =
+                rejectedPatches.length === 0
+                  ? 'staged'
+                  : savedPaths.length > 0
+                    ? 'partial_validation_error'
+                    : 'file_validation_error'
+
+              return {
+                isIterative: true,
+                validationErrorCount: totalRejectedErrors,
+                compactAssistantArgsSummary:
+                  savedPaths.length > 0
+                    ? {
+                        _compacted_staged_fix_patch: true,
+                        componentId: compId,
+                        savedPaths,
+                        stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                      }
+                    : undefined,
+                output: JSON.stringify({
+                  status,
+                  tool: toolName,
+                  savedPaths,
+                  stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                  stagedPaths: Array.from(stagedFixDraft.patchesByPath.values()).map((p) => p.filePath),
+                  remainingTargetFiles: remainingTargets,
+                  rejectedPatches,
+                  instruction:
+                    rejectedPatches.length > 0
+                      ? 'Los parches aceptados quedaron guardados. Corrige únicamente los parches rechazados (envía 1 parche por llamada si el JSON era extenso) y vuelve a invocar upsert_fix_file_patch.'
+                      : remainingTargets.length > 0
+                        ? `Parche(s) validados y guardados. Continúa registrando los ficheros pendientes en lotes de 1–2 (${remainingTargets.join(', ')}) con upsert_fix_file_patch y luego invoca finalize_fix_spec.`
+                        : 'Todos los ficheros objetivo ya están registrados en el borrador. Invoca AHORA finalize_fix_spec para validar y cerrar la remediación.',
+                }),
+              }
+            }
+
+            if (toolName === FINALIZE_FIX_SPEC_TOOL_NAME) {
+              usedIncrementalFixUpsertTool = true
+              const unwrappedArgs = deepUnwrapStringifiedJson(rawArgs)
+              const argsObj =
+                unwrappedArgs.malformedFields.length === 0
+                  ? (unwrappedArgs.value as Record<string, unknown>)
+                  : {}
+              if (stagedFixDraft.patchesByPath.size === 0) {
+                return {
+                  isIterative: true,
+                  validationErrorCount: 1,
+                  output: JSON.stringify({
+                    status: 'validation_error',
+                    tool: toolName,
+                    errors: [
+                      'No hay parches registrados en el borrador. Registra al menos un parche con upsert_fix_file_patch antes de invocar finalize_fix_spec.',
+                    ],
+                    instruction:
+                      'Invoca upsert_fix_file_patch con los parches de los ficheros objetivo (en lotes de 1–2 ficheros) y después invoca finalize_fix_spec.',
+                  }),
+                }
+              }
+
+              const candidate = buildStagedFixDraftCandidateObject(argsObj)
+              const parsedFix = parseComponentFixSpec(candidate, {
+                componentId: compId,
+                projectId: ownerProject?.projectId || comp.projectId || 'default',
+                projectRootDir: scopedProjectRoot || '.',
+                cycleNumber: phase5Plan?.cycleNumber ?? 1,
+                baseSpecPath: specFilePath,
+              })
+              if (!parsedFix.ok) {
+                return {
+                  isIterative: true,
+                  validationErrorCount: parsedFix.errors.length,
+                  output: JSON.stringify({
+                    status: 'validation_error',
+                    tool: toolName,
+                    stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                    errors: parsedFix.errors,
+                    instruction:
+                      'Todos tus parches previos siguen guardados en el borrador. Corrige los errores indicados con upsert_fix_file_patch y vuelve a invocar finalize_fix_spec.',
+                  }),
+                }
+              }
+              const baseCheck = validateFixSpecAgainstBaseSpec({
+                fixSpec: parsedFix.data,
+                baseSpec: existingLoadedSpec?.specJson,
+              })
+              if (!baseCheck.ok) {
+                return {
+                  isIterative: true,
+                  validationErrorCount: baseCheck.errors.length,
+                  output: JSON.stringify({
+                    status: 'validation_error',
+                    tool: toolName,
+                    stagedPatchesCount: stagedFixDraft.patchesByPath.size,
+                    errors: baseCheck.errors,
+                    instruction:
+                      'Corrige las rutas inválidas (elimina con removeFilePaths o actualiza con upsert_fix_file_patch) y vuelve a invocar finalize_fix_spec.',
+                  }),
+                }
+              }
+              const sanitized = sanitizeAndEnrichFixSpecPreservedContracts({
+                fixSpec: parsedFix.data,
+                baseSpec: existingLoadedSpec?.specJson,
+              })
+              incrementalFinalizedFixSpec = sanitized.fixSpec
+              return {
+                acceptedTerminal: true,
+                output: JSON.stringify({
+                  status: 'accepted',
+                  tool: toolName,
+                  componentId: sanitized.fixSpec.componentId,
+                  targetFilesCount: sanitized.fixSpec.targetFiles.length,
+                  filePatchesCount: sanitized.fixSpec.filePatches.length,
+                }),
+              }
+            }
+
+            return null
+          }
         : async (toolName, rawArgs) => {
             if (toolName === UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME) {
               usedIncrementalUpsertTool = true
@@ -1897,6 +2278,16 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
                       earlyFileErrors.push(
                         `Fichero test "${fData.path}" debe declarar al menos un caso en testCases[].`,
                       )
+                    }
+                  }
+
+                  if (fData.kind === 'source' || fData.kind === 'types') {
+                    for (const exp of fData.exports) {
+                      if (requiresPersistenceStorageContract(exp, fData.exports) && !exp.storageContract) {
+                        earlyFileErrors.push(
+                          `[MISSING_PERSISTENCE_CONTRACT] Entidad de persistencia concreta "${exp.name}" en "${fData.path}" debe declarar storageContract ({ storeKeyOrTable, primaryKey, emptyStateBehavior }).`,
+                        )
+                      }
                     }
                   }
 
@@ -2144,6 +2535,9 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
           if (!parsedFix.ok) {
             return { ok: false, errors: parsedFix.errors }
           }
+          // Rescatar inmediatamente en borrador los parches cuyas rutas sí existen en el contrato base,
+          // para que si falla algún targetFile inválido no se pierda el trabajo válido.
+          seedStagedFixDraftFromFixSpec(parsedFix.data)
           const baseCheck = validateFixSpecAgainstBaseSpec({
             fixSpec: parsedFix.data,
             baseSpec: existingLoadedSpec?.specJson,
@@ -2256,8 +2650,27 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
     }
 
     if (isPhase5Remediation) {
-      const fixCalls = llmDesign.toolCalls.filter((tc) => tc.name === SUBMIT_FIX_SPEC_TOOL_NAME)
-      const rawCandidate = fixCalls.length > 0 ? fixCalls[fixCalls.length - 1].args : llmDesign.content
+      const fixCalls = llmDesign.toolCalls.filter(
+        (tc) =>
+          tc.name === SUBMIT_FIX_SPEC_TOOL_NAME ||
+          tc.name === FINALIZE_FIX_SPEC_TOOL_NAME,
+      )
+      const upsertFixCallsCount = llmDesign.toolCalls.filter(
+        (tc) => tc.name === UPSERT_FIX_FILE_PATCH_TOOL_NAME,
+      ).length
+      const usedIncrementalFixDraft =
+        Boolean(incrementalFinalizedFixSpec) ||
+        (stagedFixDraft.patchesByPath.size > 0 &&
+          (upsertFixCallsCount > 0 ||
+            fixCalls.some((tc) => tc.name === FINALIZE_FIX_SPEC_TOOL_NAME) ||
+            fixCalls.length === 0))
+      const rawCandidate = incrementalFinalizedFixSpec
+        ? incrementalFinalizedFixSpec
+        : usedIncrementalFixDraft
+          ? buildStagedFixDraftCandidateObject()
+          : fixCalls.length > 0
+            ? fixCalls[fixCalls.length - 1].args
+            : llmDesign.content
       const parsedFix = parseComponentFixSpec(rawCandidate, {
         componentId: compId,
         projectId: ownerProject?.projectId || comp.projectId || 'default',
@@ -2265,6 +2678,9 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         cycleNumber: phase5Plan?.cycleNumber ?? 1,
         baseSpecPath: specFilePath,
       })
+      if (parsedFix.ok) {
+        seedStagedFixDraftFromFixSpec(parsedFix.data)
+      }
       const baseCheck = parsedFix.ok
         ? validateFixSpecAgainstBaseSpec({
             fixSpec: parsedFix.data,
@@ -2296,7 +2712,7 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
             name: tc.name,
             argsChars: JSON.stringify(tc.args || {}).length,
           })),
-          submitCallsCount: fixCalls.length,
+          submitCallsCount: fixCalls.length + upsertFixCallsCount,
           rawSubmitCandidate: rawCandidate,
         },
         validation: {
@@ -2315,6 +2731,39 @@ Entrega el contrato técnico JSON completo y verificable (sin código fuente ni 
         break
       }
       lastValidationErrors = !parsedFix.ok ? parsedFix.errors : baseCheck.errors
+
+      const fixAffectedFilesCount = new Set(
+        lastValidationErrors
+          .map((e) => {
+            const m = e.match(/"([^"]+\.[a-zA-Z0-9]+)"/)
+            return m?.[1]?.toLowerCase() || ''
+          })
+          .filter(Boolean),
+      ).size
+      if (
+        attempt === effectiveMaxAttemptIndex &&
+        shouldGrantPhase21ConvergenceBonus({
+          isPhase5Remediation: true,
+          bonusAlreadyUsed: convergenceBonusUsed,
+          prevBlockingErrorCount,
+          currentBlockingErrorCount: lastValidationErrors.length,
+          currentAffectedFilesCount: fixAffectedFilesCount,
+          hasUncoveredPhase1Features: false,
+          hasZodValidSpec: parsedFix.ok,
+        })
+      ) {
+        convergenceBonusUsed = true
+        effectiveMaxAttemptIndex += MAX_PHASE21_CONVERGENCE_BONUS_ATTEMPTS
+        trace('phase2.design.convergence_bonus_granted', {
+          componentId: compId,
+          mode: 'phase5_remediation',
+          attempt: attempt + 1,
+          newMaxAttempts: effectiveMaxAttemptIndex + 1,
+          remainingErrors: lastValidationErrors.length,
+          affectedFilesCount: fixAffectedFilesCount,
+        })
+      }
+      prevBlockingErrorCount = lastValidationErrors.length
     } else {
       const specCalls = llmDesign.toolCalls.filter(
         (tc) =>
@@ -2895,11 +3344,14 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
 
   // En coordinación de remediación (Fase 5): sanear/enriquecer `preservedContracts[]` de cada
   // `fixSpec` contra su `.spec.json` base y consumidores reales del grafo, y proyectar los parches
-  // estructurales (`updatedExports`/`updatedImports`/`addedTestCases`) antes de validar Nivel 2.
+  // estructurales (`updatedExports`/`updatedImports`/`addedTestCases`) solo EN MEMORIA hasta que
+  // Fase 2.2 apruebe con 0 errores (evitando sobrescribir/acumular proyecciones fallidas en disco).
+  const remediationBaseSpecsByComponent: Record<string, ComponentTechnicalSpec> = {}
   if (isRemediationCoordination) {
     for (const [cid, loadedFix] of Object.entries(fixSpecsByComponent)) {
       const baseSpec = specsByComponent[cid]
       if (!baseSpec) continue
+      remediationBaseSpecsByComponent[cid] = baseSpec
       const { fixSpec: sanitizedFix, sanitizationNotes } =
         sanitizeAndEnrichFixSpecPreservedContracts({
           fixSpec: loadedFix,
@@ -2949,6 +3401,7 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     ...relocateRes.correctedComponentIds,
   ])
   for (const cid of specsToPersistIds) {
+    if (isRemediationCoordination && Boolean(remediationBaseSpecsByComponent[cid])) continue
     const targetSpecPath = specPathByComponent[cid]
     if (targetSpecPath && specsByComponent[cid] && pendingComps.some((c) => c.id === cid)) {
       try {
@@ -3013,6 +3466,7 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     if (reconcilerRes.modifiedComponentIds.length > 0) {
       for (const mid of reconcilerRes.modifiedComponentIds) {
         specsByComponent[mid] = reconcilerRes.updatedSpecsByComponent[mid]
+        if (isRemediationCoordination && Boolean(remediationBaseSpecsByComponent[mid])) continue
         const targetSpecPath =
           specPathByComponent[mid] ||
           (graph[mid] ? resolveComponentSpecFilePath(graph[mid], state) : undefined)
@@ -3212,11 +3666,25 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
 
   for (const comp of pendingComps) {
     const specPath = specPathByComponent[comp.id] || resolveComponentSpecFilePath(comp, state)
-    const specJson = specsByComponent[comp.id]
+    const specJson =
+      isRemediationCoordination && !passedDeterministicGate && remediationBaseSpecsByComponent[comp.id]
+        ? remediationBaseSpecsByComponent[comp.id]
+        : specsByComponent[comp.id]
     const prevArt = nextArtifacts[comp.id]
     const projectedMd = specJson
       ? renderComponentSpecToMarkdown(specJson, specPath)
       : (await readWorkspaceFileSafe(specPath)) || prevArt?.specMarkdown || ''
+
+    // Solo persistir el `.spec.json` proyectado de remediación cuando Fase 2.2 aprobó con 0 errores
+    if (isRemediationCoordination && passedDeterministicGate && specJson && remediationBaseSpecsByComponent[comp.id]) {
+      try {
+        await writeWorkspaceFileDirect(specPath, JSON.stringify(specJson, null, 2))
+      } catch (persistApprovedErr) {
+        trace(
+          `[SDLCGraph] Aviso persistiendo contrato proyectado aprobado (${specPath}): ${persistApprovedErr}`,
+        )
+      }
+    }
 
     nextArtifacts[comp.id] = {
       ...(prevArt || {

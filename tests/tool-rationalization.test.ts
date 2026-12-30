@@ -52,7 +52,7 @@ async function runToolRationalizationTests(): Promise<void> {
   // 1. Catálogo maestro SDLC purgado y 100% categorizado
   const masterSpecs = getAllMasterToolSpecs()
   const masterNames = Array.from(masterSpecs.keys()).sort()
-  assert.equal(masterNames.length, 21, `Se esperaban 21 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
+  assert.equal(masterNames.length, 23, `Se esperaban 23 tools nativas activas en el catálogo SDLC, encontradas ${masterNames.length}: ${masterNames.join(', ')}`)
 
   for (const name of masterNames) {
     assert.ok(

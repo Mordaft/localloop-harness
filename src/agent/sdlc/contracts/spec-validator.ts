@@ -29,6 +29,7 @@ import {
   type SpecFunctionBehavior,
   type SpecMethod,
   type SpecSharedConvention,
+  type SpecTestCase,
 } from './technical-spec-schema'
 
 export interface ComponentSpecValidationContext {
@@ -1012,6 +1013,35 @@ export function measureSourceFileSpecOversize(
   return { oversized: specBytes > maxBytes, specBytes, maxBytes }
 }
 
+/**
+ * Determina de forma 100 % agnóstica si un export con `dataRole === "persistence_entity"` es una
+ * entidad de persistencia concreta que debe declarar `storageContract` (`storeKeyOrTable`,
+ * `primaryKey`, `emptyStateBehavior`), excluyendo uniones/aliases/callbacks (`kind: "type"`),
+ * marcadores (`isMarker`) e interfaces/clases base abstractas extendidas por entidades hijas
+ * del mismo fichero.
+ */
+export function requiresPersistenceStorageContract(
+  exp: SpecExport,
+  siblingExports: SpecExport[] = [],
+): boolean {
+  if (exp.dataRole !== 'persistence_entity') return false
+  if (!COMPOUND_EXPORT_KINDS.has(exp.kind)) return false
+  if (exp.isMarker) return false
+  if (!exp.fields || exp.fields.length === 0) return false
+  if (/\babstract\s+class\b/i.test(exp.signature || '')) return false
+  const escaped = exp.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const childExtendsRe = new RegExp(`\\bextends\\s+${escaped}\\b`)
+  const isBaseForConcreteSibling = siblingExports.some(
+    (other) =>
+      other.name !== exp.name &&
+      other.dataRole === 'persistence_entity' &&
+      COMPOUND_EXPORT_KINDS.has(other.kind) &&
+      childExtendsRe.test(other.signature || ''),
+  )
+  if (isBaseForConcreteSibling) return false
+  return true
+}
+
 export function validateComponentSpecLevel1(
   spec: ComponentTechnicalSpec,
   ctx: ComponentSpecValidationContext = {},
@@ -1226,14 +1256,14 @@ export function validateComponentSpecLevel1(
         if (!knownSymbolNamesLower.has(baseName) && !STANDARD_BUILTIN_TYPE_NAMES.has(baseName)) {
           pushIssue({
             code: 'UNDECLARED_USED_DATA_ENTITY',
-            severity: 'WARNING',
+            severity: 'ERROR',
             componentId: spec.componentId,
             filePath,
             symbolName,
-            message: `${ownerLabel} en "${filePath}" referencia la entidad "${ue.entityName}" (rol="${ue.role}") en usedDataEntities[], pero no figura en los exports locales ni en imports[] del fichero.`,
-            expected: 'Entidad exportada en el componente, importada en imports[] o tipo estándar',
+            message: `${ownerLabel} en "${filePath}" referencia la entidad "${ue.entityName}" (rol="${ue.role}") en usedDataEntities[], pero no figura en exports[], imports[], businessConstants[] ni sharedConventions[] del fichero.`,
+            expected: 'Entidad exportada en el componente, importada en imports[], declarada en businessConstants[]/sharedConventions[] o tipo estándar',
             actual: ue.entityName,
-            expectedImpact: 'Posible tipo fantasma o import faltante para el sub-agente de codificación.',
+            expectedImpact: 'Tipo/constante fantasma o import faltante para el sub-agente de codificación.',
           })
         }
       }
@@ -1243,6 +1273,12 @@ export function validateComponentSpecLevel1(
     const knownComponentExportsLower = new Set<string>()
     for (const f of spec.files) {
       for (const e of f.exports) knownComponentExportsLower.add(e.name.trim().toLowerCase())
+      for (const bc of f.businessConstants || []) {
+        if (bc.name?.trim()) knownComponentExportsLower.add(bc.name.trim().toLowerCase())
+      }
+    }
+    for (const sc of spec.summary.sharedConventions || []) {
+      if (sc.name?.trim()) knownComponentExportsLower.add(sc.name.trim().toLowerCase())
     }
 
     const fileKnownSymbolsLower = new Set<string>(knownComponentExportsLower)
@@ -1300,17 +1336,17 @@ export function validateComponentSpecLevel1(
           })
         }
 
-        if (exp.dataRole === 'persistence_entity' && !exp.storageContract) {
+        if (requiresPersistenceStorageContract(exp, file.exports) && !exp.storageContract) {
           pushIssue({
             code: 'MISSING_PERSISTENCE_CONTRACT',
-            severity: 'WARNING',
+            severity: 'ERROR',
             componentId: spec.componentId,
             filePath: file.path,
             symbolName: exp.name,
-            message: `La entidad de persistencia "${exp.name}" en "${file.path}" no declara storageContract (storeKeyOrTable, primaryKey, emptyStateBehavior).`,
+            message: `La entidad de persistencia concreta "${exp.name}" en "${file.path}" debe declarar storageContract (storeKeyOrTable, primaryKey, emptyStateBehavior).`,
             expected: 'storageContract con clave/tabla, PK y comportamiento ante estado vacío',
             actual: 'ausente',
-            expectedImpact: 'El sub-agente podría inventar nombres de tablas/claves o manejar mal el arranque en vacío.',
+            expectedImpact: 'Sin storageContract explícito, el sub-agente de persistencia/tests puede inventar nombres de tablas, claves primarias o estados vacíos incompatibles.',
           })
         }
       }
@@ -3385,12 +3421,158 @@ export function validateFixSpecAgainstBaseSpec(params: {
   return { ok: errors.length === 0, errors }
 }
 
+function mergeSpecExportConservatively(
+  existing: SpecExport,
+  upd: SpecExport,
+): SpecExport {
+  const merged: SpecExport = {
+    ...structuredClone(existing),
+    ...structuredClone(upd),
+  }
+
+  // Preservar metadatos semánticos del contrato base si el parche diferencial los omitió
+  if (!upd.dataRole && existing.dataRole) merged.dataRole = existing.dataRole
+  if (!upd.description?.trim() && existing.description) merged.description = existing.description
+  if (upd.isMarker === undefined && existing.isMarker !== undefined) merged.isMarker = existing.isMarker
+  if (!upd.storageContract && existing.storageContract) {
+    merged.storageContract = structuredClone(existing.storageContract)
+  }
+  if (!upd.stateLifecycle && existing.stateLifecycle) {
+    merged.stateLifecycle = structuredClone(existing.stateLifecycle)
+  }
+
+  // Fusión conservadora de `fields[]` por nombre (nunca borrar campos existentes por omisión)
+  if ((existing.fields && existing.fields.length > 0) || (upd.fields && upd.fields.length > 0)) {
+    const nextFields = structuredClone(existing.fields || [])
+    for (const f of upd.fields || []) {
+      const fIdx = nextFields.findIndex((ef) => ef.name === f.name)
+      if (fIdx >= 0) {
+        nextFields[fIdx] = { ...nextFields[fIdx], ...structuredClone(f) }
+      } else {
+        nextFields.push(structuredClone(f))
+      }
+    }
+    merged.fields = nextFields
+  }
+
+  // Fusión conservadora de `methods[]` por nombre (nunca amputar métodos existentes en interfaces/clases)
+  if ((existing.methods && existing.methods.length > 0) || (upd.methods && upd.methods.length > 0)) {
+    const nextMethods = structuredClone(existing.methods || [])
+    for (const m of upd.methods || []) {
+      const mIdx = nextMethods.findIndex((em) => em.name === m.name)
+      if (mIdx >= 0) {
+        const prevM = nextMethods[mIdx]
+        nextMethods[mIdx] = {
+          ...prevM,
+          ...structuredClone(m),
+          implementsFeatures:
+            m.implementsFeatures && m.implementsFeatures.length > 0
+              ? [...m.implementsFeatures]
+              : prevM.implementsFeatures,
+          behaviorSteps:
+            m.behaviorSteps && m.behaviorSteps.length > 0 ? [...m.behaviorSteps] : prevM.behaviorSteps,
+          usedDataEntities:
+            m.usedDataEntities && m.usedDataEntities.length > 0
+              ? structuredClone(m.usedDataEntities)
+              : prevM.usedDataEntities,
+          validations:
+            m.validations && m.validations.length > 0 ? [...m.validations] : prevM.validations,
+          failureModes:
+            m.failureModes && m.failureModes.length > 0
+              ? structuredClone(m.failureModes)
+              : prevM.failureModes,
+          sideEffects:
+            m.sideEffects && m.sideEffects.length > 0 ? [...m.sideEffects] : prevM.sideEffects,
+          mappingRules:
+            m.mappingRules && m.mappingRules.length > 0 ? [...m.mappingRules] : prevM.mappingRules,
+          collaboratorCalls:
+            m.collaboratorCalls && m.collaboratorCalls.length > 0
+              ? structuredClone(m.collaboratorCalls)
+              : prevM.collaboratorCalls,
+        }
+      } else {
+        nextMethods.push(structuredClone(m))
+      }
+    }
+    merged.methods = nextMethods
+  }
+
+  // Fusión conservadora de `allowedValues[]` (unión ordenada; nunca vaciar el catálogo de códigos)
+  if (
+    (existing.allowedValues && existing.allowedValues.length > 0) ||
+    (upd.allowedValues && upd.allowedValues.length > 0)
+  ) {
+    merged.allowedValues = Array.from(
+      new Set([...(existing.allowedValues || []), ...(upd.allowedValues || [])]),
+    )
+  }
+
+  // Fusión conservadora de `implementsContracts[]`
+  if (
+    (existing.implementsContracts && existing.implementsContracts.length > 0) ||
+    (upd.implementsContracts && upd.implementsContracts.length > 0)
+  ) {
+    merged.implementsContracts = Array.from(
+      new Set([...(existing.implementsContracts || []), ...(upd.implementsContracts || [])]),
+    )
+  }
+
+  // Fusión conservadora de `functionBehavior`
+  if (existing.functionBehavior && upd.functionBehavior) {
+    const prevFb = existing.functionBehavior
+    const nextFb = upd.functionBehavior
+    merged.functionBehavior = {
+      ...structuredClone(prevFb),
+      ...structuredClone(nextFb),
+      implementsFeatures:
+        nextFb.implementsFeatures && nextFb.implementsFeatures.length > 0
+          ? [...nextFb.implementsFeatures]
+          : prevFb.implementsFeatures,
+      behaviorSteps:
+        nextFb.behaviorSteps && nextFb.behaviorSteps.length > 0
+          ? [...nextFb.behaviorSteps]
+          : prevFb.behaviorSteps,
+      usedDataEntities:
+        nextFb.usedDataEntities && nextFb.usedDataEntities.length > 0
+          ? structuredClone(nextFb.usedDataEntities)
+          : prevFb.usedDataEntities,
+      validations:
+        nextFb.validations && nextFb.validations.length > 0
+          ? [...nextFb.validations]
+          : prevFb.validations,
+      failureModes:
+        nextFb.failureModes && nextFb.failureModes.length > 0
+          ? structuredClone(nextFb.failureModes)
+          : prevFb.failureModes,
+      sideEffects:
+        nextFb.sideEffects && nextFb.sideEffects.length > 0
+          ? [...nextFb.sideEffects]
+          : prevFb.sideEffects,
+      mappingRules:
+        nextFb.mappingRules && nextFb.mappingRules.length > 0
+          ? [...nextFb.mappingRules]
+          : prevFb.mappingRules,
+      collaboratorCalls:
+        nextFb.collaboratorCalls && nextFb.collaboratorCalls.length > 0
+          ? structuredClone(nextFb.collaboratorCalls)
+          : prevFb.collaboratorCalls,
+    }
+  } else if (!upd.functionBehavior && existing.functionBehavior) {
+    merged.functionBehavior = structuredClone(existing.functionBehavior)
+  }
+
+  return merged
+}
+
 /**
- * Aplica de forma determinista y conservadora los parches estructurales de un `ComponentFixSpec`
+ * Proyecta de forma estrictamente conservadora los parches estructurales de un `ComponentFixSpec`
  * (`updatedExports`, `updatedImports`, `addedTestCases`) sobre una copia del `ComponentTechnicalSpec`
- * base. Conserva todos los exports/imports/tests no mencionados en el parche para respetar
- * `preservedContracts` y asegurar que tanto el fichero parcheado como sus hermanos y consumidores
- * vean el contrato actualizado (sin contradicciones entre `exportsToDefine` y `fixContext`).
+ * base (100 % agnóstico a tecnología):
+ * - Fusiona `updatedExports` preservando `methods[]`, `fields[]`, `allowedValues[]`,
+ *   `implementsContracts[]` y `functionBehavior` previos (sin borrados accidentales por omisión).
+ * - Fusiona `updatedImports` conservando símbolos previos del mismo módulo y sincroniza `dependsOnFiles[]`.
+ * - Enruta `addedTestCases` siempre al fichero `test` (`pairedTestPath` / `sutPath`) y nunca infla
+ *   ficheros `source` con casos de prueba.
  */
 export function applyFixSpecPatchesToComponentSpec(
   baseSpec: ComponentTechnicalSpec,
@@ -3405,6 +3587,42 @@ export function applyFixSpecPatchesToComponentSpec(
     fileByKey.set(normKey(f.path), f)
   }
 
+  const findPairedTestFile = (targetFile: SpecFileContract): SpecFileContract | undefined => {
+    if (targetFile.kind === 'test') return targetFile
+    if (targetFile.pairedTestPath) {
+      const direct = fileByKey.get(normKey(targetFile.pairedTestPath))
+      if (direct && direct.kind === 'test') return direct
+    }
+    const targetKey = normKey(targetFile.path)
+    return patched.files.find(
+      (sf) => sf.kind === 'test' && sf.sutPath && normKey(sf.sutPath) === targetKey,
+    )
+  }
+
+  const mergeTestCasesIntoFile = (destTestFile: SpecFileContract, cases: SpecTestCase[]): void => {
+    const existingTests = [...(destTestFile.testCases || [])]
+    const seenIds = new Set(existingTests.map((tc) => tc.id.trim().toLowerCase()))
+    for (const tc of cases) {
+      const idKey = tc.id.trim().toLowerCase()
+      const idx = existingTests.findIndex((e) => e.id.trim().toLowerCase() === idKey)
+      if (idx >= 0) {
+        existingTests[idx] = structuredClone(tc)
+      } else if (!seenIds.has(idKey)) {
+        seenIds.add(idKey)
+        existingTests.push(structuredClone(tc))
+      }
+    }
+    destTestFile.testCases = existingTests
+  }
+
+  // Saneamiento idempotente: si algún fichero no-`test` arrastraba `testCases` de proyecciones
+  // previas, retirarlos de `source`/`types`/`barrel` para no inflar su tamaño artificialmente.
+  for (const f of patched.files) {
+    if (f.kind !== 'test' && Array.isArray(f.testCases) && f.testCases.length > 0) {
+      delete f.testCases
+    }
+  }
+
   for (const patch of fixSpec.filePatches) {
     const targetFile = fileByKey.get(normKey(patch.filePath))
     if (!targetFile) continue
@@ -3414,7 +3632,7 @@ export function applyFixSpecPatchesToComponentSpec(
       for (const upd of patch.updatedExports) {
         const idx = nextExports.findIndex((e) => e.name === upd.name)
         if (idx >= 0) {
-          nextExports[idx] = structuredClone(upd)
+          nextExports[idx] = mergeSpecExportConservatively(nextExports[idx], upd)
         } else {
           nextExports.push(structuredClone(upd))
         }
@@ -3424,32 +3642,47 @@ export function applyFixSpecPatchesToComponentSpec(
 
     if (Array.isArray(patch.updatedImports) && patch.updatedImports.length > 0) {
       const nextImports = [...targetFile.imports]
+      const depKeys = new Set((targetFile.dependsOnFiles || []).map((d) => normKey(d)))
       for (const updImp of patch.updatedImports) {
         const impKey = `${updImp.sourceType}::${normKey(updImp.from)}`
         const idx = nextImports.findIndex((i) => `${i.sourceType}::${normKey(i.from)}` === impKey)
         if (idx >= 0) {
-          nextImports[idx] = structuredClone(updImp)
+          const prevImp = nextImports[idx]
+          const mergedSymbols = structuredClone(prevImp.symbols || [])
+          for (const sym of updImp.symbols || []) {
+            const sIdx = mergedSymbols.findIndex((es) => es.name === sym.name)
+            if (sIdx >= 0) {
+              mergedSymbols[sIdx] = { ...mergedSymbols[sIdx], ...structuredClone(sym) }
+            } else {
+              mergedSymbols.push(structuredClone(sym))
+            }
+          }
+          nextImports[idx] = {
+            ...prevImp,
+            ...structuredClone(updImp),
+            ownerComponentId: updImp.ownerComponentId || prevImp.ownerComponentId,
+            symbols: mergedSymbols,
+          }
         } else {
           nextImports.push(structuredClone(updImp))
+        }
+
+        if (updImp.sourceType === 'internal_file' && updImp.from.trim()) {
+          const fromKey = normKey(updImp.from)
+          if (fromKey && fromKey !== normKey(targetFile.path) && !depKeys.has(fromKey)) {
+            depKeys.add(fromKey)
+            targetFile.dependsOnFiles = [...(targetFile.dependsOnFiles || []), updImp.from]
+          }
         }
       }
       targetFile.imports = nextImports
     }
 
     if (Array.isArray(patch.addedTestCases) && patch.addedTestCases.length > 0) {
-      const existingTests = [...(targetFile.testCases || [])]
-      const seenIds = new Set(existingTests.map((tc) => tc.id.trim().toLowerCase()))
-      for (const tc of patch.addedTestCases) {
-        const idKey = tc.id.trim().toLowerCase()
-        const idx = existingTests.findIndex((e) => e.id.trim().toLowerCase() === idKey)
-        if (idx >= 0) {
-          existingTests[idx] = structuredClone(tc)
-        } else if (!seenIds.has(idKey)) {
-          seenIds.add(idKey)
-          existingTests.push(structuredClone(tc))
-        }
+      const destTestFile = findPairedTestFile(targetFile)
+      if (destTestFile) {
+        mergeTestCasesIntoFile(destTestFile, patch.addedTestCases)
       }
-      targetFile.testCases = existingTests
     }
   }
 
@@ -3580,7 +3813,13 @@ export function compilePartialFileSpecJson(params: {
   }
 
   const consumedContracts: ResolvedConsumedContract[] = []
-  const externalImports = file.imports.filter((i) => i.sourceType !== 'internal_file')
+  // Separar estrictamente `sourceType: "builtin"` (APIs/globales nativos del runtime, ej. globals
+  // del navegador/VM/lenguaje que NO son paquetes importables) de `externalImports` (`external_package`
+  // y `stdlib`), evitando que el sub-agente emita `import ... from '<builtin>'` inexistentes.
+  const externalImports = file.imports.filter(
+    (i) => i.sourceType === 'external_package' || i.sourceType === 'stdlib',
+  )
+  const builtinRuntimeRefs = file.imports.filter((i) => i.sourceType === 'builtin')
 
   const typeExportsByName = new Map<string, SpecExport>()
   for (const entry of fileExportsMap.values()) {
@@ -3818,6 +4057,15 @@ export function compilePartialFileSpecJson(params: {
     file.kind === 'barrel'
       ? [...(file.constraints || [])]
       : [...(file.constraints || []), ...(spec.summary.invariants || [])]
+
+  for (const bImp of builtinRuntimeRefs) {
+    const syms = bImp.symbols
+      .map((s) => (s.alias ? `${s.name} as ${s.alias}` : s.name))
+      .join(', ')
+    partialConstraints.push(
+      `API/símbolos nativos del entorno de ejecución (${bImp.from}: ${syms}): úsalos como globales/APIs nativos del runtime sin emitir una sentencia import de paquete externo inexistente desde "${bImp.from}".`,
+    )
+  }
 
   // Propagar determinísticamente las convenciones compartidas del componente y de sus proveedores directos
   // (prefijos de IDs/variables, unidades canónicas, catálogos cerrados) a todos los ficheros no-barrel.

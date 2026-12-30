@@ -19,6 +19,8 @@ export const SUBMIT_FIX_SPEC_TOOL_NAME = 'submit_fix_spec'
 export const PATCH_COMPONENT_SPEC_TOOL_NAME = 'patch_component_spec'
 export const UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME = 'upsert_component_file_spec'
 export const FINALIZE_COMPONENT_SPEC_TOOL_NAME = 'finalize_component_spec'
+export const UPSERT_FIX_FILE_PATCH_TOOL_NAME = 'upsert_fix_file_patch'
+export const FINALIZE_FIX_SPEC_TOOL_NAME = 'finalize_fix_spec'
 
 export const SPEC_SCHEMA_VERSION = '2.0' as const
 
@@ -918,8 +920,95 @@ export function autoCompleteRedundantSpecFields(
   )
   const DATA_ROLE_KINDS = new Set<SpecExportKind>(['interface', 'type', 'class', 'struct', 'record', 'enum'])
 
+  // 0. Índice de símbolos de error del propio componente (`dataRole === 'error_type'` o clase/struct/tipo *Error/*Exception/*Fault)
+  //    para auto-enlazar `imports[]` + `dependsOnFiles[]` cuando otro fichero los referencia en `failureModes[]`
+  //    (evita el Catch-22 en Fase 2.3 donde el fichero debe lanzar `StorageError` sin tener `./storage-errors.ts` en dependencias).
+  const localErrorSymbols = new Map<string, { filePath: string; fileKey: string; kind: SpecExportKind; name: string }>()
+  for (const f of cloned.files) {
+    if (f.kind === 'test' || f.kind === 'barrel' || f.kind === 'asset') continue
+    const fKey = normalizePosixDir(f.path).toLowerCase()
+    for (const exp of f.exports) {
+      const isErrorSymbol =
+        exp.dataRole === 'error_type' ||
+        ((exp.kind === 'class' || exp.kind === 'struct' || exp.kind === 'record' || exp.kind === 'type' || exp.kind === 'interface') &&
+          /(?:Error|Exception|Fault)$/.test(exp.name))
+      if (isErrorSymbol && !localErrorSymbols.has(exp.name)) {
+        localErrorSymbols.set(exp.name, { filePath: f.path, fileKey: fKey, kind: exp.kind, name: exp.name })
+      }
+    }
+  }
+
   for (const file of cloned.files) {
+    const fileKeyLower = normalizePosixDir(file.path).toLowerCase()
     const existingDepsLower = new Set(file.dependsOnFiles.map((d) => normalizePosixDir(d).toLowerCase()))
+
+    // 0b. Auto-enlazar símbolos de error del propio componente referenciados en `failureModes[]`
+    if (file.kind !== 'test' && file.kind !== 'barrel' && file.kind !== 'asset' && localErrorSymbols.size > 0) {
+      const failureTexts: string[] = []
+      for (const exp of file.exports) {
+        for (const fm of exp.functionBehavior?.failureModes || []) {
+          if (fm.errorTypeOrCode) failureTexts.push(fm.errorTypeOrCode)
+        }
+        for (const m of exp.methods || []) {
+          for (const fm of m.failureModes || []) {
+            if (fm.errorTypeOrCode) failureTexts.push(fm.errorTypeOrCode)
+          }
+        }
+      }
+      if (failureTexts.length > 0) {
+        const joinedFailures = failureTexts.join('\n')
+        const localExportNames = new Set(file.exports.map((e) => e.name))
+        for (const errSym of localErrorSymbols.values()) {
+          if (errSym.fileKey === fileKeyLower) continue
+          if (localExportNames.has(errSym.name)) continue
+          const escaped = errSym.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          if (!new RegExp(`\\b${escaped}\\b`).test(joinedFailures)) continue
+
+          // Evitar introducir un ciclo directo si el fichero de error ya depende de este fichero
+          const errOwnerFile = fileByKey.get(errSym.fileKey)
+          const wouldCycle =
+            Boolean(
+              errOwnerFile?.dependsOnFiles.some((d) => normalizePosixDir(d).toLowerCase() === fileKeyLower) ||
+                errOwnerFile?.imports.some(
+                  (i) => i.sourceType === 'internal_file' && normalizePosixDir(i.from).toLowerCase() === fileKeyLower,
+                ),
+            )
+          if (wouldCycle) continue
+
+          const isTypeOnly = errSym.kind === 'interface' || errSym.kind === 'type'
+          const existingImp = file.imports.find(
+            (i) =>
+              i.sourceType === 'internal_file' &&
+              normalizePosixDir(i.from).toLowerCase() === errSym.fileKey,
+          )
+          if (existingImp) {
+            if (!existingImp.symbols.some((s) => s.name === errSym.name)) {
+              existingImp.symbols.push({ name: errSym.name, typeOnly: isTypeOnly })
+              autoCompletions.push(
+                `imports.error_type: añadido "${errSym.name}" desde "${errSym.filePath}" en "${file.path}" (usado en failureModes[])`,
+              )
+            }
+          } else {
+            file.imports.push({
+              from: errSym.filePath,
+              sourceType: 'internal_file',
+              ownerComponentId: cloned.componentId,
+              symbols: [{ name: errSym.name, typeOnly: isTypeOnly }],
+            })
+            autoCompletions.push(
+              `imports.error_type: enlazado "${errSym.filePath}" (${errSym.name}) en "${file.path}" (usado en failureModes[])`,
+            )
+          }
+          if (!existingDepsLower.has(errSym.fileKey)) {
+            file.dependsOnFiles.push(errSym.filePath)
+            existingDepsLower.add(errSym.fileKey)
+            autoCompletions.push(
+              `dependsOnFiles: añadido "${errSym.filePath}" en "${file.path}" por error_type "${errSym.name}" en failureModes[]`,
+            )
+          }
+        }
+      }
+    }
 
     // 1. Derivar `dependsOnFiles[]` desde `imports[]` internos
     for (const imp of file.imports) {
@@ -1247,36 +1336,12 @@ export function parseComponentFixSpec(
     typeof merged.projectRootDir === 'string'
       ? normalizePosixDir(merged.projectRootDir.trim()) || '.'
       : ''
-  const emptyLookup = new Map<string, { path: string; isBarrel: boolean; isTest: boolean }>()
 
   if (Array.isArray(merged.targetFiles)) {
     merged.targetFiles = merged.targetFiles.map((f) => normalizePathField(f)).filter(Boolean)
   }
   if (Array.isArray(merged.filePatches)) {
-    merged.filePatches = merged.filePatches.map((fp) => {
-      if (!fp || typeof fp !== 'object') return fp
-      const p = { ...(fp as Record<string, unknown>) }
-      const patchFilePath = typeof p.filePath === 'string' ? normalizePathField(p.filePath) : ''
-      if (typeof p.filePath === 'string') p.filePath = patchFilePath
-      if (Array.isArray(p.updatedImports)) {
-        p.updatedImports = p.updatedImports.map((imp) => {
-          if (!imp || typeof imp !== 'object') return imp
-          const impObj = { ...(imp as Record<string, unknown>) }
-          const isInternal =
-            impObj.sourceType === undefined || impObj.sourceType === 'internal_file'
-          if (isInternal && typeof impObj.from === 'string') {
-            impObj.from = canonicalizeInternalRef({
-              rawRef: impObj.from,
-              fromFilePath: patchFilePath,
-              projectRootDir: fixProjectRootDir,
-              localFileLookup: emptyLookup,
-            })
-          }
-          return impObj
-        })
-      }
-      return p
-    })
+    merged.filePatches = flattenAndNormalizeFixFilePatches(merged.filePatches, fixProjectRootDir)
   }
   if (Array.isArray(merged.preservedContracts)) {
     merged.preservedContracts = merged.preservedContracts.map((pc) => {
@@ -1292,6 +1357,265 @@ export function parseComponentFixSpec(
     return { ok: false, errors: formatZodIssues(parsed.error.issues) }
   }
   return { ok: true, data: parsed.data }
+}
+
+function looksLikeMisplacedFixPatchObject(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const o = raw as Record<string, unknown>
+  if (typeof o.filePath !== 'string' || !o.filePath.trim()) return false
+  if (typeof o.signature === 'string') return false
+  return (
+    Array.isArray(o.defects) ||
+    Array.isArray(o.changesRequired) ||
+    Array.isArray(o.updatedExports) ||
+    Array.isArray(o.updatedImports)
+  )
+}
+
+function normalizeFixCollaboratorCall(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const c = { ...(raw as Record<string, unknown>) }
+  if (typeof c.target !== 'string' || !c.target.trim()) {
+    const altTarget = c.callee ?? c.symbol ?? c.method ?? c.name ?? c.collaborator
+    if (typeof altTarget === 'string' && altTarget.trim()) c.target = altTarget.trim()
+  }
+  if (typeof c.when !== 'string' || !c.when.trim()) {
+    const altWhen = c.purpose ?? c.condition ?? c.reason ?? c.context ?? c.trigger ?? c.usage
+    c.when =
+      typeof altWhen === 'string' && altWhen.trim()
+        ? altWhen.trim()
+        : 'Durante la ejecución nominal de la operación.'
+  }
+  return c
+}
+
+function normalizeFixBehaviorBlock(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const b = { ...(raw as Record<string, unknown>) }
+  if (Array.isArray(b.collaboratorCalls)) {
+    b.collaboratorCalls = b.collaboratorCalls.map(normalizeFixCollaboratorCall)
+  }
+  return b
+}
+
+function normalizeFixExport(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const e = { ...(raw as Record<string, unknown>) }
+  if (e.functionBehavior) e.functionBehavior = normalizeFixBehaviorBlock(e.functionBehavior)
+  if (Array.isArray(e.methods)) {
+    e.methods = e.methods.map(normalizeFixBehaviorBlock)
+  }
+  return e
+}
+
+function normalizeFixTestCase(raw: unknown, idx: number): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const tc = { ...(raw as Record<string, unknown>) }
+  if (typeof tc.id !== 'string' || !tc.id.trim()) {
+    const altId = tc.testId ?? tc.caseId ?? tc.name
+    tc.id = typeof altId === 'string' && altId.trim() ? altId.trim() : `FIX-TC-${idx + 1}`
+  }
+  if (typeof tc.targetSymbol !== 'string' || !tc.targetSymbol.trim()) {
+    const altSym = tc.symbol ?? tc.target ?? tc.sut ?? tc.functionName ?? tc.method
+    if (typeof altSym === 'string' && altSym.trim()) tc.targetSymbol = altSym.trim()
+  }
+  if (typeof tc.scenario !== 'string' || tc.scenario.trim().length < 3) {
+    const altScen = tc.description ?? tc.given ?? tc.title ?? tc.when ?? tc.case
+    if (typeof altScen === 'string' && altScen.trim().length >= 3) tc.scenario = altScen.trim()
+  }
+  if (typeof tc.expectedOutcome !== 'string' || tc.expectedOutcome.trim().length < 3) {
+    const altExp = tc.expected ?? tc.expectedResult ?? tc.then ?? tc.assertion ?? tc.outcome
+    if (typeof altExp === 'string' && altExp.trim().length >= 3) tc.expectedOutcome = altExp.trim()
+  }
+  if (tc.category !== 'nominal' && tc.category !== 'edge' && tc.category !== 'error') {
+    tc.category = 'nominal'
+  }
+  return tc
+}
+
+/**
+ * Normaliza y sanea recursivamente `filePatches[]` en contratos de remediación (100 % agnóstico):
+ * rescata parches hermanos (`{ filePath, defects, changesRequired, ... }`) que el LLM haya anidado
+ * accidentalmente dentro de `updatedExports` / `updatedImports` / `addedTestCases` por pérdida de
+ * cierre `]` en JSON largos, y eleva bloques `addedTestCases` / `updatedImports` desplazados al
+ * nivel del parche propietario.
+ */
+function flattenAndNormalizeFixFilePatches(
+  rawPatches: unknown[],
+  fixProjectRootDir: string,
+): unknown[] {
+  const emptyLookup = new Map<string, { path: string; isBarrel: boolean; isTest: boolean }>()
+  const outPatches: unknown[] = []
+
+  const processPatch = (fp: unknown): void => {
+    if (!fp || typeof fp !== 'object' || Array.isArray(fp)) {
+      outPatches.push(fp)
+      return
+    }
+    const p = { ...(fp as Record<string, unknown>) }
+    const patchFilePath = typeof p.filePath === 'string' ? normalizePathField(p.filePath) : ''
+    if (typeof p.filePath === 'string') p.filePath = patchFilePath
+
+    const rescuedSiblings: unknown[] = []
+    const hoistedTestCases: unknown[] = []
+    const hoistedImports: unknown[] = []
+
+    if (Array.isArray(p.updatedExports)) {
+      const cleanedExports: unknown[] = []
+      for (const item of p.updatedExports) {
+        if (looksLikeMisplacedFixPatchObject(item)) {
+          rescuedSiblings.push(item)
+          continue
+        }
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const exObj = { ...(item as Record<string, unknown>) }
+          if (Array.isArray(exObj.addedTestCases)) {
+            for (const tc of exObj.addedTestCases) {
+              if (looksLikeMisplacedFixPatchObject(tc)) rescuedSiblings.push(tc)
+              else hoistedTestCases.push(tc)
+            }
+            delete exObj.addedTestCases
+          }
+          if (Array.isArray(exObj.updatedImports)) {
+            for (const imp of exObj.updatedImports) {
+              if (looksLikeMisplacedFixPatchObject(imp)) rescuedSiblings.push(imp)
+              else hoistedImports.push(imp)
+            }
+            delete exObj.updatedImports
+          }
+          if (
+            typeof exObj.name !== 'string' &&
+            typeof exObj.signature !== 'string' &&
+            Object.keys(exObj).length === 0
+          ) {
+            continue
+          }
+          cleanedExports.push(normalizeFixExport(exObj))
+        } else {
+          cleanedExports.push(item)
+        }
+      }
+      p.updatedExports = cleanedExports
+    }
+
+    const rawImports = [
+      ...(Array.isArray(p.updatedImports) ? p.updatedImports : []),
+      ...hoistedImports,
+    ]
+    if (rawImports.length > 0 || Array.isArray(p.updatedImports)) {
+      const cleanedImports: unknown[] = []
+      for (const imp of rawImports) {
+        if (looksLikeMisplacedFixPatchObject(imp)) {
+          rescuedSiblings.push(imp)
+          continue
+        }
+        if (!imp || typeof imp !== 'object' || Array.isArray(imp)) {
+          cleanedImports.push(imp)
+          continue
+        }
+        const impObj = { ...(imp as Record<string, unknown>) }
+        const isInternal =
+          impObj.sourceType === undefined || impObj.sourceType === 'internal_file'
+        if (isInternal && typeof impObj.from === 'string') {
+          impObj.from = canonicalizeInternalRef({
+            rawRef: impObj.from,
+            fromFilePath: patchFilePath,
+            projectRootDir: fixProjectRootDir,
+            localFileLookup: emptyLookup,
+          })
+        }
+        cleanedImports.push(impObj)
+      }
+      p.updatedImports = cleanedImports
+    }
+
+    const rawTestCases = [
+      ...(Array.isArray(p.addedTestCases) ? p.addedTestCases : []),
+      ...hoistedTestCases,
+    ]
+    if (rawTestCases.length > 0 || Array.isArray(p.addedTestCases)) {
+      const cleanedTestCases: unknown[] = []
+      for (const tc of rawTestCases) {
+        if (looksLikeMisplacedFixPatchObject(tc)) {
+          rescuedSiblings.push(tc)
+          continue
+        }
+        cleanedTestCases.push(normalizeFixTestCase(tc, cleanedTestCases.length))
+      }
+      p.addedTestCases = cleanedTestCases
+    }
+
+    outPatches.push(p)
+    for (const sib of rescuedSiblings) {
+      processPatch(sib)
+    }
+  }
+
+  for (const fp of rawPatches) {
+    processPatch(fp)
+  }
+  return outPatches
+}
+
+/**
+ * Parsea y valida uno o varios parches de fichero (`FixFilePatch`) para la entrega incremental
+ * en remediación (`upsert_fix_file_patch`), incluyendo el saneamiento estructural recursivo.
+ */
+export function parseFixFilePatches(
+  rawPatchOrList: unknown,
+  defaults?: { projectRootDir?: string },
+): { ok: true; data: FixFilePatch[] } | { ok: false; errors: string[] } {
+  let target: unknown = rawPatchOrList
+  if (typeof target === 'string') {
+    const rep = repairJsonString(target)
+    if (!rep.ok) {
+      return {
+        ok: false,
+        errors: [
+          `filePatch: JSON inválido${typeof rep.position === 'number' ? ` cerca de la posición ${rep.position}` : ''} (${rep.error})${rep.snippet ? ` | fragmento: "...${rep.snippet}..."` : ''}`,
+        ],
+      }
+    }
+    target = rep.value
+  }
+  const list = Array.isArray(target) ? target : [target]
+  if (list.length === 0) {
+    return { ok: false, errors: ['filePatches: debe incluir al menos un parche válido.'] }
+  }
+  const unwrappedList: unknown[] = []
+  for (const item of list) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const unwrapped = deepUnwrapStringifiedJson(item as Record<string, unknown>)
+      if (unwrapped.malformedFields.length > 0) {
+        return { ok: false, errors: formatMalformedJsonDiagnostics(unwrapped.malformedFields) }
+      }
+      unwrappedList.push(unwrapped.value)
+    } else {
+      unwrappedList.push(item)
+    }
+  }
+  const projectRootDir =
+    typeof defaults?.projectRootDir === 'string'
+      ? normalizePosixDir(defaults.projectRootDir.trim()) || '.'
+      : ''
+  const flattened = flattenAndNormalizeFixFilePatches(unwrappedList, projectRootDir)
+  const validPatches: FixFilePatch[] = []
+  const errors: string[] = []
+  for (let i = 0; i < flattened.length; i++) {
+    const parsed = FixFilePatchSchema.safeParse(flattened[i])
+    if (parsed.success) {
+      validPatches.push(parsed.data)
+    } else {
+      const prefix = flattened.length > 1 ? `filePatches.${i}.` : ''
+      for (const issue of formatZodIssues(parsed.error.issues)) {
+        errors.push(`${prefix}${issue}`)
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, errors }
+  }
+  return { ok: true, data: validPatches }
 }
 
 export function deriveFileInventoryFromSpec(spec: ComponentTechnicalSpec): FileImplementationSpec[] {
@@ -1967,14 +2291,47 @@ export function getPhase2DesignToolSpecs(
   isRemediation = false,
   options?: { compactFilesRef?: boolean },
 ): OpenAiToolSpec[] {
+  const flatFileItemProps = (
+    (FLAT_SPEC_PARAMETERS_SCHEMA.properties as Record<string, any>).files.items.properties
+  ) as Record<string, Record<string, unknown>>
+
   if (isRemediation) {
+    const fixPatchItemSchema = {
+      type: 'object',
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Ruta exacta de un fichero existente en el contrato base (.spec.json) del componente.',
+        },
+        defects: { type: 'array', items: { type: 'string' } },
+        changesRequired: { type: 'array', items: { type: 'string' } },
+        updatedExports: {
+          ...flatFileItemProps.exports,
+          description:
+            'Opcional. Exports nuevos o actualizados (esquema completo SpecExport; en collaboratorCalls usar { target, when }) que se fusionan de forma conservadora sobre el contrato base.',
+        },
+        updatedImports: {
+          ...flatFileItemProps.imports,
+          description:
+            'Opcional. Imports nuevos o actualizados (esquema completo SpecFileImport: { from, sourceType, ownerComponentId?, symbols: [{ name, typeOnly }] }) que se fusionan sobre el fichero.',
+        },
+        addedTestCases: {
+          ...flatFileItemProps.testCases,
+          description:
+            'Opcional. Casos de prueba adicionales (esquema completo SpecTestCase: { id, targetSymbol, scenario, expectedOutcome, category }) para cubrir la corrección.',
+        },
+      },
+      required: ['filePath', 'defects', 'changesRequired'],
+    }
+
     return [
       {
         type: 'function',
         function: {
           name: SUBMIT_FIX_SPEC_TOOL_NAME,
-          description:
-            'Entrega la especificación determinista de remediación en JSON (`ComponentFixSpec`) para un componente replanificado desde Fase 5. Debe preservar los contratos públicos consumidos y detallar cada parche por fichero objetivo sin incluir código fuente.',
+          description: options?.compactFilesRef
+            ? 'Atajo monolítico SOLO para remediaciones pequeñas (1–2 ficheros). Para 3 o más ficheros objetivo usa SIEMPRE `upsert_fix_file_patch` (lotes de 1–2 ficheros) y cierra con `finalize_fix_spec` para evitar errores de formato JSON.'
+            : 'Entrega la especificación determinista de remediación en JSON (`ComponentFixSpec`) para un componente replanificado desde Fase 5. Debe preservar los contratos públicos consumidos y detallar cada parche por fichero objetivo sin incluir código fuente.',
           parameters: {
             type: 'object',
             properties: {
@@ -1999,39 +2356,17 @@ export function getPhase2DesignToolSpecs(
                   required: ['filePath', 'symbolName'],
                 },
               },
-              filePatches: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    filePath: {
-                      type: 'string',
-                      description: 'Ruta exacta de un fichero existente en el contrato base (.spec.json) del componente.',
-                    },
-                    defects: { type: 'array', items: { type: 'string' } },
-                    changesRequired: { type: 'array', items: { type: 'string' } },
-                    updatedExports: {
-                      type: 'array',
-                      description:
-                        'Opcional. Exports nuevos o actualizados (esquema SpecExport) que se fusionan de forma conservadora sobre el contrato base.',
-                      items: { type: 'object' },
-                    },
-                    updatedImports: {
-                      type: 'array',
-                      description:
-                        'Opcional. Imports nuevos o actualizados (esquema SpecFileImport) que se fusionan sobre el fichero.',
-                      items: { type: 'object' },
-                    },
-                    addedTestCases: {
-                      type: 'array',
-                      description:
-                        'Opcional. Casos de prueba adicionales (esquema SpecTestCase) para cubrir la corrección.',
-                      items: { type: 'object' },
-                    },
+              filePatches: options?.compactFilesRef
+                ? {
+                    type: 'array',
+                    items: { type: 'object' },
+                    description:
+                      'Solo para remediaciones pequeñas (1–2 ficheros): usa exactamente el esquema FixFilePatch definido en upsert_fix_file_patch.filePatches[]. Para 3 o más ficheros usa SIEMPRE upsert_fix_file_patch (lotes de 1–2 ficheros) + finalize_fix_spec.',
+                  }
+                : {
+                    type: 'array',
+                    items: fixPatchItemSchema,
                   },
-                  required: ['filePath', 'defects', 'changesRequired'],
-                },
-              },
             },
             required: ['componentId', 'reason', 'targetFiles', 'filePatches'],
           },
@@ -2200,6 +2535,107 @@ export function getPhase2IncrementalDesignToolSpecs(): OpenAiToolSpec[] {
             dependsOnComponents: flatProps.dependsOnComponents,
             externalDependencies: flatProps.externalDependencies,
             uiComponents: flatProps.uiComponents,
+          },
+          required: ['componentId'],
+        },
+      },
+    },
+  ]
+}
+
+export function getPhase2IncrementalFixToolSpecs(): OpenAiToolSpec[] {
+  const flatFileItemProps = (
+    (FLAT_SPEC_PARAMETERS_SCHEMA.properties as Record<string, any>).files.items.properties
+  ) as Record<string, Record<string, unknown>>
+
+  const preservedContractsProp = {
+    type: 'array',
+    description:
+      'Opcional. Símbolos exportados reales del contrato base (.spec.json) que deben preservarse (se enriquece automáticamente desde el grafo).',
+    items: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        symbolName: { type: 'string' },
+        kind: {
+          type: 'string',
+          enum: ['interface', 'type', 'class', 'function', 'const', 'enum', 'struct', 'trait', 'protocol', 'record'],
+        },
+        consumerComponentIds: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['filePath', 'symbolName'],
+    },
+  }
+
+  return [
+    {
+      type: 'function',
+      function: {
+        name: UPSERT_FIX_FILE_PATCH_TOOL_NAME,
+        description:
+          'RECOMENDADO para remediaciones con 3 o más ficheros objetivo: registra o actualiza de forma incremental 1 a 2 parches en `filePatches[]` dentro del borrador de remediación en curso. Cada parche se valida inmediatamente con Zod y contra el contrato base (.spec.json): si un fichero falla, los parches ya guardados NO se pierden. Envía `reason` y `targetFiles` en la primera llamada (o en `finalize_fix_spec`).',
+        parameters: {
+          type: 'object',
+          properties: {
+            componentId: { type: 'string' },
+            reason: { type: 'string' },
+            targetFiles: { type: 'array', items: { type: 'string' } },
+            preservedContracts: preservedContractsProp,
+            filePatches: {
+              type: 'array',
+              description:
+                'Lote pequeño de 1 a 2 parches (`FixFilePatch`) a registrar o actualizar por `filePath`. Usa únicamente rutas reales existentes en el contrato base (.spec.json).',
+              items: {
+                type: 'object',
+                properties: {
+                  filePath: {
+                    type: 'string',
+                    description: 'Ruta exacta de un fichero existente en el contrato base (.spec.json) del componente.',
+                  },
+                  defects: { type: 'array', items: { type: 'string' } },
+                  changesRequired: { type: 'array', items: { type: 'string' } },
+                  updatedExports: {
+                    ...flatFileItemProps.exports,
+                    description:
+                      'Opcional. Exports nuevos o actualizados (esquema completo SpecExport; en collaboratorCalls usar { target, when }) que se fusionan de forma conservadora sobre el contrato base.',
+                  },
+                  updatedImports: {
+                    ...flatFileItemProps.imports,
+                    description:
+                      'Opcional. Imports nuevos o actualizados (esquema completo SpecFileImport: { from, sourceType, ownerComponentId?, symbols: [{ name, typeOnly }] }) que se fusionan sobre el fichero.',
+                  },
+                  addedTestCases: {
+                    ...flatFileItemProps.testCases,
+                    description:
+                      'Opcional. Casos de prueba adicionales (esquema completo SpecTestCase: { id, targetSymbol, scenario, expectedOutcome, category }) para cubrir la corrección.',
+                  },
+                },
+                required: ['filePath', 'defects', 'changesRequired'],
+              },
+            },
+            removeFilePaths: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Opcional. Rutas de parches previamente registrados que deseas eliminar del borrador.',
+            },
+          },
+          required: ['componentId'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: FINALIZE_FIX_SPEC_TOOL_NAME,
+        description:
+          'Ensambla y valida (Zod + verificación de rutas reales contra .spec.json + preservación de contratos) el `ComponentFixSpec` completo a partir de todos los parches ya registrados con `upsert_fix_file_patch`. Si falta algún ajuste, conserva los parches válidos en el borrador y devuelve los errores exactos.',
+        parameters: {
+          type: 'object',
+          properties: {
+            componentId: { type: 'string' },
+            reason: { type: 'string' },
+            targetFiles: { type: 'array', items: { type: 'string' } },
+            preservedContracts: preservedContractsProp,
           },
           required: ['componentId'],
         },

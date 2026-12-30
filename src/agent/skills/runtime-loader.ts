@@ -18,13 +18,16 @@ import {
 } from '../sdlc/execution/subagent-file-worker'
 import {
   FINALIZE_COMPONENT_SPEC_TOOL_NAME,
+  FINALIZE_FIX_SPEC_TOOL_NAME,
   getPhase2CoordinatorToolSpecs,
   getPhase2DesignToolSpecs,
   getPhase2IncrementalDesignToolSpecs,
+  getPhase2IncrementalFixToolSpecs,
   PATCH_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_COMPONENT_SPEC_TOOL_NAME,
   SUBMIT_FIX_SPEC_TOOL_NAME,
   UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME,
+  UPSERT_FIX_FILE_PATCH_TOOL_NAME,
 } from '../sdlc/contracts/technical-spec-schema'
 import {
   getPhase1PlanToolSpecs,
@@ -60,6 +63,8 @@ export const SDLC_TOOL_CATEGORIES: Readonly<Record<string, ToolCategory>> = {
   [UPSERT_COMPONENT_FILE_SPEC_TOOL_NAME]: 'DESIGN',
   [FINALIZE_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
   [SUBMIT_FIX_SPEC_TOOL_NAME]: 'DESIGN',
+  [UPSERT_FIX_FILE_PATCH_TOOL_NAME]: 'DESIGN',
+  [FINALIZE_FIX_SPEC_TOOL_NAME]: 'DESIGN',
   [PATCH_COMPONENT_SPEC_TOOL_NAME]: 'DESIGN',
 
   // Desarrollo (Fase 2 Implementación y Fase 5 RCA mediante Sub-Agentes Asíncronos)
@@ -185,6 +190,7 @@ export function getAllMasterToolSpecs(): Map<string, OpenAiToolSpec> {
     ...getPhase2DesignToolSpecs(false),
     ...getPhase2IncrementalDesignToolSpecs(),
     ...getPhase2DesignToolSpecs(true),
+    ...getPhase2IncrementalFixToolSpecs(),
     ...getPhase2CoordinatorToolSpecs(),
   ]) {
     map.set(specTool.function.name, specTool)

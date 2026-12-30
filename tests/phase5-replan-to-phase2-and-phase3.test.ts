@@ -593,6 +593,143 @@ async function runTests() {
     )
   }
 
+  // =========================================================================
+  // 6. Regresión Prueba 44: fallo de código/tests de Fase 3 en >= 2 componentes
+  //    con contratos `.spec.json` ya aprobados NO debe reabrir Fase 2.1/2.2 en Ciclo #1;
+  //    va directo a `direct_phase3_subagent_repair` incluyendo ficheros faltantes en disco
+  //    (y escala a `replan_phase2_then_phase3` solo si persiste en Ciclo #2+).
+  // =========================================================================
+  {
+    clearVirtualFiles()
+    const codeOnlyState = makeMultiComponentState()
+    // Engine tiene 2 ficheros en su .spec.json aprobado, pero `engine-missing.ts` falta en disco
+    codeOnlyState.technicalSpecArtifacts = {
+      'Billiards.Engine': {
+        componentId: 'Billiards.Engine',
+        specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Engine.spec.json',
+        specJson: {
+          schemaVersion: '2.0',
+          componentId: 'Billiards.Engine',
+          projectId: 'billiards',
+          projectRootDir: 'billiards',
+          archStandard: 'CLEAN_ARCHITECTURE',
+          dependsOnComponents: ['Billiards.Types'],
+          summary: { purpose: 'Motor', approachName: 'Modular', invariants: ['V >= 0'] },
+          externalDependencies: [],
+          files: [
+            {
+              path: 'billiards/src/engine-missing.ts',
+              kind: 'source',
+              layer: 'domain',
+              responsibility: 'Módulo faltante en disco',
+              dependsOnFiles: [],
+              imports: [],
+              exports: [],
+              businessConstants: [],
+            },
+            {
+              path: 'billiards/src/engine.ts',
+              kind: 'source',
+              layer: 'domain',
+              responsibility: 'Motor',
+              dependsOnFiles: ['billiards/src/engine-missing.ts'],
+              imports: [],
+              exports: [],
+              businessConstants: [],
+            },
+          ],
+        },
+        fileInventory: [],
+        updatedAt: new Date().toISOString(),
+      },
+      'Billiards.Hud': {
+        componentId: 'Billiards.Hud',
+        specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Hud.spec.json',
+        specJson: {
+          schemaVersion: '2.0',
+          componentId: 'Billiards.Hud',
+          projectId: 'billiards',
+          projectRootDir: 'billiards',
+          archStandard: 'CLEAN_ARCHITECTURE',
+          dependsOnComponents: ['Billiards.Engine'],
+          summary: { purpose: 'HUD', approachName: 'Modular', invariants: ['Formateo m/s'] },
+          externalDependencies: [],
+          files: [
+            {
+              path: 'billiards/src/hud.ts',
+              kind: 'source',
+              layer: 'presentation',
+              responsibility: 'HUD',
+              dependsOnFiles: ['billiards/src/engine.ts'],
+              imports: [],
+              exports: [],
+              businessConstants: [],
+            },
+          ],
+        },
+        fileInventory: [],
+        updatedAt: new Date().toISOString(),
+      },
+    }
+    codeOnlyState.qaBuildReport = {
+      passed: false,
+      usedTether: true,
+      executedAt: new Date().toISOString(),
+      cycleNumber: 1,
+      stagnated: false,
+      allImplicatedPaths: ['billiards/src/engine.ts', 'billiards/src/hud.ts'],
+      projects: [
+        {
+          projectId: 'billiards',
+          projectName: 'Billiards',
+          projectRootDir: 'billiards',
+          usedTether: true,
+          buildOk: false,
+          testsOk: false,
+          buildOutput: 'TS2307: Cannot find module ./engine-missing in billiards/src/engine.ts',
+          testOutput: 'billiards/src/hud.ts failed assertion',
+          installedDependencies: [],
+          implicatedPaths: ['billiards/src/engine.ts', 'billiards/src/hud.ts'],
+          errorsByFile: {
+            'billiards/src/engine.ts': ['TS2307: Cannot find module ./engine-missing'],
+            'billiards/src/hud.ts': ['Expected "5 m/s", got "5"'],
+          },
+          repairIterations: [],
+          stagnated: false,
+        },
+      ],
+    }
+
+    const cycle1Out = await node_phase5_resilience(codeOnlyState)
+    assert.equal(
+      cycle1Out.phase5RemediationPlan?.strategy,
+      'direct_phase3_subagent_repair',
+      'Ciclo #1 de fallo de código/tests Fase 3 con .spec.json aprobados debe ir directo a Fase 3 sin reabrir Fase 2.1/2.2',
+    )
+    assert.equal(cycle1Out.currentPhase, '3_COMPONENT_CONSTRUCTION')
+    assert.ok(
+      cycle1Out.phase5RemediationPlan?.affectedFilePaths.includes('billiards/src/engine-missing.ts'),
+      'Debe detectar e incluir automáticamente el fichero faltante del .spec.json aprobado en el plan de Fase 3',
+    )
+    assert.equal(
+      cycle1Out.phase5RemediationPlan?.affectedFilePaths[0],
+      'billiards/src/engine-missing.ts',
+      'El fichero faltante upstream debe ir primero en orden topológico',
+    )
+
+    // Si tras Ciclo #1 sigue fallando en Ciclo #2, sí escala a Fase 2 (`replan_phase2_then_phase3`)
+    const cycle2Out = await node_phase5_resilience({
+      ...codeOnlyState,
+      phase5RcaCycles: 1,
+    })
+    assert.equal(
+      cycle2Out.phase5RemediationPlan?.strategy,
+      'replan_phase2_then_phase3',
+      'En Ciclo #2+, si persiste fallo multi-componente tras reparación directa, debe escalar a Fase 2',
+    )
+    assert.equal(cycle2Out.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+  }
+
   console.log('ALL PHASE 5 AUTO-REPLANNING TESTS PASSED!')
 }
 

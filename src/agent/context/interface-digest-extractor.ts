@@ -241,6 +241,20 @@ export function extractAgnosticDeclarationOutline(content: string, maxChars = 25
   const out: string[] = []
   let braceDepth = 0
   let inBlockComment = false
+  let insideDeclarativeBlock = false
+  let declarativeMembersEmitted = 0
+  const MAX_MEMBERS_PER_BLOCK = 40
+
+  const isDeclarativeOpeningLine = (line: string): boolean => {
+    if (/^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|def|fn|func)\b/.test(line)) {
+      return false
+    }
+    return (
+      /\b(?:interface|struct|record|enum|trait|protocol|class)\b/.test(line) ||
+      /^(?:export\s+|pub(?:\([^)]*\))?\s+|public\s+)?type\s+[A-Za-z_$][A-Za-z0-9_$]*[\s<][^=]*=\s*\{/.test(line) ||
+      /^(?:export\s+|pub(?:\([^)]*\))?\s+|public\s+)?(?:const|let|val|static|readonly)\s+[A-Za-z_$][A-Za-z0-9_$]*[^=]*=\s*\{/.test(line)
+    )
+  }
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim()
@@ -258,14 +272,34 @@ export function extractAgnosticDeclarationOutline(content: string, maxChars = 25
     }
 
     const indent = rawLine.length - rawLine.trimStart().length
-    const isTopLevel = braceDepth === 0 && indent === 0
+    const depthBefore = braceDepth
+    const isTopLevel = depthBefore === 0 && indent === 0
     if (isTopLevel) {
       // Omitir líneas puras de import/using/include/package para concentrar el presupuesto en declaraciones públicas
       const isImportBoilerplate =
         /^(?:import|from\s+\S+\s+import|using|include|#include|package|use\s+[^*]+;|require)\b/.test(trimmed) &&
         !/^(?:pub\s+use|export\b)/.test(trimmed)
       if (!isImportBoilerplate) {
-        out.push(trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed)
+        out.push(trimmed.length > 200 ? `${trimmed.slice(0, 197)}...` : trimmed)
+        if (isDeclarativeOpeningLine(trimmed) && trimmed.includes('{')) {
+          insideDeclarativeBlock = true
+          declarativeMembersEmitted = 0
+        }
+      }
+    } else if (insideDeclarativeBlock && depthBefore === 1 && !trimmed.startsWith('}')) {
+      // Incluir miembros declarativos (campos, cabeceras de métodos, claves de enums/constantes)
+      // omitiendo sentencias de flujo de control o cuerpos de implementación.
+      const isControlFlow = /^(?:if|else|for|while|switch|case|default|try|catch|finally|return|throw|const|let|var)\b/.test(trimmed)
+      if (!isControlFlow && declarativeMembersEmitted < MAX_MEMBERS_PER_BLOCK) {
+        // Si es un método de clase con cuerpo inline `{ ... }`, conservar únicamente la firma hasta `{`
+        const methodWithBodyMatch = trimmed.match(/^([^(]+\([^)]*\)(?:\s*[:\->][^{=;]+)?)\s*\{/)
+        const memberLine = methodWithBodyMatch
+          ? `${methodWithBodyMatch[1].trim()};`
+          : trimmed.length > 160
+            ? `${trimmed.slice(0, 157)}...`
+            : trimmed
+        out.push(`  ${memberLine}`)
+        declarativeMembersEmitted++
       }
     }
 
@@ -288,6 +322,14 @@ export function extractAgnosticDeclarationOutline(content: string, maxChars = 25
       if (ch === '/' && trimmed[i + 1] === '/') break
       if (ch === '{') braceDepth++
       else if (ch === '}' && braceDepth > 0) braceDepth--
+    }
+
+    if (insideDeclarativeBlock && braceDepth === 0) {
+      if (declarativeMembersEmitted > 0) {
+        out.push('}')
+      }
+      insideDeclarativeBlock = false
+      declarativeMembersEmitted = 0
     }
   }
 

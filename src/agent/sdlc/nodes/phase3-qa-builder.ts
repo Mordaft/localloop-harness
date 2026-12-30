@@ -47,6 +47,7 @@ import {
   parseCoverageOutput,
   resolveLocalloopDocPath,
 } from '../guardrails'
+import { compilePartialFileSpecJson, type ComponentTechnicalSpec } from '../contracts'
 import { isTestFilePath, normalizePosixDir } from '../project-paths'
 import { detectHostInterpreter, wrapCommandInProjectDir } from '../scaffold/phase1-5-runner'
 import { runStaticCrossComponentIntegrationAudit } from '../verification/compilation-verifier'
@@ -1044,6 +1045,7 @@ function findOwnerComponentIdForFile(
   filePath: string,
   componentsGraph: Record<string, ComponentNode>,
   persistedSpecs?: Record<string, SubagentFileTaskInput>,
+  technicalSpecArtifacts?: SDLCStateType['technicalSpecArtifacts'],
 ): string {
   const normLower = normalizePosixDir(filePath).toLowerCase()
   if (persistedSpecs) {
@@ -1057,7 +1059,10 @@ function findOwnerComponentIdForFile(
     const matches =
       (comp.files || []).some((f) => normalizePosixDir(f.path).toLowerCase() === normLower) ||
       (comp.targetPaths || []).some((p) => normalizePosixDir(p).toLowerCase() === normLower) ||
-      (comp.targetPath && normalizePosixDir(comp.targetPath).toLowerCase() === normLower)
+      (comp.targetPath && normalizePosixDir(comp.targetPath).toLowerCase() === normLower) ||
+      (technicalSpecArtifacts?.[cid]?.specJson?.files || []).some(
+        (sf) => normalizePosixDir(sf.path).toLowerCase() === normLower,
+      )
     if (matches) return cid
   }
   return Object.keys(componentsGraph)[0] || 'project_qa_fix'
@@ -1079,7 +1084,12 @@ function syncRepairedFilesIntoState(
     if (projIdx >= 0) effectiveProjectFiles[projIdx] = rf
     else effectiveProjectFiles.push(rf)
 
-    const ownerId = findOwnerComponentIdForFile(rf.path, componentsGraph, state.fileTaskSpecsByPath)
+    const ownerId = findOwnerComponentIdForFile(
+      rf.path,
+      componentsGraph,
+      state.fileTaskSpecsByPath,
+      state.technicalSpecArtifacts,
+    )
     const owner = componentsGraph[ownerId]
     if (!owner) continue
     const existing = [...(owner.files || [])]
@@ -1159,16 +1169,53 @@ async function runPerFileSubagentRepairBatch(params: {
     defaultMode: 'fix',
   })
 
+  const allSpecsByComponent: Record<string, ComponentTechnicalSpec> = {}
+  for (const [cid, art] of Object.entries(state.technicalSpecArtifacts || {})) {
+    if (art?.specJson) allSpecsByComponent[cid] = art.specJson
+  }
+  const existingFileKeysLower = new Set(
+    effectiveProjectFiles
+      .filter((f) => typeof f.content === 'string' && f.content.trim().length > 0)
+      .map((f) => normalizePosixDir(f.path).toLowerCase()),
+  )
+
   const targetedFiles = Object.keys(errorsByFile)
   for (const filePath of targetedFiles) {
     const fileErrors = errorsByFile[filePath] || []
     if (fileErrors.length === 0) continue
-    const compId = findOwnerComponentIdForFile(filePath, componentsGraph, state.fileTaskSpecsByPath)
+    const compId = findOwnerComponentIdForFile(
+      filePath,
+      componentsGraph,
+      state.fileTaskSpecsByPath,
+      state.technicalSpecArtifacts,
+    )
     const isTest = isTestFilePath(filePath, testDir)
     const compSpecArt = state.technicalSpecArtifacts?.[compId]
     const exactFileSpecJson = compSpecArt?.specJson?.files?.find(
       (f) => f.path.replace(/\\/g, '/').toLowerCase() === filePath.replace(/\\/g, '/').toLowerCase(),
     )
+    const normLowerPath = normalizePosixDir(filePath).toLowerCase()
+    const fileExistsOnDisk =
+      existingFileKeysLower.has(normLowerPath) ||
+      Boolean(await readWorkspaceFile(filePath).then((r) => r?.content?.trim()).catch(() => ''))
+
+    if (!fileExistsOnDisk && compSpecArt?.specJson && exactFileSpecJson) {
+      const { subagentTask } = compilePartialFileSpecJson({
+        spec: compSpecArt.specJson,
+        file: exactFileSpecJson,
+        mode: 'create',
+        allSpecsByComponent,
+        verifiedDigestsByComponent: state.componentInterfaceDigests || {},
+        extraErrorsToFix: fileErrors.join('\n'),
+        extraRepairInstructions: extraInstructions,
+      })
+      pool.enqueue({
+        ...subagentTask,
+        ...(allowedExternalPackages ? { allowed_external_packages: allowedExternalPackages } : {}),
+      })
+      continue
+    }
+
     const contractWithoutSpeculativeImports = exactFileSpecJson
       ? (() => {
           const { imports: _speculativeImports, ...rest } = exactFileSpecJson
@@ -1206,6 +1253,7 @@ async function runPerFileSubagentRepairBatch(params: {
       id_componente: compId,
       mode: 'fix',
       ...(exactFileSpecJson?.kind ? { file_kind: exactFileSpecJson.kind } : { file_kind: isTest ? 'test' : 'source' }),
+      ...(exactFileSpecJson?.dependsOnFiles?.length ? { depends_on_files: exactFileSpecJson.dependsOnFiles } : {}),
       ...(exactFileSpecJson?.exports?.length ? { exports_to_define: exactFileSpecJson.exports } : {}),
       ...(allowedExternalPackages ? { allowed_external_packages: allowedExternalPackages } : {}),
       ...(isTest ? { ruta_test: filePath } : { ruta_codigo: filePath }),
@@ -1434,10 +1482,14 @@ export async function node_phase3_qa_builder(
         const belongsToProject =
           projects.length === 1 ||
           (rootPrefix && normFp.startsWith(rootPrefix)) ||
-          (project.componentIds || []).some((cid) =>
-            (updatedComponentsGraph[cid]?.files || []).some(
-              (cf) => normalizePosixDir(cf.path).toLowerCase() === normFp.toLowerCase(),
-            ),
+          (project.componentIds || []).some(
+            (cid) =>
+              (updatedComponentsGraph[cid]?.files || []).some(
+                (cf) => normalizePosixDir(cf.path).toLowerCase() === normFp.toLowerCase(),
+              ) ||
+              (state.technicalSpecArtifacts?.[cid]?.specJson?.files || []).some(
+                (sf) => normalizePosixDir(sf.path).toLowerCase() === normFp.toLowerCase(),
+              ),
           )
         if (belongsToProject) {
           projectPhase5ErrorsByFile[normFp] = errs
