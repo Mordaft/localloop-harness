@@ -352,6 +352,10 @@ export interface ComponentNode {
   remediationScope?: 'single_component' | 'cross_component_integration'
   /** IDs de componentes que deben estar en estado VERIFIED antes de poder iniciar este componente (Fin-Inicio) */
   dependsOn: string[]
+  /** Motivos concretos del último fallo de construcción en Fase 2.3 (evita fallback ciego en Fase 5). */
+  lastBuildFailureReasons?: string[]
+  /** Errores concretos por fichero (sub-agentes fallidos o checkCommand) del último fallo de Fase 2.3. */
+  lastBuildErrorsByFile?: Record<string, string[]>
   status:
     | 'BLOCKED'
     | 'READY'
@@ -525,10 +529,13 @@ export interface Phase5RemediationPlan {
   /**
    * - `replan_phase2_then_phase3`: replanifica solo los componentes afectados en Fase 2 (en orden DAG y modo fix)
    *   antes de revalidar y auto-reparar en Fase 3.
+   * - `direct_phase2_3_rebuild`: re-ejecuta únicamente Fase 2.3 (`DESIGN_APPROVED` -> `IN_BUILD`, sin reabrir
+   *   Fase 2.1 ni Fase 2.2) sobre componentes `FAILED` cuyo `.spec.json` ya está aprobado, creando ficheros
+   *   ausentes (`create`) y reparando los fallidos (`fix`).
    * - `direct_phase3_subagent_repair`: delega la lista de ficheros con defectos directamente a una oleada
    *   determinista de sub-agentes (`mode: 'fix'`) al inicio de Fase 3 antes del build y tests.
    */
-  strategy: 'replan_phase2_then_phase3' | 'direct_phase3_subagent_repair'
+  strategy: 'replan_phase2_then_phase3' | 'direct_phase2_3_rebuild' | 'direct_phase3_subagent_repair'
   reason: string
   totalDefectsDetected: number
   affectedComponentIds: string[]

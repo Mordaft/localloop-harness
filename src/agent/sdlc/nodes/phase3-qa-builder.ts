@@ -275,6 +275,44 @@ function buildKnownPathResolver(
 }
 
 /**
+ * Recompone líneas partidas por el ancho fijo de consola/PTY (p. ej. 80/100/120 columnas en Windows ConPTY),
+ * donde el terminal inserta un salto de línea en mitad de un diagnóstico sin indentar la continuación
+ * (`...does not exist in t\nype 'Foo'.`). 100 % agnóstico a lenguaje y herramienta.
+ */
+export function unwrapTerminalHardWrappedLines(cleanOutput: string): string {
+  const rawLines = (cleanOutput || '').replace(/\r\n/g, '\n').split('\n')
+  if (rawLines.length <= 1) return cleanOutput || ''
+
+  const NEW_ENTRY_START_RE =
+    /^(?:(?:[A-Za-z]:[\\/]|\/|\.\.?\/|[a-zA-Z0-9_.\-/\\]+\.[a-z0-9]{1,6}(?::\d+|\(\d+))|(?:FAIL|FAILED|PASS|PASSED|ERROR:|WARNING:|INFO:|Tests\b|Test Files\b|Duration\b|Start at\b|Found \d+ error|×|✕|✓|❯|>\s|-->|===|---))/i
+
+  const out: string[] = []
+  let prevRawLen = 0
+  for (const rawLine of rawLines) {
+    const looksLikeTerminalWrapWidth =
+      prevRawLen === 80 ||
+      prevRawLen === 100 ||
+      prevRawLen === 120 ||
+      (prevRawLen >= 78 && prevRawLen <= 160 && /[a-zA-Z0-9_'".,:;()[\]-]$/.test(out[out.length - 1] || '') && /^[a-z0-9_'")\].,;:]/.test(rawLine))
+    const canJoinOntoPrev =
+      out.length > 0 &&
+      looksLikeTerminalWrapWidth &&
+      rawLine.length > 0 &&
+      !/^\s/.test(rawLine) &&
+      !NEW_ENTRY_START_RE.test(rawLine) &&
+      !/^(?:===|---)/.test(out[out.length - 1].trim())
+
+    if (canJoinOntoPrev) {
+      out[out.length - 1] = `${out[out.length - 1]}${rawLine}`
+    } else {
+      out.push(rawLine)
+    }
+    prevRawLen = rawLine.length
+  }
+  return out.join('\n')
+}
+
+/**
  * Parsea la salida completa de build o pruebas unitarias (tsc, Vite/esbuild, Vitest, Jest,
  * Pytest, Go, Rust, .NET y fallback genérico) y agrupa los errores exactos por fichero.
  */
@@ -290,7 +328,7 @@ export function parseBuildAndTestErrorsByFile(params: {
       ? `${normalizePosixDir(projectRootDir).replace(/\/+$/, '')}/`
       : ''
   const resolvePath = buildKnownPathResolver(knownPaths, rootPrefix)
-  const cleanOutput = stripAnsiCodes(params.output || '')
+  const cleanOutput = unwrapTerminalHardWrappedLines(stripAnsiCodes(params.output || ''))
   const lines = cleanOutput.split(/\r?\n/)
 
   const fileErrorsMap = new Map<string, string[]>()
@@ -490,7 +528,7 @@ export function parseBuildAndTestErrorsByFile(params: {
 }
 
 function deduplicateAndBoundCompilerOutput(rawOutput: string, maxChars = 12_000): string {
-  const clean = stripAnsiCodes(rawOutput || '')
+  const clean = unwrapTerminalHardWrappedLines(stripAnsiCodes(rawOutput || ''))
   const lines = clean.split(/\r?\n/)
   const out: string[] = []
   let prev = ''

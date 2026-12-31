@@ -1232,8 +1232,15 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
 
   const debugDirRel = `doc/fase-2-diseno-tecnico/debug`
   const safeDebugCompName = compId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const debugRoundSuffix =
+    isCoordinationRedesign && coordinationFeedback?.round
+      ? `.ronda-${coordinationFeedback.round}`
+      : isPhase5Remediation
+        ? `.fix-ciclo-${phase5Plan?.cycleNumber ?? 1}`
+        : ''
+  const debugBaseName = `${safeDebugCompName}${debugRoundSuffix}`
   const debugSummaryPath = resolveLocalloopDocPath(
-    `${debugDirRel}/${safeDebugCompName}.debug.md`,
+    `${debugDirRel}/${debugBaseName}.debug.md`,
     scopedProjectRoot || undefined,
   )
   const stagedDraftPath = resolveLocalloopDocPath(
@@ -1573,7 +1580,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
   const persistAttemptDebugFiles = async (record: Phase21AttemptDebugRecord): Promise<void> => {
     attemptDebugRecords.push(record)
     const attemptJsonPath = resolveLocalloopDocPath(
-      `${debugDirRel}/${safeDebugCompName}.attempt-${record.attempt}.json`,
+      `${debugDirRel}/${debugBaseName}.attempt-${record.attempt}.json`,
       scopedProjectRoot || undefined,
     )
     try {
@@ -1582,7 +1589,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
       // Debug dump must never block execution
     }
     const summaryMd = [
-      `# Diagnóstico Fase 2.1 — \`${compId}\``,
+      `# Diagnóstico Fase 2.1 — \`${compId}\`${debugRoundSuffix ? ` (${debugRoundSuffix.slice(1)})` : ''}`,
       '',
       `- **Proyecto:** \`${ownerProject?.projectId || comp.projectId || 'default'}\` (\`${scopedProjectRoot || '.'}\`)`,
       `- **Límite de entrada configurado (\`maxInputTokens\`):** ${record.contextBudget.maxInputTokens} tokens`,
@@ -1605,7 +1612,7 @@ export async function node_phase2_design_component(state: SDLCStateType): Promis
         `- **Desglose tokens \`MESSAGE 0\`:** S1=${r.contextBudget.systemTokens.S1_harness} · S2=${r.contextBudget.systemTokens.S2_globalLessons} · S3=${r.contextBudget.systemTokens.S3_phase0} · S4=${r.contextBudget.systemTokens.S4_phase1Compact}`,
         `- **Desglose tokens \`MESSAGE 1\`:** U1=${r.contextBudget.userTokens.U1_rolePrologue} · U2=${r.contextBudget.userTokens.U2_sessionLessons} · U3=${r.contextBudget.userTokens.U3_engramSlice} · U4=${r.contextBudget.userTokens.U4_task}`,
         `- **Desglose chars \`[U3]\`:** phase1Slice=${r.contextBudget.u3SubBreakdownChars.phase1Slice}c · platform=${r.contextBudget.u3SubBreakdownChars.platformScaffolding}c · depSpecs=${r.contextBudget.u3SubBreakdownChars.depDiskSpecs}c · scaffold=${r.contextBudget.u3SubBreakdownChars.scaffoldContract}c · coordFb=${r.contextBudget.u3SubBreakdownChars.coordinationFeedback}c · prevDraft=${r.contextBudget.u3SubBreakdownChars.previousDraft}c`,
-        `- **Fichero JSON detallado:** \`${resolveLocalloopDocPath(`${debugDirRel}/${safeDebugCompName}.attempt-${r.attempt}.json`, scopedProjectRoot || undefined)}\``,
+        `- **Fichero JSON detallado:** \`${resolveLocalloopDocPath(`${debugDirRel}/${debugBaseName}.attempt-${r.attempt}.json`, scopedProjectRoot || undefined)}\``,
         ...(r.validation.autoCompletionsApplied.length > 0
           ? [`- **Auto-completados deterministas (${r.validation.autoCompletionsApplied.length}):**`, ...r.validation.autoCompletionsApplied.map((a) => `  - ${a}`)]
           : []),
@@ -3303,6 +3310,44 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     reportProjectRoot,
   )
 
+  const currentRetryRound =
+    typeof ephemeral.phase2CoordinationRetryRound === 'number' &&
+    Number.isFinite(ephemeral.phase2CoordinationRetryRound)
+      ? Math.max(0, Math.floor(ephemeral.phase2CoordinationRetryRound))
+      : 0
+
+  // Trazabilidad en vivo en disco para Fase 2.2 (`debug/coordinacion-fase-2-2.debug.md`) y dumps JSON por ronda
+  const coordDebugDirRel = 'doc/fase-2-diseno-tecnico/debug'
+  const coordDebugBase = isRemediationCoordination
+    ? `coordinacion-fix-ciclo-${phase5Plan?.cycleNumber ?? 1}`
+    : 'coordinacion-fase-2-2'
+  const coordDebugMdPath = resolveLocalloopDocPath(
+    `${coordDebugDirRel}/${coordDebugBase}.debug.md`,
+    reportProjectRoot,
+  )
+  let coordDebugMdBuffer = ''
+  if (currentRetryRound > 0) {
+    coordDebugMdBuffer = (await readWorkspaceFileSafe(coordDebugMdPath)).trim()
+  }
+  if (!coordDebugMdBuffer) {
+    coordDebugMdBuffer = [
+      `# Diagnóstico en Vivo Fase 2.2 — ${isRemediationCoordination ? `Coordinación Remediación Ciclo ${phase5Plan?.cycleNumber ?? 1}` : 'Coordinación de Contratos JSON'}`,
+      '',
+      `- **Componentes en coordinación (${pendingComps.length}):** ${pendingComps.map((c) => `\`${c.id}\``).join(', ')}`,
+      `- **Acta final objetivo:** \`${coordinationReportPath}\``,
+    ].join('\n')
+  }
+  const appendPhase22DebugSection = async (heading: string, lines: string[]): Promise<void> => {
+    const timestamp = new Date().toISOString()
+    const block = [`\n\n## ${heading} (${timestamp})`, '', ...lines].join('\n')
+    coordDebugMdBuffer = `${coordDebugMdBuffer}${block}`
+    try {
+      await writeWorkspaceFileDirect(coordDebugMdPath, `${coordDebugMdBuffer}\n`)
+    } catch {
+      // Debug dump must never block execution
+    }
+  }
+
   // 1. Cargar todos los contratos JSON (o legacy .spec.md) desde disco / estado
   const specsByComponent: Record<string, ComponentTechnicalSpec> = {}
   const fixSpecsByComponent: Record<string, ComponentFixSpec> = {}
@@ -3445,6 +3490,45 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     issues: currentValidation.issues,
   }
 
+  const formatIssueBreakdownLines = (issues: typeof currentValidation.issues): string[] => {
+    if (issues.length === 0) return ['- Sin hallazgos pendientes.']
+    const byCode = new Map<string, number>()
+    const byComp = new Map<string, number>()
+    for (const iss of issues) {
+      if (iss.severity !== 'ERROR') continue
+      byCode.set(iss.code, (byCode.get(iss.code) || 0) + 1)
+      byComp.set(iss.componentId, (byComp.get(iss.componentId) || 0) + 1)
+    }
+    const out: string[] = []
+    if (byCode.size > 0) {
+      out.push(
+        `- **Errores por código:** ${Array.from(byCode.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([c, n]) => `\`${c}\` (${n})`)
+          .join(', ')}`,
+      )
+    }
+    if (byComp.size > 0) {
+      out.push(
+        `- **Errores por componente:** ${Array.from(byComp.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([c, n]) => `\`${c}\` (${n})`)
+          .join(', ')}`,
+      )
+    }
+    return out
+  }
+
+  await appendPhase22DebugSection(
+    `Ronda ${currentRetryRound} — Inicio + Capa 1 Determinista (0 LLM)`,
+    [
+      `- **Contratos cargados:** ${Object.keys(specsByComponent).length} (\`pendingComps\`: ${pendingComps.length})`,
+      `- **Autocorrecciones Capa 1:** rutas test=${autoFixRes.corrections.length}, reubicaciones exactas=${relocateRes.relocations.length}, canonicalizados al cargar=${canonicalizedOnLoadIds.size}`,
+      `- **Resultado tras Capa 1:** **${currentValidation.errorCount} error(es)**, **${currentValidation.warningCount} aviso(s)**`,
+      ...formatIssueBreakdownLines(currentValidation.issues),
+    ],
+  )
+
   // Paso A1 (Capa 2 — Sub-agente Reconciliador JSON quirúrgico y bidireccional):
   // Solo se activa cuando persisten errores tras la Capa 1 y hay LLM vivo habilitado (o override de test).
   // Opera con micro-contexto (~4k-8k tokens) y guardrail anti-regresión estricto antes de recurrir a
@@ -3454,6 +3538,13 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     hasPhase2ReconcilerRunnerOverride() ||
     Boolean(getSessionCallbacks(state.sessionId)?.requireLiveLlm ?? getRequireLiveLlm())
   if (currentValidation.errorCount > 0 && liveLlmEnabledForReconciler) {
+    const errorsBeforeReconciler = currentValidation.errorCount
+    await appendPhase22DebugSection(
+      `Ronda ${currentRetryRound} — Capa 2 Reconciliador JSON (en curso)`,
+      [
+        `- ⏳ Iniciando reconciliación quirúrgica sobre **${errorsBeforeReconciler} error(es)**...`,
+      ],
+    )
     const reconcilerRes = await reconcileCoherenceIssuesWithSubagent({
       state,
       specsByComponent,
@@ -3485,12 +3576,18 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
         `[SDLCGraph] Fase 2.2 (Capa 2 — Reconciliador JSON): errores globales ${reconcilerRes.beforeErrorCount} -> ${currentValidation.errorCount} (${reconcilerRes.appliedPatchesCount} parche(s) en [${reconcilerRes.modifiedComponentIds.join(', ')}]).`,
       )
     }
+    await appendPhase22DebugSection(
+      `Ronda ${currentRetryRound} — Capa 2 Reconciliador JSON (resultado)`,
+      [
+        `- **Errores globales:** ${errorsBeforeReconciler} -> **${currentValidation.errorCount}** (${currentValidation.warningCount} aviso(s))`,
+        `- **Parches aplicados:** ${reconcilerRes.appliedPatchesCount} en ${reconcilerRes.modifiedComponentIds.length > 0 ? reconcilerRes.modifiedComponentIds.map((id) => `\`${id}\``).join(', ') : 'ningún componente'}`,
+        ...(reconcilerTraceNotes.length > 0
+          ? ['- **Notas de reconciliación:**', ...reconcilerTraceNotes.map((n) => `  - ${n}`)]
+          : []),
+        ...formatIssueBreakdownLines(currentValidation.issues),
+      ],
+    )
   }
-  const currentRetryRound =
-    typeof ephemeral.phase2CoordinationRetryRound === 'number' &&
-    Number.isFinite(ephemeral.phase2CoordinationRetryRound)
-      ? Math.max(0, Math.floor(ephemeral.phase2CoordinationRetryRound))
-      : 0
 
   const coordLabel = isRemediationCoordination
     ? `Fase 2.2: Coordinación Determinista de Remediación (${pendingComps.length} comp.)`
@@ -3570,6 +3667,53 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
       }
 
       const affectedList = Array.from(affectedIds)
+      const roundDumpFileName = isRemediationCoordination
+        ? `coordinacion-fix-ciclo-${phase5Plan?.cycleNumber ?? 1}-ronda-${nextRound}.json`
+        : `coordinacion-ronda-${nextRound}.json`
+      const roundDumpPath = resolveLocalloopDocPath(
+        `${coordDebugDirRel}/${roundDumpFileName}`,
+        reportProjectRoot,
+      )
+      try {
+        await writeWorkspaceFileDirect(
+          roundDumpPath,
+          JSON.stringify(
+            {
+              schemaVersion: SPEC_SCHEMA_VERSION,
+              capturedAt: new Date().toISOString(),
+              round: nextRound,
+              maxRounds: MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS,
+              isRemediation: isRemediationCoordination,
+              ...(isRemediationCoordination ? { cycleNumber: phase5Plan?.cycleNumber ?? 1 } : {}),
+              errorCount: currentValidation.errorCount,
+              warningCount: currentValidation.warningCount,
+              affectedComponentIds: affectedList,
+              preservedHealthyCount: pendingComps.length - affectedList.length,
+              reconcilerTraceNotes,
+              issues: currentValidation.issues,
+            },
+            null,
+            2,
+          ),
+        )
+      } catch {
+        // Debug dump must never block execution
+      }
+      await appendPhase22DebugSection(
+        `Ronda ${currentRetryRound} — Rebote a Fase 2.1 (Ronda ${nextRound}/${MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS})`,
+        [
+          `- **Componentes enviados a corrección (${affectedList.length}):** ${affectedList.map((id) => `\`${id}\``).join(', ')}`,
+          `- **Componentes sanos conservados:** ${pendingComps.length - affectedList.length}/${pendingComps.length}`,
+          `- **Dump JSON completo de hallazgos:** \`${roundDumpPath}\``,
+          ...blockingErrors
+            .slice(0, 40)
+            .map((e) => `- \`[${e.code}]\` **${e.componentId}**${e.filePath ? ` (\`${e.filePath}\`)` : ''}: ${e.message}`),
+          ...(blockingErrors.length > 40
+            ? [`- _(... y ${blockingErrors.length - 40} error(es) adicionales en \`${roundDumpPath}\`)_`]
+            : []),
+        ],
+      )
+
       trace(
         `[SDLCGraph] Fase 2.2 (0 LLM): Detectados ${blockingErrors.length} error(es) en ${affectedList.length} componente(s) [${affectedList.join(', ')}]. Relanzando Fase 2.1 (Ronda ${nextRound}/${MAX_PHASE2_COORDINATION_REDESIGN_ROUNDS}).`,
       )
@@ -3658,6 +3802,21 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
   } catch (repErr) {
     trace(`[SDLCGraph] Aviso guardando acta de coordinación JSON (${coordinationReportPath}): ${repErr}`)
   }
+
+  await appendPhase22DebugSection(
+    `Cierre Final — ${passedDeterministicGate ? '✅ APPROVED' : '🛑 HITL_REQUIRED'}`,
+    [
+      `- **Veredicto:** \`${reportJson.verdict}\` (rondas usadas: ${attemptsUsed})`,
+      `- **Evolución global:** ${initialValidationSnapshot.errorCount} -> **${currentValidation.errorCount} error(es)**, ${initialValidationSnapshot.warningCount} -> **${currentValidation.warningCount} aviso(s)**`,
+      `- **Acta JSON final:** \`${coordinationReportPath}\``,
+      `- **Notas:** ${reportJson.semanticNotes}`,
+      ...(currentValidation.issues.length > 0
+        ? currentValidation.issues
+            .slice(0, 30)
+            .map((i) => `- \`[${i.severity}:${i.code}]\` **${i.componentId}**${i.filePath ? ` (\`${i.filePath}\`)` : ''}: ${i.message}`)
+        : ['- Sin errores ni avisos pendientes.']),
+    ],
+  )
 
   const nextArtifacts: Record<string, TechnicalSpecArtifactRef> = {
     ...(state.technicalSpecArtifacts || {}),
@@ -4204,6 +4363,105 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
   let collectedTaskSpecsByPath: Record<string, SubagentFileTaskInput> = {}
   let buildSummaryContent = ''
   let buildThought: string | undefined = undefined
+
+  // Trazabilidad en vivo en disco para Fase 2.3 (`debug/construccion-fase-2-3.debug.md` + JSON por componente)
+  const buildDebugDirRel = 'doc/fase-2-diseno-tecnico/debug'
+  const safeBuildCompName = compId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  const buildDebugSuffix = isPhase5Remediation ? `.fix-ciclo-${phase5Plan?.cycleNumber ?? 1}` : ''
+  const buildDebugMdPath = resolveLocalloopDocPath(
+    `${buildDebugDirRel}/construccion-fase-2-3.debug.md`,
+    scopedProjectRoot || undefined,
+  )
+  const buildCompJsonPath = resolveLocalloopDocPath(
+    `${buildDebugDirRel}/fase-2-3-${safeBuildCompName}${buildDebugSuffix}.json`,
+    scopedProjectRoot || undefined,
+  )
+  const buildRunTag = isPhase5Remediation
+    ? phase5Plan?.strategy === 'direct_phase2_3_rebuild'
+      ? `Reconstrucción Directa Fase 2.3 (Ciclo #${phase5Plan?.cycleNumber ?? 1})`
+      : `Remediación Ciclo #${phase5Plan?.cycleNumber ?? 1}`
+    : isCrossComponentRemediation
+      ? 'Remediación Transversal'
+      : 'Construcción Inicial'
+  let buildDebugMdBuffer = (await readWorkspaceFileSafe(buildDebugMdPath)).trim()
+  if (!buildDebugMdBuffer) {
+    buildDebugMdBuffer = [
+      `# Diagnóstico en Vivo Fase 2.3 — Construcción de Componentes`,
+      '',
+      `- **Proyecto:** \`${ownerProject?.projectId || comp.projectId || 'default'}\` (\`${scopedProjectRoot || '.'}\`)`,
+    ].join('\n')
+  }
+  const buildCompDebugState: {
+    componentId: string
+    runTag: string
+    mode: 'create' | 'fix'
+    startedAt: string
+    finishedAt?: string
+    specFilePath: string
+    fixSpecFilePath?: string
+    dispatchedFiles: Array<{ path: string; kind: string; mode: 'create' | 'fix' }>
+    writtenFiles: string[]
+    failedJobs: Array<{ jobId: string; sourcePath?: string; testPath?: string; error: string }>
+    softAuditWarningsByPath: Record<string, string[]>
+    incrementalCheckHistory: Array<{
+      attempt: number
+      command: string
+      ok: boolean
+      exitCode: number
+      externalOnly?: boolean
+      affectedFiles: string[]
+      errorsByFile: Record<string, string[]>
+      repairStats?: { repairedCount: number; failedCount: number; failedErrors: string[] }
+    }>
+    incrementalTestHistory: Array<{
+      stage: 'initial' | 'retest'
+      command: string
+      ok: boolean
+      exitCode: number
+      affectedFiles: string[]
+      errorsByFile: Record<string, string[]>
+    }>
+    verdict?: 'VERIFIED' | 'FAILED'
+    verdictBreakdown?: {
+      buildUsedFallback: boolean
+      implementedFilesCount: number
+      failedJobsCount: number
+      incrementalCheckPassed: boolean
+    }
+    failureReasons: string[]
+  } = {
+    componentId: compId,
+    runTag: buildRunTag,
+    mode: useSurgicalFixMode ? 'fix' : 'create',
+    startedAt: new Date().toISOString(),
+    specFilePath,
+    ...(fixSpecFilePath ? { fixSpecFilePath } : {}),
+    dispatchedFiles: [],
+    writtenFiles: [],
+    failedJobs: [],
+    softAuditWarningsByPath: {},
+    incrementalCheckHistory: [],
+    incrementalTestHistory: [],
+    failureReasons: [],
+  }
+  const persistPhase23DebugSnapshot = async (): Promise<void> => {
+    try {
+      await writeWorkspaceFileDirect(buildCompJsonPath, JSON.stringify(buildCompDebugState, null, 2))
+    } catch {
+      // Debug dump must never block execution
+    }
+  }
+  const appendPhase23DebugSection = async (heading: string, lines: string[]): Promise<void> => {
+    const timestamp = new Date().toISOString()
+    const block = [`\n\n## [${compId}] ${heading} (${timestamp})`, '', ...lines].join('\n')
+    buildDebugMdBuffer = `${buildDebugMdBuffer}${block}`
+    try {
+      await writeWorkspaceFileDirect(buildDebugMdPath, `${buildDebugMdBuffer}\n`)
+    } catch {
+      // Debug dump must never block execution
+    }
+    await persistPhase23DebugSnapshot()
+  }
   let buildTokenUsage: Awaited<ReturnType<typeof streamLlmPhase>>['tokenUsage'] | undefined = undefined
   let buildUsedFallback = false
 
@@ -4390,8 +4648,22 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
         subagentTask.allowed_external_packages = [...allowedExternalPackages]
       }
       collectedTaskSpecsByPath[fileContract.path] = subagentTask
+      buildCompDebugState.dispatchedFiles.push({
+        path: fileContract.path,
+        kind: fileContract.kind,
+        mode: fileMode,
+      })
       deterministicPool.enqueue(subagentTask)
     }
+
+    await appendPhase23DebugSection(`Inicio — ${buildRunTag} (en curso)`, [
+      `- **Contrato base:** \`${specFilePath}\`${fixSpecFilePath ? ` · **FixSpec:** \`${fixSpecFilePath}\`` : ''}`,
+      `- **Ficheros despachados (${filesToBuild.length}) en orden topológico:**`,
+      ...buildCompDebugState.dispatchedFiles.map(
+        (df, idx) => `  ${idx + 1}. \`${df.path}\` (\`${df.kind}\`, \`mode=${df.mode}\`)`,
+      ),
+      `- **Snapshot JSON del componente:** \`${buildCompJsonPath}\``,
+    ])
 
     const drained = await deterministicPool.drainAndCollectFiles(compId)
     implementedFiles = [...drained.files]
@@ -4399,6 +4671,44 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     summaryLines.push(...drained.summaryLines)
     for (const p of drained.partialSpecPaths) partialSpecPaths.add(p)
     for (const l of drained.executionLogPaths) executionLogPaths.add(l)
+    buildCompDebugState.writtenFiles = drained.files.map((f) => f.path)
+    buildCompDebugState.failedJobs = drained.failedJobs
+    buildCompDebugState.softAuditWarningsByPath = drained.softAuditWarningsByPath || {}
+    const softWarnedPaths = Object.keys(drained.softAuditWarningsByPath || {})
+    if (softWarnedPaths.length > 0) {
+      trace('phase2_3.soft_audit_warnings_persisted', {
+        componentId: compId,
+        filesCount: softWarnedPaths.length,
+        files: softWarnedPaths,
+      })
+    }
+    for (const fj of drained.failedJobs) {
+      buildCompDebugState.failureReasons.push(
+        `Sub-agente fallido (${fj.sourcePath || fj.testPath || fj.jobId}): ${fj.error}`,
+      )
+    }
+    await appendPhase23DebugSection(
+      `Sub-Agentes Completados (${drained.files.length}/${filesToBuild.length} persistidos, ${drained.failedJobs.length} fallo(s))`,
+      [
+        `- **Ficheros escritos en disco (${drained.files.length}):** ${drained.files.length > 0 ? drained.files.map((f) => `\`${f.path}\``).join(', ') : 'ninguno'}`,
+        ...(softWarnedPaths.length > 0
+          ? [
+              `- **Persistidos con avisos blandos residuales del auditor LLM (${softWarnedPaths.length}):**`,
+              ...softWarnedPaths.map(
+                (fp) => `  - \`${fp}\`: ${(drained.softAuditWarningsByPath[fp] || []).join(' | ')}`,
+              ),
+            ]
+          : []),
+        ...(drained.failedJobs.length > 0
+          ? [
+              `- **Jobs fallidos (${drained.failedJobs.length}):**`,
+              ...drained.failedJobs.map(
+                (fj) => `  - \`${fj.sourcePath || fj.testPath || fj.jobId}\`: ${fj.error}`,
+              ),
+            ]
+          : ['- Sin jobs fallidos en el pool de sub-agentes.']),
+      ],
+    )
 
     if (implementedFiles.length === 0 && !hasSubagentRunnerOverride()) {
       // Sin LLM en vivo (entorno offline/tests): activar fallback determinista de generación de código
@@ -4635,10 +4945,26 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
           return { failedCount: totalFailed, repairedCount: totalRepaired, failedErrors }
         }
 
-        for (let checkAttempt = 0; checkAttempt <= MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS; checkAttempt++) {
+        const MAX_CHECK_PROGRESS_BONUS_REPAIRS = 2
+        let effectiveMaxCheckRepairs = MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS
+        let prevCheckErrorCount: number | null = null
+
+        for (let checkAttempt = 0; checkAttempt <= effectiveMaxCheckRepairs; checkAttempt++) {
           const checkRes = await executeCheckCmd(checkAttempt)
           if (checkRes.ok && checkRes.exitCode === 0) {
             incrementalCheckPassed = true
+            buildCompDebugState.incrementalCheckHistory.push({
+              attempt: checkAttempt,
+              command: checkCmd,
+              ok: true,
+              exitCode: checkRes.exitCode,
+              affectedFiles: [],
+              errorsByFile: {},
+            })
+            await appendPhase23DebugSection(
+              `Verificación Incremental (${checkCmd}) — Intento ${checkAttempt} ✅ PASS`,
+              [`- Comando \`${checkCmd}\` superado (exitCode=0).`],
+            )
             summaryLines.push(`Verificación incremental (\`${checkCmd}\`) superada para ${compId}.`)
             break
           }
@@ -4654,13 +4980,70 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
               outputPreview: (checkRes.output || '').slice(0, 400),
             })
             incrementalCheckPassed = true
+            buildCompDebugState.incrementalCheckHistory.push({
+              attempt: checkAttempt,
+              command: checkCmd,
+              ok: true,
+              exitCode: checkRes.exitCode,
+              externalOnly: true,
+              affectedFiles: [],
+              errorsByFile: {},
+            })
+            await appendPhase23DebugSection(
+              `Verificación Incremental (${checkCmd}) — Intento ${checkAttempt} ✅ PASS (solo errores externos al componente)`,
+              [
+                `- ExitCode=${checkRes.exitCode}, pero 0 errores atribuibles a ficheros de \`${compId}\`.`,
+              ],
+            )
             break
           }
 
-          if (checkAttempt >= MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS) {
+          const currentCheckErrorCount = affectedCompFiles.reduce(
+            (acc, fp) => acc + (compErrorsByFile[fp]?.length || 1),
+            0,
+          )
+          // Bono flexible por progreso real: si al llegar al tope actual el nº de errores bajó
+          // estrictamente respecto al intento anterior (ej. 15 -> 4 -> 3), conceder +1 intento extra
+          // hasta un máximo de +2 bonos para cerrar la convergencia localmente en ~30s.
+          if (
+            checkAttempt === effectiveMaxCheckRepairs &&
+            prevCheckErrorCount !== null &&
+            currentCheckErrorCount < prevCheckErrorCount &&
+            effectiveMaxCheckRepairs < MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS + MAX_CHECK_PROGRESS_BONUS_REPAIRS
+          ) {
+            effectiveMaxCheckRepairs++
+            trace('phase2_3.incremental_check.progress_bonus_granted', {
+              componentId: compId,
+              command: checkCmd,
+              prevErrors: prevCheckErrorCount,
+              currentErrors: currentCheckErrorCount,
+              newMaxRepairs: effectiveMaxCheckRepairs,
+            })
+          }
+          prevCheckErrorCount = currentCheckErrorCount
+
+          if (checkAttempt >= effectiveMaxCheckRepairs) {
             incrementalCheckPassed = false
+            buildCompDebugState.incrementalCheckHistory.push({
+              attempt: checkAttempt,
+              command: checkCmd,
+              ok: false,
+              exitCode: checkRes.exitCode,
+              affectedFiles: affectedCompFiles,
+              errorsByFile: compErrorsByFile,
+            })
+            buildCompDebugState.failureReasons.push(
+              `checkCommand (${checkCmd}) falló tras ${effectiveMaxCheckRepairs} reintentos en: ${affectedCompFiles.join(', ')}`,
+            )
+            await appendPhase23DebugSection(
+              `Verificación Incremental (${checkCmd}) — Intento ${checkAttempt} ❌ FAIL (agotados reintentos)`,
+              [
+                `- **Ficheros con error (${affectedCompFiles.length}):**`,
+                ...affectedCompFiles.map((f) => `  - \`${f}\`: ${compErrorsByFile[f].join(' ; ')}`),
+              ],
+            )
             summaryLines.push(
-              `Verificación incremental (\`${checkCmd}\`) FALLÓ en ${compId} tras ${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS} reintento(s) local(es): ${affectedCompFiles.map((f) => `${f}: ${compErrorsByFile[f].join('; ')}`).join(' | ')}`,
+              `Verificación incremental (\`${checkCmd}\`) FALLÓ en ${compId} tras ${effectiveMaxCheckRepairs} reintento(s) local(es): ${affectedCompFiles.map((f) => `${f}: ${compErrorsByFile[f].join('; ')}`).join(' | ')}`,
             )
             break
           }
@@ -4676,10 +5059,33 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
             affectedFiles: affectedCompFiles,
             errorsByFile: compErrorsByFile,
             commandLabel: checkCmd,
-            attemptLabel: `intento ${checkAttempt + 1}/${MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS}`,
+            attemptLabel: `intento ${checkAttempt + 1}/${effectiveMaxCheckRepairs}`,
           })
+          buildCompDebugState.incrementalCheckHistory.push({
+            attempt: checkAttempt,
+            command: checkCmd,
+            ok: false,
+            exitCode: checkRes.exitCode,
+            affectedFiles: affectedCompFiles,
+            errorsByFile: compErrorsByFile,
+            repairStats,
+          })
+          await appendPhase23DebugSection(
+            `Verificación Incremental (${checkCmd}) — Intento ${checkAttempt} -> Reparación Local`,
+            [
+              `- **Ficheros con error (${affectedCompFiles.length}):**`,
+              ...affectedCompFiles.map((f) => `  - \`${f}\`: ${compErrorsByFile[f].join(' ; ')}`),
+              `- **Oleada de reparación:** reparados=${repairStats.repairedCount}, fallidos=${repairStats.failedCount}`,
+              ...(repairStats.failedErrors.length > 0
+                ? [`- **Errores en reparación:** ${repairStats.failedErrors.join(' | ')}`]
+                : []),
+            ],
+          )
           if (repairStats.failedCount > 0 && repairStats.repairedCount === 0) {
             incrementalCheckPassed = false
+            buildCompDebugState.failureReasons.push(
+              `Auto-reparación incremental (${checkCmd}) falló: ${repairStats.failedErrors.join(' | ')}`,
+            )
             summaryLines.push(
               `Auto-reparación incremental (\`${checkCmd}\`) falló en ${compId}: ${repairStats.failedErrors.join(' | ')}`,
             )
@@ -4693,10 +5099,29 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
         if (incrementalCheckPassed && executeTestCmd) {
           const testRes = await executeTestCmd()
           if (testRes.ok && testRes.exitCode === 0) {
+            buildCompDebugState.incrementalTestHistory.push({
+              stage: 'initial',
+              command: scopedTestCmd,
+              ok: true,
+              exitCode: testRes.exitCode,
+              affectedFiles: [],
+              errorsByFile: {},
+            })
+            await appendPhase23DebugSection(`Pruebas Incrementales (${scopedTestCmd}) — ✅ PASS`, [
+              `- Comando \`${scopedTestCmd}\` superado (exitCode=0).`,
+            ])
             summaryLines.push(`Pruebas incrementales (\`${scopedTestCmd}\`) superadas para ${compId}.`)
           } else {
             const testErrorsByFile = await extractComponentAttributableErrors(testRes.output || '', 'tests')
             const affectedTestFiles = Object.keys(testErrorsByFile)
+            buildCompDebugState.incrementalTestHistory.push({
+              stage: 'initial',
+              command: scopedTestCmd,
+              ok: false,
+              exitCode: testRes.exitCode,
+              affectedFiles: affectedTestFiles,
+              errorsByFile: testErrorsByFile,
+            })
             if (affectedTestFiles.length > 0) {
               trace('phase2_3.incremental_test.local_repair', {
                 componentId: compId,
@@ -4711,9 +5136,37 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
               })
               const retestRes = await executeTestCmd()
               if (retestRes.ok && retestRes.exitCode === 0) {
+                buildCompDebugState.incrementalTestHistory.push({
+                  stage: 'retest',
+                  command: scopedTestCmd,
+                  ok: true,
+                  exitCode: retestRes.exitCode,
+                  affectedFiles: [],
+                  errorsByFile: {},
+                })
+                await appendPhase23DebugSection(
+                  `Pruebas Incrementales (${scopedTestCmd}) — ✅ PASS tras reparación`,
+                  [
+                    `- Ficheros reparados: ${affectedTestFiles.map((f) => `\`${f}\``).join(', ')}`,
+                  ],
+                )
                 summaryLines.push(`Pruebas incrementales (\`${scopedTestCmd}\`) superadas tras reparación para ${compId}.`)
               } else {
                 const postErrors = await extractComponentAttributableErrors(retestRes.output || '', 'tests')
+                buildCompDebugState.incrementalTestHistory.push({
+                  stage: 'retest',
+                  command: scopedTestCmd,
+                  ok: false,
+                  exitCode: retestRes.exitCode,
+                  affectedFiles: Object.keys(postErrors),
+                  errorsByFile: postErrors,
+                })
+                await appendPhase23DebugSection(
+                  `Pruebas Incrementales (${scopedTestCmd}) — ⚠️ Persisten fallos (consolidar en Fase 3)`,
+                  [
+                    ...Object.entries(postErrors).map(([f, errs]) => `- \`${f}\`: ${errs.join(' ; ')}`),
+                  ],
+                )
                 if (Object.keys(postErrors).length > 0) {
                   summaryLines.push(
                     `Aviso pruebas incrementales (\`${scopedTestCmd}\`) en ${compId}: persisten fallos en [${Object.keys(postErrors).join(', ')}] (se consolidarán en Fase 3).`,
@@ -4881,68 +5334,6 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     buildUsedFallback = Boolean(llmBuild.usedFallback)
   }
 
-  // Garantía anti-bucle en Remediación Planificada desde Fase 5:
-  if (
-    isPhase5Remediation &&
-    phase5RemediationTask &&
-    phase5RemediationTask.targetFiles.length > 0 &&
-    (!buildUsedFallback || hasSubagentRunnerOverride())
-  ) {
-    const alreadyFixedLower = new Set(
-      implementedFiles.map((f) => f.path.replace(/\\/g, '/').toLowerCase()),
-    )
-    const missedTargets = phase5RemediationTask.targetFiles.filter(
-      (fp) => !alreadyFixedLower.has(fp.replace(/\\/g, '/').toLowerCase()),
-    )
-    if (missedTargets.length > 0) {
-      trace(
-        `[SDLCGraph] Fase 2.3 remediación planificada (${compId}): ejecutando sub-agentes deterministas para ${missedTargets.length} fichero(s) pendientes (${missedTargets.join(', ')})...`,
-      )
-      const fallbackPool = new ComponentSubagentPool({
-        sessionId: state.sessionId,
-        defaultComponentId: compId,
-        projectRootDir: scopedProjectRoot || undefined,
-        sourceDir: baseDir || undefined,
-        testDir: testDir || undefined,
-        knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
-        projectId: ownerProject?.projectId || comp.projectId,
-        codingRules: ownerCodingRules,
-        learnedGuardrails: state.learnedGuardrails,
-        persistedFileTaskSpecs: state.fileTaskSpecsByPath,
-        projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
-        defaultMode: phase5RemediationTask.preferFixMode ? 'fix' : 'create',
-      })
-      for (const targetFile of missedTargets) {
-        const isTest = isTestFilePath(targetFile, testDir)
-        const fileDefects = phase5Plan?.fileDefectsByPath?.[targetFile] || []
-        const perFileFixPath = buildPhase2FileSpecDocPath(targetFile, 'fix.spec.md', scopedProjectRoot)
-        const perFileFixText = await readWorkspaceFileSafe(perFileFixPath)
-        const taskInput: SubagentFileTaskInput = {
-          id_componente: compId,
-          mode: phase5RemediationTask.preferFixMode ? 'fix' : 'create',
-          ...(isTest ? { ruta_test: targetFile } : { ruta_codigo: targetFile }),
-          errores_a_corregir:
-            fileDefects.length > 0 ? fileDefects.join('\n') : phase5RemediationTask.defectsSummary,
-          instrucciones_reparacion: perFileFixText || phase5RemediationTask.remediationInstructions,
-        }
-        fallbackPool.enqueue(taskInput)
-      }
-      const drainedFallback = await fallbackPool.drainAndCollectFiles(compId)
-      for (const rf of drainedFallback.files) {
-        const idx = implementedFiles.findIndex(
-          (f) => f.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
-        )
-        if (idx >= 0) implementedFiles[idx] = rf
-        else implementedFiles.push(rf)
-      }
-      for (const line of drainedFallback.summaryLines) {
-        if (!summaryLines.includes(line)) summaryLines.push(line)
-      }
-      for (const p of drainedFallback.partialSpecPaths) partialSpecPaths.add(p)
-      for (const l of drainedFallback.executionLogPaths) executionLogPaths.add(l)
-    }
-  }
-
   // Fallback determinista offline (tests sin LLM en vivo): persistir `[file].partial.spec.json` ANTES
   // de escribir cada fichero y `[file].execution.logs.md` DESPUÉS, sin contaminar `<compId>.spec.json`.
   if (implementedFiles.length === 0 && buildUsedFallback) {
@@ -5086,9 +5477,76 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
   const componentImplementedOk =
     buildUsedFallback ||
     (implementedFiles.length > 0 && failedJobsCount === 0 && incrementalCheckPassed)
+  const finalCompStatus: 'VERIFIED' | 'FAILED' = componentImplementedOk ? 'VERIFIED' : 'FAILED'
+  if (!componentImplementedOk && buildCompDebugState.failureReasons.length === 0) {
+    if (implementedFiles.length === 0) {
+      buildCompDebugState.failureReasons.push('No se materializó ningún fichero en disco (implementedFiles.length === 0).')
+    }
+    if (failedJobsCount > 0) {
+      buildCompDebugState.failureReasons.push(`Persistieron ${failedJobsCount} sub-agente(s) fallidos.`)
+    }
+    if (!incrementalCheckPassed) {
+      buildCompDebugState.failureReasons.push('La verificación incremental (checkCommand) no pasó.')
+    }
+  }
+  buildCompDebugState.finishedAt = new Date().toISOString()
+  buildCompDebugState.verdict = finalCompStatus
+  buildCompDebugState.verdictBreakdown = {
+    buildUsedFallback,
+    implementedFilesCount: implementedFiles.length,
+    failedJobsCount,
+    incrementalCheckPassed,
+  }
+  await appendPhase23DebugSection(
+    `Cierre — ${finalCompStatus === 'VERIFIED' ? '✅ VERIFIED' : '❌ FAILED'}`,
+    [
+      `- **Estado asignado:** \`${finalCompStatus}\``,
+      `- **Desglose gate Fase 2.3:** \`implementedFiles=${implementedFiles.length}\` · \`failedJobs=${failedJobsCount}\` · \`incrementalCheckPassed=${incrementalCheckPassed}\` · \`fallback=${buildUsedFallback}\``,
+      ...(buildCompDebugState.failureReasons.length > 0
+        ? [
+            `- **Motivos exactos de \`FAILED\`:**`,
+            ...buildCompDebugState.failureReasons.map((r) => `  - ${r}`),
+          ]
+        : ['- Todas las condiciones de construcción de Fase 2.3 se cumplieron.']),
+      `- **Snapshot JSON:** \`${buildCompJsonPath}\``,
+    ],
+  )
+
+  const lastBuildErrorsByFile: Record<string, string[]> = {}
+  if (!componentImplementedOk) {
+    for (const fj of buildCompDebugState.failedJobs) {
+      const targetKey = normalizePosixDir(fj.sourcePath || fj.testPath || '')
+      if (!targetKey) continue
+      const list = lastBuildErrorsByFile[targetKey] || []
+      if (!list.includes(fj.error)) list.push(fj.error)
+      lastBuildErrorsByFile[targetKey] = list
+    }
+    const lastFailedCheck = [...buildCompDebugState.incrementalCheckHistory]
+      .reverse()
+      .find((entry) => !entry.ok)
+    if (lastFailedCheck) {
+      for (const [fp, errs] of Object.entries(lastFailedCheck.errorsByFile || {})) {
+        const normFp = normalizePosixDir(fp)
+        if (!normFp) continue
+        const list = lastBuildErrorsByFile[normFp] || []
+        for (const e of errs || []) {
+          if (e && !list.includes(e)) list.push(e)
+        }
+        lastBuildErrorsByFile[normFp] = list
+      }
+    }
+  }
+
   const updatedCompNode: ComponentNode = {
     ...comp,
-    status: (componentImplementedOk ? 'VERIFIED' : 'FAILED') as 'VERIFIED' | 'FAILED',
+    status: finalCompStatus,
+    lastBuildFailureReasons: componentImplementedOk
+      ? undefined
+      : buildCompDebugState.failureReasons.slice(0, 12),
+    lastBuildErrorsByFile:
+      componentImplementedOk || Object.keys(lastBuildErrorsByFile).length === 0
+        ? undefined
+        : lastBuildErrorsByFile,
     specFilePath,
     fileInventory: finalFileInventory,
     targetPath: primaryImplFile?.path || comp.targetPath || primaryPath,

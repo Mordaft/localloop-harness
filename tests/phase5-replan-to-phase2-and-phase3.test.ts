@@ -15,6 +15,7 @@ import type { SDLCStateType } from '../src/agent/sdlc-state'
 import { setRequireLiveLlm } from '../src/agent/sdlc/execution/llm-phase-streamer'
 import {
   clearVirtualFiles,
+  getVirtualFile,
   readWorkspaceFile,
   writeWorkspaceFileDirect,
 } from '../src/fs/workspace-fs'
@@ -202,6 +203,74 @@ async function runTests() {
   // 1. Replanificación Multi-Componente (Fase 5 -> Fase 2 en orden DAG -> Fase 3)
   // =========================================================================
   const multiState = makeMultiComponentState()
+  multiState.technicalSpecArtifacts = {
+    'Billiards.Engine': {
+      componentId: 'Billiards.Engine',
+      specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Engine.spec.json',
+      specJson: {
+        schemaVersion: '2.0',
+        componentId: 'Billiards.Engine',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        archStandard: 'CLEAN_ARCHITECTURE',
+        dependsOnComponents: ['Billiards.Types'],
+        summary: { purpose: 'Motor físico', approachName: 'Modular', invariants: ['Fricción'] },
+        externalDependencies: [],
+        files: [
+          {
+            path: 'billiards/src/engine.ts',
+            kind: 'source',
+            layer: 'domain',
+            responsibility: 'stepPhysics con fricción',
+            dependsOnFiles: [],
+            imports: [],
+            exports: [{ name: 'stepPhysics', kind: 'function', dataRole: 'service_or_logic', signature: 'export function stepPhysics(v: number): number' }],
+            businessConstants: [],
+          },
+          {
+            path: 'billiards/src/engine-utils.ts',
+            kind: 'source',
+            layer: 'domain',
+            responsibility: 'Utilidades',
+            dependsOnFiles: [],
+            imports: [],
+            exports: [{ name: 'clampSpeed', kind: 'function', dataRole: 'service_or_logic', signature: 'export function clampSpeed(v: number): number' }],
+            businessConstants: [],
+          },
+        ],
+      },
+      fileInventory: [],
+      updatedAt: new Date().toISOString(),
+    },
+    'Billiards.Hud': {
+      componentId: 'Billiards.Hud',
+      specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Hud.spec.json',
+      specJson: {
+        schemaVersion: '2.0',
+        componentId: 'Billiards.Hud',
+        projectId: 'billiards',
+        projectRootDir: 'billiards',
+        archStandard: 'CLEAN_ARCHITECTURE',
+        dependsOnComponents: ['Billiards.Engine'],
+        summary: { purpose: 'HUD', approachName: 'Modular', invariants: ['Formato m/s'] },
+        externalDependencies: [],
+        files: [
+          {
+            path: 'billiards/src/hud.ts',
+            kind: 'source',
+            layer: 'presentation',
+            responsibility: 'Formatear velocidad',
+            dependsOnFiles: ['billiards/src/engine.ts'],
+            imports: [],
+            exports: [{ name: 'renderSpeed', kind: 'function', dataRole: 'service_or_logic', signature: 'export function renderSpeed(v: number): string' }],
+            businessConstants: [],
+          },
+        ],
+      },
+      fileInventory: [],
+      updatedAt: new Date().toISOString(),
+    },
+  }
   multiState.e2eEvidences = {
     allAssertionsPassed: false,
     error: 'Múltiples defectos E2E en billiards/src/engine.ts y billiards/src/hud.ts',
@@ -728,6 +797,210 @@ async function runTests() {
       'En Ciclo #2+, si persiste fallo multi-componente tras reparación directa, debe escalar a Fase 2',
     )
     assert.equal(cycle2Out.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+
+    // Verificar trazabilidad en vivo de entrada y decisiones de Fase 5 en disco
+    const phase5DebugMd = getVirtualFile(
+      '.localloop/billiards/doc/fase-5-resiliencia/debug/remediacion-fase-5.debug.md',
+    )
+    assert.ok(
+      phase5DebugMd &&
+        phase5DebugMd.includes('Entrada a Fase 5 — Origen: PHASE_3_QA_BUILD_FAILURE') &&
+        phase5DebugMd.includes('Estrategia: `direct_phase3_subagent_repair`') &&
+        phase5DebugMd.includes('Estrategia: `replan_phase2_then_phase3`') &&
+        phase5DebugMd.includes('phase5RcaCycles=1 (> 0, escalado Ciclo #2+)'),
+      'debug/remediacion-fase-5.debug.md debe acumular ambos ciclos con origen, evaluación de compuertas y estrategia',
+    )
+    const c1Json = JSON.parse(
+      getVirtualFile('.localloop/billiards/doc/fase-5-resiliencia/debug/fase-5-ciclo-1.json') || '{}',
+    )
+    const c2Json = JSON.parse(
+      getVirtualFile('.localloop/billiards/doc/fase-5-resiliencia/debug/fase-5-ciclo-2.json') || '{}',
+    )
+    assert.equal(c1Json.triggerSource, 'PHASE_3_QA_BUILD_FAILURE')
+    assert.equal(c1Json.decision?.strategy, 'direct_phase3_subagent_repair')
+    assert.equal(c2Json.decision?.strategy, 'replan_phase2_then_phase3')
+    assert.ok(
+      (c2Json.initialRoutingGates?.codeOnlyPhase3BypassBlockReasons || []).some((r: string) =>
+        r.includes('phase5RcaCycles=1'),
+      ),
+      'fase-5-ciclo-2.json debe registrar el motivo exacto por el que no se aplicó el bypass de Fase 2',
+    )
+  }
+
+  // =========================================================================
+  // 7. Regresión Prueba 45: entrada a Fase 5 directamente desde Fase 2.3
+  //    (componentes FAILED, qaBuildReport=null, .spec.json ya aprobados)
+  //    - Propaga errores reales de Fase 2.3 (`lastBuildErrorsByFile` / `lastBuildFailureReasons`)
+  //      en lugar de "Aserción técnica no superada".
+  //    - En Ciclo #1 elige `direct_phase2_3_rebuild` y devuelve los componentes a `DESIGN_APPROVED`
+  //      (sin reabrir Fase 2.1 ni Fase 2.2), despachando directamente a `IN_BUILD` en el scheduler.
+  //    - En Ciclo #2+ sí escala a `replan_phase2_then_phase3` (`READY`).
+  // =========================================================================
+  {
+    clearVirtualFiles()
+    const baseState = makeMultiComponentState()
+    const p23State: SDLCStateType = {
+      ...baseState,
+      qaBuildReport: null,
+      e2eEvidences: null,
+      businessApproval: null,
+      phase5RcaCycles: 0,
+      // Simular mensaje inicial de Fase 0 en el historial: NO debe interpretarse como rechazo de stakeholder
+      messages: [
+        {
+          role: 'user',
+          content: 'Crea una aplicación web de billar kawaii con física 2D, audio sintetizado y pruebas unitarias.',
+        },
+      ],
+      componentsGraph: {
+        'Billiards.Engine': {
+          ...baseState.componentsGraph['Billiards.Engine'],
+          dependsOn: [],
+          status: 'FAILED',
+          files: [{ path: 'billiards/src/engine.ts', content: 'export const x = 1\n' }],
+          lastBuildFailureReasons: [
+            'Sub-agente fallido (billiards/src/engine-missing.ts): Error de auditoría en RackLayout',
+          ],
+          lastBuildErrorsByFile: {
+            'billiards/src/engine-missing.ts': ['Error de auditoría en RackLayout'],
+          },
+        },
+        'Billiards.Hud': {
+          ...baseState.componentsGraph['Billiards.Hud'],
+          dependsOn: [],
+          status: 'FAILED',
+          files: [{ path: 'billiards/src/hud.ts', content: 'export const h = 1\n' }],
+          lastBuildFailureReasons: ['checkCommand (tsc --noEmit) falló en billiards/src/hud.ts'],
+          lastBuildErrorsByFile: {
+            'billiards/src/hud.ts': ['TS2339: Property formatScore does not exist'],
+          },
+        },
+        'Billiards.Stage': {
+          id: 'Billiards.Stage',
+          name: 'Stage',
+          description: 'Escena principal',
+          dependsOn: ['Billiards.Engine', 'Billiards.Hud'],
+          status: 'DESIGN_APPROVED',
+          projectId: 'billiards',
+          projectRootDir: 'billiards',
+          files: [],
+        },
+      },
+      technicalSpecArtifacts: {
+        'Billiards.Engine': {
+          componentId: 'Billiards.Engine',
+          specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Engine.spec.json',
+          specJson: {
+            schemaVersion: '2.0',
+            componentId: 'Billiards.Engine',
+            projectId: 'billiards',
+            projectRootDir: 'billiards',
+            archStandard: 'CLEAN_ARCHITECTURE',
+            dependsOnComponents: [],
+            summary: { purpose: 'Motor', approachName: 'Modular', invariants: [] },
+            externalDependencies: [],
+            files: [
+              {
+                path: 'billiards/src/engine-missing.ts',
+                kind: 'types',
+                layer: 'domain',
+                responsibility: 'Tipos faltantes',
+                dependsOnFiles: [],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+              {
+                path: 'billiards/src/engine.ts',
+                kind: 'source',
+                layer: 'domain',
+                responsibility: 'Motor',
+                dependsOnFiles: ['billiards/src/engine-missing.ts'],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+            ],
+          },
+          fileInventory: [],
+          updatedAt: new Date().toISOString(),
+        },
+        'Billiards.Hud': {
+          componentId: 'Billiards.Hud',
+          specFilePath: '.localloop/billiards/doc/fase-2-diseno-tecnico/Billiards.Hud.spec.json',
+          specJson: {
+            schemaVersion: '2.0',
+            componentId: 'Billiards.Hud',
+            projectId: 'billiards',
+            projectRootDir: 'billiards',
+            archStandard: 'CLEAN_ARCHITECTURE',
+            dependsOnComponents: [],
+            summary: { purpose: 'HUD', approachName: 'Modular', invariants: [] },
+            externalDependencies: [],
+            files: [
+              {
+                path: 'billiards/src/hud.ts',
+                kind: 'source',
+                layer: 'presentation',
+                responsibility: 'HUD',
+                dependsOnFiles: [],
+                imports: [],
+                exports: [],
+                businessConstants: [],
+              },
+            ],
+          },
+          fileInventory: [],
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    }
+
+    // 7a. deriveRcaFromEvidence usa los errores reales de Fase 2.3 (nunca "Aserción técnica no superada")
+    const p23Rca = deriveRcaFromEvidence(p23State)
+    assert.ok(
+      !p23Rca.failureSummary.includes('Aserción técnica no superada'),
+      `deriveRcaFromEvidence NO debe caer en "Aserción técnica no superada" cuando existen errores de Fase 2.3: ${p23Rca.failureSummary}`,
+    )
+    assert.ok(
+      p23Rca.failureSummary.includes('RackLayout') || p23Rca.detail.includes('TS2339'),
+      'deriveRcaFromEvidence debe propagar los errores reales de Fase 2.3',
+    )
+
+    // 7b. Ciclo #1 desde Fase 2.3 -> direct_phase2_3_rebuild (DESIGN_APPROVED -> scheduler despacha directo a Fase 2.3 IN_BUILD)
+    const p23Cycle1 = await node_phase5_resilience(p23State)
+    assert.equal(
+      p23Cycle1.phase5RemediationPlan?.strategy,
+      'direct_phase2_3_rebuild',
+      'Ciclo #1 desde Fase 2.3 con .spec.json aprobados debe elegir direct_phase2_3_rebuild sin reabrir Fase 2.1/2.2',
+    )
+    assert.equal(p23Cycle1.componentsGraph?.['Billiards.Engine']?.status, 'DESIGN_APPROVED')
+    assert.equal(p23Cycle1.componentsGraph?.['Billiards.Hud']?.status, 'DESIGN_APPROVED')
+    assert.equal(p23Cycle1.phase2DesignApproved, true)
+
+    const schedNext = await node_component_scheduler({
+      ...p23State,
+      ...p23Cycle1,
+      componentsGraph: p23Cycle1.componentsGraph || p23State.componentsGraph,
+    })
+    assert.equal(schedNext.activeComponentId, 'Billiards.Engine')
+    assert.equal(
+      schedNext.componentsGraph?.['Billiards.Engine']?.status,
+      'IN_BUILD',
+      'El scheduler debe despachar Billiards.Engine directamente a Fase 2.3 (IN_BUILD) sin pasar por Fase 2.1 (IN_DESIGN)',
+    )
+
+    // 7c. Ciclo #2+ desde Fase 2.3 -> sí escala a replan_phase2_then_phase3 (READY)
+    const p23Cycle2 = await node_phase5_resilience({
+      ...p23State,
+      phase5RcaCycles: 1,
+    })
+    assert.equal(
+      p23Cycle2.phase5RemediationPlan?.strategy,
+      'replan_phase2_then_phase3',
+      'En Ciclo #2+, si persisten fallos en Fase 2.3, sí debe escalar a replan_phase2_then_phase3',
+    )
+    assert.equal(p23Cycle2.componentsGraph?.['Billiards.Engine']?.status, 'READY')
   }
 
   console.log('ALL PHASE 5 AUTO-REPLANNING TESTS PASSED!')

@@ -138,6 +138,7 @@ export interface SubagentJobRecord {
   exportedSymbols: string[]
   partialSpecPaths: string[]
   executionLogPaths: string[]
+  softAuditWarnings?: string[]
   summaryLine: string
   error?: string
   startedAt: number
@@ -353,6 +354,50 @@ export function setSubagentContractAuditorOverride(
 
 export function hasSubagentContractAuditorOverride(): boolean {
   return customContractAuditor !== null
+}
+
+/**
+ * Clasifica los hallazgos de `SubagentContractAuditResult` en:
+ * - `hardIssues`: incumplimientos contractuales objetivos que SIEMPRE bloquean la escritura a disco
+ *   (símbolos/miembros exportados faltantes o paquetes externos no permitidos).
+ * - `softIssues`: hallazgos semánticos residuales del auditor LLM (Criterio #4 `missingValidationsOrFailureModes`
+ *   o discrepancias finas de `invalidInternalImports` que no violaron el validador estático determinista).
+ *   Disparan `self_repair`, pero si persisten tras agotar los reintentos y el código pasó todas las
+ *   comprobaciones estáticas deterministas, permiten persistir a disco con avisos para que la verificación
+ *   real (`checkCommand` + `testCommand`) confirme o repare sin matar dependientes en cascada.
+ */
+export function classifyContractAuditFailures(
+  contractAudit: SubagentContractAuditResult,
+): { hardIssues: string[]; softIssues: string[] } {
+  const hardIssues: string[] = []
+  const softIssues: string[] = []
+
+  for (const exp of contractAudit.missingOrDriftedExports || []) {
+    const details: string[] = []
+    if (exp.missingFields.length > 0) details.push(`fields faltantes: [${exp.missingFields.join(', ')}]`)
+    if (exp.missingMethods.length > 0) details.push(`methods faltantes: [${exp.missingMethods.join(', ')}]`)
+    hardIssues.push(
+      `Contrato exportado incumplido ("${exp.symbolName}"): ${exp.reason}${details.length > 0 ? ` (${details.join('; ')})` : ''}`,
+    )
+  }
+  for (const pkg of contractAudit.disallowedExternalPackages || []) {
+    hardIssues.push(`Paquete externo no permitido ("${pkg.packageName}"): ${pkg.reason}`)
+  }
+  for (const imp of contractAudit.invalidInternalImports || []) {
+    softIssues.push(
+      `Import interno inválido ("${imp.importRef}"): ${imp.reason}${imp.missingSymbols.length > 0 ? ` [símbolos: ${imp.missingSymbols.join(', ')}]` : ''}`,
+    )
+  }
+  for (const vm of contractAudit.missingValidationsOrFailureModes || []) {
+    softIssues.push(
+      `Validación/error contractual ausente en "${vm.targetMethod}" ("${vm.missingCheckOrFailureMode}"): ${vm.reason}`,
+    )
+  }
+  if (contractAudit.verdict === 'FAIL' && hardIssues.length === 0 && softIssues.length === 0) {
+    softIssues.push(...(contractAudit.issues || []))
+  }
+
+  return { hardIssues, softIssues }
 }
 
 function finalizeContractAuditResult(
@@ -729,7 +774,7 @@ export async function auditGeneratedFileContractWithLlm(params: {
     '1. `missingOrDriftedExports`: si `exportsToDefine` no está vacío, comprueba que TODOS los símbolos declarados están realmente definidos y expuestos/exportados en el fichero generado. Para símbolos compuestos (`interface`, `class`, `struct`, `trait`, `protocol`, `record`) con `fields[]` o `methods[]` y sin `isMarker: true`, comprueba que cada `field` y `method` declarado existe en su definición (en el lenguaje correspondiente, incluyendo bloques `impl` o métodos con receptor cuando aplique).\n' +
     '2. `invalidInternalImports`: comprueba que TODO import interno del fichero (tanto en código fuente como en pruebas) apunta a un fichero real listado en `consumedContracts` o `resolvedDependencies`, que todos los símbolos importados existen en dicho módulo destino, Y que los métodos, campos, propiedades o claves invocados/accedidos sobre símbolos o tipos importados de `consumedContracts`/`resolvedDependencies` existen realmente en su contrato o `declarationOutline` (si el código invoca un método o propiedad inexistente en un colaborador o tipo importado, repórtalo aquí indicando el símbolo/miembro inexistente en `missingSymbols`, ej. `StorageChangeHub.publish`).\n' +
     '3. `disallowedExternalPackages`: si se proporciona `allowedExternalPackages`, comprueba que TODO paquete de terceros importado figura en dicha lista (los módulos de la biblioteca estándar / `stdlib` / `builtin` del lenguaje SIEMPRE están permitidos y NO deben marcarse como prohibidos).\n' +
-    '4. `missingValidationsOrFailureModes`: si `fileKind === "source"` y `exportsToDefine` declara `validations[]` o `failureModes[]` en métodos o `functionBehavior`, comprueba que cada validación obligatoria está implementada y que el mecanismo de fallo (`throw`, `return_result`, `return_null`, `http_status`, `ui_error_state`) coincide con el contrato.\n' +
+    '4. `missingValidationsOrFailureModes`: si `fileKind === "source"` y `exportsToDefine` declara `validations[]` o `failureModes[]` en métodos o `functionBehavior`, comprueba que cada validación obligatoria está implementada y que el mecanismo de fallo (`throw`, `return_result`, `return_null`, `http_status`, `ui_error_state`) coincide con el contrato. PRECEDENCIA DEL CONTRATO REAL DE DEPENDENCIAS: si la prosa de `validations[]` o `failureModes[]` menciona un nombre aproximado o divergente de constante, propiedad o clave (p. ej. distinta capitalización o alias) frente al símbolo real definido en `resolvedDependencies` o `consumedContracts`, el código real de `resolvedDependencies` tiene prioridad absoluta; NO marques `FAIL` si la validación semántica equivalente está implementada usando el identificador real existente en la dependencia.\n' +
     'Regla estricta: no inventes defectos ni reportes estilo/comentarios. Si los 4 criterios pasan, devuelve `verdict: "PASS"` con arrays vacíos.'
 
   const compactAuditPayload = buildCompactContractAuditPayload({
@@ -1086,6 +1131,7 @@ export function renderSubagentExecutionLogEntry(params: {
   finishedAt: number
   dependsOnFiles: string[]
   exportedSymbols?: string[]
+  softAuditWarnings?: string[]
   summaryLine: string
   error?: string
 }): string {
@@ -1101,6 +1147,9 @@ export function renderSubagentExecutionLogEntry(params: {
     `- **Dependencias resueltas:** ${params.dependsOnFiles.length > 0 ? params.dependsOnFiles.map((d) => `\`${d}\``).join(', ') : 'Ninguna'}\n` +
     (params.exportedSymbols && params.exportedSymbols.length > 0
       ? `- **Símbolos exportados extraídos:** ${params.exportedSymbols.map((s) => `\`${s}\``).join(', ')}\n`
+      : '') +
+    (params.softAuditWarnings && params.softAuditWarnings.length > 0
+      ? `- **Avisos residuales de auditoría LLM (persistido para verificación real por compilador/tests):**\n${params.softAuditWarnings.map((w) => `  - ${w}`).join('\n')}\n`
       : '') +
     `- **Resultado:** ${params.summaryLine || (params.status === 'completed' ? 'OK' : 'Error')}\n` +
     (params.error ? `- **Detalle del error:** ${params.error}\n` : '') +
@@ -3437,6 +3486,7 @@ export class ComponentSubagentPool {
       exportedSymbols: [],
       partialSpecPaths: [],
       executionLogPaths: [],
+      softAuditWarnings: [],
       summaryLine: '',
       startedAt: Date.now(),
       promise: Promise.resolve(),
@@ -3707,6 +3757,7 @@ export class ComponentSubagentPool {
     partialSpecPath: string
     status: 'completed' | 'failed'
     exportedSymbols?: string[]
+    softAuditWarnings?: string[]
     error?: string
   }): Promise<string> {
     const logPath = buildPhase2FileSpecDocPath(
@@ -3726,6 +3777,7 @@ export class ComponentSubagentPool {
       finishedAt: params.record.finishedAt || Date.now(),
       dependsOnFiles: params.record.dependsOnFiles,
       exportedSymbols: params.exportedSymbols,
+      softAuditWarnings: params.softAuditWarnings,
       summaryLine: params.record.summaryLine,
       error: params.error,
     })
@@ -3768,7 +3820,7 @@ export class ComponentSubagentPool {
     resolvedDependencies: ResolvedDependencyContext[]
     partialSpecMarkdown?: string
     partialSpecPath?: string
-  }): Promise<{ path: string; content: string; kind: 'source' | 'test' }> {
+  }): Promise<{ path: string; content: string; kind: 'source' | 'test'; softAuditWarnings?: string[] }> {
     const gate = getConcurrencyGateForProfile('coding')
     const concurrencyLimit = gate.getLimit()
     const filePriority =
@@ -3980,7 +4032,7 @@ export class ComponentSubagentPool {
     const effectiveExportsToDefine: SpecExport[] = task.exports_to_define || []
     const effectiveConsumedContracts: ResolvedConsumedContract[] = task.consumed_contracts || []
 
-    const isBlockingStaticIssue = (iss: string): boolean =>
+    const isBlockingDeterministicStaticIssue = (iss: string): boolean =>
       iss.includes('truncada antes de cerrar') ||
       iss.includes('Falta el cierre <<<END_FILE>>>') ||
       iss.includes('Código incompleto o truncado') ||
@@ -3988,8 +4040,6 @@ export class ComponentSubagentPool {
       iss.includes('Símbolo(s) inexistente(s) importados') ||
       iss.includes('Paquete externo no permitido') ||
       iss.includes('Guardrail anti-borrado') ||
-      iss.includes('Contrato exportado incumplido') ||
-      iss.includes('Import interno inválido') ||
       iss.includes('Cobertura contractual de test incompleta')
 
     const evaluateCandidate = async (
@@ -3998,15 +4048,18 @@ export class ComponentSubagentPool {
       auditModelProfile: LlmModelProfile,
     ): Promise<{
       validation: StaticSubagentValidationResult
+      staticIssues: string[]
       contractAudit: SubagentContractAuditResult
       combinedIssues: string[]
     }> => {
       if (!cand) {
+        const emptyIssue = `La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`
         return {
           validation: {
             ok: false,
-            issues: [`La salida del sub-agente no contuvo código fuente válido para "${targetPath}".`],
+            issues: [emptyIssue],
           },
+          staticIssues: [emptyIssue],
           contractAudit: {
             verdict: 'FAIL',
             missingOrDriftedExports: [],
@@ -4115,6 +4168,7 @@ export class ComponentSubagentPool {
           ok: staticVal.ok && contractAudit.verdict === 'PASS',
           issues: combinedIssues,
         },
+        staticIssues: staticVal.issues,
         contractAudit,
         combinedIssues,
       }
@@ -4250,8 +4304,13 @@ export class ComponentSubagentPool {
       )
     }
 
-    // Bloqueo SIMÉTRICO (`source` y `test`): nunca persistir ni desbloquear dependientes si persiste
-    // truncamiento fatal, auditoría contractual FAIL o errores bloqueantes de imports/paquetes/exports.
+    // Bloqueo SIMÉTRICO (`source` y `test`) SOLO para fallos objetivos/deterministas:
+    // truncamiento fatal, errores bloqueantes del validador estático determinista, o incumplimientos
+    // duros del auditor (`missingOrDriftedExports` / `disallowedExternalPackages`).
+    // Si únicamente persisten avisos blandos del auditor LLM (`missingValidationsOrFailureModes` o
+    // detalles finos de `invalidInternalImports` tras agotar `self_repair`), persistir a disco con
+    // trazabilidad de avisos para no abortar en cascada ficheros dependientes y dejar que el compilador
+    // y los tests reales (`checkCommand` + `testCommand` en Fase 2.3) verifiquen y reparen con evidencia real.
     const hasFatalTruncation =
       validation.issues.some(
         (i) =>
@@ -4263,18 +4322,38 @@ export class ComponentSubagentPool {
       throw new Error(`Código incompleto o truncado en "${targetPath}": ${validation.issues.join(' | ')}`)
     }
 
-    const blockingIssues = validation.issues.filter(isBlockingStaticIssue)
-    if (contractAudit.verdict === 'FAIL' || blockingIssues.length > 0) {
-      const reasonList = Array.from(new Set([...contractAudit.issues, ...blockingIssues]))
+    const blockingStaticIssues = evalState.staticIssues.filter(isBlockingDeterministicStaticIssue)
+    const nonBlockingStaticIssues = evalState.staticIssues.filter(
+      (iss) => !isBlockingDeterministicStaticIssue(iss),
+    )
+    const { hardIssues: hardAuditIssues, softIssues: softAuditIssues } =
+      classifyContractAuditFailures(contractAudit)
+
+    if (blockingStaticIssues.length > 0 || hardAuditIssues.length > 0) {
+      const reasonList = Array.from(new Set([...hardAuditIssues, ...blockingStaticIssues]))
       throw new Error(
         `Validación contractual/estática bloqueante en "${targetPath}" (${effectiveFileKind}): ${reasonList.join(' | ')}`,
       )
+    }
+
+    const residualSoftWarnings = Array.from(
+      new Set([...nonBlockingStaticIssues, ...softAuditIssues]),
+    )
+    if (residualSoftWarnings.length > 0) {
+      trace('subagent.file_worker.persisted_with_soft_audit_warnings', {
+        jobId: record.jobId,
+        targetPath,
+        fileKind: effectiveFileKind,
+        softAuditWarningsCount: residualSoftWarnings.length,
+        softAuditWarnings: residualSoftWarnings,
+      })
     }
 
     return {
       path: targetPath,
       content: candidate.content,
       kind,
+      ...(residualSoftWarnings.length > 0 ? { softAuditWarnings: residualSoftWarnings } : {}),
     }
   }
 
@@ -4507,6 +4586,10 @@ export class ComponentSubagentPool {
 
       const written: GeneratedComponentFile[] = []
       const stepErrors: string[] = []
+      const softAuditWarningsByKind: { source: string[]; test: string[] } = {
+        source: [],
+        test: [],
+      }
       let sourcePartialSpec: { path: string; markdown: string } | undefined
       let testPartialSpec: { path: string; markdown: string } | undefined
 
@@ -4602,10 +4685,24 @@ export class ComponentSubagentPool {
               signal: this.enrichment.signal,
             })
             if (auditRes.verdict === 'FAIL') {
-              stepErrors.push(
-                `Auditoría contractual bloqueante en "${pf.path}" (${pfKind}): ${auditRes.issues.join(' | ')}`,
-              )
-              continue
+              const { hardIssues, softIssues } = classifyContractAuditFailures(auditRes)
+              if (hardIssues.length > 0) {
+                stepErrors.push(
+                  `Auditoría contractual bloqueante en "${pf.path}" (${pfKind}): ${hardIssues.join(' | ')}`,
+                )
+                continue
+              }
+              if (softIssues.length > 0) {
+                if (pf.kind === 'test') softAuditWarningsByKind.test.push(...softIssues)
+                else softAuditWarningsByKind.source.push(...softIssues)
+                trace('subagent.file_worker.persisted_with_soft_audit_warnings', {
+                  jobId: record.jobId,
+                  targetPath: pf.path,
+                  fileKind: pfKind,
+                  softAuditWarningsCount: softIssues.length,
+                  softAuditWarnings: softIssues,
+                })
+              }
             }
           }
           const persistedFile = await this.persistSingleFile(record, pf)
@@ -4632,6 +4729,9 @@ export class ComponentSubagentPool {
             partialSpecMarkdown: sourcePartialSpec.markdown,
             partialSpecPath: sourcePartialSpec.path,
           })
+          if (generatedSource.softAuditWarnings?.length) {
+            softAuditWarningsByKind.source.push(...generatedSource.softAuditWarnings)
+          }
           persistedSourceFile = await this.persistSingleFile(record, generatedSource)
           written.push(persistedSourceFile)
         }
@@ -4673,6 +4773,9 @@ export class ComponentSubagentPool {
               partialSpecMarkdown: testPartialSpec.markdown,
               partialSpecPath: testPartialSpec.path,
             })
+            if (generatedTest.softAuditWarnings?.length) {
+              softAuditWarningsByKind.test.push(...generatedTest.softAuditWarnings)
+            }
             const persistedTest = await this.persistSingleFile(record, generatedTest)
             written.push(persistedTest)
           } catch (testErr) {
@@ -4711,12 +4814,20 @@ export class ComponentSubagentPool {
         )
       }
 
+      const allSoftWarnings = Array.from(
+        new Set([...softAuditWarningsByKind.source, ...softAuditWarningsByKind.test]),
+      )
+      record.softAuditWarnings = allSoftWarnings
       record.status = 'completed'
       record.finishedAt = Date.now()
-      record.summaryLine = formatSubagentCompletionLine({
+      const baseSummaryLine = formatSubagentCompletionLine({
         mode: record.mode,
         writtenPaths: written.map((w) => w.path),
       })
+      record.summaryLine =
+        allSoftWarnings.length > 0
+          ? `${baseSummaryLine} (persistido con ${allSoftWarnings.length} aviso(s) residuales de auditoría LLM para verificación por compilador/tests)`
+          : baseSummaryLine
 
       if (record.sourcePath) {
         await this.appendExecutionLogForFile({
@@ -4728,6 +4839,8 @@ export class ComponentSubagentPool {
             buildPhase2FileSpecDocPath(record.sourcePath, 'partial.spec.md', this.enrichment.projectRootDir),
           status: 'completed',
           exportedSymbols: record.exportedSymbols,
+          softAuditWarnings:
+            softAuditWarningsByKind.source.length > 0 ? softAuditWarningsByKind.source : undefined,
         })
       }
       if (record.testPath) {
@@ -4739,6 +4852,8 @@ export class ComponentSubagentPool {
             testPartialSpec?.path ||
             buildPhase2FileSpecDocPath(record.testPath, 'partial.spec.md', this.enrichment.projectRootDir),
           status: 'completed',
+          softAuditWarnings:
+            softAuditWarningsByKind.test.length > 0 ? softAuditWarningsByKind.test : undefined,
         })
       }
 
@@ -4917,6 +5032,7 @@ export class ComponentSubagentPool {
     summaryLines: string[]
     partialSpecPaths: string[]
     executionLogPaths: string[]
+    softAuditWarningsByPath: Record<string, string[]>
     failedJobs: Array<{ jobId: string; sourcePath?: string; testPath?: string; error: string }>
     totalJobs: number
   }> {
@@ -4928,12 +5044,16 @@ export class ComponentSubagentPool {
     const summaryLines: string[] = []
     const partialSpecPathSet = new Set<string>()
     const executionLogPathSet = new Set<string>()
+    const softAuditWarningsByPath: Record<string, string[]> = {}
     for (const job of jobs) {
       if (job.summaryLine) summaryLines.push(job.summaryLine)
       for (const p of job.partialSpecPaths || []) partialSpecPathSet.add(p)
       for (const l of job.executionLogPaths || []) executionLogPathSet.add(l)
       for (const wf of job.writtenFiles) {
         byPath.set(wf.path, wf)
+        if (job.softAuditWarnings && job.softAuditWarnings.length > 0) {
+          softAuditWarningsByPath[wf.path] = [...job.softAuditWarnings]
+        }
       }
     }
     const writtenLower = new Set(Array.from(byPath.keys()).map((p) => p.toLowerCase()))
@@ -4957,6 +5077,7 @@ export class ComponentSubagentPool {
       summaryLines,
       partialSpecPaths: Array.from(partialSpecPathSet),
       executionLogPaths: Array.from(executionLogPathSet),
+      softAuditWarningsByPath,
       failedJobs,
       totalJobs: jobs.length,
     }

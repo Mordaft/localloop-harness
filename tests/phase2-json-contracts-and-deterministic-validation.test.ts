@@ -1982,6 +1982,20 @@ async function runTests(): Promise<void> {
         auditedFiles.some((f) => f.startsWith('source:billing-app/src/invoice.ts')),
         'Debe auditar el fichero src/',
       )
+      const p23FailMd = getVirtualFile(
+        '.localloop/billing-app/doc/fase-2-diseno-tecnico/debug/construccion-fase-2-3.debug.md',
+      )
+      assert.ok(
+        p23FailMd && p23FailMd.includes('Cierre — ❌ FAILED') && p23FailMd.includes('Motivos exactos de `FAILED`'),
+        'Fase 2.3 debe persistir diagnóstico en vivo en debug/construccion-fase-2-3.debug.md con motivos exactos de FAILED',
+      )
+      const p23FailJsonRaw = getVirtualFile(
+        '.localloop/billing-app/doc/fase-2-diseno-tecnico/debug/fase-2-3-Billing.Core.json',
+      )
+      assert.ok(p23FailJsonRaw, 'Fase 2.3 debe persistir snapshot JSON por componente')
+      const p23FailJson = JSON.parse(p23FailJsonRaw!)
+      assert.equal(p23FailJson.verdict, 'FAILED')
+      assert.ok(p23FailJson.failedJobs.length >= 1 && p23FailJson.failureReasons.length >= 1)
 
       // 11b. checkCommand incremental en Fase 2.3: falla en intento 0 con error del componente,
       //      dispara reparación local y pasa en intento 1 -> componente VERIFIED.
@@ -2033,6 +2047,20 @@ async function runTests(): Promise<void> {
         'VERIFIED',
         'Tras superar checkCommand incremental, el componente pasa a VERIFIED',
       )
+      const p23OkMd = getVirtualFile(
+        '.localloop/billing-app/doc/fase-2-diseno-tecnico/debug/construccion-fase-2-3.debug.md',
+      )
+      assert.ok(
+        p23OkMd &&
+          p23OkMd.includes('Verificación Incremental (pnpm exec tsc --noEmit) — Intento 0 -> Reparación Local') &&
+          p23OkMd.includes('Cierre — ✅ VERIFIED'),
+        'debug/construccion-fase-2-3.debug.md debe registrar los intentos de checkCommand, reparación local y cierre VERIFIED',
+      )
+      const p23OkJson = JSON.parse(
+        getVirtualFile('.localloop/billing-app/doc/fase-2-diseno-tecnico/debug/fase-2-3-Billing.Core.json') || '{}',
+      )
+      assert.equal(p23OkJson.verdict, 'VERIFIED')
+      assert.equal(p23OkJson.incrementalCheckHistory.length, 2)
     } finally {
       setSubagentRunnerOverride(null)
       setSubagentContractAuditorOverride(null)
@@ -4920,6 +4948,410 @@ async function runTests(): Promise<void> {
     assert.equal(undeclaredErrs[0].severity, 'ERROR', 'UNDECLARED_USED_DATA_ENTITY debe ser ERROR bloqueante')
 
     console.log('✓ 23. Regresión Prueba 44: MISSING_PERSISTENCE_CONTRACT y UNDECLARED_USED_DATA_ENTITY endurecidos a ERROR sin falsos positivos.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 24. Regresión Prueba 45 (Bloque B): Trazabilidad en vivo de Fase 2.2
+  //     (`debug/coordinacion-fase-2-2.debug.md`, `debug/coordinacion-ronda-<N>.json`)
+  //     y preservación no destructiva de `debug/<comp>.debug.md` en rebotes (`.ronda-<N>`)
+  // ---------------------------------------------------------------------------
+  {
+    clearVirtualFiles()
+    const provSpecPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Provider.spec.json'
+    const consSpecPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/Demo.Consumer.spec.json'
+    const origConsDebugPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/debug/Demo.Consumer.debug.md'
+    const coordDebugMdPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/debug/coordinacion-fase-2-2.debug.md'
+    const round1DumpPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/debug/coordinacion-ronda-1.json'
+
+    const providerSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Provider',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_HEXAGONAL',
+      dependsOnComponents: [],
+      summary: {
+        purpose: 'Proveedor base',
+        approachName: 'Pure',
+        invariants: ['Exporta computeScore'],
+      },
+      businessConstants: [],
+      sharedConventions: [],
+      files: [
+        {
+          path: 'demo-app/src/provider.ts',
+          kind: 'source',
+          layer: 'domain',
+          responsibility: 'Calcula score',
+          dependsOnFiles: [],
+          imports: [],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/provider.test.ts',
+          exports: [
+            {
+              name: 'computeScore',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function computeScore(n: number): number',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Calcula score',
+                behaviorSteps: ['Devuelve n * 2'],
+                usedDataEntities: [],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/provider.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Tests provider',
+          dependsOnFiles: ['demo-app/src/provider.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/provider.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Provider',
+              symbols: [{ name: 'computeScore', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/provider.ts',
+          testCases: [
+            { id: 'P-1', targetSymbol: 'computeScore', scenario: 'nominal', expectedOutcome: 'n*2', category: 'nominal' },
+          ],
+        },
+      ],
+    }
+
+    const brokenConsumerSpec: ComponentTechnicalSpec = {
+      schemaVersion: '2.0',
+      componentId: 'Demo.Consumer',
+      projectId: 'demo-app',
+      projectRootDir: 'demo-app',
+      archStandard: 'CLEAN_HEXAGONAL',
+      dependsOnComponents: ['Demo.Provider'],
+      summary: {
+        purpose: 'Consumidor de score',
+        approachName: 'Pure',
+        invariants: ['Usa proveedor'],
+      },
+      businessConstants: [],
+      sharedConventions: [],
+      files: [
+        {
+          path: 'demo-app/src/consumer.ts',
+          kind: 'source',
+          layer: 'application',
+          responsibility: 'Consume score',
+          dependsOnFiles: ['demo-app/src/provider.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/provider.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Provider',
+              symbols: [{ name: 'missingHelper', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          pairedTestPath: 'demo-app/tests/consumer.test.ts',
+          exports: [
+            {
+              name: 'runConsumer',
+              kind: 'function',
+              dataRole: 'service_or_logic',
+              signature: 'export function runConsumer(n: number): number',
+              functionBehavior: {
+                implementsFeatures: ['F1'],
+                purpose: 'Llama proveedor',
+                behaviorSteps: ['Invoca helper'],
+                usedDataEntities: [],
+                validations: [],
+                failureModes: [],
+                sideEffects: ['pure'],
+                mappingRules: [],
+                collaboratorCalls: [],
+              },
+            },
+          ],
+        },
+        {
+          path: 'demo-app/tests/consumer.test.ts',
+          kind: 'test',
+          layer: 'test',
+          responsibility: 'Tests consumer',
+          dependsOnFiles: ['demo-app/src/consumer.ts'],
+          imports: [
+            {
+              from: 'demo-app/src/consumer.ts',
+              sourceType: 'internal_file',
+              ownerComponentId: 'Demo.Consumer',
+              symbols: [{ name: 'runConsumer', typeOnly: false }],
+            },
+          ],
+          businessConstants: [],
+          exports: [],
+          sutPath: 'demo-app/src/consumer.ts',
+          testCases: [
+            { id: 'C-1', targetSymbol: 'runConsumer', scenario: 'nominal', expectedOutcome: 'returns score', category: 'nominal' },
+          ],
+        },
+      ],
+    }
+
+    await writeWorkspaceFileDirect(provSpecPath, JSON.stringify(providerSpec, null, 2))
+    await writeWorkspaceFileDirect(consSpecPath, JSON.stringify(brokenConsumerSpec, null, 2))
+    await writeWorkspaceFileDirect(origConsDebugPath, '# ORIGINAL PHASE 2.1 DEBUG SNAPSHOT\n')
+
+    const traceState = makeState({
+      projects: [
+        {
+          projectId: 'demo-app',
+          name: 'Demo App',
+          rootDir: 'demo-app',
+          stack: 'TypeScript',
+          sourceDirectory: 'src',
+          testDirectory: 'tests',
+        } as any,
+      ],
+      componentsGraph: {
+        'Demo.Provider': {
+          id: 'Demo.Provider',
+          name: 'Provider',
+          description: 'Proveedor',
+          projectId: 'demo-app',
+          dependsOn: [],
+          status: 'DESIGN_PENDING_APPROVAL',
+          specFilePath: provSpecPath,
+          files: [],
+        },
+        'Demo.Consumer': {
+          id: 'Demo.Consumer',
+          name: 'Consumer',
+          description: 'Consumidor',
+          projectId: 'demo-app',
+          dependsOn: ['Demo.Provider'],
+          status: 'DESIGN_PENDING_APPROVAL',
+          specFilePath: consSpecPath,
+          files: [],
+        },
+      },
+    })
+
+    // Ronda 0 -> rebote a Fase 2.1 (Ronda 1)
+    const bounceRes = await node_phase2_coordinate_designs(traceState)
+    assert.equal(bounceRes.componentsGraph?.['Demo.Consumer']?.status, 'READY', 'Debe rebotar Demo.Consumer a Fase 2.1')
+    const coordMdR0 = getVirtualFile(coordDebugMdPath) || ''
+    assert.ok(coordMdR0.includes('Ronda 0 — Inicio + Capa 1 Determinista'), 'Debe registrar inicio + Capa 1 en coordinacion-fase-2-2.debug.md')
+    assert.ok(coordMdR0.includes('Rebote a Fase 2.1 (Ronda 1/'), 'Debe registrar el rebote a Fase 2.1 en coordinacion-fase-2-2.debug.md')
+
+    const round1DumpRaw = getVirtualFile(round1DumpPath)
+    assert.ok(round1DumpRaw, 'Debe persistir debug/coordinacion-ronda-1.json con los hallazgos completos')
+    const round1Dump = JSON.parse(round1DumpRaw!)
+    assert.equal(round1Dump.round, 1)
+    assert.ok(round1Dump.affectedComponentIds.includes('Demo.Consumer'))
+    assert.ok(round1Dump.errorCount >= 1)
+
+    // Ejecutar Fase 2.1 en Ronda 1 sobre Demo.Consumer y confirmar que NO sobrescribe el debug original de Fase 2.1
+    await node_phase2_design_component({
+      ...traceState,
+      activeComponentId: 'Demo.Consumer',
+      componentsGraph: bounceRes.componentsGraph || traceState.componentsGraph,
+      phaseEphemeralContext: bounceRes.phaseEphemeralContext || {},
+    })
+    assert.equal(
+      getVirtualFile(origConsDebugPath),
+      '# ORIGINAL PHASE 2.1 DEBUG SNAPSHOT\n',
+      'El rebote Ronda 1 de Fase 2.2 NO debe sobrescribir debug/Demo.Consumer.debug.md original',
+    )
+    const ronda1DebugPath = '.localloop/demo-app/doc/fase-2-diseno-tecnico/debug/Demo.Consumer.ronda-1.debug.md'
+    assert.ok(
+      Boolean(getVirtualFile(ronda1DebugPath)),
+      'El rebote Ronda 1 debe escribir su diagnóstico separado en debug/Demo.Consumer.ronda-1.debug.md',
+    )
+
+    // Corregir Demo.Consumer y re-ejecutar Fase 2.2 -> APPROVED acumulando trazas de ambas rondas
+    const fixedConsumerSpec: ComponentTechnicalSpec = {
+      ...brokenConsumerSpec,
+      files: brokenConsumerSpec.files.map((f) =>
+        f.path === 'demo-app/src/consumer.ts'
+          ? {
+              ...f,
+              imports: [
+                {
+                  from: 'demo-app/src/provider.ts',
+                  sourceType: 'internal_file',
+                  ownerComponentId: 'Demo.Provider',
+                  symbols: [{ name: 'computeScore', typeOnly: false }],
+                },
+              ],
+            }
+          : f,
+      ),
+    }
+    await writeWorkspaceFileDirect(consSpecPath, JSON.stringify(fixedConsumerSpec, null, 2))
+    const approvedRes = await node_phase2_coordinate_designs({
+      ...traceState,
+      componentsGraph: {
+        ...traceState.componentsGraph,
+        'Demo.Consumer': { ...traceState.componentsGraph['Demo.Consumer'], status: 'DESIGN_PENDING_APPROVAL' },
+      },
+      phaseEphemeralContext: bounceRes.phaseEphemeralContext || {},
+    })
+    assert.equal(approvedRes.phase2DesignApproved, true, 'Fase 2.2 debe aprobar tras corregir Demo.Consumer')
+    const coordMdFinal = getVirtualFile(coordDebugMdPath) || ''
+    assert.ok(coordMdFinal.includes('Ronda 0 — Inicio + Capa 1 Determinista'), 'Debe conservar trazas de Ronda 0')
+    assert.ok(coordMdFinal.includes('Ronda 1 — Inicio + Capa 1 Determinista'), 'Debe acumular trazas de Ronda 1')
+    assert.ok(coordMdFinal.includes('Cierre Final — ✅ APPROVED'), 'Debe registrar el cierre final APPROVED')
+    console.log('✓ 24. Regresión Prueba 45 (Bloque B): trazabilidad en vivo de Fase 2.2 y preservación de debug por ronda verificadas.')
+  }
+
+  // ---------------------------------------------------------------------------
+  // 25. Regresión Prueba 45 (Terminal wrap 120 cols + bono por progreso en checkCommand)
+  // ---------------------------------------------------------------------------
+  {
+    const {
+      parseBuildAndTestErrorsByFile,
+      unwrapTerminalHardWrappedLines,
+    } = await import('../src/agent/sdlc/nodes/phase3-qa-builder')
+
+    // 25a. Recomposición de líneas partidas por consola ConPTY a 120 columnas
+    const wrappedLine1 =
+      "src/assets/bake.ts(465,7): error TS2353: Object literal may only specify known properties, and 'key' does not exist in t"
+    assert.equal(wrappedLine1.length, 120)
+    const wrappedOutput = [
+      wrappedLine1,
+      "ype 'BakedTextureEntry'.",
+      "src/world/RackLayout.ts(245,5): error TS2353: Object literal may only specify known properties, and 'ballId' does not ex",
+      "ist in type 'BallPlacement'.",
+    ].join('\n')
+
+    const unwrapped = unwrapTerminalHardWrappedLines(wrappedOutput)
+    assert.ok(
+      unwrapped.includes("does not exist in type 'BakedTextureEntry'."),
+      `Debe recomponer la palabra partida en 120 cols (bake.ts): ${unwrapped}`,
+    )
+    assert.ok(
+      unwrapped.includes("does not exist in type 'BallPlacement'."),
+      `Debe recomponer la palabra partida en 120 cols (RackLayout.ts): ${unwrapped}`,
+    )
+    const parsedWrap = parseBuildAndTestErrorsByFile({
+      stage: 'build',
+      output: wrappedOutput,
+      knownPaths: ['kawaii-billiard/src/assets/bake.ts', 'kawaii-billiard/src/world/RackLayout.ts'],
+      projectRootDir: 'kawaii-billiard',
+    })
+    assert.ok(
+      (parsedWrap.errorsByFile['kawaii-billiard/src/assets/bake.ts']?.[0] || '').includes("BakedTextureEntry"),
+      'parseBuildAndTestErrorsByFile debe entregar el tipo completo BakedTextureEntry al sub-agente reparador',
+    )
+    assert.ok(
+      (parsedWrap.errorsByFile['kawaii-billiard/src/world/RackLayout.ts']?.[0] || '').includes("BallPlacement"),
+      'parseBuildAndTestErrorsByFile debe entregar el tipo completo BallPlacement al sub-agente reparador',
+    )
+
+    // 25b. Bono flexible por progreso en checkCommand incremental (3 -> 2 -> 1 -> 0 pasa en intento 3 -> VERIFIED)
+    clearVirtualFiles()
+    const bonusState = makeState()
+    bonusState.projectCodingRules = {
+      'billing-app': {
+        projectId: 'billing-app',
+        language: 'TypeScript',
+        checkCommand: 'pnpm exec tsc --noEmit',
+        rules: [],
+      } as any,
+    }
+    const bonusSpec = buildDefaultComponentTechnicalSpec({
+      comp: bonusState.componentsGraph['Billing.Core'],
+      projectId: 'billing-app',
+      projectRootDir: 'billing-app',
+      sourceDir: 'billing-app/src',
+      testDir: 'billing-app/tests',
+      fileExtension: '.ts',
+      archStandard: 'MODULAR_MONOLITH',
+    })
+    const bonusSpecPath = '.localloop/billing-app/doc/fase-2-diseno-tecnico/Billing.Core.spec.json'
+    await writeWorkspaceFileDirect(bonusSpecPath, JSON.stringify(bonusSpec, null, 2))
+
+    let bonusCheckCalls = 0
+    setSubagentContractAuditorOverride(async () => ({
+      verdict: 'PASS',
+      missingOrDriftedExports: [],
+      invalidInternalImports: [],
+      disallowedExternalPackages: [],
+    }))
+    setSubagentRunnerOverride(async ({ task }) => ({
+      sourceCode: task.ruta_codigo
+        ? 'export interface BillingCoreResult { ok: boolean; data: string }\nexport class BillingCoreService { execute(input: string): BillingCoreResult { return { ok: true, data: input } } }\n'
+        : undefined,
+      testCode: task.ruta_test
+        ? 'import { describe, it, expect } from "vitest";\nimport { BillingCoreService } from "../src/invoice.ts";\ndescribe("s", () => { it("ok", () => expect(new BillingCoreService().execute("x").ok).toBe(true)) })\n'
+        : undefined,
+    }))
+    setPhase2IncrementalCheckRunnerOverride(async ({ attempt }) => {
+      bonusCheckCalls++
+      if (attempt === 0) {
+        return {
+          ok: false,
+          exitCode: 2,
+          output: [
+            'billing-app/src/invoice.ts(1,1): error TS2339: e1',
+            'billing-app/src/invoice.ts(2,1): error TS2339: e2',
+            'billing-app/src/invoice.ts(3,1): error TS2339: e3',
+          ].join('\n'),
+        }
+      }
+      if (attempt === 1) {
+        return {
+          ok: false,
+          exitCode: 2,
+          output: [
+            'billing-app/src/invoice.ts(1,1): error TS2339: e1',
+            'billing-app/src/invoice.ts(2,1): error TS2339: e2',
+          ].join('\n'),
+        }
+      }
+      if (attempt === 2) {
+        return {
+          ok: false,
+          exitCode: 2,
+          output: 'billing-app/src/invoice.ts(1,1): error TS2339: e1',
+        }
+      }
+      return { ok: true, exitCode: 0, output: '' }
+    })
+    try {
+      const bonusRes = await node_phase2_implement_component({
+        ...bonusState,
+        activeComponentId: 'Billing.Core',
+        componentsGraph: {
+          ...bonusState.componentsGraph,
+          'Billing.Core': {
+            ...bonusState.componentsGraph['Billing.Core'],
+            status: 'IN_BUILD',
+            specFilePath: bonusSpecPath,
+          },
+        },
+      })
+      assert.equal(bonusCheckCalls, 4, 'Debe conceder bono por progreso (3->2->1->0) y ejecutar el intento 3')
+      assert.equal(
+        bonusRes.componentsGraph?.['Billing.Core']?.status,
+        'VERIFIED',
+        'El componente debe cerrar VERIFIED tras converger en el intento de bono por progreso',
+      )
+    } finally {
+      setSubagentRunnerOverride(null)
+      setSubagentContractAuditorOverride(null)
+      setPhase2IncrementalCheckRunnerOverride(null)
+    }
+    console.log('✓ 25. Regresión Prueba 45: unwrap ConPTY 120 cols y bono por progreso en checkCommand verificados.')
   }
 
   console.log('\n✅ TODAS LAS PRUEBAS DE CONTRATOS JSON DETERMINISTAS PASARON.')

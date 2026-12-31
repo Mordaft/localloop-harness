@@ -23,6 +23,7 @@ import {
   auditGeneratedFileContractWithLlm,
   buildCompactCodingRulesBlock,
   buildCompactContractAuditPayload,
+  classifyContractAuditFailures,
   findConsumerImportedSymbols,
 } from '../src/agent/sdlc/execution/subagent-file-worker'
 import {
@@ -2199,6 +2200,145 @@ async function runTests() {
       true,
       `validateGeneratedSubagentCode debe aceptar clave real MAX_TRANSACTION_OPS: ${goodConstAccess.issues.join(' | ')}`,
     )
+  }
+
+  // 15. Regresión Prueba 45 (Bloque A): Clasificación dura vs blanda del auditor LLM y persistencia sin cascada
+  {
+    // 15a. classifyContractAuditFailures separa hardIssues (exports/paquetes) de softIssues (criterio #4 / detalles de miembros)
+    const classified = classifyContractAuditFailures({
+      verdict: 'FAIL',
+      missingOrDriftedExports: [
+        { symbolName: 'Foo', missingFields: ['id'], missingMethods: [], reason: 'Falta id' },
+      ],
+      disallowedExternalPackages: [{ packageName: 'lodash', reason: 'No permitido' }],
+      invalidInternalImports: [
+        { importRef: './constants.ts', missingSymbols: ['ASSET_LIMITS.maxTextureWidthPx'], reason: 'Alias divergente' },
+      ],
+      missingValidationsOrFailureModes: [
+        { targetMethod: 'buildPropPlan', missingCheckOrFailureMode: 'maxTextureWidthPx', reason: 'Prosa desalineada' },
+      ],
+      issues: [],
+      auditedBy: 'llm',
+    })
+    assert.equal(classified.hardIssues.length, 2, 'missingOrDriftedExports y disallowedExternalPackages deben ser hardIssues')
+    assert.equal(classified.softIssues.length, 2, 'missingValidationsOrFailureModes e invalidInternalImports deben ser softIssues')
+
+    // 15b. Ante aviso blando residual (solo Criterio #4), el fichero SE persiste con trazabilidad de avisos
+    //      y su dependiente NO se aborta en cascada.
+    clearVirtualFiles()
+    const seenFactoryDeps: string[] = []
+    setSubagentRunnerOverride(async ({ task, userPrompt }) => {
+      if (task.ruta_codigo === 'demo/src/assets/propPlans.ts') {
+        return {
+          sourceCode:
+            'export interface PropPlan { widthPx: number }\n' +
+            'export function buildPropPlan(w: number): PropPlan { return { widthPx: Math.min(w, 256) } }\n',
+        }
+      }
+      if (task.ruta_codigo === 'demo/src/assets/factory.ts') {
+        if (userPrompt.includes('buildPropPlan')) seenFactoryDeps.push('propPlans.ts')
+        return {
+          sourceCode:
+            "import { buildPropPlan, type PropPlan } from './propPlans.ts'\n" +
+            'export function createDefaultProp(): PropPlan { return buildPropPlan(128) }\n',
+        }
+      }
+      return { sourceCode: 'export const broken = true\n' }
+    })
+    setSubagentContractAuditorOverride(async ({ filePath }) => {
+      if (filePath.endsWith('propPlans.ts')) {
+        return {
+          verdict: 'FAIL',
+          missingOrDriftedExports: [],
+          invalidInternalImports: [],
+          disallowedExternalPackages: [],
+          missingValidationsOrFailureModes: [
+            {
+              targetMethod: 'buildPropPlan',
+              missingCheckOrFailureMode: 'ASSET_LIMITS.maxTextureWidthPx',
+              reason: 'Prosa menciona alias divergente frente a constante real',
+            },
+          ],
+          summary: 'Solo Criterio #4 residual',
+        }
+      }
+      if (filePath.endsWith('hardFail.ts')) {
+        return {
+          verdict: 'FAIL',
+          missingOrDriftedExports: [
+            { symbolName: 'RequiredApi', missingFields: [], missingMethods: ['run'], reason: 'Falta método run' },
+          ],
+          invalidInternalImports: [],
+          disallowedExternalPackages: [],
+          missingValidationsOrFailureModes: [],
+          summary: 'Export contractual ausente',
+        }
+      }
+      return {
+        verdict: 'PASS',
+        missingOrDriftedExports: [],
+        invalidInternalImports: [],
+        disallowedExternalPackages: [],
+        missingValidationsOrFailureModes: [],
+      }
+    })
+    try {
+      const pool = new ComponentSubagentPool({
+        defaultComponentId: 'Demo.Assets',
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+      })
+      pool.enqueue({
+        id_componente: 'Demo.Assets',
+        file_kind: 'source',
+        ruta_codigo: 'demo/src/assets/propPlans.ts',
+      })
+      pool.enqueue({
+        id_componente: 'Demo.Assets',
+        file_kind: 'source',
+        ruta_codigo: 'demo/src/assets/factory.ts',
+        depends_on_files: ['demo/src/assets/propPlans.ts'],
+      })
+      const drainedSoft = await pool.drainAndCollectFiles('Demo.Assets')
+      assert.equal(drainedSoft.failedJobs.length, 0, 'Un aviso blando de Criterio #4 NO debe fallar el job ni abortar dependientes')
+      assert.equal(drainedSoft.files.length, 2, 'Tanto propPlans.ts como su dependiente factory.ts deben persistirse en disco')
+      assert.ok(
+        (drainedSoft.softAuditWarningsByPath['demo/src/assets/propPlans.ts'] || []).length === 1,
+        'Debe registrar el aviso blando residual en softAuditWarningsByPath',
+      )
+      assert.ok(
+        seenFactoryDeps.includes('propPlans.ts'),
+        'factory.ts debe recibir el código real persistido de propPlans.ts sin fallo en cascada',
+      )
+      const propLog = drainedSoft.executionLogPaths.find((p) => p.includes('propPlans.ts'))
+      assert.ok(propLog, 'Debe generar execution.logs.md para propPlans.ts')
+      const propLogContent = (await readWorkspaceFile(propLog!))?.content || ''
+      assert.ok(
+        propLogContent.includes('Avisos residuales de auditoría LLM'),
+        'El log de ejecución debe documentar los avisos residuales de auditoría LLM',
+      )
+
+      // 15c. Un fallo duro (missingOrDriftedExports) sigue bloqueando la persistencia a disco
+      const hardPool = new ComponentSubagentPool({
+        defaultComponentId: 'Demo.HardFail',
+        projectRootDir: 'demo',
+        sourceDir: 'demo/src',
+        testDir: 'demo/tests',
+      })
+      hardPool.enqueue({
+        id_componente: 'Demo.HardFail',
+        file_kind: 'source',
+        ruta_codigo: 'demo/src/assets/hardFail.ts',
+      })
+      const drainedHard = await hardPool.drainAndCollectFiles('Demo.HardFail')
+      assert.equal(drainedHard.failedJobs.length, 1, 'missingOrDriftedExports debe seguir bloqueando la escritura a disco')
+      assert.equal(drainedHard.files.length, 0, 'No debe persistir hardFail.ts cuando faltan exports contractuales')
+    } finally {
+      setSubagentRunnerOverride(null)
+      setSubagentContractAuditorOverride(null)
+      clearVirtualFiles()
+    }
   }
 
   console.log('✅ subagent-file-worker-and-phase2.test.ts PASSED')
