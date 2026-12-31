@@ -46,6 +46,7 @@ import {
 } from '../agent/sdlc/architecture-standards'
 import {
   formatManualExecutionSubmissionPrompt,
+  formatPhase2BuildHitlSubmission,
   formatPhase2GatekeeperHitlSubmission,
   PHASE1_DIRECT_APPROVAL_MARKER,
   TETHER_CONNECTED_RETRY_MARKER,
@@ -1960,12 +1961,22 @@ async function renderWorkspaceScreenImpl(
           lastMessage.includes('Fase 1: Planificación') ||
           lastMessage.includes('Marco de Referencia del Desarrollo'))))
 
+  const pendingPhase2BuildHitl = timelineModel?.pendingPhase2BuildHitl ?? null
+  const isPhase2BuildHitlWaiting =
+    !running &&
+    !isPhase4Waiting &&
+    !isPhase1_5Waiting &&
+    !isPhase1Waiting &&
+    effectiveStatus === SessionStatus.WAITING_APPROVAL &&
+    Boolean(pendingPhase2BuildHitl)
+
   const pendingPhase2Hitl = timelineModel?.pendingPhase2GatekeeperHitl ?? null
   const isPhase2GatekeeperWaiting =
     !running &&
     !isPhase4Waiting &&
     !isPhase1_5Waiting &&
     !isPhase1Waiting &&
+    !isPhase2BuildHitlWaiting &&
     effectiveStatus === SessionStatus.WAITING_APPROVAL &&
     (Boolean(pendingPhase2Hitl) ||
       (effectiveCurrentPhase === '2_TECHNICAL_DESIGN_GATE' &&
@@ -1977,6 +1988,7 @@ async function renderWorkspaceScreenImpl(
     !isPhase4Waiting &&
     !isPhase1Waiting &&
     !isPhase1_5Waiting &&
+    !isPhase2BuildHitlWaiting &&
     !isPhase2GatekeeperWaiting &&
     effectiveStatus === SessionStatus.WAITING_APPROVAL &&
     (session.currentPhase === '3_COMPONENT_CONSTRUCTION' ||
@@ -2010,6 +2022,7 @@ async function renderWorkspaceScreenImpl(
     !running &&
     !isPhase4Waiting &&
     !isAssistedHitlWaiting &&
+    !isPhase2BuildHitlWaiting &&
     !isPhase2GatekeeperWaiting &&
     !isPhase1Waiting &&
     (effectiveCurrentPhase === '0_DISCOVERY_RIGOR' ||
@@ -2023,6 +2036,7 @@ async function renderWorkspaceScreenImpl(
     !isPhase0Waiting &&
     !isPhase1Waiting &&
     !isAssistedHitlWaiting &&
+    !isPhase2BuildHitlWaiting &&
     !isPhase2GatekeeperWaiting &&
     !isManualResolutionHitlWaiting &&
     !isPhase4Waiting &&
@@ -2676,6 +2690,76 @@ async function renderWorkspaceScreenImpl(
                     </div>
                   </div>
                 `
+      : ''
+    }
+
+            <!-- WIDGET INTERACTIVO HITL FASE 2.3: CONSTRUCCIÓN DE COMPONENTE (DISEÑO INMUTABLE) -->
+            ${isPhase2BuildHitlWaiting && pendingPhase2BuildHitl
+      ? (() => {
+          const buildCompId = pendingPhase2BuildHitl.componentId
+          const buildCompName = pendingPhase2BuildHitl.componentName || buildCompId
+          const errorEntries = Object.entries(pendingPhase2BuildHitl.errorsByFile || {})
+          return `
+                  <div id="hitl-phase2-build-card" data-component-id="${escapeHtmlAttr(buildCompId)}" class="max-w-3xl w-full rounded-2xl border border-amber-500/50 bg-amber-500/5 p-6 shadow-sm space-y-4">
+                    <div class="flex items-center gap-3">
+                      <div class="text-amber-400">
+                        ${heroIcon('exclamation-triangle', 'h-5 w-5')}
+                      </div>
+                      <div>
+                        <h3 class="font-display text-sm font-bold text-text-primary">Construcción Detenida — Fase 2.3 (HITL)</h3>
+                        <p class="text-xs text-text-muted mt-0.5">
+                          Se agotaron las rondas automáticas de traducción para <code class="font-mono text-text-primary">${escapeHtml(buildCompName)}</code> (<code class="font-mono">${escapeHtml(buildCompId)}</code>). El diseño certificado (<code class="font-mono">${escapeHtml(pendingPhase2BuildHitl.specFilePath)}</code>) es <strong>inmutable</strong>.
+                        </p>
+                      </div>
+                    </div>
+
+                    ${
+                      errorEntries.length > 0
+                        ? `<div class="space-y-2">
+                            ${errorEntries
+                              .map(
+                                ([fp, errs]) => `
+                              <div class="rounded-xl border border-border-default bg-bg-app p-3 space-y-1">
+                                <div class="font-mono text-[11px] font-semibold text-amber-300">${escapeHtml(fp)}</div>
+                                <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-text-secondary">
+                                  ${errs.slice(0, 6).map((e) => `<li>${escapeHtml(e)}</li>`).join('')}
+                                </ul>
+                              </div>
+                            `,
+                              )
+                              .join('')}
+                          </div>`
+                        : pendingPhase2BuildHitl.failureReasons.length > 0
+                          ? `<div class="rounded-xl border border-border-default bg-bg-app p-3 space-y-1">
+                              <ul class="list-disc pl-4 space-y-0.5 text-[11px] text-text-secondary">
+                                ${pendingPhase2BuildHitl.failureReasons.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}
+                              </ul>
+                            </div>`
+                          : ''
+                    }
+
+                    <div class="space-y-1.5">
+                      <label for="hitl-phase2-build-notes-input" class="block text-[11px] font-medium text-text-secondary">Notas de implementación (opcional — nunca modifica el diseño .spec.json):</label>
+                      <input id="hitl-phase2-build-notes-input" type="text" class="w-full rounded-lg border border-border-default bg-bg-card px-3 py-2 text-xs text-text-primary placeholder:text-text-muted focus:border-primary focus:outline-none" placeholder="Ej. Pista técnica de implementación o resumen de la corrección manual realizada en disco..." />
+                    </div>
+
+                    <div class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
+                      <button id="hitl-phase2-build-reset-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-400 hover:bg-red-500/20 hover:text-red-300 transition" title="${i18n.common.resetProcess}">
+                        ${heroIcon('arrow-path', 'h-3.5 w-3.5')}
+                        <span>${i18n.common.restartFromScratch}</span>
+                      </button>
+                      <div class="flex flex-col sm:flex-row items-center gap-2.5 w-full sm:w-auto">
+                        <button id="hitl-phase2-build-revalidate-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition shadow-sm">
+                          <span>1) Corregido manualmente → Revalidar Fase 2.3</span>
+                        </button>
+                        <button id="hitl-phase2-build-reimplement-btn" type="button" class="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl border border-primary/50 bg-primary/15 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition shadow-sm">
+                          <span>2) Purgar y Re-implementar desde cero</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                `
+        })()
       : ''
     }
 
@@ -3870,8 +3954,34 @@ async function renderWorkspaceScreenImpl(
   root.querySelector<HTMLButtonElement>('#btn-error-reset-from-scratch')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase1-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase2-reset-btn')?.addEventListener('click', handleResetFromScratch)
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-build-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase3-reset-btn')?.addEventListener('click', handleResetFromScratch)
   root.querySelector<HTMLButtonElement>('#hitl-phase4-reset-btn')?.addEventListener('click', handleResetFromScratch)
+
+  // Handlers HITL Fase 2.3 (Construcción): 1) Corregido manualmente -> Revalidar 2.3, 2) Clean Slate + Re-implementar desde cero
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-build-revalidate-btn')?.addEventListener('click', async () => {
+    const cardEl = root.querySelector<HTMLElement>('#hitl-phase2-build-card')
+    const compId = cardEl?.getAttribute('data-component-id') || pendingPhase2BuildHitl?.componentId || 'componente'
+    const notesVal = root.querySelector<HTMLInputElement>('#hitl-phase2-build-notes-input')?.value.trim() || ''
+    const formatted = formatPhase2BuildHitlSubmission({
+      decision: 'revalidate_manual',
+      componentId: compId,
+      implementationNotes: notesVal || undefined,
+    })
+    await dispatchHumanTurnAndRun(formatted)
+  })
+
+  root.querySelector<HTMLButtonElement>('#hitl-phase2-build-reimplement-btn')?.addEventListener('click', async () => {
+    const cardEl = root.querySelector<HTMLElement>('#hitl-phase2-build-card')
+    const compId = cardEl?.getAttribute('data-component-id') || pendingPhase2BuildHitl?.componentId || 'componente'
+    const notesVal = root.querySelector<HTMLInputElement>('#hitl-phase2-build-notes-input')?.value.trim() || ''
+    const formatted = formatPhase2BuildHitlSubmission({
+      decision: 'reimplement_clean',
+      componentId: compId,
+      implementationNotes: notesVal || undefined,
+    })
+    await dispatchHumanTurnAndRun(formatted)
+  })
 
   // Handlers HITL Fase 2.2 (Gatekeeper): Re-validar Fase 2.2, 1) Aceptar anotando deuda técnica, 2) Instrucciones por conflicto hacia Fase 2.1
   root.querySelector<HTMLButtonElement>('#hitl-phase2-revalidate-btn')?.addEventListener('click', async () => {

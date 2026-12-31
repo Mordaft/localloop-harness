@@ -244,6 +244,34 @@ function renderSubPillRow(pill: TimelinePill, isSelected: boolean): string {
 
 function renderComponentMiniPipeline(lane: TimelineLane): string {
   if (lane.laneType !== 'component') return ''
+  if (lane.stageGroup === 'phase2_1_design') {
+    const st = lane.status
+    const cls =
+      st === 'completed'
+        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+        : st === 'running'
+          ? 'border-primary/50 bg-primary/15 text-primary font-bold'
+          : st === 'waiting'
+            ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
+            : st === 'failed'
+              ? 'border-red-500/40 bg-red-500/15 text-red-400'
+              : 'border-border-default border-dashed bg-bg-app text-text-muted'
+    return `<div class="flex flex-wrap items-center gap-1 pt-0.5"><span class="rounded border px-1 py-0.2 text-[9px] ${cls}">F2.1 · .spec.json</span></div>`
+  }
+  if (lane.stageGroup === 'phase2_3_build') {
+    const st = lane.status
+    const cls =
+      st === 'completed'
+        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+        : st === 'running'
+          ? 'border-primary/50 bg-primary/15 text-primary font-bold'
+          : st === 'waiting'
+            ? 'border-amber-500/40 bg-amber-500/15 text-amber-400'
+            : st === 'failed'
+              ? 'border-red-500/40 bg-red-500/15 text-red-400'
+              : 'border-border-default border-dashed bg-bg-app text-text-muted'
+    return `<div class="flex flex-wrap items-center gap-1 pt-0.5"><span class="rounded border px-1 py-0.2 text-[9px] ${cls}">F2.3 · Código (coding)</span></div>`
+  }
   const hasLegacyStages = lane.children.some(
     (c) =>
       c.nodeName === 'phase2_gatekeeper' ||
@@ -257,7 +285,7 @@ function renderComponentMiniPipeline(lane: TimelineLane): string {
         { nodeName: 'phase3_implement_component', short: 'F3 Código' },
         { nodeName: 'phase3_unit_tests', short: 'F3 Test' },
       ]
-    : [{ nodeName: 'phase2_implement_component', short: 'F2 Impl (Sub-Agentes)' }]
+    : [{ nodeName: 'phase2_implement_component', short: 'F2.3 Código' }]
   const chips = stages.map((stage) => {
     const matches = lane.children.filter(
       (c) =>
@@ -420,6 +448,17 @@ function renderSelectedPillDetail(model: LiveSdlcTimelineModel, selectedId: stri
              </div>`
           : ''
       }
+
+      ${
+        pill.supportFiles && pill.supportFiles.length > 0
+          ? `<div class="rounded-xl border border-border-subtle bg-bg-app/70 px-3 py-2 text-xs text-text-secondary space-y-1">
+               <strong class="text-text-primary block text-[11px]">📂 Ficheros de soporte y trazabilidad:</strong>
+               <ul class="list-disc pl-4 space-y-0.5 font-mono text-[10px] text-primary">
+                 ${pill.supportFiles.map((sf) => `<li>${escapeHtml(sf)}</li>`).join('')}
+               </ul>
+             </div>`
+          : ''
+      }
     </div>
   `
 }
@@ -541,37 +580,46 @@ export function renderSdlcTimelineView(
                 ${
                   visibleLanes.length > 0
                     ? (() => {
-                        let renderedComponentGroupHeader = false
+                        const renderedGroupHeaders = new Set<string>()
                         return visibleLanes
                           .map((lane) => {
                             let prefix = ''
-                            if (lane.laneType === 'component' && !renderedComponentGroupHeader) {
-                              renderedComponentGroupHeader = true
-                              const compLanes = visibleLanes.filter((l) => l.laneType === 'component')
-                              const compLanesCount = compLanes.length
-                              const isLegacyCompPipeline = compLanes.some((cl) =>
-                                cl.children.some(
-                                  (c) =>
-                                    c.nodeName === 'phase2_gatekeeper' ||
-                                    c.nodeName === 'phase3_implement_component' ||
-                                    c.nodeName === 'phase3_unit_tests',
-                                ),
-                              )
+                            if (lane.stageGroup === 'phase2_1_design' && lane.laneType === 'component' && !renderedGroupHeaders.has('phase2_1_design')) {
+                              renderedGroupHeaders.add('phase2_1_design')
+                              const count = visibleLanes.filter((l) => l.stageGroup === 'phase2_1_design' && l.laneType === 'component').length
                               prefix = `
                                 <div class="flex flex-wrap items-center justify-between gap-2 bg-bg-elevated/30 px-4 py-1.5 border-y border-border-default/60 text-[10px]">
                                   <span class="font-bold uppercase tracking-wider text-primary">
-                                    ${
-                                      isLegacyCompPipeline
-                                        ? `Fases 2 y 3 · Diseño Técnico, Gatekeeper, Construcción y Pruebas Unitarias (${compLanesCount} componente${compLanesCount === 1 ? '' : 's'})`
-                                        : `Fase 2 · Implementación de Componentes (Diseño + Sub-Agentes) (${compLanesCount} componente${compLanesCount === 1 ? '' : 's'})`
-                                    }
+                                    Oleada 1 · Fase 2.1 — Diseño Técnico por Componente en Orden DAG (${count} componente${count === 1 ? '' : 's'})
                                   </span>
                                   <span class="text-text-muted">
-                                    ${
-                                      isLegacyCompPipeline
-                                        ? 'Haz clic en ▸ en cualquier componente para desplegar sus tiempos por sub-fase'
-                                        : 'Cada componente diseña y despacha sub-agentes por fichero; al terminar todos se ejecuta Fase 3 (QA Tester & Builder)'
-                                    }
+                                    Cada componente genera y valida su contrato .spec.json antes de pasar a la barrera de certificación global (Fase 2.2)
+                                  </span>
+                                </div>
+                              `
+                            } else if (lane.stageGroup === 'phase2_3_build' && lane.laneType === 'component' && !renderedGroupHeaders.has('phase2_3_build')) {
+                              renderedGroupHeaders.add('phase2_3_build')
+                              const count = visibleLanes.filter((l) => l.stageGroup === 'phase2_3_build' && l.laneType === 'component').length
+                              prefix = `
+                                <div class="flex flex-wrap items-center justify-between gap-2 bg-bg-elevated/30 px-4 py-1.5 border-y border-border-default/60 text-[10px]">
+                                  <span class="font-bold uppercase tracking-wider text-emerald-400">
+                                    Oleada 2 · Fase 2.3 — Traducción Determinista a Código en Orden DAG (${count} componente${count === 1 ? '' : 's'})
+                                  </span>
+                                  <span class="text-text-muted">
+                                    Traduce los contratos certificados de Fase 2.2 en perfil coding; al completar todos avanza a Fase 3 (QA Tester & Builder)
+                                  </span>
+                                </div>
+                              `
+                            } else if (lane.stageGroup === 'legacy_components' && lane.laneType === 'component' && !renderedGroupHeaders.has('legacy_components')) {
+                              renderedGroupHeaders.add('legacy_components')
+                              const count = visibleLanes.filter((l) => l.stageGroup === 'legacy_components' && l.laneType === 'component').length
+                              prefix = `
+                                <div class="flex flex-wrap items-center justify-between gap-2 bg-bg-elevated/30 px-4 py-1.5 border-y border-border-default/60 text-[10px]">
+                                  <span class="font-bold uppercase tracking-wider text-primary">
+                                    Fases 2 y 3 · Diseño Técnico, Gatekeeper, Construcción y Pruebas Unitarias (${count} componente${count === 1 ? '' : 's'})
+                                  </span>
+                                  <span class="text-text-muted">
+                                    Haz clic en ▸ en cualquier componente para desplegar sus tiempos por sub-fase
                                   </span>
                                 </div>
                               `

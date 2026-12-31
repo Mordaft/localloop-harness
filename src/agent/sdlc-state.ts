@@ -419,6 +419,24 @@ export interface Phase2GatekeeperHitlResponse {
   submittedAt: string
 }
 
+export interface PendingPhase2BuildHitl {
+  componentId: string
+  componentName: string
+  specFilePath: string
+  attemptsUsed: number
+  failedFiles: string[]
+  errorsByFile: Record<string, string[]>
+  failureReasons: string[]
+  summary: string
+  createdAt: string
+}
+
+export interface Phase2BuildHitlResponse {
+  decision: 'revalidate_manual' | 'reimplement_clean'
+  implementationNotes?: string
+  submittedAt: string
+}
+
 export interface GatekeeperDecision {
   componentId: string
   status: 'APPROVED' | 'REJECTED_NEEDS_REDESIGN' | 'APPROVED_WITH_DEBT'
@@ -520,23 +538,33 @@ export interface Phase5ComponentRemediationTask {
   targetFiles: string[]
   defectsSummary: string
   remediationInstructions: string
-  /** True cuando el componente ya tiene código y debe corregirse preservando contratos/consumidores (mode: 'fix'). */
+  /** Qué capacidad o comportamiento funcional debe proporcionar el componente para cubrir el requisito de negocio. */
+  requiredCapabilities?: string
+  /** Cómo debe integrarse o exponerse la nueva capacidad respetando el resto del proyecto. */
+  howToDeliver?: string
+  /** True cuando se permite parche quirúrgico; en remediaciones de diseño (nueva línea base Fase 2.1/2.2) se recodifica desde cero tras clean slate. */
   preferFixMode: boolean
+  /** True cuando Fase 2.3 debe purgar antes todo lo generado en disco y recodificar el componente completo desde la nueva línea base. */
+  requiresCleanSlateRebuild?: boolean
 }
 
 export interface Phase5RemediationPlan {
   cycleNumber: number
   /**
-   * - `replan_phase2_then_phase3`: replanifica solo los componentes afectados en Fase 2 (en orden DAG y modo fix)
-   *   antes de revalidar y auto-reparar en Fase 3.
-   * - `direct_phase2_3_rebuild`: re-ejecuta únicamente Fase 2.3 (`DESIGN_APPROVED` -> `IN_BUILD`, sin reabrir
-   *   Fase 2.1 ni Fase 2.2) sobre componentes `FAILED` cuyo `.spec.json` ya está aprobado, creando ficheros
-   *   ausentes (`create`) y reparando los fallidos (`fix`).
-   * - `direct_phase3_subagent_repair`: delega la lista de ficheros con defectos directamente a una oleada
-   *   determinista de sub-agentes (`mode: 'fix'`) al inicio de Fase 3 antes del build y tests.
+   * - `replan_phase2_then_phase3`: remediación de diseño acotada por déficit de cobertura de negocio (Fase 4 -> Fase 5):
+   *   Fase 2.1 acotada -> Fase 2.2 (nueva línea base) -> Clean Slate de disco -> Fase 2.3 recodificación limpia -> Fase 3.
+   * - `replan_phase1_business`: cambio macro de alcance o arquitectura que exige volver a Fase 1.
+   * - `direct_phase3_subagent_repair`: corrección pura de código sin alterar diseño cerrado.
+   * - `direct_phase2_3_rebuild`: legacy (conservado por retrocompatibilidad de tipos).
    */
-  strategy: 'replan_phase2_then_phase3' | 'direct_phase2_3_rebuild' | 'direct_phase3_subagent_repair'
+  strategy:
+    | 'replan_phase2_then_phase3'
+    | 'replan_phase1_business'
+    | 'direct_phase2_3_rebuild'
+    | 'direct_phase3_subagent_repair'
   reason: string
+  /** Requisito de negocio no cubierto identificado en Fase 4 (cuando aplica). */
+  businessRequirementGap?: string
   totalDefectsDetected: number
   affectedComponentIds: string[]
   affectedFilePaths: string[]
@@ -661,6 +689,7 @@ export type SdlcActivityStatus = 'planned' | 'running' | 'completed' | 'waiting'
 
 export interface SdlcActivityEntry {
   id: string
+  executionOrder?: number
   nodeName: string
   label: string
   phase: SdlcPhase
@@ -676,6 +705,7 @@ export interface SdlcActivityEntry {
   attempt?: number
   verificationRoute?: 'js_sandbox' | 'browser_iframe_sandbox' | 'tether_cli' | 'assisted_hitl'
   summary?: string
+  supportFiles?: string[]
   triggeredByActivityId?: string
 }
 
@@ -881,6 +911,14 @@ export const SDLCState = Annotation.Root({
     reducer: (curr, next) => (next !== undefined ? next : curr),
     default: () => null,
   }),
+  pendingPhase2BuildHitl: Annotation<PendingPhase2BuildHitl | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
+  phase2BuildHitlResponse: Annotation<Phase2BuildHitlResponse | null>({
+    reducer: (curr, next) => (next !== undefined ? next : curr),
+    default: () => null,
+  }),
   technicalDebtList: Annotation<TechnicalDebtRecord[]>({
     reducer: (curr, next) => {
       if (!next) return curr
@@ -977,12 +1015,28 @@ export const SDLCState = Annotation.Root({
     default: () => ({}),
   }),
   componentInterfaceDigests: Annotation<Record<string, ComponentInterfaceDigest>>({
-    reducer: (curr, next) => ({ ...curr, ...next }),
+    reducer: (curr, next) => {
+      if (!next) return curr
+      const merged = { ...curr }
+      for (const [k, v] of Object.entries(next)) {
+        if (v === undefined) delete merged[k]
+        else merged[k] = v
+      }
+      return merged
+    },
     default: () => ({}),
   }),
   /** Contratos originales de construcción (`SubagentFileTaskInput`) persistidos por fichero en Fase 2 para reutilizarlos en reparaciones de Fase 3/5 sin pérdida de contexto. */
   fileTaskSpecsByPath: Annotation<Record<string, PersistedFileBuildSpec>>({
-    reducer: (curr, next) => ({ ...curr, ...next }),
+    reducer: (curr, next) => {
+      if (!next) return curr
+      const merged = { ...curr }
+      for (const [k, v] of Object.entries(next)) {
+        if (v === undefined) delete merged[k]
+        else merged[k] = v
+      }
+      return merged
+    },
     default: () => ({}),
   }),
   learnedGuardrails: Annotation<LearnedGuardrail[]>({

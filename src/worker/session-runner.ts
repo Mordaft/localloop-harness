@@ -7,6 +7,7 @@ import { compiledSDLCGraph, buildLiveSdlcTimeline } from '../agent/sdlc-graph'
 import type { LiveSdlcTimelineModel } from '../agent/sdlc/timeline/live-timeline-projector'
 import {
   parseAssistedExecutionUserResponse,
+  parsePhase2BuildHitlUserResponse,
   parsePhase2GatekeeperHitlUserResponse,
 } from '../agent/sdlc'
 import type { Phase0ThreeStepData, SdlcPhase } from '../agent/sdlc-state'
@@ -301,6 +302,8 @@ export function resolveStalledSdlcRecovery(
         activeComponentId: null,
         pendingPhase2GatekeeperHitl: null,
         phase2GatekeeperHitlResponse: null,
+        pendingPhase2BuildHitl: null,
+        phase2BuildHitlResponse: null,
         pendingAssistedExecution: null,
         pendingManualResolutionHitl: null,
         ...(hasUnimplementedComponents
@@ -540,6 +543,7 @@ export async function executeSessionTurn(
       const currentPhase: string | undefined = storedValues.currentPhase || session.currentPhase
       const pendingAssistedExec = storedValues.pendingAssistedExecution
       const pendingPhase2GatekeeperHitl = storedValues.pendingPhase2GatekeeperHitl
+      const pendingPhase2BuildHitl = storedValues.pendingPhase2BuildHitl
       const pendingManualResolutionHitl = storedValues.pendingManualResolutionHitl
       const trimmedPrompt = (userPrompt || '').trim()
       const isExplicitResumeCmd =
@@ -557,6 +561,16 @@ export async function executeSessionTurn(
         }
         const lowerPrompt = trimmedPrompt.toLowerCase()
         if (
+          pendingPhase2BuildHitl &&
+          currentPhase === '2_TECHNICAL_DESIGN_GATE' &&
+          trimmedPrompt
+        ) {
+          updatePayload.phase2BuildHitlResponse = parsePhase2BuildHitlUserResponse(
+            trimmedPrompt,
+            pendingPhase2BuildHitl,
+          )
+          updatePayload.businessApproval = null
+        } else if (
           pendingPhase2GatekeeperHitl &&
           currentPhase === '2_TECHNICAL_DESIGN_GATE' &&
           trimmedPrompt
@@ -645,6 +659,7 @@ export async function executeSessionTurn(
         'phase0_process_discovery',
         'phase1_confirm_framework',
         'phase2_coordination_hitl',
+        'phase2_build_hitl',
         'phase3_assisted_execution',
         'phase4_business_decision',
         'phase4_manual_resolution_hitl',
@@ -789,7 +804,7 @@ export async function executeSessionTurn(
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (
         finalState.currentPhase === '2_TECHNICAL_DESIGN_GATE' &&
-        Boolean(finalState.pendingPhase2GatekeeperHitl)
+        (Boolean(finalState.pendingPhase2GatekeeperHitl) || Boolean(finalState.pendingPhase2BuildHitl))
       ) {
         resolvedStatus = SessionStatus.WAITING_APPROVAL
       } else if (

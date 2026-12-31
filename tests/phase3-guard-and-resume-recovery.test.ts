@@ -199,19 +199,20 @@ async function runTests() {
     setQaBuilderRunnerOverride(null)
   }
 
-  // 2. node_phase5_resilience con componentes pendientes debe devolver a Fase 2 (no a Fase 3)
+  // 2. Inmutabilidad del diseño: ante un fallo técnico de construcción sin déficit de negocio de Fase 4,
+  //    node_phase5_resilience JAMÁS reabre Fase 2.1 ni resetea el componente a READY.
   const p5State = makeIncompleteGraphState()
   p5State.phase5RcaCycles = 0
   const p5Out = await node_phase5_resilience(p5State)
-  assert.equal(
-    p5Out.currentPhase,
-    '2_TECHNICAL_DESIGN_GATE',
-    'Fase 5 RCA con componentes aún pendientes debe volver a Fase 2 antes de Fase 3',
-  )
-  assert.equal(
+  assert.notEqual(
     p5Out.componentsGraph?.['PrecisionBilliards.ResultScene']?.status,
     'READY',
-    'El componente FAILED sin ficheros escritos en Fase 5 debe pasar a READY para reintento en Fase 2',
+    'Un fallo técnico sin déficit de negocio de Fase 4 NUNCA debe resetear un componente a READY ni reabrir Fase 2.1',
+  )
+  assert.notEqual(
+    p5Out.phase5RemediationPlan?.strategy,
+    'replan_phase2_then_phase3',
+    'Fase 5 no debe autorizar replan_phase2_then_phase3 sin un déficit de cobertura de negocio desde Fase 4',
   )
 
   // 3. component_scheduler debe poder recuperar un componente huérfano en IN_BUILD cuando activeComponentId=null

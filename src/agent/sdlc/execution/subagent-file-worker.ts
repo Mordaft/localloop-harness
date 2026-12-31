@@ -4195,7 +4195,6 @@ export class ComponentSubagentPool {
     // Hasta 2 auto-reparaciones quirúrgicas si el validador estático o el auditor contractual detectan errores;
     // en el último reintento, si persiste la misma firma de error, escalar el auditor a perfil `primary`.
     const MAX_SELF_REPAIR_ATTEMPTS = 2
-    let previousIssueSig = validation.issues.join('|')
     for (let repairAttempt = 1; repairAttempt <= MAX_SELF_REPAIR_ATTEMPTS && !validation.ok; repairAttempt++) {
       trace('subagent.file_worker.static_self_repair', {
         jobId: record.jobId,
@@ -4222,26 +4221,11 @@ export class ComponentSubagentPool {
       ].join('\n')
 
       try {
-        // Escalado progresivo:
-        // - Pasada 1 + self_repair_1 -> `coding` (rápido y paralelo, concurrencia 3).
-        // - Ficheros `test` y `barrel` permanecen siempre en `coding` para evitar colas seriales
-        //   de 10+ min en `primary` (`maxConcurrency: 1`, thinking) sobre pruebas/barriles.
-        // - `self_repair_2` en `source`/`types` -> `primary` con prompt compacto (`compactMode: true`)
-        //   e instrucción de concisión para evitar prompts de >70 KB y razonamientos desbocados.
-        const canEscalateToPrimary =
-          kind !== 'test' &&
-          effectiveFileKind !== 'test' &&
-          effectiveFileKind !== 'barrel' &&
-          !(!candidate && streamRes.reasoningChars > 0)
-        const repairModelProfile: LlmModelProfile =
-          repairAttempt >= MAX_SELF_REPAIR_ATTEMPTS && canEscalateToPrimary ? 'primary' : 'coding'
-        const repairBasePrompts =
-          repairModelProfile === 'primary' ? buildPromptsForStep(true) : activePrompts
-        const assistantDraftCap = repairModelProfile === 'primary' ? 20000 : 36000
-        const primaryConciseHint =
-          repairModelProfile === 'primary'
-            ? '\nIMPORTANTE: Sé conciso en tu razonamiento interno (sin divagar); aplica directamente las correcciones enumeradas y emite el fichero completo.'
-            : ''
+        // Fase 2.3 es traducción estricta de diseño a código: se mantiene SIEMPRE en `coding`
+        // (sin escalar nunca a `primary`/thinking ni el sub-agente ni el auditor contractual).
+        const repairModelProfile: LlmModelProfile = 'coding'
+        const repairBasePrompts = activePrompts
+        const assistantDraftCap = 36000
         const repairRes = await invokeOnce(
           `_self_repair_${repairAttempt}`,
           [
@@ -4255,20 +4239,14 @@ export class ComponentSubagentPool {
                   },
                 ]
               : []),
-            { role: 'user', content: `${repairPrompt}${primaryConciseHint}` },
+            { role: 'user', content: repairPrompt },
           ],
           repairBasePrompts.promptCacheKey,
           repairModelProfile,
         )
         const repairedCandidate = extractTarget(repairRes.contentBuffer || '')
         if (repairedCandidate) {
-          // Escalar auditoría a `primary` solo para `source` en el último reintento si persiste el mismo error
-          const auditProfile: LlmModelProfile =
-            effectiveFileKind === 'source' &&
-            repairAttempt === MAX_SELF_REPAIR_ATTEMPTS &&
-            previousIssueSig.length > 0
-              ? 'primary'
-              : 'coding'
+          const auditProfile: LlmModelProfile = 'coding'
           const nextEval = await evaluateCandidate(
             repairedCandidate,
             repairRes.finishReason,
@@ -4283,7 +4261,6 @@ export class ComponentSubagentPool {
             validation = nextEval.validation
             contractAudit = nextEval.contractAudit
             latestFinishReason = repairRes.finishReason
-            previousIssueSig = validation.issues.join('|')
           }
         }
       } catch (repairErr) {

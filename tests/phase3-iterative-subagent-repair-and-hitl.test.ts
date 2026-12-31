@@ -736,7 +736,11 @@ async function runTests() {
     const waveState = makeState()
     const waveRes = await node_phase3_qa_builder(waveState)
 
-    assert.equal(dispatchedTasks.length, 2, 'Debe despachar exactamente 2 oleadas (syntax en physics.ts y local_compile en tableScene.ts)')
+    assert.equal(
+      dispatchedTasks.length,
+      3,
+      'Debe despachar las 3 oleadas dentro de Fase 3 (syntax -> local_compile -> contract_type contra .spec.json cerrado) sin derivar a Fase 5',
+    )
     assert.equal(dispatchedTasks[0].file, 'precision-billiards/src/physics.ts', 'Oleada 1 debe tocar solo syntax en physics.ts')
     assert.ok(
       dispatchedTasks[0].errors.includes('SINTAXIS / PARSEO (syntax)'),
@@ -753,13 +757,18 @@ async function runTests() {
       'Oleada 2 debe indicar explícitamente el tipo de error local_compile',
     )
 
+    assert.equal(dispatchedTasks[2].file, 'precision-billiards/src/tableScene.ts', 'Oleada 3 debe reparar contract_type en tableScene.ts contra el contrato cerrado')
+    assert.ok(
+      dispatchedTasks[2].instructions.includes('INMUTABLE'),
+      'Oleada 3 (contract_type) debe exigir respetar el diseño .spec.json inmutable de Fase 2.2',
+    )
+
     assert.equal(
       waveRes.currentPhase,
-      '5_STRATEGIC_RESILIENCE',
-      'Al quedar solo contract_type, debe escalar directamente a Fase 5 (RCA) sin gastar sub-agente',
+      '3_COMPONENT_CONSTRUCTION',
+      'Al estancarse tras intentar reparar contract_type, Fase 3 debe pausar en HITL manual y NUNCA escalar a Fase 5 ni reabrir Fase 2.1',
     )
-    assert.equal(waveRes.activeSkill, 'RootCause_Analyzer')
-    assert.equal(waveRes.pendingManualResolutionHitl, null)
+    assert.ok(waveRes.pendingManualResolutionHitl, 'Debe activar HITL manual de Fase 3 si el error persiste sin reducirse')
     assert.equal(
       classifierCallCount,
       3,

@@ -3803,6 +3803,7 @@ export function compilePartialFileSpecJson(params: {
   }
   const digestExportsMap = new Map<string, { componentId: string; path: string; exports: Set<string> }>()
   for (const [cid, digest] of Object.entries(verifiedDigestsByComponent)) {
+    if (!digest) continue
     for (const df of digest.files || []) {
       digestExportsMap.set(normKey(df.path), {
         componentId: cid,

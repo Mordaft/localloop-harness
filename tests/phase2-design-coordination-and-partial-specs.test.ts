@@ -731,6 +731,12 @@ async function runTests() {
           files: [{ path: 'shop-app/src/orders.ts', content: 'export function calcTotal(): number { return 0 }\n' }],
         },
       },
+      businessApproval: {
+        approved: false,
+        stakeholderComments:
+          'Requisito de negocio no cubierto en Fase 4: Shop.Catalog (shop-app/src/catalog.ts) debe retornar precio real y Shop.Orders (shop-app/src/orders.ts) debe calcular el total con impuestos.',
+        evaluatedAt: new Date().toISOString(),
+      },
       e2eEvidences: {
         allAssertionsPassed: false,
         error: 'Defectos en shop-app/src/catalog.ts y shop-app/src/orders.ts',
@@ -791,8 +797,11 @@ async function runTests() {
     )
     st = { ...st, ...coordFix }
 
-    // 2.3 Construcción fix en orden DAG
+    // 2.3 Recodificación limpia completa en orden DAG tras nueva línea base de Fase 2.2
     setSubagentRunnerOverride(async ({ task }) => {
+      if (task.ruta_test) {
+        return { testCode: "export const ok = true\n" }
+      }
       if (task.ruta_codigo?.endsWith('catalog.ts')) {
         return { sourceCode: 'export function getPrice(): number { return 25 }\n' }
       }

@@ -19,7 +19,10 @@ import type {
   ExternalUiComponentSpec,
   FileImplementationSpec,
   GatekeeperDecision,
+  PendingPhase2BuildHitl,
   PendingPhase2GatekeeperHitl,
+  PersistedFileBuildSpec,
+  Phase2BuildHitlResponse,
   Phase2GatekeeperConflictItem,
   Phase2GatekeeperHitlResponse,
   SDLCStateType,
@@ -43,6 +46,8 @@ import {
   SUB_AGENT_WORKING_TOOL_NAME,
   type SubagentFileTaskInput,
 } from '../execution/subagent-file-worker'
+import { purgeComponentGeneratedArtifacts } from '../execution/component-clean-slate'
+import { messageContentToString } from '../../../llm/llm-client'
 import {
   PHASE1_PLAN_JSON_RELATIVE_PATH,
   applyFixSpecPatchesToComponentSpec,
@@ -125,13 +130,19 @@ import {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REIMPLEMENT_MARKER,
   formatPhase2GatekeeperHitlSubmission,
+  formatPhase2BuildHitlSubmission,
 } from '../hitl-markers'
 export {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REIMPLEMENT_MARKER,
   formatPhase2GatekeeperHitlSubmission,
+  formatPhase2BuildHitlSubmission,
 }
 
 export const MAX_PHASE2_GATEKEEPER_AUTO_RETRIES = 2
@@ -336,6 +347,65 @@ export function parsePhase2GatekeeperHitlUserResponse(
         instruction: text,
       })),
       generalNotes: text,
+      submittedAt: nowIso,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Parsea la respuesta humana (desde el widget HITL o chat libre) para `node_phase2_build_hitl`.
+ * El diseño cerrado de Fase 2.1/2.2 es inmutable: solo admite revalidar cambios manuales en disco
+ * o purgar todo lo generado del componente y re-implementarlo desde cero contra el mismo `.spec.json`.
+ */
+export function parsePhase2BuildHitlUserResponse(
+  rawText: string,
+  _pendingHitl?: PendingPhase2BuildHitl | null,
+): Phase2BuildHitlResponse | null {
+  const text = (rawText || '').trim()
+  if (!text) return null
+  const nowIso = new Date().toISOString()
+
+  if (text.includes(PHASE2_BUILD_HITL_REVALIDATE_MARKER)) {
+    const notesMatch = text.match(/Notas de implementaci[oó]n:\s*([\s\S]+)$/i)
+    return {
+      decision: 'revalidate_manual',
+      implementationNotes: notesMatch?.[1]?.trim(),
+      submittedAt: nowIso,
+    }
+  }
+
+  if (text.includes(PHASE2_BUILD_HITL_REIMPLEMENT_MARKER)) {
+    const notesMatch = text.match(/Notas de implementaci[oó]n:\s*([\s\S]+)$/i)
+    return {
+      decision: 'reimplement_clean',
+      implementationNotes: notesMatch?.[1]?.trim(),
+      submittedAt: nowIso,
+    }
+  }
+
+  const lower = text.toLowerCase()
+  if (
+    /\b(re-?implementar|reconstruir|desde\s+cero|borrar\s+y|clean\s+slate|reimplement_clean|volver\s+a\s+generar)\b/i.test(
+      lower,
+    )
+  ) {
+    return {
+      decision: 'reimplement_clean',
+      implementationNotes: text,
+      submittedAt: nowIso,
+    }
+  }
+
+  if (
+    /\b(re-?validar|corregid[oa]|arreglad[oa]|resuelt[oa]|manual|listo|revalidate_manual|ya\s+est[aá]|comprobar)\b/i.test(
+      lower,
+    )
+  ) {
+    return {
+      decision: 'revalidate_manual',
+      implementationNotes: text,
       submittedAt: nowIso,
     }
   }
@@ -3822,6 +3892,9 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
     ...(state.technicalSpecArtifacts || {}),
   }
   const updatedGraph: Record<string, ComponentNode> = { ...graph }
+  const cleanSlateFileTaskSpecsPatch: Record<string, PersistedFileBuildSpec | undefined> = {}
+  const cleanSlateDigestsPatch: Record<string, ComponentInterfaceDigest | undefined> = {}
+  const cleanSlatePurgeNotes: string[] = []
 
   for (const comp of pendingComps) {
     const specPath = specPathByComponent[comp.id] || resolveComponentSpecFilePath(comp, state)
@@ -3845,8 +3918,30 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
       }
     }
 
+    // Nueva línea base de diseño sellada tras remediación de negocio (Fase 5 -> 2.1 -> 2.2):
+    // purgar completamente en disco y estado todo lo generado previamente del componente afectado
+    // antes de recodificarlo limpio en Fase 2.3 (evita ficheros huérfanos o a medio definir).
+    let compBase: ComponentNode = comp
+    let purgedArtifactRef: TechnicalSpecArtifactRef | undefined
+    if (isRemediationCoordination && passedDeterministicGate) {
+      const prevSpecPaths = (remediationBaseSpecsByComponent[comp.id]?.files || []).map((f) => f.path)
+      const purgeRes = await purgeComponentGeneratedArtifacts({
+        componentId: comp.id,
+        state,
+        reason: `Nueva línea base certificada en Fase 2.2 (remediación de negocio Ciclo #${phase5Plan?.cycleNumber ?? 1})`,
+        extraPreviousPaths: prevSpecPaths,
+      })
+      compBase = purgeRes.cleanedComponent
+      purgedArtifactRef = purgeRes.cleanedArtifactRef
+      Object.assign(cleanSlateFileTaskSpecsPatch, purgeRes.fileTaskSpecsPatch)
+      Object.assign(cleanSlateDigestsPatch, purgeRes.digestsPatch)
+      cleanSlatePurgeNotes.push(
+        `\`${comp.id}\`: ${purgeRes.deletedPaths.length} fichero(s) purgado(s)${purgeRes.deletedPaths.length > 0 ? ` (${purgeRes.deletedPaths.slice(0, 6).join(', ')}${purgeRes.deletedPaths.length > 6 ? ', ...' : ''})` : ''}`,
+      )
+    }
+
     nextArtifacts[comp.id] = {
-      ...(prevArt || {
+      ...(purgedArtifactRef || prevArt || {
         componentId: comp.id,
         projectId: comp.projectId,
         specFilePath: specPath,
@@ -3858,11 +3953,18 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
       updatedAt: new Date().toISOString(),
     }
     updatedGraph[comp.id] = {
-      ...comp,
+      ...compBase,
       specFilePath: specPath,
       ...(specJson ? { fileInventory: deriveFileInventoryFromSpec(specJson) } : {}),
       status: passedDeterministicGate ? 'DESIGN_APPROVED' : 'DESIGN_PENDING_APPROVAL',
     }
+  }
+
+  if (cleanSlatePurgeNotes.length > 0) {
+    await appendPhase22DebugSection(
+      `Clean Slate — Purga previa a recodificación en Fase 2.3`,
+      cleanSlatePurgeNotes.map((n) => `- ${n}`),
+    )
   }
 
   const coordinationReportMarkdown = renderCoordinationReportToMarkdown(reportJson, coordinationReportPath)
@@ -3957,6 +4059,12 @@ export async function node_phase2_coordinate_designs(state: SDLCStateType): Prom
   return {
     componentsGraph: updatedGraph,
     technicalSpecArtifacts: nextArtifacts,
+    ...(Object.keys(cleanSlateFileTaskSpecsPatch).length > 0
+      ? { fileTaskSpecsByPath: cleanSlateFileTaskSpecsPatch as Record<string, PersistedFileBuildSpec> }
+      : {}),
+    ...(Object.keys(cleanSlateDigestsPatch).length > 0
+      ? { componentInterfaceDigests: cleanSlateDigestsPatch as Record<string, ComponentInterfaceDigest> }
+      : {}),
     phase2CoordinationPending: false,
     phase2DesignApproved: true,
     phase2CoordinationReportPath: coordinationReportPath,
@@ -4301,8 +4409,33 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
   const phase5Plan = state.phase5RemediationPlan
   const phase5RemediationTask = phase5Plan?.componentTasks?.[compId]
   const isPhase5Remediation = Boolean(phase5RemediationTask)
+  const manualRevalidateCtx =
+    ephemeral.phase2BuildManualRevalidate &&
+    ephemeral.phase2BuildManualRevalidate.componentId === compId
+      ? (ephemeral.phase2BuildManualRevalidate as {
+          componentId: string
+          implementationNotes?: string
+        })
+      : null
+  const cleanReimplementCtx =
+    ephemeral.phase2BuildCleanReimplement &&
+    ephemeral.phase2BuildCleanReimplement.componentId === compId
+      ? (ephemeral.phase2BuildCleanReimplement as {
+          componentId: string
+          implementationNotes?: string
+          deletedPaths?: string[]
+        })
+      : null
+  const requiresCleanSlateRebuild = Boolean(
+    cleanReimplementCtx ||
+      phase5RemediationTask?.requiresCleanSlateRebuild ||
+      (isPhase5Remediation &&
+        phase5Plan?.strategy === 'replan_phase2_then_phase3' &&
+        phase5RemediationTask?.preferFixMode !== true),
+  )
   const useSurgicalFixMode =
-    isCrossComponentRemediation || Boolean(phase5RemediationTask?.preferFixMode)
+    !requiresCleanSlateRebuild &&
+    (isCrossComponentRemediation || Boolean(phase5RemediationTask?.preferFixMode))
   const phase4GateRemedy = ephemeral.phase4GateRemediation as
     | {
         crossComponentMode?: boolean
@@ -4376,13 +4509,17 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     `${buildDebugDirRel}/fase-2-3-${safeBuildCompName}${buildDebugSuffix}.json`,
     scopedProjectRoot || undefined,
   )
-  const buildRunTag = isPhase5Remediation
-    ? phase5Plan?.strategy === 'direct_phase2_3_rebuild'
-      ? `Reconstrucción Directa Fase 2.3 (Ciclo #${phase5Plan?.cycleNumber ?? 1})`
-      : `Remediación Ciclo #${phase5Plan?.cycleNumber ?? 1}`
-    : isCrossComponentRemediation
-      ? 'Remediación Transversal'
-      : 'Construcción Inicial'
+  const buildRunTag = manualRevalidateCtx
+    ? 'Revalidación Manual desde HITL (Fase 2.3)'
+    : cleanReimplementCtx
+      ? 'Re-implementación Limpia desde Cero (HITL Fase 2.3)'
+      : requiresCleanSlateRebuild
+        ? `Recodificación Limpia Nueva Línea Base (Ciclo #${phase5Plan?.cycleNumber ?? 1})`
+        : isPhase5Remediation
+          ? `Remediación Ciclo #${phase5Plan?.cycleNumber ?? 1}`
+          : isCrossComponentRemediation
+            ? 'Remediación Transversal'
+            : 'Construcción Inicial'
   let buildDebugMdBuffer = (await readWorkspaceFileSafe(buildDebugMdPath)).trim()
   if (!buildDebugMdBuffer) {
     buildDebugMdBuffer = [
@@ -4469,6 +4606,41 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     ownerCodingRules?.allowedExternalPackages ?? ownerProject?.allowedExternalPackages
   let failedJobsCount = 0
   let incrementalCheckPassed = true
+  const cleanSlateFileTaskSpecsPatch: Record<string, PersistedFileBuildSpec | undefined> = {}
+  const cleanSlateDigestsPatch: Record<string, ComponentInterfaceDigest | undefined> = {}
+  let workingComp: ComponentNode = comp
+
+  // Clean Slate obligatorio antes de cualquier construcción completa con residuos previos
+  // (re-implementación HITL, recodificación tras nueva línea base de Fase 2.2, o reintento de construcción limpia).
+  const hasPreviousComponentFiles = Boolean(
+    (comp.files && comp.files.length > 0) ||
+      (comp.targetPaths && comp.targetPaths.length > 0 && comp.status === 'FAILED'),
+  )
+  if (!manualRevalidateCtx && (requiresCleanSlateRebuild || (!useSurgicalFixMode && hasPreviousComponentFiles))) {
+    const purgeRes = await purgeComponentGeneratedArtifacts({
+      componentId: compId,
+      state,
+      reason: cleanReimplementCtx
+        ? 'Re-implementación completa solicitada desde HITL Fase 2.3'
+        : requiresCleanSlateRebuild
+          ? 'Recodificación limpia tras nueva línea base certificada en Fase 2.2'
+          : 'Limpieza de artefactos residuales antes de construcción limpia en Fase 2.3',
+    })
+    workingComp = purgeRes.cleanedComponent
+    Object.assign(cleanSlateFileTaskSpecsPatch, purgeRes.fileTaskSpecsPatch)
+    Object.assign(cleanSlateDigestsPatch, purgeRes.digestsPatch)
+    const allPurged = Array.from(
+      new Set([...(cleanReimplementCtx?.deletedPaths || []), ...purgeRes.deletedPaths]),
+    )
+    await appendPhase23DebugSection(`Clean Slate — Purga previa a traducción (${buildRunTag})`, [
+      `- **Ficheros eliminados en disco (${allPurged.length}):** ${allPurged.length > 0 ? allPurged.map((p) => `\`${p}\``).join(', ') : 'ninguno (disco ya limpio)'}`,
+      ...(purgeRes.protectedOtherComponentPaths.length > 0
+        ? [
+            `- **Rutas protegidas de otros componentes:** ${purgeRes.protectedOtherComponentPaths.map((p) => `\`${p}\``).join(', ')}`,
+          ]
+        : []),
+    ])
+  }
 
   // =========================================================================
   // CAMINO CANÓNICO (0 LLM ORQUESTADOR): Despacho 100% determinista desde `.spec.json`
@@ -4480,7 +4652,7 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
 
   if (effectiveSpecJson && !isCrossComponentRemediation) {
     trace(
-      `[SDLCGraph] Fase 2.3 (100% Determinista desde ${specFilePath}): compilando [file].partial.spec.json y despachando sub-agentes para ${compId}...`,
+      `[SDLCGraph] Fase 2.3 (100% Determinista desde ${specFilePath}): ${manualRevalidateCtx ? 'revalidando ficheros corregidos manualmente en disco' : 'compilando [file].partial.spec.json y despachando sub-agentes'} para ${compId}...`,
     )
     if (
       isPhase5Remediation &&
@@ -4511,32 +4683,29 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     }
 
     const sortedFiles = topologicalSortSpecFiles(effectiveSpecJson.files)
-    const combinedRemediationTargets = isPhase5Remediation
-      ? Array.from(
-          new Set(
-            [
-              ...(phase5RemediationTask?.targetFiles || []),
-              ...(loadedFixSpec?.fixSpecJson?.targetFiles || []),
-              ...(loadedFixSpec?.fixSpecJson?.filePatches || []).map((p) => p.filePath),
-            ]
-              .map((f) => normalizePosixDir(f))
-              .filter(Boolean),
-          ),
-        )
-      : []
+    const combinedRemediationTargets =
+      isPhase5Remediation && !requiresCleanSlateRebuild
+        ? Array.from(
+            new Set(
+              [
+                ...(phase5RemediationTask?.targetFiles || []),
+                ...(loadedFixSpec?.fixSpecJson?.targetFiles || []),
+                ...(loadedFixSpec?.fixSpecJson?.filePatches || []).map((p) => p.filePath),
+              ]
+                .map((f) => normalizePosixDir(f))
+                .filter(Boolean),
+            ),
+          )
+        : []
 
-    // En remediación quirúrgica de Fase 5, verificar también qué ficheros del contrato aún no existen
-    // en disco/estado (p. ej. porque una iteración previa falló a mitad de componente) para crearlos
-    // automáticamente en `mode: 'create'` y no dejar huecos (`index.ts`, tests o módulos sin generar).
+    // En remediación quirúrgica (sin clean slate), verificar también ficheros ausentes en disco
     const existingCompFileKeys = new Set(
-      (comp.files || [])
+      (workingComp.files || [])
         .filter((cf) => Boolean(cf.content && cf.content.trim()))
         .map((cf) => normalizePosixDir(cf.path).toLowerCase()),
     )
     const missingOnDiskKeys = new Set<string>()
-    if (isPhase5Remediation) {
-      // Paso 1: detectar siempre ficheros de producción (no-test) ausentes en disco/estado
-      // (p. ej. módulos o `index.ts` que nunca llegaron a generarse al fallar una pasada previa).
+    if (isPhase5Remediation && !requiresCleanSlateRebuild) {
       const missingNonTestKeys = new Set<string>()
       for (const f of sortedFiles) {
         if (f.kind === 'test') continue
@@ -4548,8 +4717,6 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
           missingOnDiskKeys.add(key)
         }
       }
-      // Paso 2: incluir también ficheros de test ausentes cuyo SUT tampoco existía aún en disco
-      // (o que estén explícitamente incluidos en `combinedRemediationTargets`).
       const explicitTargetSet = new Set(combinedRemediationTargets.map((f) => f.toLowerCase()))
       for (const f of sortedFiles) {
         if (f.kind !== 'test') continue
@@ -4567,7 +4734,9 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
     }
 
     const targetFilesFilter =
-      isPhase5Remediation && (combinedRemediationTargets.length > 0 || missingOnDiskKeys.size > 0)
+      isPhase5Remediation &&
+      !requiresCleanSlateRebuild &&
+      (combinedRemediationTargets.length > 0 || missingOnDiskKeys.size > 0)
         ? new Set([
             ...combinedRemediationTargets.map((f) => f.toLowerCase()),
             ...Array.from(missingOnDiskKeys),
@@ -4578,8 +4747,8 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       ? sortedFiles.filter((f) => targetFilesFilter.has(normalizePosixDir(f.path).toLowerCase()))
       : sortedFiles
 
-    // En remediación Fase 5, añadir cualquier fichero objetivo que no figurara en specJson.files
-    if (isPhase5Remediation && combinedRemediationTargets.length > 0) {
+    // En remediación quirúrgica, añadir cualquier fichero objetivo que no figurara en specJson.files
+    if (isPhase5Remediation && !requiresCleanSlateRebuild && combinedRemediationTargets.length > 0) {
       const coveredLower = new Set(filesToBuild.map((f) => normalizePosixDir(f.path).toLowerCase()))
       for (const tf of combinedRemediationTargets) {
         if (!coveredLower.has(tf.toLowerCase())) {
@@ -4598,122 +4767,172 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
       }
     }
 
-    const deterministicPool = new ComponentSubagentPool({
-      sessionId: state.sessionId,
-      defaultComponentId: compId,
-      projectRootDir: scopedProjectRoot || undefined,
-      sourceDir: baseDir || undefined,
-      testDir: testDir || undefined,
-      knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
-      projectId: ownerProject?.projectId || comp.projectId,
-      codingRules: ownerCodingRules,
-      allowedExternalPackages,
-      learnedGuardrails: state.learnedGuardrails,
-      persistedFileTaskSpecs: state.fileTaskSpecsByPath,
-      projectFiles: Object.values(state.componentsGraph || {}).flatMap((c) => c.files || []),
-      defaultMode: useSurgicalFixMode ? 'fix' : 'create',
-    })
-
-    for (const fileContract of filesToBuild) {
-      const fileKey = normalizePosixDir(fileContract.path).toLowerCase()
-      const fileMode: 'create' | 'fix' =
-        missingOnDiskKeys.has(fileKey) ? 'create' : useSurgicalFixMode ? 'fix' : 'create'
-      const fileDefects = phase5Plan?.fileDefectsByPath?.[fileContract.path] || []
-      const { partialJson, subagentTask } = compilePartialFileSpecJson({
-        spec: effectiveSpecJson,
-        file: fileContract,
-        mode: fileMode,
-        allSpecsByComponent,
-        verifiedDigestsByComponent: state.componentInterfaceDigests,
-        fixSpec: loadedFixSpec?.fixSpecJson || undefined,
-        extraErrorsToFix:
-          fileDefects.length > 0 ? fileDefects.join('\n') : phase5RemediationTask?.defectsSummary,
-        extraRepairInstructions: phase5RemediationTask?.remediationInstructions,
-      })
-
-      const partialJsonPath = buildPhase2FileSpecDocPath(
-        fileContract.path,
-        'partial.spec.json',
-        scopedProjectRoot,
-      )
-      try {
-        await writeWorkspaceFileDirect(partialJsonPath, JSON.stringify(partialJson, null, 2))
-        partialSpecPaths.add(partialJsonPath)
-      } catch (pErr) {
-        trace(`[SDLCGraph] Aviso persistiendo ${partialJsonPath}: ${pErr}`)
+    if (manualRevalidateCtx) {
+      // Revalidación manual HITL: leer ficheros actuales desde disco sin sobrescribir cambios humanos
+      const missingManualPaths: string[] = []
+      for (const fileContract of sortedFiles) {
+        const diskContent = await readWorkspaceFileSafe(fileContract.path)
+        if (diskContent) {
+          implementedFiles.push({
+            path: fileContract.path,
+            content: diskContent,
+            description: fileContract.responsibility,
+          })
+        } else {
+          missingManualPaths.push(fileContract.path)
+        }
       }
-
-      subagentTask.partial_spec_path = partialJsonPath
-      if (allowedExternalPackages) {
-        subagentTask.allowed_external_packages = [...allowedExternalPackages]
+      buildCompDebugState.writtenFiles = implementedFiles.map((f) => f.path)
+      if (missingManualPaths.length > 0) {
+        failedJobsCount = missingManualPaths.length
+        for (const mp of missingManualPaths) {
+          const errMsg = `Fichero declarado en el contrato cerrado (.spec.json) sigue ausente en disco: ${mp}`
+          buildCompDebugState.failedJobs.push({ jobId: `manual_missing_${mp}`, sourcePath: mp, error: errMsg })
+          buildCompDebugState.failureReasons.push(errMsg)
+        }
       }
-      collectedTaskSpecsByPath[fileContract.path] = subagentTask
-      buildCompDebugState.dispatchedFiles.push({
-        path: fileContract.path,
-        kind: fileContract.kind,
-        mode: fileMode,
-      })
-      deterministicPool.enqueue(subagentTask)
-    }
-
-    await appendPhase23DebugSection(`Inicio — ${buildRunTag} (en curso)`, [
-      `- **Contrato base:** \`${specFilePath}\`${fixSpecFilePath ? ` · **FixSpec:** \`${fixSpecFilePath}\`` : ''}`,
-      `- **Ficheros despachados (${filesToBuild.length}) en orden topológico:**`,
-      ...buildCompDebugState.dispatchedFiles.map(
-        (df, idx) => `  ${idx + 1}. \`${df.path}\` (\`${df.kind}\`, \`mode=${df.mode}\`)`,
-      ),
-      `- **Snapshot JSON del componente:** \`${buildCompJsonPath}\``,
-    ])
-
-    const drained = await deterministicPool.drainAndCollectFiles(compId)
-    implementedFiles = [...drained.files]
-    failedJobsCount = drained.failedJobs.length
-    summaryLines.push(...drained.summaryLines)
-    for (const p of drained.partialSpecPaths) partialSpecPaths.add(p)
-    for (const l of drained.executionLogPaths) executionLogPaths.add(l)
-    buildCompDebugState.writtenFiles = drained.files.map((f) => f.path)
-    buildCompDebugState.failedJobs = drained.failedJobs
-    buildCompDebugState.softAuditWarningsByPath = drained.softAuditWarningsByPath || {}
-    const softWarnedPaths = Object.keys(drained.softAuditWarningsByPath || {})
-    if (softWarnedPaths.length > 0) {
-      trace('phase2_3.soft_audit_warnings_persisted', {
-        componentId: compId,
-        filesCount: softWarnedPaths.length,
-        files: softWarnedPaths,
-      })
-    }
-    for (const fj of drained.failedJobs) {
-      buildCompDebugState.failureReasons.push(
-        `Sub-agente fallido (${fj.sourcePath || fj.testPath || fj.jobId}): ${fj.error}`,
-      )
-    }
-    await appendPhase23DebugSection(
-      `Sub-Agentes Completados (${drained.files.length}/${filesToBuild.length} persistidos, ${drained.failedJobs.length} fallo(s))`,
-      [
-        `- **Ficheros escritos en disco (${drained.files.length}):** ${drained.files.length > 0 ? drained.files.map((f) => `\`${f.path}\``).join(', ') : 'ninguno'}`,
-        ...(softWarnedPaths.length > 0
-          ? [
-              `- **Persistidos con avisos blandos residuales del auditor LLM (${softWarnedPaths.length}):**`,
-              ...softWarnedPaths.map(
-                (fp) => `  - \`${fp}\`: ${(drained.softAuditWarningsByPath[fp] || []).join(' | ')}`,
-              ),
-            ]
+      await appendPhase23DebugSection(`Revalidación Manual HITL — Lectura de disco`, [
+        `- **Ficheros presentes en disco (${implementedFiles.length}/${sortedFiles.length}):** ${implementedFiles.map((f) => `\`${f.path}\``).join(', ') || 'ninguno'}`,
+        ...(missingManualPaths.length > 0
+          ? [`- **Ficheros ausentes (${missingManualPaths.length}):** ${missingManualPaths.map((p) => `\`${p}\``).join(', ')}`]
+          : ['- Todos los ficheros del contrato existen en disco.']),
+        ...(manualRevalidateCtx.implementationNotes
+          ? [`- **Notas del usuario:** ${manualRevalidateCtx.implementationNotes}`]
           : []),
-        ...(drained.failedJobs.length > 0
-          ? [
-              `- **Jobs fallidos (${drained.failedJobs.length}):**`,
-              ...drained.failedJobs.map(
-                (fj) => `  - \`${fj.sourcePath || fj.testPath || fj.jobId}\`: ${fj.error}`,
-              ),
-            ]
-          : ['- Sin jobs fallidos en el pool de sub-agentes.']),
-      ],
-    )
+      ])
+    } else {
+      const deterministicPool = new ComponentSubagentPool({
+        sessionId: state.sessionId,
+        defaultComponentId: compId,
+        projectRootDir: scopedProjectRoot || undefined,
+        sourceDir: baseDir || undefined,
+        testDir: testDir || undefined,
+        knownProjectRoots: (state.projects || []).map((p) => p.rootDir).filter(Boolean),
+        projectId: ownerProject?.projectId || comp.projectId,
+        codingRules: ownerCodingRules,
+        allowedExternalPackages,
+        learnedGuardrails: state.learnedGuardrails,
+        persistedFileTaskSpecs: state.fileTaskSpecsByPath,
+        projectFiles: Object.entries(state.componentsGraph || {})
+          .filter(([cid]) => cid !== compId || !requiresCleanSlateRebuild)
+          .flatMap(([, c]) => c.files || []),
+        defaultMode: useSurgicalFixMode ? 'fix' : 'create',
+      })
 
-    if (implementedFiles.length === 0 && !hasSubagentRunnerOverride()) {
-      // Sin LLM en vivo (entorno offline/tests): activar fallback determinista de generación de código
-      buildUsedFallback = true
-      failedJobsCount = 0
+      const extraNotes = [
+        phase5RemediationTask?.remediationInstructions,
+        cleanReimplementCtx?.implementationNotes
+          ? `[INSTRUCCIONES DE IMPLEMENTACIÓN HITL FASE 2.3 (respetando estrictamente el diseño .spec.json cerrado)]\n${cleanReimplementCtx.implementationNotes}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+
+      for (const fileContract of filesToBuild) {
+        const fileKey = normalizePosixDir(fileContract.path).toLowerCase()
+        const fileMode: 'create' | 'fix' =
+          requiresCleanSlateRebuild || missingOnDiskKeys.has(fileKey)
+            ? 'create'
+            : useSurgicalFixMode
+              ? 'fix'
+              : 'create'
+        const fileDefects = phase5Plan?.fileDefectsByPath?.[fileContract.path] || []
+        const { partialJson, subagentTask } = compilePartialFileSpecJson({
+          spec: effectiveSpecJson,
+          file: fileContract,
+          mode: fileMode,
+          allSpecsByComponent,
+          verifiedDigestsByComponent: state.componentInterfaceDigests,
+          fixSpec: loadedFixSpec?.fixSpecJson || undefined,
+          extraErrorsToFix:
+            fileDefects.length > 0 ? fileDefects.join('\n') : phase5RemediationTask?.defectsSummary,
+          extraRepairInstructions: extraNotes || undefined,
+        })
+
+        const partialJsonPath = buildPhase2FileSpecDocPath(
+          fileContract.path,
+          'partial.spec.json',
+          scopedProjectRoot,
+        )
+        try {
+          await writeWorkspaceFileDirect(partialJsonPath, JSON.stringify(partialJson, null, 2))
+          partialSpecPaths.add(partialJsonPath)
+        } catch (pErr) {
+          trace(`[SDLCGraph] Aviso persistiendo ${partialJsonPath}: ${pErr}`)
+        }
+
+        subagentTask.partial_spec_path = partialJsonPath
+        if (allowedExternalPackages) {
+          subagentTask.allowed_external_packages = [...allowedExternalPackages]
+        }
+        collectedTaskSpecsByPath[fileContract.path] = subagentTask
+        buildCompDebugState.dispatchedFiles.push({
+          path: fileContract.path,
+          kind: fileContract.kind,
+          mode: fileMode,
+        })
+        deterministicPool.enqueue(subagentTask)
+      }
+
+      await appendPhase23DebugSection(`Inicio — ${buildRunTag} (en curso)`, [
+        `- **Contrato base:** \`${specFilePath}\`${fixSpecFilePath ? ` · **FixSpec:** \`${fixSpecFilePath}\`` : ''}`,
+        `- **Ficheros despachados (${filesToBuild.length}) en orden topológico:**`,
+        ...buildCompDebugState.dispatchedFiles.map(
+          (df, idx) => `  ${idx + 1}. \`${df.path}\` (\`${df.kind}\`, \`mode=${df.mode}\`)`,
+        ),
+        `- **Snapshot JSON del componente:** \`${buildCompJsonPath}\``,
+      ])
+
+      const drained = await deterministicPool.drainAndCollectFiles(compId)
+      implementedFiles = [...drained.files]
+      failedJobsCount = drained.failedJobs.length
+      summaryLines.push(...drained.summaryLines)
+      for (const p of drained.partialSpecPaths) partialSpecPaths.add(p)
+      for (const l of drained.executionLogPaths) executionLogPaths.add(l)
+      buildCompDebugState.writtenFiles = drained.files.map((f) => f.path)
+      buildCompDebugState.failedJobs = drained.failedJobs
+      buildCompDebugState.softAuditWarningsByPath = drained.softAuditWarningsByPath || {}
+      const softWarnedPaths = Object.keys(drained.softAuditWarningsByPath || {})
+      if (softWarnedPaths.length > 0) {
+        trace('phase2_3.soft_audit_warnings_persisted', {
+          componentId: compId,
+          filesCount: softWarnedPaths.length,
+          files: softWarnedPaths,
+        })
+      }
+      for (const fj of drained.failedJobs) {
+        buildCompDebugState.failureReasons.push(
+          `Sub-agente fallido (${fj.sourcePath || fj.testPath || fj.jobId}): ${fj.error}`,
+        )
+      }
+      await appendPhase23DebugSection(
+        `Sub-Agentes Completados (${drained.files.length}/${filesToBuild.length} persistidos, ${drained.failedJobs.length} fallo(s))`,
+        [
+          `- **Ficheros escritos en disco (${drained.files.length}):** ${drained.files.length > 0 ? drained.files.map((f) => `\`${f.path}\``).join(', ') : 'ninguno'}`,
+          ...(softWarnedPaths.length > 0
+            ? [
+                `- **Persistidos con avisos blandos residuales del auditor LLM (${softWarnedPaths.length}):**`,
+                ...softWarnedPaths.map(
+                  (fp) => `  - \`${fp}\`: ${(drained.softAuditWarningsByPath[fp] || []).join(' | ')}`,
+                ),
+              ]
+            : []),
+          ...(drained.failedJobs.length > 0
+            ? [
+                `- **Jobs fallidos (${drained.failedJobs.length}):**`,
+                ...drained.failedJobs.map(
+                  (fj) => `  - \`${fj.sourcePath || fj.testPath || fj.jobId}\`: ${fj.error}`,
+                ),
+              ]
+            : ['- Sin jobs fallidos en el pool de sub-agentes.']),
+        ],
+      )
+
+      if (implementedFiles.length === 0 && !hasSubagentRunnerOverride()) {
+        // Sin LLM en vivo (entorno offline/tests): activar fallback determinista de generación de código
+        buildUsedFallback = true
+        failedJobsCount = 0
+      }
     }
 
     // C.3 (Decisión 3): Verificación incremental agnóstica con `checkCommand` (+ `testCommand`/`testCmd` si está configurado) al cierre del componente
@@ -4946,7 +5165,7 @@ export async function node_phase2_implement_component(state: SDLCStateType): Pro
         }
 
         const MAX_CHECK_PROGRESS_BONUS_REPAIRS = 2
-        let effectiveMaxCheckRepairs = MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS
+        let effectiveMaxCheckRepairs = manualRevalidateCtx ? 0 : MAX_PHASE2_INCREMENTAL_CHECK_REPAIRS
         let prevCheckErrorCount: number | null = null
 
         for (let checkAttempt = 0; checkAttempt <= effectiveMaxCheckRepairs; checkAttempt++) {
@@ -5457,13 +5676,13 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     updatedAt: new Date().toISOString(),
   }
 
-  // En modo remediación quirúrgica, fusionar los ficheros reparados con los ficheros existentes del componente
-  // para nunca perder ficheros sanos del mismo componente que no requerían modificación.
+  // En modo remediación quirúrgica (sin clean slate), fusionar los ficheros reparados con los existentes;
+  // en construcción limpia o recodificación tras nueva línea base, usar estrictamente los ficheros recién generados.
   const mergedComponentFiles = (() => {
-    if (!useSurgicalFixMode || !comp.files || comp.files.length === 0) {
-      return implementedFiles.length > 0 ? implementedFiles : comp.files
+    if (!useSurgicalFixMode || requiresCleanSlateRebuild || !workingComp.files || workingComp.files.length === 0) {
+      return implementedFiles.length > 0 ? implementedFiles : workingComp.files
     }
-    const merged = comp.files.map((f) => ({ ...f }))
+    const merged = workingComp.files.map((f) => ({ ...f }))
     for (const rf of implementedFiles) {
       const idx = merged.findIndex(
         (existing) => existing.path.replace(/\\/g, '/').toLowerCase() === rf.path.replace(/\\/g, '/').toLowerCase(),
@@ -5557,9 +5776,9 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     files: mergedComponentFiles,
   }
 
-  // Actualizar el plan de remediación de Fase 5 eliminando el componente ya procesado y sus ficheros reparados
+  // Actualizar el plan de remediación de Fase 5 solo si el componente quedó VERIFIED
   let nextPhase5RemediationPlan = state.phase5RemediationPlan ?? null
-  if (isPhase5Remediation && phase5Plan) {
+  if (isPhase5Remediation && phase5Plan && componentImplementedOk) {
     const remainingTasks = { ...(phase5Plan.componentTasks || {}) }
     delete remainingTasks[compId]
     const repairedPathsLower = new Set(
@@ -5612,6 +5831,29 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     trace(`[SDLCGraph] Aviso guardando component_interface_digest en Fase 2.3: ${digestErr}`)
   }
 
+  // Si Fase 2.3 agotó sus rondas locales sin converger: PAUSA HITL DE FASE 2.3.
+  // El diseño cerrado de Fase 2.1/2.2 es INMUTABLE aquí y JAMÁS escala a Fase 5.
+  const pendingBuildHitl: PendingPhase2BuildHitl | null = componentImplementedOk
+    ? null
+    : {
+        componentId: compId,
+        componentName: comp.name,
+        specFilePath,
+        attemptsUsed: Math.max(1, buildCompDebugState.incrementalCheckHistory.length || 1),
+        failedFiles: Object.keys(lastBuildErrorsByFile),
+        errorsByFile: lastBuildErrorsByFile,
+        failureReasons: buildCompDebugState.failureReasons.slice(0, 12),
+        summary: `Fase 2.3 agotó las rondas automáticas de traducción/validación para "${comp.name}" (${compId}) contra el diseño cerrado (${specFilePath}).`,
+        createdAt: new Date().toISOString(),
+      }
+
+  const buildHitlNotice = pendingBuildHitl
+    ? `\n\n> 🛑 **Pausa HITL (Fase 2.3 — Construcción de \`${compId}\`):** Se agotaron las rondas automáticas de auto-resolución. El diseño certificado (\`${specFilePath}\`) permanece inmutable.\n` +
+      `> Selecciona una de las 2 opciones en el panel inferior:\n` +
+      `> 1. **Corregido manualmente → Revalidar Fase 2.3:** tras editar los ficheros en disco, vuelve a comprobar el componente contra el contrato cerrado.\n` +
+      `> 2. **Purgar y Re-implementar componente desde cero:** elimina por completo todos los ficheros generados de \`${compId}\` (*clean slate*) y vuelve a traducirlo íntegro desde \`${specFilePath}\`.`
+    : ''
+
   const subagentSummarySection =
     summaryLines.length > 0
       ? `\n\n---\n### 🤖 Resultado de Implementación (Sub-Agentes)\n${summaryLines.map((l) => `- ${l}`).join('\n')}`
@@ -5623,17 +5865,19 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
 
   const buildMsg = {
     role: 'assistant' as const,
-    content: `${buildSummaryContent}${subagentSummarySection}${logsSection}`,
+    content: `${buildSummaryContent}${subagentSummarySection}${logsSection}${buildHitlNotice}`,
     thought: buildThought,
   }
 
   await emitSDLCProgress(
     state.sessionId,
     buildMsg,
-    `Construcción de ${compId} completada en Fase 2.3 (${implementedFiles.length} fichero(s))`,
+    pendingBuildHitl
+      ? `Fase 2.3 en pausa HITL para ${compId}: agotadas rondas automáticas de construcción`
+      : `Construcción de ${compId} completada en Fase 2.3 (${implementedFiles.length} fichero(s))`,
     '2_TECHNICAL_DESIGN_GATE',
     buildTokenUsage,
-    buildPhaseLabel,
+    pendingBuildHitl ? `${buildPhaseLabel} — HITL` : buildPhaseLabel,
   )
 
   if (state.sessionId) {
@@ -5651,6 +5895,7 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
           executionLogPaths: Array.from(executionLogPaths),
           fileInventory: finalFileInventory,
           implementedPaths: implementedFiles.map((f) => f.path),
+          hitlRequired: Boolean(pendingBuildHitl),
         },
         tags: [`comp:${compId}`, 'implementation', 'from_spec_file'],
       })
@@ -5664,6 +5909,11 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
     nextEphemeral.phase4GateRemediation = ephemeral.phase4GateRemediation
   }
 
+  const mergedFileTaskSpecsPatch: Record<string, PersistedFileBuildSpec | undefined> = {
+    ...cleanSlateFileTaskSpecsPatch,
+    ...collectedTaskSpecsByPath,
+  }
+
   return {
     componentsGraph: updatedComponentsGraph,
     ...(isPhase5Remediation ? { phase5RemediationPlan: nextPhase5RemediationPlan } : {}),
@@ -5672,17 +5922,188 @@ Despacha \`sub_agent\` por cada fichero y sincroniza con \`sub_agent_working({ i
       [compId]: specArtifactRef,
     },
     componentInterfaceDigests: {
-      ...(state.componentInterfaceDigests || {}),
+      ...cleanSlateDigestsPatch,
       [compId]: componentDigest,
-    },
-    ...(Object.keys(collectedTaskSpecsByPath).length > 0
-      ? { fileTaskSpecsByPath: collectedTaskSpecsByPath }
+    } as Record<string, ComponentInterfaceDigest>,
+    ...(Object.keys(mergedFileTaskSpecsPatch).length > 0
+      ? { fileTaskSpecsByPath: mergedFileTaskSpecsPatch as Record<string, PersistedFileBuildSpec> }
       : {}),
-    activeComponentId: null,
+    pendingPhase2BuildHitl: pendingBuildHitl,
+    phase2BuildHitlResponse: null,
+    activeComponentId: pendingBuildHitl ? compId : null,
     activeSkill: 'ComponentTechnical_Designer',
     currentPhase: '2_TECHNICAL_DESIGN_GATE',
     phaseEphemeralContext: nextEphemeral,
     messages: [...state.messages, buildMsg],
+  }
+}
+
+/**
+ * NODO FASE 2.3-HITL: Resolución Humana tras Agotar Rondas de Auto-Resolución en Fase 2.3.
+ * El diseño cerrado de Fase 2.1/2.2 es INMUTABLE aquí: solo permite:
+ *  1) `revalidate_manual`: el usuario corrigió manualmente los ficheros en disco -> revalida Fase 2.3.
+ *  2) `reimplement_clean`: borra todo lo generado del componente (*clean slate*) -> re-traduce completo desde el mismo `.spec.json`.
+ */
+export async function node_phase2_build_hitl(state: SDLCStateType): Promise<Partial<SDLCStateType>> {
+  const pendingHitl = state.pendingPhase2BuildHitl
+  if (!pendingHitl) {
+    return {
+      pendingPhase2BuildHitl: null,
+      phase2BuildHitlResponse: null,
+      activeComponentId: null,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    }
+  }
+
+  const compId = pendingHitl.componentId
+  const comp = state.componentsGraph?.[compId]
+  const lastUserMsg =
+    messageContentToString([...(state.messages || [])].reverse().find((m) => m.role === 'user')?.content) || ''
+  const parsedResponse =
+    state.phase2BuildHitlResponse || parsePhase2BuildHitlUserResponse(lastUserMsg, pendingHitl)
+
+  if (!parsedResponse) {
+    const waitMsg = {
+      role: 'assistant' as const,
+      content:
+        `### 🛑 Decisión Pendiente — Fase 2.3 Construcción (\`${compId}\`)\n\n` +
+        `Para continuar con \`${compId}\` manteniendo el diseño cerrado (\`${pendingHitl.specFilePath}\`), elige una de las 2 opciones:\n` +
+        `1. **Corregido manualmente → Revalidar Fase 2.3**\n` +
+        `2. **Purgar y Re-implementar componente desde cero (*clean slate*)**`,
+    }
+    return {
+      pendingPhase2BuildHitl: pendingHitl,
+      phase2BuildHitlResponse: null,
+      activeComponentId: compId,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      messages: [...state.messages, waitMsg],
+    }
+  }
+
+  const projectCtx = comp ? resolveComponentProjectContext(comp, state) : undefined
+  const scopedRoot = projectCtx?.projectRootDir || comp?.projectRootDir || undefined
+  const buildDebugMdPath = resolveLocalloopDocPath(
+    'doc/fase-2-diseno-tecnico/debug/construccion-fase-2-3.debug.md',
+    scopedRoot || undefined,
+  )
+  const appendHitlTrace = async (heading: string, lines: string[]) => {
+    try {
+      const prev = (await readWorkspaceFileSafe(buildDebugMdPath)).trim()
+      const block = [`\n\n## [${compId}] ${heading} (${new Date().toISOString()})`, '', ...lines].join('\n')
+      await writeWorkspaceFileDirect(buildDebugMdPath, `${prev}${block}\n`)
+    } catch {
+      // non-blocking
+    }
+  }
+
+  if (parsedResponse.decision === 'revalidate_manual') {
+    await appendHitlTrace('Decisión HITL Fase 2.3 — Revalidación Manual en Disco', [
+      `- **Decisión:** \`revalidate_manual\``,
+      ...(parsedResponse.implementationNotes ? [`- **Notas:** ${parsedResponse.implementationNotes}`] : []),
+    ])
+    const ackMsg = {
+      role: 'assistant' as const,
+      content: `### 🔁 Fase 2.3 HITL — Revalidando \`${compId}\` desde disco\n\nSe comprobarán los ficheros corregidos manualmente contra \`checkCommand\` y el contrato cerrado \`${pendingHitl.specFilePath}\`.`,
+    }
+    await emitSDLCProgress(
+      state.sessionId,
+      ackMsg,
+      `Revalidando corrección manual de ${compId} en Fase 2.3...`,
+      '2_TECHNICAL_DESIGN_GATE',
+    )
+    return {
+      componentsGraph: comp
+        ? { ...state.componentsGraph, [compId]: { ...comp, status: 'IN_BUILD' } }
+        : state.componentsGraph,
+      pendingPhase2BuildHitl: null,
+      phase2BuildHitlResponse: null,
+      activeComponentId: compId,
+      activeSkill: 'ComponentTechnical_Designer',
+      currentPhase: '2_TECHNICAL_DESIGN_GATE',
+      phaseEphemeralContext: {
+        phase2BuildManualRevalidate: {
+          componentId: compId,
+          implementationNotes: parsedResponse.implementationNotes,
+        },
+      },
+      messages: [...state.messages, ackMsg],
+    }
+  }
+
+  // decision === 'reimplement_clean': purgar todo lo generado del componente antes de recodificar desde cero
+  let purgeDeletedPaths: string[] = []
+  let fileTaskSpecsPatch: Record<string, PersistedFileBuildSpec | undefined> = {}
+  let digestsPatch: Record<string, ComponentInterfaceDigest | undefined> = {}
+  let cleanedComp: ComponentNode | undefined = comp
+  let cleanedArtifactRef: TechnicalSpecArtifactRef | undefined
+
+  if (comp) {
+    const purgeRes = await purgeComponentGeneratedArtifacts({
+      componentId: compId,
+      state,
+      reason: 'Decisión HITL Fase 2.3: purgar y re-implementar componente desde cero contra el diseño cerrado',
+    })
+    purgeDeletedPaths = purgeRes.deletedPaths
+    fileTaskSpecsPatch = purgeRes.fileTaskSpecsPatch
+    digestsPatch = purgeRes.digestsPatch
+    cleanedComp = { ...purgeRes.cleanedComponent, status: 'IN_BUILD' }
+    cleanedArtifactRef = purgeRes.cleanedArtifactRef
+  }
+
+  await appendHitlTrace('Decisión HITL Fase 2.3 — Clean Slate & Re-implementación desde Cero', [
+    `- **Decisión:** \`reimplement_clean\``,
+    `- **Ficheros purgados en disco (${purgeDeletedPaths.length}):** ${purgeDeletedPaths.length > 0 ? purgeDeletedPaths.map((p) => `\`${p}\``).join(', ') : 'ninguno'}`,
+    ...(parsedResponse.implementationNotes ? [`- **Notas de implementación:** ${parsedResponse.implementationNotes}`] : []),
+  ])
+
+  const cleanAckMsg = {
+    role: 'assistant' as const,
+    content:
+      `### 🧹 Fase 2.3 HITL — Clean Slate y Re-implementación de \`${compId}\`\n\n` +
+      `- **Ficheros eliminados antes de empezar:** ${purgeDeletedPaths.length}\n` +
+      `- **Contrato inmutable:** \`${pendingHitl.specFilePath}\`\n\n` +
+      `Relanzando la traducción completa de \`${compId}\` en perfil \`coding\` desde cero...`,
+  }
+  await emitSDLCProgress(
+    state.sessionId,
+    cleanAckMsg,
+    `Clean slate (${purgeDeletedPaths.length} fichero(s)) y re-implementación de ${compId} en Fase 2.3...`,
+    '2_TECHNICAL_DESIGN_GATE',
+  )
+
+  return {
+    componentsGraph: cleanedComp
+      ? { ...state.componentsGraph, [compId]: cleanedComp }
+      : state.componentsGraph,
+    ...(cleanedArtifactRef
+      ? {
+          technicalSpecArtifacts: {
+            ...(state.technicalSpecArtifacts || {}),
+            [compId]: cleanedArtifactRef,
+          },
+        }
+      : {}),
+    ...(Object.keys(fileTaskSpecsPatch).length > 0
+      ? { fileTaskSpecsByPath: fileTaskSpecsPatch as Record<string, PersistedFileBuildSpec> }
+      : {}),
+    ...(Object.keys(digestsPatch).length > 0
+      ? { componentInterfaceDigests: digestsPatch as Record<string, ComponentInterfaceDigest> }
+      : {}),
+    pendingPhase2BuildHitl: null,
+    phase2BuildHitlResponse: null,
+    activeComponentId: compId,
+    activeSkill: 'ComponentTechnical_Designer',
+    currentPhase: '2_TECHNICAL_DESIGN_GATE',
+    phaseEphemeralContext: {
+      phase2BuildCleanReimplement: {
+        componentId: compId,
+        implementationNotes: parsedResponse.implementationNotes,
+        deletedPaths: purgeDeletedPaths,
+      },
+    },
+    messages: [...state.messages, cleanAckMsg],
   }
 }
 

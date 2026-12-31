@@ -1722,8 +1722,8 @@ async function runTests() {
     assert.ok(allSyms.includes('default'), 'Debe extraer default import')
     assert.ok(allSyms.includes('TABLE_PRESETS'), 'Debe extraer nombre original antes de alias')
 
-    // 12b. Verificar escalado progresivo de self_repair:
-    //      Pasada 1 = `coding`, self_repair_1 = `coding` (rápido y paralelo), self_repair_2 = `primary` (thinking)
+    // 12b. Verificar que Fase 2.3 es traducción estricta en `coding` (NUNCA escala a `primary`/thinking):
+    //      Pasada 1 = `coding`, self_repair_1 = `coding`, self_repair_2 = `coding`
     clearVirtualFiles()
     setSubagentRunnerOverride(null)
     setWorkerLlmConfig({
@@ -1751,7 +1751,7 @@ async function runTests() {
       calledUrls.push(String(url))
       // Llamada 1 (coding): código roto -> dispara self_repair_1
       // Llamada 2 (coding, self_repair_1): sigue roto -> dispara self_repair_2
-      // Llamada 3 (primary, self_repair_2): código válido
+      // Llamada 3 (coding, self_repair_2): código válido (siempre en coding, sin thinking)
       const content =
         callIdx <= 2
           ? "<<<FILE:demo/src/math.ts>>>\nimport { ghost } from './does-not-exist.ts'\nexport function add(a: number, b: number): number { return a + b + ghost }\n<<<END_FILE>>>"
@@ -1787,8 +1787,12 @@ async function runTests() {
         `self_repair_1 debe mantenerse en perfil coding rápido (obtenido: ${calledUrls[1]})`,
       )
       assert.ok(
-        calledUrls[2].startsWith('http://primary.local/'),
-        `self_repair_2 debe escalar a perfil primary con enableThinking (obtenido: ${calledUrls[2]})`,
+        calledUrls[2].startsWith('http://coding.local/'),
+        `self_repair_2 DEBE mantenerse en perfil coding sin escalar nunca a primary/thinking (obtenido: ${calledUrls[2]})`,
+      )
+      assert.ok(
+        calledUrls.every((u) => !u.startsWith('http://primary.local/')),
+        `Ninguna llamada de Fase 2.3 (generación, self_repair ni auditoría) debe invocar el modelo primary/thinking`,
       )
 
       // 12c. En mode='fix' sobre un fichero existente en disco, omitir re-auditoría semántica LLM redundante

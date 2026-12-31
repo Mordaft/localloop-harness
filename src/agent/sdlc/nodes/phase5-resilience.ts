@@ -24,10 +24,7 @@ import {
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import { recordAndPersistLearnedGuardrail } from '../../context/error-learning'
 import { streamLlmPhase } from '../execution/llm-phase-streamer'
-import {
-  getSubAgentToolSpecs,
-  hasSubagentRunnerOverride,
-} from '../execution/subagent-file-worker'
+import { getSubAgentToolSpecs } from '../execution/subagent-file-worker'
 import { messageContentToString } from '../../../llm/llm-client'
 import { emitSDLCProgress } from '../execution/progress-emitter'
 
@@ -335,8 +332,20 @@ function buildPhase5RemediationPlan(params: {
   reason: string
   derivedRca: RcaDiagnosis
   llmDiagnosisExcerpt?: string
+  businessRequirementGap?: string
+  requiresCleanSlateRebuild?: boolean
 }): Phase5RemediationPlan {
-  const { state, scope, strategy, cycleNumber, reason, derivedRca, llmDiagnosisExcerpt } = params
+  const {
+    state,
+    scope,
+    strategy,
+    cycleNumber,
+    reason,
+    derivedRca,
+    llmDiagnosisExcerpt,
+    businessRequirementGap,
+    requiresCleanSlateRebuild = false,
+  } = params
   const graph = state.componentsGraph || {}
   const componentTasks: Record<string, Phase5ComponentRemediationTask> = {}
 
@@ -350,23 +359,36 @@ function buildPhase5RemediationPlan(params: {
       })
       .join('\n')
 
-    const preferFixMode = Boolean(
-      (comp?.files && comp.files.length > 0) ||
-        targetFiles.some((fp) => Boolean(state.fileTaskSpecsByPath?.[fp])),
-    )
+    const preferFixMode = requiresCleanSlateRebuild
+      ? false
+      : Boolean(
+          (comp?.files && comp.files.length > 0) ||
+            targetFiles.some((fp) => Boolean(state.fileTaskSpecsByPath?.[fp])),
+        )
+
+    const requiredCapabilities = businessRequirementGap
+      ? `Cubrir en \`${cid}\` el requisito de negocio pendiente: ${businessRequirementGap}`
+      : derivedRca.remedyRecommendation
+    const howToDeliver = requiresCleanSlateRebuild
+      ? `Actualizar el diseño en Fase 2.1 (acotada a \`${cid}\`), certificar su encaje global en Fase 2.2 (nueva línea base), purgar todos los ficheros anteriores (clean slate) y recodificar el componente completo en Fase 2.3.`
+      : `Corregir los ficheros implicados en modo fix preservando el diseño cerrado (.spec.json).`
 
     componentTasks[cid] = {
       componentId: cid,
       targetFiles,
       defectsSummary: perFileLines || derivedRca.failureSummary,
+      requiredCapabilities,
+      howToDeliver,
       remediationInstructions:
         `Plan de remediación Fase 5 (Ciclo #${cycleNumber}) para componente \`${cid}\`:\n` +
+        (businessRequirementGap ? `Requisito de negocio no cubierto: ${businessRequirementGap}\n` : '') +
         `Causa raíz: ${derivedRca.failureSummary}\n` +
-        `Acción recomendada: ${derivedRca.remedyRecommendation}\n` +
-        `Ficheros y defectos asignados:\n${perFileLines || `- ${derivedRca.detail}`}\n` +
-        (llmDiagnosisExcerpt ? `\n[DIAGNÓSTICO RCA FASE 5]\n${llmDiagnosisExcerpt.slice(0, 1200)}\n` : '') +
-        `OBLIGATORIO: corrige todos los ficheros implicados usando \`sub_agent\` en modo \`fix\` preservando los contratos originales y todos los símbolos consumidos por otros componentes.`,
+        `Qué debe proporcionar: ${requiredCapabilities}\n` +
+        `Cómo entregarlo: ${howToDeliver}\n` +
+        `Ficheros y hallazgos asignados:\n${perFileLines || `- ${derivedRca.detail}`}\n` +
+        (llmDiagnosisExcerpt ? `\n[DIAGNÓSTICO RCA FASE 5]\n${llmDiagnosisExcerpt.slice(0, 1400)}\n` : ''),
       preferFixMode,
+      requiresCleanSlateRebuild,
     }
   }
 
@@ -374,6 +396,7 @@ function buildPhase5RemediationPlan(params: {
     cycleNumber,
     strategy,
     reason,
+    ...(businessRequirementGap ? { businessRequirementGap } : {}),
     totalDefectsDetected: scope.totalDefectsDetected,
     affectedComponentIds: scope.affectedComponentIds,
     affectedFilePaths: scope.affectedFilePaths,
@@ -696,60 +719,37 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
           ? 'PHASE_2_3_FAILED_COMPONENTS'
           : 'PHASE_4_STAKEHOLDER_OR_E2E'
 
-  const evaluateDirectPhase23RebuildBypass = (
-    scope: Phase5DefectScopeAnalysis,
-  ): { allowed: boolean; reasons: string[] } => {
-    const reasons: string[] = []
-    if (!isTechnicalFixMode) reasons.push('isTechnicalFixMode=false')
-    if (triggerSource !== 'PHASE_2_3_FAILED_COMPONENTS') {
-      reasons.push(`triggerSource=${triggerSource} (no proviene de Fase 2.3)`)
-    }
-    if (qaReport?.passed === false) reasons.push('qaReport.passed=false (fallo de Fase 3)')
-    if (productionGate?.passed === false) reasons.push('productionGate.passed=false (fallo de Fase 4)')
-    if (stakeholderFeedback.trim().length > 0) reasons.push('stakeholderFeedback presente')
-    // En Ciclo #1 reconstruimos/reparamos directamente en Fase 2.3 sin reabrir Fase 2.1/2.2
-    // si todos los componentes FAILED ya cuentan con `.spec.json` aprobado. En Ciclo #2+ sí
-    // escalamos a Fase 2.1/2.2 (`replan_phase2_then_phase3`).
-    if ((state.phase5RcaCycles ?? 0) > 0) {
-      reasons.push(`phase5RcaCycles=${state.phase5RcaCycles} (> 0, escalado Ciclo #2+)`)
-    }
-    if (scope.affectedComponentIds.length === 0) reasons.push('affectedComponentIds vacío')
-    const missingSpecComps = scope.affectedComponentIds.filter(
-      (cid) => !state.technicalSpecArtifacts?.[cid]?.specJson?.files?.length,
-    )
-    if (missingSpecComps.length > 0) {
-      reasons.push(`sin .spec.json aprobado en estado: [${missingSpecComps.join(', ')}]`)
-    }
-    return { allowed: reasons.length === 0, reasons }
-  }
+  // REGLA DE ORO DEL SDLC:
+  // Un diseño cerrado y certificado en Fase 2.1/2.2 es INMUTABLE ante errores de implementación o
+  // compilación (Fase 2.3, Fase 3, fallos técnicos de build/imports del Gate de Producción o
+  // reportes de build/sintaxis). El ÚNICO motivo legítimo que autoriza a modificar un diseño
+  // cerrado es un déficit de cobertura de requisitos de negocio identificado en Fase 4.
+  const isPhase4StakeholderRejection =
+    Boolean(state.businessApproval && state.businessApproval.approved === false) ||
+    (triggerSource === 'PHASE_4_STAKEHOLDER_OR_E2E' && stakeholderFeedback.trim().length > 0)
 
-  const evaluateCodeOnlyPhase3Bypass = (
-    scope: Phase5DefectScopeAnalysis,
-  ): { allowed: boolean; reasons: string[] } => {
-    const reasons: string[] = []
-    if (!isTechnicalFixMode) reasons.push('isTechnicalFixMode=false')
-    if (qaReport?.passed !== false) {
-      reasons.push(
-        `qaReport?.passed=${qaReport ? String(qaReport.passed) : 'null (no proviene de Fase 3 QA)'}`,
-      )
-    }
-    if (productionGate?.passed === false) reasons.push('productionGate.passed=false (fallo de Fase 4)')
-    if (stakeholderFeedback.trim().length > 0) reasons.push('stakeholderFeedback presente')
-    // En Ciclo #1 reparamos código directamente sin reabrir Fase 2.1/2.2 si todos los
-    // componentes afectados ya cuentan con su contrato `.spec.json` aprobado. Si tras esa
-    // oleada directa persiste un fallo multi-componente (Ciclo #2+), escalamos a Fase 2.
-    if ((state.phase5RcaCycles ?? 0) > 0) {
-      reasons.push(`phase5RcaCycles=${state.phase5RcaCycles} (> 0, escalado Ciclo #2+)`)
-    }
-    if (scope.affectedComponentIds.length === 0) reasons.push('affectedComponentIds vacío')
-    const missingSpecComps = scope.affectedComponentIds.filter(
-      (cid) => !state.technicalSpecArtifacts?.[cid]?.specJson?.files?.length,
-    )
-    if (missingSpecComps.length > 0) {
-      reasons.push(`sin .spec.json aprobado en estado: [${missingSpecComps.join(', ')}]`)
-    }
-    return { allowed: reasons.length === 0, reasons }
-  }
+  const isPhase4BusinessOrE2eOrigin =
+    isPhase4StakeholderRejection ||
+    (triggerSource === 'PHASE_4_STAKEHOLDER_OR_E2E' &&
+      (derivedRca.rootCauseCategory === 'BUSINESS_ASSUMPTION' ||
+        derivedRca.rootCauseCategory === 'ARCH_LIMITATION'))
+
+  const isPureBuildOrSyntaxComplaint =
+    qaReport?.passed === false ||
+    (Boolean(stakeholderFeedback.trim()) &&
+      /\b(pnpm\s+build|npm\s+run\s+build|tsc\b|compila|transpila|sintaxis|syntax|typeerror|cannot\s+find\s+module)\b/i.test(
+        stakeholderFeedback,
+      ) &&
+      !/\b(requisito|negocio|funcionalidad|caso\s+de\s+uso|cobertura|criterio|aceptaci[oó]n|arquitectura)\b/i.test(
+        stakeholderFeedback,
+      ))
+
+  const isDesignChangeAuthorizedFromPhase4 =
+    isPhase4BusinessOrE2eOrigin && !isPureBuildOrSyntaxComplaint
+
+  const businessRequirementGap =
+    stakeholderFeedback.trim() ||
+    (isDesignChangeAuthorizedFromPhase4 ? derivedRca.failureSummary : '')
 
   const collectMissingApprovedSpecFiles = async (
     componentIds: string[],
@@ -781,27 +781,22 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     return missing
   }
 
-  const initialPhase23BypassEval = evaluateDirectPhase23RebuildBypass(initialDefectScope)
-  const initialDirectPhase23Rebuild = initialPhase23BypassEval.allowed
-  const initialBypassEval = evaluateCodeOnlyPhase3Bypass(initialDefectScope)
-  const initialCodeOnlyPhase3WithApprovedSpecs = initialBypassEval.allowed
+  // Solo autoriza remediación de diseño (Fase 2.1 acotada -> Fase 2.2 -> Clean Slate -> Fase 2.3)
+  // cuando proviene de Fase 4 por déficit de cobertura de negocio/E2E (no mero fallo de build/sintaxis)
+  // y afecta a >= 1 componente existente.
+  const shouldPreemptivelyReplanDesignFromPhase4 =
+    isDesignChangeAuthorizedFromPhase4 && initialDefectScope.affectedComponentIds.length > 0
 
-  const shouldPreemptivelyReplanMultiComponent =
-    isTechnicalFixMode &&
-    !initialDirectPhase23Rebuild &&
-    !initialCodeOnlyPhase3WithApprovedSpecs &&
-    initialDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
+  // Si llegase un fallo puramente técnico (código/tests) sin déficit de negocio de Fase 4,
+  // JAMÁS se reabre diseño de Fase 2.1: solo se delega reparación de código a Fase 3.
   const shouldPreemptivelyReplanPhase3 =
+    !shouldPreemptivelyReplanDesignFromPhase4 &&
     isTechnicalFixMode &&
-    !initialDirectPhase23Rebuild &&
-    !shouldPreemptivelyReplanMultiComponent &&
-    (initialCodeOnlyPhase3WithApprovedSpecs ||
-      initialDefectScope.affectedFilePaths.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
-      initialDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD)
+    (initialDefectScope.affectedFilePaths.length > 0 ||
+      initialDefectScope.totalDefectsDetected > 0)
+
   const isPreemptiveReplanMode =
-    initialDirectPhase23Rebuild ||
-    shouldPreemptivelyReplanMultiComponent ||
-    shouldPreemptivelyReplanPhase3
+    shouldPreemptivelyReplanDesignFromPhase4 || shouldPreemptivelyReplanPhase3
 
   const implicatedPaths = Array.from(
     new Set<string>([
@@ -908,11 +903,10 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
       totalDefectsDetected: initialDefectScope.totalDefectsDetected,
     },
     initialRoutingGates: {
-      directPhase23RebuildAllowed: initialPhase23BypassEval.allowed,
-      directPhase23RebuildBlockReasons: initialPhase23BypassEval.reasons,
-      codeOnlyPhase3BypassAllowed: initialBypassEval.allowed,
-      codeOnlyPhase3BypassBlockReasons: initialBypassEval.reasons,
-      shouldPreemptivelyReplanMultiComponent,
+      isPhase4BusinessOrE2eOrigin,
+      isPureBuildOrSyntaxComplaint,
+      designChangeAuthorized: isDesignChangeAuthorizedFromPhase4,
+      shouldPreemptivelyReplanDesignFromPhase4,
       shouldPreemptivelyReplanPhase3,
       isPreemptiveReplanMode,
     },
@@ -941,14 +935,13 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
       ([cid, cNode]) =>
         `  - \`${cid}\`: \`${cNode.status}\` · ficheros=${cNode.files?.length ?? 0} · specJsonEnEstado=${Boolean(state.technicalSpecArtifacts?.[cid]?.specJson?.files?.length) ? 'sí' : 'no'}`,
     ),
-    `- **Evaluación de compuertas iniciales:**`,
+    `- **Evaluación de compuertas iniciales (Inmutabilidad de Diseño):**`,
+    `  - \`isPhase4BusinessOrE2eOrigin\`: \`${isPhase4BusinessOrE2eOrigin}\` (único motivo autorizado para modificar diseño cerrado)`,
     `  - \`isTechnicalFixMode\`: \`${isTechnicalFixMode}\``,
     `  - \`qaReport?.passed\`: \`${qaReport ? String(qaReport.passed) : 'null'}\``,
     `  - \`productionGate?.passed\`: \`${productionGate ? String(productionGate.passed) : 'null'}\``,
     `  - \`stakeholderFeedback\`: \`${stakeholderFeedback.trim().length > 0 ? 'presente' : 'vacío'}\``,
-    `  - \`evaluateDirectPhase23RebuildBypass\`: \`${initialPhase23BypassEval.allowed}\`${initialPhase23BypassEval.reasons.length > 0 ? ` — bloqueado por: ${initialPhase23BypassEval.reasons.join(' ; ')}` : ''}`,
-    `  - \`isCodeOnlyPhase3FailureWithApprovedSpecs\`: \`${initialBypassEval.allowed}\`${initialBypassEval.reasons.length > 0 ? ` — bloqueado por: ${initialBypassEval.reasons.join(' ; ')}` : ''}`,
-    `  - \`shouldPreemptivelyReplanMultiComponent\`: \`${shouldPreemptivelyReplanMultiComponent}\` (afectados=${initialDefectScope.affectedComponentIds.length} vs umbral=${PHASE5_REPLAN_COMPONENT_THRESHOLD})`,
+    `  - \`shouldPreemptivelyReplanDesignFromPhase4\`: \`${shouldPreemptivelyReplanDesignFromPhase4}\``,
     `  - \`shouldPreemptivelyReplanPhase3\`: \`${shouldPreemptivelyReplanPhase3}\``,
     `- **Diagnóstico derivado (\`derivedRca\`):** [${derivedRca.rootCauseCategory}] ${derivedRca.failureSummary}`,
     `- **Componentes afectados (${initialDefectScope.affectedComponentIds.length}):** ${initialDefectScope.affectedComponentIds.length > 0 ? initialDefectScope.affectedComponentIds.map((c) => `\`${c}\``).join(', ') : 'ninguno'}`,
@@ -979,30 +972,20 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
     roleId: 'RootCause_Analyzer',
     rolePrologue: resolvedSkill.rolePrologue,
     roleAddendum: isPreemptiveReplanMode
-      ? initialDirectPhase23Rebuild
-        ? `MODO FASE 5 RCA & RECONSTRUCCIÓN DIRECTA EN FASE 2.3 (SIN REABRIR DISEÑOS .spec.json):
-1. Los contratos \`.spec.json\` de los componente(s) afectados (${initialDefectScope.affectedComponentIds.join(', ')}) YA fueron aprobados en Fase 2.2 con 0 errores; el fallo ocurrió exclusivamente durante la materialización/compilación de código en Fase 2.3.
-2. NO reabras el diseño ni propongas nuevos símbolos contractuales ni \`.fix.spec.json\`. El orquestador devolverá estos componentes directamente a Fase 2.3 (\`DESIGN_APPROVED\`) para materializar los ficheros faltantes (\`create\`) y reparar únicamente los ficheros fallidos (\`fix\`) preservando intactos los contratos aprobados.
-3. Redacta un diagnóstico RCA breve y fiel a los errores reales de Fase 2.3 indicando qué corregir en cada fichero fallido.
+      ? shouldPreemptivelyReplanDesignFromPhase4
+        ? `MODO FASE 5 RCA DE COBERTURA DE NEGOCIO (FASE 4 -> NUEVA LÍNEA BASE FASE 2.1/2.2 -> CLEAN SLATE -> FASE 2.3):
+1. En Fase 4 se ha identificado que no se ha proporcionado cobertura completa a un requisito de negocio en ${initialDefectScope.affectedComponentIds.length} componente(s): ${initialDefectScope.affectedComponentIds.join(', ')}.
+2. Analiza y especifica de forma explícita y estructurada:
+   - Qué requisito de negocio no quedó cubierto.
+   - Para CADA componente afectado: qué capacidad o comportamiento debe proporcionar y cómo debe integrarse con el resto del proyecto.
+3. El orquestador planificará automáticamente una remediación acotada de diseño (Fase 2.1 acotada -> Fase 2.2 para certificar el encaje global y sellar una nueva línea base de diseño), purgará todo el código previo de los componentes afectados (*clean slate*) y los recodificará desde cero en Fase 2.3.
 4. NO pegues bloques de código fuente en la conversación.`
-        : shouldPreemptivelyReplanMultiComponent
-        ? `MODO FASE 5 RCA & REPLANIFICACIÓN MULTI-COMPONENTE (FASE 2 -> FASE 3):
-1. Se han detectado ${initialDefectScope.totalDefectsDetected} defecto(s) repartidos en ${initialDefectScope.affectedComponentIds.length} componentes (${initialDefectScope.affectedComponentIds.join(', ')}).
-2. NO intentes corregir todos los ficheros en este único turno. El orquestador replanificará automáticamente SOLO los componentes afectados en orden DAG en Fase 2 (modo \`fix\`) y luego ejecutará la verificación y auto-reparación iterativa en Fase 3.
-3. Redacta un diagnóstico RCA conciso y accionable detallando, para CADA componente y fichero afectado, cuál es la causa raíz exacta y qué corrección concreta debe aplicarse preservando los contratos y símbolos consumidos.
+        : `MODO FASE 5 REPARACIÓN DE CÓDIGO SIN TOCAR DISEÑO (FASE 3):
+1. El diseño certificado de Fase 2.1/2.2 es INMUTABLE ante errores de implementación/compilación.
+2. El orquestador delegará la lista de ficheros con defectos a Fase 3 para reparar el código contra el contrato \`.spec.json\` congelado.
+3. Redacta un diagnóstico RCA claro indicando, por cada fichero implicado, qué corrección de código requiere para cumplir el diseño cerrado.
 4. NO pegues bloques de código fuente en la conversación.`
-        : `MODO FASE 5 RCA & REPLANIFICACIÓN DIRECTA A FASE 3 (OLEADA DE SUB-AGENTES POR FICHERO):
-1. Se han detectado ${initialDefectScope.totalDefectsDetected} defecto(s) en ${initialDefectScope.affectedFilePaths.length} fichero(s).
-2. NO intentes parchear todo en un único turno de Fase 5. El orquestador enviará el plan de defectos fichero a fichero a Fase 3 para lanzar 1 sub-agente de programación (\`mode: "fix"\`) en paralelo por cada fichero afectado con su contrato original de Fase 2 y ejecutar el bucle iterativo de convergencia.
-3. Redacta un diagnóstico RCA claro indicando, por cada fichero implicado, la causa raíz y el cambio exacto requerido.
-4. NO pegues bloques de código fuente en la conversación.`
-      : isTechnicalFixMode
-        ? `MODO FASE 5 RCA & RESOLUCIÓN (EQUIVALENTE A FASE 2 PARA CORRECCIÓN DE ERRORES):
-1. Analiza estrictamente los errores del Informe QA & Build de Fase 3 y diseña la resolución concreta indicando qué arreglar en CADA fichero con error.
-2. INVOCACIÓN OBLIGATORIA DE \`sub_agent\` (\`mode: "fix"\`): por CADA fichero (código y/o test) que requiera corrección, invoca la herramienta asíncrona \`sub_agent\` con \`mode: "fix"\`, indicando \`id_componente\`, \`ruta_codigo\` / \`ruta_test\`, \`errores_a_corregir\` e \`instrucciones_reparacion\` exactas (el harness inyecta automáticamente el contenido actual del fichero desde disco, las reglas [S5] y las lecciones aprendidas). Puedes invocarla tantas veces como necesites sin límite.
-3. SINCRONIZACIÓN OBLIGATORIA: llama a \`sub_agent_working({ id_componente: "__all__" })\` hasta que \`pending === 0\` y verifica que todos los ficheros implicados han sido corregidos.
-4. NO pegues bloques de código fuente en la conversación.`
-        : `Tu función es diagnosticar las razones exactas del rechazo de negocio analizando estrictamente las evidencias existentes y proponer la re-especificación para Fase 1.`,
+      : `Tu función es analizar el déficit de cobertura de requisitos de negocio reportado en Fase 4: determina exactamente qué componentes del proyecto están afectados (o si se requiere re-planificación en Fase 1), qué debe proporcionar cada uno y cómo, para plantear la nueva línea base de diseño. NO pegues bloques de código fuente.`,
     validatedMcpSupplement: resolvedSkill.mcpPromptSupplement,
     allowedToolNames: phase5Tools.map((t) => t.function.name),
     componentId: targetCompId || undefined,
@@ -1017,10 +1000,8 @@ export async function node_phase5_resilience(state: SDLCStateType): Promise<Part
 ${qaReportEvidenceMd ? `\n[INFORME QA TESTER & BUILD — FASE 3]\n${qaReportEvidenceMd}\n` : ''}${productionGateEvidenceMd ? `\n${productionGateEvidenceMd}\n` : ''}
 ${
   isPreemptiveReplanMode
-    ? `Redacta el diagnóstico RCA y el plan concreto de corrección por componente/fichero para que la replanificación automática (${shouldPreemptivelyReplanMultiComponent ? 'Fase 2 en orden DAG → Fase 3' : 'oleada de sub-agentes por fichero en Fase 3'}) ejecute las modificaciones de código de forma determinista.`
-    : isTechnicalFixMode
-      ? `Diseña la resolución de los errores, invoca \`sub_agent\` (\`mode: "fix"\`) por cada fichero que deba corregirse y sincroniza con \`sub_agent_working\` hasta \`pending === 0\`.`
-      : `Redacta el informe formal de RCA en Markdown explicando la causa raíz de negocio y la acción correctiva para Fase 1.`
+    ? `Redacta el diagnóstico RCA y el plan concreto indicando qué componentes están afectados, qué deben proporcionar y cómo (${shouldPreemptivelyReplanDesignFromPhase4 ? 'remediación acotada Fase 2.1 → Fase 2.2 nueva línea base → Clean Slate → Fase 2.3' : 'reparación de código en Fase 3 contra diseño cerrado'}).`
+    : `Redacta el informe formal de RCA en Markdown determinando qué componentes están afectados, qué deben proporcionar y cómo para cubrir el requisito de negocio (o si exige volver a Fase 1).`
 }`,
   })
 
@@ -1123,15 +1104,6 @@ ${
         })
       }
     }
-  } else if (isTechnicalFixMode && nextCycleCount <= MAX_PHASE5_RCA_CYCLES) {
-    // Si Fase 5 fue invocada desde Fase 2 por un componente FAILED y los sub-agentes no escribieron ficheros,
-    // devolver los componentes FAILED a READY para que el scheduler reintente su implementación en Fase 2
-    // con la nueva lección aprendida, evitando saltar prematuramente a Fase 3 con componentes sin implementar.
-    for (const [cid, cNode] of Object.entries(updatedGraph)) {
-      if (cNode.status === 'FAILED') {
-        updatedGraph[cid] = { ...cNode, status: 'READY' }
-      }
-    }
   }
 
   // Re-evaluar el alcance de defectos incorporando lo diagnosticado por el LLM en Fase 5
@@ -1147,12 +1119,10 @@ ${
   let pendingManualHitlFromPhase5: PendingManualResolutionHitl | null = null
 
   const fixedPathsLower = new Set(fixedFiles.map((f) => normalizePosixPath(f.path).toLowerCase()))
-  const missingApprovedSpecFiles = isTechnicalFixMode
-    ? await collectMissingApprovedSpecFiles(postDefectScope.affectedComponentIds)
-    : []
+  const missingApprovedSpecFiles = await collectMissingApprovedSpecFiles(
+    postDefectScope.affectedComponentIds,
+  )
   const remainingFileDefects: Record<string, string[]> = {}
-  // Incluir primero (en orden topológico) cualquier fichero del `.spec.json` aprobado que falte en disco
-  // para que la oleada de reparación materialice primero los módulos faltantes antes de reparar consumidores.
   for (const miss of missingApprovedSpecFiles) {
     if (fixedPathsLower.has(miss.filePath.toLowerCase())) continue
     const existingErrs = postDefectScope.fileDefectsByPath[miss.filePath] || []
@@ -1169,18 +1139,15 @@ ${
     }
   }
   const remainingAffectedFiles = Object.keys(remainingFileDefects)
-  const postPhase23BypassEval = evaluateDirectPhase23RebuildBypass(postDefectScope)
-  const postDirectPhase23Rebuild = postPhase23BypassEval.allowed
-  const postBypassEval = evaluateCodeOnlyPhase3Bypass(postDefectScope)
-  const postCodeOnlyPhase3WithApprovedSpecs = postBypassEval.allowed
 
-  if (isTechnicalFixMode) {
-    // 0. Reconstrucción/Reparación Directa en Fase 2.3 (Ciclo #1 desde Fase 2.3 con `.spec.json` aprobados):
-    //    Evita reabrir Fase 2.1/2.2 cuando los diseños ya estaban cerrados con 0 errores y el fallo
-    //    ocurrió solo al sintetizar/compilar ficheros en Fase 2.3. Devuelve los componentes afectados
-    //    directamente a `DESIGN_APPROVED` (no `READY`) para que `component_scheduler` los re-ejecute en Fase 2.3.
-    if (postDirectPhase23Rebuild && fixedFiles.length === 0) {
-      const rebuildScope: Phase5DefectScopeAnalysis = {
+  // DECISIÓN DE ENRUTADO DE FASE 5 (INMUTABILIDAD DE DISEÑO):
+  // 1. ÚNICO motivo autorizado para reabrir Fase 2.1/2.2: déficit de cobertura de negocio / E2E
+  //    identificado en Fase 4 (no un mero error de build/sintaxis) que afecta a >= 1 componente existente del DAG.
+  //    -> Fase 2.1 acotada -> Fase 2.2 (nueva línea base certificada + Clean Slate) -> Fase 2.3 recodificación limpia -> Fase 3.
+  if (isDesignChangeAuthorizedFromPhase4 && postDefectScope.affectedComponentIds.length > 0 && fixedFiles.length === 0) {
+    phase5RemediationPlan = buildPhase5RemediationPlan({
+      state,
+      scope: {
         ...postDefectScope,
         affectedFilePaths:
           remainingAffectedFiles.length > 0 ? remainingAffectedFiles : postDefectScope.affectedFilePaths,
@@ -1188,87 +1155,42 @@ ${
           Object.keys(remainingFileDefects).length > 0
             ? remainingFileDefects
             : postDefectScope.fileDefectsByPath,
-        componentFilesMap: Object.fromEntries(
-          postDefectScope.affectedComponentIds.map((cid) => {
-            const existingForComp = postDefectScope.componentFilesMap[cid] || []
-            const missingForComp = missingApprovedSpecFiles
-              .filter((m) => m.componentId === cid)
-              .map((m) => m.filePath)
-            const mergedTargets = Array.from(new Set([...missingForComp, ...existingForComp]))
-            return [cid, mergedTargets]
-          }),
-        ),
+      },
+      strategy: 'replan_phase2_then_phase3',
+      cycleNumber: nextCycleCount,
+      reason: `Déficit de cobertura de requisito de negocio detectado en Fase 4 sobre ${postDefectScope.affectedComponentIds.length} componente(s) (${postDefectScope.affectedComponentIds.join(', ')}). Planificando nueva línea base de diseño (Fase 2.1 acotada -> Fase 2.2 certificación global -> Clean Slate en disco -> Fase 2.3 recodificación limpia completa).`,
+      derivedRca,
+      llmDiagnosisExcerpt,
+      businessRequirementGap,
+      requiresCleanSlateRebuild: true,
+    })
+    for (const cid of postDefectScope.affectedComponentIds) {
+      const cNode = updatedGraph[cid]
+      if (cNode) {
+        updatedGraph[cid] = { ...cNode, status: 'READY' }
       }
-      phase5RemediationPlan = buildPhase5RemediationPlan({
-        state,
-        scope: rebuildScope,
-        strategy: 'direct_phase2_3_rebuild',
-        cycleNumber: nextCycleCount,
-        reason: `Fase 5 aisló fallos de materialización/compilación de Fase 2.3 en ${postDefectScope.affectedComponentIds.length} componente(s) (${postDefectScope.affectedComponentIds.join(', ')}) con contratos .spec.json ya aprobados (${missingApprovedSpecFiles.length} fichero(s) ausentes en disco). Re-ejecutando únicamente Fase 2.3 (DESIGN_APPROVED) sin reabrir Fase 2.1 ni Fase 2.2.`,
-        derivedRca,
-        llmDiagnosisExcerpt,
-      })
-      for (const cid of postDefectScope.affectedComponentIds) {
-        const cNode = updatedGraph[cid]
-        if (cNode) {
-          updatedGraph[cid] = { ...cNode, status: 'DESIGN_APPROVED' }
-        }
-      }
-      trace('[SDLCGraph] Fase 5 activó reconstrucción directa en Fase 2.3 sin reabrir Fase 2.1/2.2', {
-        strategy: phase5RemediationPlan.strategy,
-        affectedComponentIds: postDefectScope.affectedComponentIds,
-        missingApprovedSpecFilesCount: missingApprovedSpecFiles.length,
-        affectedFilePaths: phase5RemediationPlan.affectedFilePaths,
-      })
-    } else if (
-      // 1. Replanificación Multi-Componente (Fase 2 en orden DAG -> Fase 3):
-      //    Solo cuando hay >= 2 componentes afectados Y el fallo requiere reabrir diseño/contratos
-      //    (fallo de Fase 4 E2E / feedback del stakeholder / ausencia de `.spec.json` aprobado /
-      //    o escalado en Ciclo #2+ tras una reparación directa previa en Fase 2.3 o Fase 3).
-      !postCodeOnlyPhase3WithApprovedSpecs &&
-      fixedFiles.length === 0 &&
-      postDefectScope.affectedComponentIds.length >= PHASE5_REPLAN_COMPONENT_THRESHOLD
-    ) {
-      phase5RemediationPlan = buildPhase5RemediationPlan({
-        state,
-        scope: {
-          ...postDefectScope,
-          affectedFilePaths: remainingAffectedFiles.length > 0 ? remainingAffectedFiles : postDefectScope.affectedFilePaths,
-          fileDefectsByPath:
-            Object.keys(remainingFileDefects).length > 0 ? remainingFileDefects : postDefectScope.fileDefectsByPath,
-        },
-        strategy: 'replan_phase2_then_phase3',
-        cycleNumber: nextCycleCount,
-        reason: `Fase 5 detectó ${postDefectScope.totalDefectsDetected} defecto(s) distribuidos en ${postDefectScope.affectedComponentIds.length} componentes (${postDefectScope.affectedComponentIds.join(', ')}). Replanificando su corrección en Fase 2 (orden DAG, modo fix) seguida de validación y auto-reparación en Fase 3.`,
-        derivedRca,
-        llmDiagnosisExcerpt,
-      })
-      for (const cid of postDefectScope.affectedComponentIds) {
-        const cNode = updatedGraph[cid]
-        if (cNode) {
-          updatedGraph[cid] = { ...cNode, status: 'READY' }
-        }
-      }
-      trace('[SDLCGraph] Fase 5 activó replanificación multi-componente hacia Fase 2 -> Fase 3', {
-        affectedComponentIds: postDefectScope.affectedComponentIds,
-        affectedFilePaths: phase5RemediationPlan.affectedFilePaths,
-        totalDefectsDetected: postDefectScope.totalDefectsDetected,
-      })
-    } else if (
-      // 2. Replanificación Directa a Fase 3 (oleada determinista de sub-agentes por fichero):
-      //    a) Fallo de código/tests de Fase 3 sobre componentes con `.spec.json` ya aprobados
-      //       (evita reabrir Fase 2.1/2.2 innecesariamente y materializa ficheros faltantes), O
-      //    b) Múltiples ficheros/defectos (>= umbral) en un mismo componente, O
-      //    c) Red de seguridad anti-bucle cuando Fase 5 no modificó ficheros o dejó pendientes.
-      remainingAffectedFiles.length > 0 &&
-      (postCodeOnlyPhase3WithApprovedSpecs ||
-        shouldPreemptivelyReplanPhase3 ||
-        remainingAffectedFiles.length >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
-        postDefectScope.totalDefectsDetected >= PHASE5_REPLAN_DEFECT_THRESHOLD ||
-        !llmResilience.usedFallback ||
-        hasSubagentRunnerOverride() ||
-        fixedFiles.length > 0)
-    ) {
+    }
+    trace('[SDLCGraph] Fase 5 autorizó nueva línea base de diseño acotada por déficit de negocio (Fase 4 -> 2.1 -> 2.2 -> Clean Slate -> 2.3)', {
+      affectedComponentIds: postDefectScope.affectedComponentIds,
+      businessRequirementGap,
+    })
+  } else if (isDesignChangeAuthorizedFromPhase4 && postDefectScope.affectedComponentIds.length === 0 && fixedFiles.length === 0) {
+    // Cambio macro de negocio/alcance sin mapeo a componentes existentes -> Fase 1
+    phase5RemediationPlan = buildPhase5RemediationPlan({
+      state,
+      scope: postDefectScope,
+      strategy: 'replan_phase1_business',
+      cycleNumber: nextCycleCount,
+      reason: `Requisito de negocio de Fase 4 requiere re-planificación macro de arquitectura/componentes en Fase 1.`,
+      derivedRca,
+      llmDiagnosisExcerpt,
+      businessRequirementGap,
+      requiresCleanSlateRebuild: false,
+    })
+  } else if (isTechnicalFixMode) {
+    // Fallback defensivo si Fase 5 fuese invocada por un fallo puramente técnico (no negocio Fase 4):
+    // NUNCA reabre Fase 2.1 ni muta diseño cerrado. Solo delega reparación de código a Fase 3 o escala a HITL manual.
+    if (remainingAffectedFiles.length > 0) {
       const remainingScope: Phase5DefectScopeAnalysis = {
         ...postDefectScope,
         affectedFilePaths: remainingAffectedFiles,
@@ -1279,32 +1201,14 @@ ${
         scope: remainingScope,
         strategy: 'direct_phase3_subagent_repair',
         cycleNumber: nextCycleCount,
-        reason: postCodeOnlyPhase3WithApprovedSpecs
-          ? `Fase 5 aisló ${postDefectScope.totalDefectsDetected} fallo(s) de implementación/tests en ${postDefectScope.affectedComponentIds.length} componente(s) con contratos .spec.json ya aprobados (${missingApprovedSpecFiles.length} fichero(s) faltantes en disco). Reparando y materializando código directamente en Fase 3 sin reabrir ni mutar los contratos de Fase 2.`
-          : fixedFiles.length === 0
-            ? `Fase 5 identificó ${postDefectScope.totalDefectsDetected} defecto(s) en ${remainingAffectedFiles.length} fichero(s) sin aplicar cambios directos; delegando oleada determinista de sub-agentes (modo fix) a Fase 3 para garantizar la modificación de ficheros y convergencia.`
-            : `Fase 5 corrigió ${fixedFiles.length} fichero(s), pero restan ${remainingAffectedFiles.length} fichero(s) implicados; delegando su reparación dirigida a Fase 3.`,
+        reason: `Fallo técnico sin déficit de negocio de Fase 4: el diseño certificado (.spec.json) es INMUTABLE. Delegando reparación estricta de código sobre ${remainingAffectedFiles.length} fichero(s) a Fase 3.`,
         derivedRca,
         llmDiagnosisExcerpt,
+        requiresCleanSlateRebuild: false,
       })
-      trace('[SDLCGraph] Fase 5 delegó cola determinista de reparación por fichero hacia Fase 3', {
-        strategy: phase5RemediationPlan.strategy,
-        codeOnlyBypassPhase2: postCodeOnlyPhase3WithApprovedSpecs,
-        missingApprovedSpecFilesCount: missingApprovedSpecFiles.length,
-        remainingAffectedFiles,
-        totalDefectsDetected: postDefectScope.totalDefectsDetected,
-      })
-    } else if (
-      // 3. Guardrail anti-bucle infinito: si el LLM en vivo no modificó ningún fichero ni identificó
-      //    ficheros/componentes reparables y agotó los ciclos RCA, escalar directamente a HITL.
-      fixedFiles.length === 0 &&
-      !llmResilience.usedFallback &&
-      postDefectScope.affectedFilePaths.length === 0 &&
-      postDefectScope.affectedComponentIds.length === 0 &&
-      nextCycleCount >= MAX_PHASE5_RCA_CYCLES
-    ) {
+    } else if (fixedFiles.length === 0) {
       pendingManualHitlFromPhase5 = {
-        reason: `Fase 5 completó ${nextCycleCount}/${MAX_PHASE5_RCA_CYCLES} ciclos sin poder modificar ni aislar ficheros reparables automáticamente.`,
+        reason: `No se aislaron ficheros reparables ni existe déficit de negocio de Fase 4 que autorice cambiar el diseño cerrado. Se requiere intervención manual.`,
         cyclesExhausted: nextCycleCount,
         maxCycles: MAX_PHASE5_RCA_CYCLES,
         reportSummary: (llmDiagnosisExcerpt || derivedRca.detail).slice(0, 2400),
@@ -1317,24 +1221,22 @@ ${
   }
 
   const allUpdatedComponents = Object.values(updatedGraph)
-  const hasUnimplementedComponents =
-    phase5RemediationPlan?.strategy !== 'direct_phase3_subagent_repair' &&
-    allUpdatedComponents.length > 0 &&
-    allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
+  const isDesignReplanActive = phase5RemediationPlan?.strategy === 'replan_phase2_then_phase3'
+  const isPhase1ReplanActive = phase5RemediationPlan?.strategy === 'replan_phase1_business'
   const nextTechnicalPhase: SDLCStateType['currentPhase'] = pendingManualHitlFromPhase5
     ? '4_E2E_BUSINESS_AUDIT'
-    : isTechnicalFixMode
-      ? hasUnimplementedComponents
-        ? '2_TECHNICAL_DESIGN_GATE'
+    : isDesignReplanActive
+      ? '2_TECHNICAL_DESIGN_GATE'
+      : isPhase1ReplanActive || !isTechnicalFixMode
+        ? '1_STRATEGY_AND_PLAN'
         : '3_COMPONENT_CONSTRUCTION'
-      : '1_STRATEGY_AND_PLAN'
   const nextTechnicalSkill = pendingManualHitlFromPhase5
     ? 'BusinessOutcome_Auditor'
-    : isTechnicalFixMode
-      ? hasUnimplementedComponents
-        ? 'ComponentTechnical_Designer'
-        : 'QA_Tester_Builder'
-      : 'GovernanceProject_Planner'
+    : isDesignReplanActive
+      ? 'ComponentTechnical_Designer'
+      : nextTechnicalPhase === '3_COMPONENT_CONSTRUCTION'
+        ? 'QA_Tester_Builder'
+        : 'GovernanceProject_Planner'
 
   const graphStatusChanges: string[] = []
   for (const [cid, cNode] of Object.entries(updatedGraph)) {
@@ -1353,27 +1255,24 @@ ${
   const expectedGraphNextNode = pendingManualHitlFromPhase5
     ? 'phase4_manual_resolution_hitl'
     : nextTechnicalPhase === '2_TECHNICAL_DESIGN_GATE'
-      ? 'component_scheduler (Fase 2)'
+      ? 'component_scheduler (Fase 2.1 acotada -> 2.2 nueva línea base -> Clean Slate -> 2.3)'
       : nextTechnicalPhase === '3_COMPONENT_CONSTRUCTION'
-        ? allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
-          ? 'component_scheduler (hay componentes != VERIFIED)'
-          : 'phase3_qa_builder'
+        ? 'phase3_qa_builder'
         : 'phase1_strategy_and_plan'
 
   phase5DebugRecord.decidedAt = new Date().toISOString()
   phase5DebugRecord.postRoutingGates = {
-    directPhase23RebuildAllowed: postPhase23BypassEval.allowed,
-    directPhase23RebuildBlockReasons: postPhase23BypassEval.reasons,
-    codeOnlyPhase3BypassAllowed: postBypassEval.allowed,
-    codeOnlyPhase3BypassBlockReasons: postBypassEval.reasons,
+    isPhase4BusinessOrE2eOrigin,
+    designChangeAuthorized: isDesignReplanActive,
     fixedFilesCount: fixedFiles.length,
     missingApprovedSpecFiles,
     remainingAffectedFiles,
-    hasUnimplementedComponents,
+    affectedComponentIds: postDefectScope.affectedComponentIds,
   }
   phase5DebugRecord.decision = {
     strategy: chosenStrategyLabel,
     reason: phase5RemediationPlan?.reason || pendingManualHitlFromPhase5?.reason || derivedRca.remedyRecommendation,
+    businessRequirementGap: businessRequirementGap || undefined,
     nextTechnicalPhase,
     expectedGraphNextNode,
     graphStatusChanges,
@@ -1381,14 +1280,19 @@ ${
 
   await appendPhase5DebugSection(`Decisión y Enrutado — Estrategia: \`${chosenStrategyLabel}\``, [
     `- **Estrategia decidida:** \`${chosenStrategyLabel}\``,
+    `- **Autorización cambio de diseño (solo Fase 4 negocio):** \`${isDesignReplanActive}\``,
+    ...(businessRequirementGap ? [`- **Requisito de negocio no cubierto:** ${businessRequirementGap}`] : []),
     `- **Siguiente fase / nodo del grafo:** \`${nextTechnicalPhase}\` -> \`${expectedGraphNextNode}\``,
-    `- **Compuerta reconstrucción directa Fase 2.3 (post-turno):** \`${postPhase23BypassEval.allowed}\`${postPhase23BypassEval.reasons.length > 0 ? ` — bloqueado por: ${postPhase23BypassEval.reasons.join(' ; ')}` : ''}`,
-    `- **Compuerta bypass Fase 2 desde Fase 3 (post-turno):** \`${postBypassEval.allowed}\`${postBypassEval.reasons.length > 0 ? ` — bloqueado por: ${postBypassEval.reasons.join(' ; ')}` : ''}`,
     `- **Ficheros del \`.spec.json\` ausentes en disco (${missingApprovedSpecFiles.length}):** ${missingApprovedSpecFiles.length > 0 ? missingApprovedSpecFiles.map((m) => `\`${m.filePath}\``).join(', ') : 'ninguno'}`,
     `- **Ficheros reparados dentro de Fase 5:** ${fixedFiles.length}`,
     `- **Cambios de estado en \`componentsGraph\`:** ${graphStatusChanges.length > 0 ? graphStatusChanges.join(' · ') : 'ninguno'}`,
     `- **Motivo de la decisión:** ${phase5RemediationPlan?.reason || pendingManualHitlFromPhase5?.reason || derivedRca.remedyRecommendation}`,
   ])
+
+  const hasUnimplementedComponents =
+    isDesignReplanActive &&
+    allUpdatedComponents.length > 0 &&
+    allUpdatedComponents.some((c) => c.status !== 'VERIFIED')
 
   const fixSummaryLines = llmResilience.subagentSummaryLines || []
   const fixSummaryBlock =

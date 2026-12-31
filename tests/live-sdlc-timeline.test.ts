@@ -72,12 +72,28 @@ async function runLiveSdlcTimelineTests(): Promise<void> {
   assert.strictEqual(phase1Expanded.summary.isGenericSkeleton, false, 'Con DAG real ya no debe ser esqueleto genérico')
   assert.strictEqual(phase1Expanded.summary.componentsTotal, 3)
   assert.strictEqual(phase1Expanded.summary.componentsVerified, 1)
-  const c2Lane = phase1Expanded.iterations[0].lanes.find((l) => l.componentId === 'c2')
-  assert(c2Lane, 'Debe existir carril para c2')
-  assert.strictEqual(c2Lane?.isActiveComponent, true, 'c2 debe marcarse como componente activo')
-  assert.deepStrictEqual(c2Lane?.dependsOn, ['c1'], 'Debe conservar dependencias Fin-Inicio')
-  assert.strictEqual(c2Lane?.children.length, 4, 'Debe proyectar las 4 sub-actividades planificadas de c2')
-  console.log('✓ Expansión progresiva de esqueleto inicial a DAG de componentes verificada.')
+  const lanesIter1 = phase1Expanded.iterations[0].lanes
+  const c1DesignIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_1_design' && l.componentId === 'c1')
+  const c2DesignIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_1_design' && l.componentId === 'c2')
+  const c3DesignIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_1_design' && l.componentId === 'c3')
+  const coordIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_2_coordination')
+  const c1BuildIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_3_build' && l.componentId === 'c1')
+  const c2BuildIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_3_build' && l.componentId === 'c2')
+  const c3BuildIdx = lanesIter1.findIndex((l) => l.stageGroup === 'phase2_3_build' && l.componentId === 'c3')
+  assert(
+    c1DesignIdx >= 0 &&
+      c1DesignIdx < c2DesignIdx &&
+      c2DesignIdx < c3DesignIdx &&
+      c3DesignIdx < coordIdx &&
+      coordIdx < c1BuildIdx &&
+      c1BuildIdx < c2BuildIdx &&
+      c2BuildIdx < c3BuildIdx,
+    `El orden de carriles DEBE reflejar la ejecución real 2.1 (DAG) -> 2.2 (Certificación) -> 2.3 (DAG) (índices: 2.1=[${c1DesignIdx},${c2DesignIdx},${c3DesignIdx}], 2.2=${coordIdx}, 2.3=[${c1BuildIdx},${c2BuildIdx},${c3BuildIdx}])`,
+  )
+  const c2BuildLane = lanesIter1[c2BuildIdx]
+  assert.strictEqual(c2BuildLane?.isActiveComponent, true, 'c2 en Fase 2.3 debe marcarse como componente activo')
+  assert.deepStrictEqual(c2BuildLane?.dependsOn, ['c1'], 'Debe conservar dependencias Fin-Inicio')
+  console.log('✓ Expansión progresiva en orden cronológico real (2.1 -> 2.2 -> 2.3 DAG) verificada.')
 
   // ---------------------------------------------------------------------------
   // Test 2: Tiempos reales, paralelismo (solapamiento) y renderizado de pastillas colapsadas por defecto
@@ -152,8 +168,8 @@ async function runLiveSdlcTimelineTests(): Promise<void> {
     'Cada pastilla de componente debe mostrar los 4 hitos planificados (F2 Diseño, F2 Gate, F3 Código, F3 Test)',
   )
   assert(
-    html.includes('Fase 5 · Resiliencia Estratégica (RCA)'),
-    'Debe incluir explícitamente Fase 5 (Resiliencia / RCA) en el mapa SDLC',
+    html.includes('Fase 5 · RCA de Cobertura de Negocio (Post-Fase 4)'),
+    'Debe incluir explícitamente Fase 5 (RCA post-Fase 4) en el mapa SDLC',
   )
   assert(html.includes('∥ Paralelo'), 'Debe mostrar badge de paralelismo en carriles solapados')
   console.log('✓ Tiempos, detección de paralelismo y colapsado por defecto verificados.')
@@ -293,6 +309,7 @@ async function runLiveSdlcTimelineTests(): Promise<void> {
       discoveryInputValid: true,
       discoveryCompleted: true,
       phase1FrameworkAgreed: true,
+      phase1_5ScaffoldingCompleted: true,
       currentPhase: '2_TECHNICAL_DESIGN_GATE',
       componentsGraph: {
         comp_alpha: {

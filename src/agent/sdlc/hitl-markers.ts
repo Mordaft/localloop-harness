@@ -10,6 +10,33 @@ export const MANUAL_EXECUTION_SUBMIT_MARKER = '[LOCALLOOP_ASSISTED_EXECUTION_RES
 export const PHASE2_HITL_ACCEPT_DEBT_MARKER = '[FASE2_GATEKEEPER_ACEPTAR_DEUDA]'
 export const PHASE2_HITL_INSTRUCTIONS_MARKER = '[FASE2_GATEKEEPER_INSTRUCCIONES]'
 export const PHASE2_HITL_REVALIDATE_MARKER = '[FASE2_GATEKEEPER_REVALIDAR]'
+export const PHASE2_BUILD_HITL_REVALIDATE_MARKER = '[FASE2_BUILD_REVALIDAR_MANUAL]'
+export const PHASE2_BUILD_HITL_REIMPLEMENT_MARKER = '[FASE2_BUILD_REIMPLEMENTAR_DESDE_CERO]'
+
+/**
+ * Formatea la respuesta del usuario en el HITL de Fase 2.3 (Construcción de Componente).
+ * El diseño cerrado de Fase 2.1/2.2 es INMUTABLE aquí: solo se admite revalidación tras
+ * corrección manual en disco o re-implementación limpia completa desde el mismo `.spec.json`.
+ */
+export function formatPhase2BuildHitlSubmission(params: {
+  decision: 'revalidate_manual' | 'reimplement_clean'
+  componentId: string
+  implementationNotes?: string
+}): string {
+  const notes = params.implementationNotes?.trim()
+  if (params.decision === 'revalidate_manual') {
+    return [
+      `${PHASE2_BUILD_HITL_REVALIDATE_MARKER} Componente: \`${params.componentId}\``,
+      'Decisión: He corregido manualmente los ficheros en disco; revalidar Fase 2.3 respetando el diseño cerrado (.spec.json).',
+      ...(notes ? [`Notas de implementación: ${notes}`] : []),
+    ].join('\n')
+  }
+  return [
+    `${PHASE2_BUILD_HITL_REIMPLEMENT_MARKER} Componente: \`${params.componentId}\``,
+    'Decisión: Borrar todo lo generado del componente (clean slate) y re-implementarlo completo desde cero contra el diseño cerrado (.spec.json).',
+    ...(notes ? [`Notas de implementación: ${notes}`] : []),
+  ].join('\n')
+}
 
 /**
  * Formatea la respuesta del usuario en el HITL de Fase 2.2 (Gatekeeper) en un mensaje estructurado

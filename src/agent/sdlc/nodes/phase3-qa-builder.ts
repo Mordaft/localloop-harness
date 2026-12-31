@@ -22,7 +22,6 @@ import { saveSdlcPhaseArtifact, type AtomicTestEvidence } from '../../../memory/
 import { extractPublicImportedPackagesFromFiles } from '../../context/context-assembler'
 import { extractComponentInterfaceDigest } from '../../context/interface-digest-extractor'
 import {
-  MAX_PHASE5_RCA_CYCLES,
   type ComponentInterfaceDigest,
   type ComponentNode,
   type GeneratedComponentFile,
@@ -37,6 +36,10 @@ import {
 import { RuntimeSkillLoader } from '../../skills/runtime-loader'
 import { getRequireLiveLlm } from '../execution/llm-phase-streamer'
 import { emitSDLCProgress } from '../execution/progress-emitter'
+import {
+  appendPhaseDebugEntry,
+  resolveDefaultTraceProjectRoot,
+} from '../timeline/traceability-journal'
 import {
   ComponentSubagentPool,
   hasSubagentRunnerOverride,
@@ -836,22 +839,25 @@ function selectDeterministicRepairWave(params: {
     }
   }
 
-  // En build: sin sintaxis ni errores locales -> escalar errores de contrato/tipos/lógica a Fase 5 (RCA)
+  // En build: sin sintaxis ni errores locales -> reparar directamente desviaciones de contrato/tipos
+  // contra el diseño cerrado (.spec.json) dentro de Fase 3, SIN escalar a Fase 5 ni reabrir Fase 2.1.
   if (stage === 'build' && (classified.contractTypeCount > 0 || classified.testFailureCount > 0)) {
-    const escalated: Record<string, string[]> = { ...classified.contractTypeByFile }
+    const contractErrors: Record<string, string[]> = { ...classified.contractTypeByFile }
     for (const [fp, errs] of Object.entries(classified.testFailureByFile)) {
-      escalated[fp] = Array.from(new Set([...(escalated[fp] || []), ...errs]))
+      contractErrors[fp] = Array.from(new Set([...(contractErrors[fp] || []), ...errs]))
     }
+    const targeted =
+      Object.keys(contractErrors).length > 0 ? contractErrors : parsed.errorsByFile
     return {
       waveCategory: 'contract_type',
-      errorsByFile: {},
+      errorsByFile: targeted,
       waveErrorCount: classified.contractTypeCount + classified.testFailureCount,
-      escalateToPhase5: true,
-      escalatedErrorsByFile: escalated,
+      escalateToPhase5: false,
     }
   }
 
-  // En tests: si el build pasó y solo quedan local_compile en ficheros de test, repararlos; si son contract/test_failure, mantener flujo normal
+  // En tests: si el build pasó, reparar errores locales o desviaciones de contrato frente al `.spec.json`
+  // directamente dentro de Fase 3 sin derivar a Fase 5.
   if (stage === 'tests') {
     if (classified.localCompileCount > 0) {
       return {
@@ -864,10 +870,12 @@ function selectDeterministicRepairWave(params: {
     if (classified.contractTypeCount > 0) {
       return {
         waveCategory: 'contract_type',
-        errorsByFile: {},
+        errorsByFile:
+          Object.keys(classified.contractTypeByFile).length > 0
+            ? classified.contractTypeByFile
+            : parsed.errorsByFile,
         waveErrorCount: classified.contractTypeCount,
-        escalateToPhase5: true,
-        escalatedErrorsByFile: classified.contractTypeByFile,
+        escalateToPhase5: false,
       }
     }
     return {
@@ -1275,7 +1283,9 @@ async function runPerFileSubagentRepairBatch(params: {
         ? '[TIPO DE ERROR IDENTIFICADO EN LA VERSIÓN PREVIA: SINTAXIS / PARSEO (syntax)]\n'
         : errorCategory === 'local_compile'
           ? '[TIPO DE ERROR IDENTIFICADO EN LA VERSIÓN PREVIA: COMPILACIÓN LOCAL (local_compile)]\n'
-          : ''
+          : errorCategory === 'contract_type'
+            ? '[TIPO DE ERROR IDENTIFICADO EN LA VERSIÓN PREVIA: DESVIACIÓN DE CONTRATO / TIPOS FRENTE AL .spec.json CERRADO (contract_type)]\n'
+            : ''
     const categoryInstruction =
       errorCategory === 'syntax'
         ? `Repara ÚNICAMENTE los errores de sintaxis/parseo indicados en la versión previa de "${filePath}". ` +
@@ -1285,8 +1295,12 @@ async function runPerFileSubagentRepairBatch(params: {
             `(imports, visibilidad, tipos, variables o parámetros locales). Elimina declaraciones o imports que queden sin usar ` +
             `y aplica el mecanismo idiomático del lenguaje para parámetros requeridos por firma pero no leídos, preservando ` +
             `estrictamente todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
-          : `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
-            `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
+          : errorCategory === 'contract_type'
+            ? `El diseño técnico (.spec.json) certificado en Fase 2.2 es INMUTABLE y es la única fuente de verdad. ` +
+              `Corrige la implementación de "${filePath}" para cumplir exactamente las firmas, tipos, exports e imports ` +
+              `declarados en su contrato JSON adjunto sin inventar ni alterar contratos cerrados.`
+            : `corrige TODOS los errores reportados en "${filePath}" preservando estrictamente el contrato original, ` +
+              `todos los símbolos exportados consumidos por otros ficheros y todos los casos de prueba activos.`
     const taskInput: SubagentFileTaskInput = {
       id_componente: compId,
       mode: 'fix',
@@ -2385,6 +2399,50 @@ export async function node_phase3_qa_builder(
     trace(`[SDLCGraph] Aviso guardando informe QA & Build (${reportFilePath}): ${wErr}`)
   }
 
+  // Trazabilidad estandarizada en disco para Fase 3 (`.debug.md` + snapshot `.json`)
+  const traceProjectRoot = resolveDefaultTraceProjectRoot(state)
+  await appendPhaseDebugEntry({
+    phaseDir: 'doc/fase-3-qa-build/debug',
+    baseFileName: 'qa-builder-fase-3',
+    documentTitle: 'Diagnóstico y Trazabilidad en Vivo Fase 3 — QA Tester & Builder',
+    documentMetaLines: [
+      `- **Proyectos evaluados (${projects.length}):** ${projects.map((p) => `\`${p.projectId}\``).join(', ')}`,
+    ],
+    sectionHeading: `Ciclo #${cycleNumber} — ${allPassed ? '✅ APROBADO' : anyStagnated ? '🛑 ESTANCADO (HITL)' : '❌ ERRORES'}`,
+    lines: [
+      `- **Modo de ejecución:** ${anyUsedTether ? 'Tether CLI' : 'Sandbox / Auditoría Estática'}`,
+      `- **Informe consolidado:** \`${reportFilePath}\``,
+      `- **Iteraciones de auto-reparación:** ${totalRepairIterations}`,
+      ...projectReports.flatMap((pr) => [
+        `- **Proyecto \`${pr.projectName}\`:** build=${pr.buildOk ? '✅' : '❌'} (\`${pr.buildCommand || 'N/A'}\`) · tests=${pr.testsOk ? '✅' : '❌'} (\`${pr.testCommand || 'N/A'}\`)${typeof pr.coveragePercent === 'number' ? ` · cobertura=${pr.coveragePercent.toFixed(1)}%` : ''}`,
+        ...(pr.installedDependencies.length > 0
+          ? [`  - Dependencias instaladas: ${pr.installedDependencies.map((d) => `\`${d}\``).join(', ')}`]
+          : []),
+        ...(pr.repairIterations || []).map(
+          (it) =>
+            `  - Iter #${it.iteration} [${it.stage}${it.errorCategory ? `:${it.errorCategory}` : ''}]: ${it.errorCountBefore} → ${it.errorCountAfter} (${it.outcome}) · ficheros: ${it.targetedFiles.map((f) => `\`${f}\``).join(', ') || 'N/A'}`,
+        ),
+        ...(pr.errors.length > 0
+          ? pr.errors.slice(0, 5).map((e) => `  - Error: ${e.slice(0, 260)}`)
+          : []),
+      ]),
+    ],
+    projectRootDir: traceProjectRoot,
+    jsonFileName: `fase-3-ciclo-${cycleNumber}.json`,
+    jsonPayload: {
+      cycleNumber,
+      executedAt: report.executedAt,
+      passed: allPassed,
+      stagnated: report.stagnated,
+      usedTether: anyUsedTether,
+      reportFilePath,
+      repairIterationsCount: totalRepairIterations,
+      allImplicatedPaths,
+      allErrors,
+      projects: projectReports,
+    },
+  })
+
   // Sincronizar evidencias unitarias agregadas por componente para trazabilidad en Fase 4 y Fase 6
   const updatedUnitEvidences: Record<string, AtomicTestEvidence> = { ...(state.unitEvidences || {}) }
   for (const comp of Object.values(updatedComponentsGraph)) {
@@ -2408,68 +2466,11 @@ export async function node_phase3_qa_builder(
     }
   }
 
-  // Si el clasificador agnóstico descartó errores de sintaxis/compilación local y solo persisten
-  // errores de contrato/tipos entre módulos (o lógica), escalar directamente a Fase 5 (RCA)
-  // sin ejecutar E2E sobre código roto ni bloquear en HITL mientras queden ciclos de Fase 5.
-  const canEscalateDirectlyToPhase5 =
-    !allPassed &&
-    anyNeedsPhase5Rca &&
-    !anyStagnated &&
-    (state.phase5RcaCycles ?? 0) < MAX_PHASE5_RCA_CYCLES
-
-  if (canEscalateDirectlyToPhase5) {
-    const phase5Msg = {
-      role: 'assistant' as const,
-      content:
-        `${report.summaryMarkdown}\n\n---\n` +
-        `### 🧭 Fase 3 → Fase 5 (RCA): Errores de contrato/tipos aislados\n\n` +
-        `Fase 3 completó el triaje de sintaxis y compilación local; los **${allErrors.length} error(es)** restantes ` +
-        `corresponden a incompatibilidades de contrato/tipos entre módulos o lógica y se derivan directamente a **Fase 5 (RCA)** ` +
-        `(ciclo ${(state.phase5RcaCycles ?? 0) + 1}/${MAX_PHASE5_RCA_CYCLES}).`,
-    }
-
-    await emitSDLCProgress(
-      state.sessionId,
-      phase5Msg,
-      `Fase 3: derivando ${allErrors.length} error(es) de contrato/tipos a Fase 5 (RCA)`,
-      '3_COMPONENT_CONSTRUCTION',
-      undefined,
-      `Fase 3 → Fase 5 (RCA)`,
-    )
-
-    if (state.sessionId) {
-      try {
-        await saveSdlcPhaseArtifact({
-          sessionId: state.sessionId,
-          phaseName: '3_QA_TESTER_BUILDER',
-          artifactTitle: `Informe QA Tester & Builder (→ Fase 5 RCA) — Ciclo #${cycleNumber}`,
-          artifactType: 'qa_build_report',
-          payload: report as unknown as Record<string, unknown>,
-          tags: ['qa_build', 'escalated_to_phase5', `cycle:${cycleNumber}`],
-        })
-      } catch {
-        // ignore
-      }
-    }
-
-    return {
-      componentsGraph: updatedComponentsGraph,
-      componentInterfaceDigests: updatedDigests,
-      qaBuildReport: report,
-      unitEvidences: updatedUnitEvidences,
-      phase5RemediationPlan: null,
-      activeComponentId: null,
-      activeSkill: 'RootCause_Analyzer',
-      currentPhase: '5_STRATEGIC_RESILIENCE',
-      pendingManualResolutionHitl: null,
-      manualResolutionHitlResponse: null,
-      messages: [...state.messages, phase5Msg],
-    }
-  }
-
-  // Escalar directamente a HITL de resolución manual si el bucle iterativo de Fase 3 se estancó
-  // (evitando pasar código roto a Fase 4 E2E o provocar parches destructivos sin contexto en Fase 5).
-  const shouldEscalateDirectlyToHitl = !allPassed && (anyStagnated || canRunSubagentRepairs)
+  // Fase 3 NUNCA deriva a Fase 5 ni reabre diseños de Fase 2.1:
+  // si el bucle iterativo de Fase 3 se estancó o agotó sus iteraciones contra el `.spec.json` cerrado,
+  // escala limpiamente a HITL de resolución manual (`pendingManualResolutionHitl`).
+  const shouldEscalateDirectlyToHitl =
+    !allPassed && (anyStagnated || anyNeedsPhase5Rca || canRunSubagentRepairs)
 
   if (shouldEscalateDirectlyToHitl) {
     const repairHistorySummary = projectReports.flatMap((p) =>

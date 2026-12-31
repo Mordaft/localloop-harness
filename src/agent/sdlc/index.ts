@@ -8,6 +8,23 @@ export {
 } from './execution/llm-phase-streamer'
 export { emitSDLCProgress } from './execution/progress-emitter'
 export {
+  collectComponentArtifactPathsToPurge,
+  purgeComponentGeneratedArtifacts,
+  type ComponentCleanSlateResult,
+} from './execution/component-clean-slate'
+export {
+  appendPhaseDebugEntry,
+  collectSupportFilesForActivity,
+  getPhaseDebugDir,
+  recordMasterTraceEntry,
+  recordPhaseSupportSnapshot,
+  resolveDefaultTraceProjectRoot,
+  resolveMasterTracePaths,
+  type MasterTraceRecord,
+  type PhaseDebugEntryParams,
+  type PhaseDebugWriteResult,
+} from './timeline/traceability-journal'
+export {
   ComponentSubagentPool,
   buildPhase2FileSpecDocPath,
   renderPartialFileSpecMarkdown,
@@ -310,6 +327,7 @@ export {
   node_phase2_coordinate_designs,
   node_phase2_coordination_hitl,
   node_phase2_implement_component,
+  node_phase2_build_hitl,
   node_phase2_technical_design,
   node_phase2_gatekeeper,
   node_phase2_gatekeeper_hitl,
@@ -323,8 +341,12 @@ export {
   PHASE2_HITL_ACCEPT_DEBT_MARKER,
   PHASE2_HITL_INSTRUCTIONS_MARKER,
   PHASE2_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REVALIDATE_MARKER,
+  PHASE2_BUILD_HITL_REIMPLEMENT_MARKER,
   formatPhase2GatekeeperHitlSubmission,
+  formatPhase2BuildHitlSubmission,
   parsePhase2GatekeeperHitlUserResponse,
+  parsePhase2BuildHitlUserResponse,
   type Phase2GatekeeperFeedbackContext,
 } from './nodes/phase2-design'
 

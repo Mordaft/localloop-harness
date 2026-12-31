@@ -1,6 +1,7 @@
 import type {
   ComponentNode,
   PendingManualResolutionHitl,
+  PendingPhase2BuildHitl,
   PendingPhase2GatekeeperHitl,
   SdlcActivityEntry,
   SdlcActivityKind,
@@ -8,9 +9,16 @@ import type {
   SdlcPhase,
   SDLCStateType,
 } from '../../sdlc-state'
+import {
+  collectSupportFilesForActivity,
+  recordMasterTraceEntry,
+  recordPhaseSupportSnapshot,
+  resolveDefaultTraceProjectRoot,
+} from './traceability-journal'
 
 export interface TimelinePill {
   id: string
+  executionOrder?: number
   label: string
   nodeName: string
   phase: SdlcPhase
@@ -27,11 +35,28 @@ export interface TimelinePill {
   attempt?: number
   verificationRoute?: 'js_sandbox' | 'browser_iframe_sandbox' | 'tether_cli' | 'assisted_hitl'
   summary?: string
+  supportFiles?: string[]
   triggeredByActivityId?: string
 }
 
+export type TimelineStageGroup =
+  | 'phase0'
+  | 'phase1'
+  | 'phase1_5'
+  | 'phase2_1_design'
+  | 'phase2_2_coordination'
+  | 'phase2_3_build'
+  | 'phase3_qa'
+  | 'phase4_e2e'
+  | 'phase5_rca'
+  | 'phase6_docs'
+  | 'legacy_components'
+
 export interface TimelineLane {
   id: string
+  executionOrder?: number
+  dagOrderIndex?: number
+  stageGroup?: TimelineStageGroup
   title: string
   subtitle?: string
   phase: SdlcPhase
@@ -51,6 +76,7 @@ export interface TimelineLane {
   isActiveComponent: boolean
   isParallelOverlap: boolean
   summary?: string
+  supportFiles?: string[]
   children: TimelinePill[]
 }
 
@@ -85,6 +111,7 @@ export interface LiveSdlcTimelineModel {
   activeComponentId: string | null
   nextNodes: string[]
   pendingPhase2GatekeeperHitl?: PendingPhase2GatekeeperHitl | null
+  pendingPhase2BuildHitl?: PendingPhase2BuildHitl | null
   pendingManualResolutionHitl?: PendingManualResolutionHitl | null
   timelineStartMs: number
   timelineEndMs: number
@@ -139,20 +166,31 @@ const NODE_METADATA: Record<
     defaultKind: 'planned',
   },
   phase2_design_component: {
-    label: 'Fase 2.1: Especificación Técnica',
+    label: 'Fase 2.1: Especificación Técnica (.spec.json)',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
     isComponentScoped: true,
   },
   phase2_coordinate_designs: {
-    label: 'Fase 2.2: Coordinación Global de Diseños',
+    label: 'Fase 2.2: Coordinación y Certificación Global',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
   },
+  phase2_coordination_hitl: {
+    label: 'Fase 2.2: Resolución HITL de Diseño/Coordinación',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'hitl',
+  },
   phase2_implement_component: {
-    label: 'Fase 2.3: Construcción (Sub-Agentes)',
+    label: 'Fase 2.3: Construcción Determinista (coding)',
     phase: '2_TECHNICAL_DESIGN_GATE',
     defaultKind: 'planned',
+    isComponentScoped: true,
+  },
+  phase2_build_hitl: {
+    label: 'Fase 2.3: Resolución HITL de Construcción',
+    phase: '2_TECHNICAL_DESIGN_GATE',
+    defaultKind: 'hitl',
     isComponentScoped: true,
   },
   phase2_technical_design: {
@@ -422,17 +460,49 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           ? `Esperando decisión humana sobre deuda técnica o instrucciones para ${effectiveCompId}.`
           : `Decisión HITL de Gatekeeper procesada para ${effectiveCompId}.`
       } else if (nodeName === 'phase2_design_component' && effectiveCompId) {
-        summary = `Especificación técnica persistida en disco para ${effectiveCompId} (en espera de coordinación global).`
+        if (result.pendingPhase2GatekeeperHitl) {
+          kind = 'hitl'
+          status = 'waiting'
+          summary = result.pendingPhase2GatekeeperHitl.summary
+        } else {
+          summary = `Contrato .spec.json persistido en disco para ${effectiveCompId} (pendiente de certificación global en Fase 2.2).`
+        }
       } else if (nodeName === 'phase2_coordinate_designs') {
-        summary = result.phase2CoordinationReportPath
-          ? `Diseños coordinados y aprobados (${result.phase2CoordinationReportPath}).`
-          : 'Coordinación global de diseños completada y aprobada.'
+        if (result.pendingPhase2GatekeeperHitl) {
+          kind = 'hitl'
+          status = 'waiting'
+          summary = result.pendingPhase2GatekeeperHitl.summary
+        } else if (result.phase2DesignApproved === false) {
+          kind = 'remediation'
+          status = 'completed'
+          summary = 'Fase 2.2 detectó conflictos deterministas y devolvió solo los componentes afectados a Fase 2.1.'
+        } else {
+          summary = result.phase2CoordinationReportPath
+            ? `Línea base de contratos certificada (${result.phase2CoordinationReportPath}).`
+            : 'Coordinación y certificación global de diseños aprobada.'
+        }
+      } else if (nodeName === 'phase2_coordination_hitl') {
+        status = result.pendingPhase2GatekeeperHitl ? 'waiting' : 'completed'
+        summary = result.pendingPhase2GatekeeperHitl
+          ? `Esperando resolución humana HITL sobre diseño/coordinación.`
+          : `Decisión HITL de diseño/coordinación procesada.`
       } else if (nodeName === 'phase2_implement_component' && effectiveCompId) {
         const implComp = result.componentsGraph?.[effectiveCompId]
-        summary =
-          implComp?.status === 'FAILED'
-            ? `Construcción desde .spec.md fallida para ${effectiveCompId}.`
-            : `Construcción desde .spec.md completada vía sub-agentes para ${effectiveCompId}.`
+        if (result.pendingPhase2BuildHitl) {
+          kind = 'hitl'
+          status = 'waiting'
+          summary = result.pendingPhase2BuildHitl.summary
+        } else if (implComp?.status === 'FAILED') {
+          status = 'failed'
+          summary = `Construcción en Fase 2.3 fallida para ${effectiveCompId}.`
+        } else {
+          summary = `Construcción determinista (coding) completada y verificada para ${effectiveCompId}.`
+        }
+      } else if (nodeName === 'phase2_build_hitl') {
+        status = result.pendingPhase2BuildHitl ? 'waiting' : 'completed'
+        summary = result.pendingPhase2BuildHitl
+          ? `Esperando decisión humana HITL de Fase 2.3 para ${effectiveCompId || 'componente'}.`
+          : `Decisión HITL de Fase 2.3 procesada para ${effectiveCompId || 'componente'}.`
       } else if (nodeName === 'phase2_technical_design' && effectiveCompId) {
         if (attempt > 1) {
           kind = 'remediation'
@@ -466,8 +536,18 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           ? [...((result.componentsGraph?.[effectiveCompId] || state.componentsGraph?.[effectiveCompId])?.dependsOn || [])]
           : undefined
 
+      const executionOrder = existingTimeline.length + 1
+      const supportFiles = collectSupportFilesForActivity({
+        state,
+        result,
+        nodeName,
+        phase: entryPhase,
+        componentId: effectiveCompId,
+      })
+
       const entry: SdlcActivityEntry = {
         id: entryId,
+        executionOrder,
         nodeName,
         label,
         phase: entryPhase,
@@ -482,10 +562,31 @@ export function withActivityTimeline<TState extends SDLCStateType>(
         attempt,
         ...(verificationRoute ? { verificationRoute } : {}),
         ...(summary ? { summary } : {}),
+        ...(supportFiles.length > 0 ? { supportFiles } : {}),
         ...(kind === 'remediation' || kind === 'rca'
           ? { triggeredByActivityId: lastFailedOrRca?.id }
           : {}),
       }
+
+      // Persistir la actividad en la Bitácora Maestra de Trazabilidad SDLC y su fichero de soporte por fase (no bloqueante)
+      const traceProjectRoot = resolveDefaultTraceProjectRoot(
+        { ...state, ...result },
+        effectiveCompId
+          ? (result.componentsGraph?.[effectiveCompId] || state.componentsGraph?.[effectiveCompId])
+              ?.projectRootDir
+          : undefined,
+      )
+      await recordPhaseSupportSnapshot({
+        state,
+        result,
+        nodeName,
+        entry,
+      }).catch(() => {})
+      await recordMasterTraceEntry({
+        sessionId: state.sessionId,
+        projectRootDir: traceProjectRoot,
+        entry,
+      }).catch(() => {})
 
       const resolvedPriorWaiting: SdlcActivityEntry[] = []
       const shouldResolvePhaseWaiting = (e: SdlcActivityEntry): boolean => {
@@ -502,8 +603,16 @@ export function withActivityTimeline<TState extends SDLCStateType>(
           return true
         }
         if (
-          nodeName === 'phase2_gatekeeper_hitl' &&
+          (nodeName === 'phase2_gatekeeper_hitl' || nodeName === 'phase2_coordination_hitl') &&
           !result.pendingPhase2GatekeeperHitl &&
+          e.phase === '2_TECHNICAL_DESIGN_GATE' &&
+          (e.iteration || 1) === currentIteration
+        ) {
+          return !effectiveCompId || e.componentId === effectiveCompId
+        }
+        if (
+          nodeName === 'phase2_build_hitl' &&
+          !result.pendingPhase2BuildHitl &&
           e.phase === '2_TECHNICAL_DESIGN_GATE' &&
           (e.iteration || 1) === currentIteration
         ) {
@@ -583,6 +692,7 @@ function computeBarGeometry(
   totalDurationMs: number,
   fallbackIndex: number,
   totalSlots: number,
+  executedHorizonPct = 0,
 ): { leftPct: number; widthPct: number } {
   if (startMs !== undefined && totalDurationMs > 0) {
     const clampedStart = Math.max(timelineStartMs, startMs)
@@ -596,14 +706,111 @@ function computeBarGeometry(
     }
   }
 
-  // Actividades futuras planificadas sin timestamp aún: se escalonan limpiamente al final del timeline
+  // Actividades futuras planificadas sin timestamp: se escalonan secuencialmente de izquierda
+  // a derecha a partir del horizonte ejecutado (sin solaparse con fases pasadas).
   const safeTotal = Math.max(1, totalSlots)
-  const slotWidth = Math.max(6, Math.min(18, 80 / safeTotal))
-  const leftPct = Math.min(88, 12 + (fallbackIndex / safeTotal) * (82 - slotWidth))
+  const startBase = executedHorizonPct > 0 ? Math.min(72, Math.max(18, executedHorizonPct + 2)) : 4
+  const availableSpan = Math.max(20, 96 - startBase)
+  const slotWidth = Math.max(4, Math.min(14, availableSpan / safeTotal))
+  const step = safeTotal > 1 ? (availableSpan - slotWidth) / (safeTotal - 1) : 0
+  const leftPct = Math.min(96 - slotWidth, startBase + fallbackIndex * step)
   return {
     leftPct: Number(leftPct.toFixed(2)),
     widthPct: Number(slotWidth.toFixed(2)),
   }
+}
+
+/**
+ * Ordena los componentes respetando estrictamente la topología Fin-Inicio del DAG.
+ * Para componentes al mismo nivel topológico, desempata por su primer timestamp real
+ * de ejecución (`startedAt`) y luego por el orden original de definición.
+ */
+function topologicalSortComponents(
+  components: ComponentNode[],
+  entries: SdlcActivityEntry[],
+): ComponentNode[] {
+  if (components.length <= 1) return [...components]
+
+  const byId = new Map<string, ComponentNode>()
+  const byLowerId = new Map<string, ComponentNode>()
+  const originalIndex = new Map<string, number>()
+  components.forEach((c, idx) => {
+    byId.set(c.id, c)
+    byLowerId.set(c.id.toLowerCase(), c)
+    originalIndex.set(c.id, idx)
+  })
+
+  const resolveDepId = (raw: string): string | undefined => {
+    const clean = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '')
+    if (!clean) return undefined
+    if (byId.has(clean)) return clean
+    return byLowerId.get(clean.toLowerCase())?.id
+  }
+
+  const firstExecMs = new Map<string, number>()
+  for (const e of entries) {
+    if (!e.componentId) continue
+    const ms = parseIsoMs(e.startedAt)
+    if (ms === undefined) continue
+    const prev = firstExecMs.get(e.componentId)
+    if (prev === undefined || ms < prev) firstExecMs.set(e.componentId, ms)
+  }
+
+  const inDegree = new Map<string, number>()
+  const dependents = new Map<string, string[]>()
+  for (const c of components) {
+    inDegree.set(c.id, 0)
+    dependents.set(c.id, [])
+  }
+
+  for (const c of components) {
+    const seenDeps = new Set<string>()
+    for (const rawDep of c.dependsOn || []) {
+      const depId = resolveDepId(rawDep)
+      if (!depId || depId === c.id || seenDeps.has(depId)) continue
+      seenDeps.add(depId)
+      inDegree.set(c.id, (inDegree.get(c.id) || 0) + 1)
+      dependents.get(depId)!.push(c.id)
+    }
+  }
+
+  const compareTie = (aId: string, bId: string): number => {
+    const aMs = firstExecMs.get(aId)
+    const bMs = firstExecMs.get(bId)
+    if (aMs !== undefined && bMs !== undefined && aMs !== bMs) return aMs - bMs
+    if (aMs !== undefined && bMs === undefined) return -1
+    if (aMs === undefined && bMs !== undefined) return 1
+    return (originalIndex.get(aId) ?? 0) - (originalIndex.get(bId) ?? 0)
+  }
+
+  const ready: string[] = []
+  for (const c of components) {
+    if ((inDegree.get(c.id) || 0) === 0) ready.push(c.id)
+  }
+  ready.sort(compareTie)
+
+  const ordered: ComponentNode[] = []
+  const visited = new Set<string>()
+  while (ready.length > 0) {
+    const id = ready.shift()!
+    if (visited.has(id)) continue
+    visited.add(id)
+    ordered.push(byId.get(id)!)
+    for (const nextId of dependents.get(id) || []) {
+      const nextDeg = (inDegree.get(nextId) || 1) - 1
+      inDegree.set(nextId, nextDeg)
+      if (nextDeg === 0) {
+        ready.push(nextId)
+        ready.sort(compareTie)
+      }
+    }
+  }
+
+  // Si hubiese un ciclo residual, añadir el resto preservando orden de definición
+  for (const c of components) {
+    if (!visited.has(c.id)) ordered.push(c)
+  }
+  return ordered
 }
 
 function detectParallelOverlap(lanes: TimelineLane[]): boolean {
@@ -723,13 +930,29 @@ export function buildLiveSdlcTimeline(
       }
       if (entry.componentId) {
         const compStatus = safeState.componentsGraph?.[entry.componentId]?.status
-        if (compStatus === 'DESIGN_APPROVED' || compStatus === 'VERIFIED') return true
+        if (compStatus === 'VERIFIED') return true
+        if (
+          (entry.nodeName === 'phase2_build_hitl' || entry.nodeName === 'phase2_implement_component') &&
+          safeState.pendingPhase2BuildHitl?.componentId === entry.componentId
+        ) {
+          return false
+        }
+        if (compStatus === 'DESIGN_APPROVED' && entry.nodeName !== 'phase2_build_hitl') return true
         const isStillPending =
           safeState.pendingPhase2GatekeeperHitl?.componentId === entry.componentId ||
-          (nextNodes.includes('phase2_gatekeeper_hitl') && activeComponentId === entry.componentId)
+          safeState.pendingPhase2BuildHitl?.componentId === entry.componentId ||
+          (nextNodes.includes('phase2_gatekeeper_hitl') && activeComponentId === entry.componentId) ||
+          (nextNodes.includes('phase2_coordination_hitl') && activeComponentId === entry.componentId) ||
+          (nextNodes.includes('phase2_build_hitl') && activeComponentId === entry.componentId)
         return !isStillPending
       }
-      return !safeState.pendingPhase2GatekeeperHitl && !nextNodes.includes('phase2_gatekeeper_hitl')
+      return (
+        !safeState.pendingPhase2GatekeeperHitl &&
+        !safeState.pendingPhase2BuildHitl &&
+        !nextNodes.includes('phase2_gatekeeper_hitl') &&
+        !nextNodes.includes('phase2_coordination_hitl') &&
+        !nextNodes.includes('phase2_build_hitl')
+      )
     }
 
     if (entry.phase === '1_5_PROJECT_SCAFFOLDING' || entry.phase === '3_COMPONENT_CONSTRUCTION') {
@@ -837,6 +1060,7 @@ export function buildLiveSdlcTimeline(
     const geom = computeBarGeometry(sMs, eMs, timelineStartMs, totalDurationMs, idx, total)
     return registerPill({
       id: entry.id,
+      executionOrder: entry.executionOrder,
       label: entry.label,
       nodeName: entry.nodeName,
       phase: entry.phase,
@@ -853,6 +1077,7 @@ export function buildLiveSdlcTimeline(
       attempt: entry.attempt,
       verificationRoute: entry.verificationRoute,
       summary: entry.summary,
+      supportFiles: entry.supportFiles ? [...entry.supportFiles] : undefined,
       triggeredByActivityId: entry.triggeredByActivityId,
     })
   }
@@ -861,6 +1086,18 @@ export function buildLiveSdlcTimeline(
     const iterEntries = rawEntries.filter((e) => (e.iteration || 1) === iter)
     const lanes: TimelineLane[] = []
 
+    const executedEnds = iterEntries
+      .map((e) => parseIsoMs(e.endedAt) ?? parseIsoMs(e.startedAt))
+      .filter((x): x is number => x !== undefined)
+    const executedHorizonPct =
+      executedEnds.length > 0 && totalDurationMs > 0
+        ? Math.min(82, Math.max(0, ((Math.max(...executedEnds) - timelineStartMs) / totalDurationMs) * 100))
+        : 0
+
+    let nextPlannedSlotIdx = 0
+    const compsCountEstimate = Math.max(1, effectiveComponents.length)
+    const totalPlannedSlotsEstimate = 7 + compsCountEstimate * 2
+
     const addPhaseLane = (
       laneId: string,
       title: string,
@@ -868,9 +1105,12 @@ export function buildLiveSdlcTimeline(
       phase: SdlcPhase,
       entries: SdlcActivityEntry[],
       plannedFallbackStatus: SdlcActivityStatus,
-      fallbackIdx: number,
-      totalSlots: number,
+      fallbackIdx?: number,
+      totalSlots?: number,
+      stageGroup?: TimelineStageGroup,
     ) => {
+      const slotIdx = fallbackIdx ?? nextPlannedSlotIdx++
+      const effTotalSlots = totalSlots ?? totalPlannedSlotsEstimate
       const children = entries.map((e, i) => buildPillFromEntry(e, i, Math.max(1, entries.length)))
       const starts = entries.map((e) => parseIsoMs(e.startedAt)).filter((x): x is number => x !== undefined)
       const ends = entries
@@ -883,8 +1123,9 @@ export function buildLiveSdlcTimeline(
         laneEndMs,
         timelineStartMs,
         totalDurationMs,
-        fallbackIdx,
-        totalSlots,
+        slotIdx,
+        effTotalSlots,
+        executedHorizonPct,
       )
 
       const derivedStatus: SdlcActivityStatus =
@@ -898,6 +1139,10 @@ export function buildLiveSdlcTimeline(
                   entries[entries.length - 1]?.status === 'failed'
                 ? 'failed'
                 : 'completed'
+
+      const laneSupportFiles = Array.from(
+        new Set(entries.flatMap((e) => e.supportFiles || [])),
+      )
 
       const parentPillId = `${laneId}:summary`
       if (children.length === 0) {
@@ -914,12 +1159,15 @@ export function buildLiveSdlcTimeline(
             leftPct: geom.leftPct,
             widthPct: geom.widthPct,
             summary: subtitle,
+            ...(laneSupportFiles.length > 0 ? { supportFiles: laneSupportFiles } : {}),
           }),
         )
       }
 
       lanes.push({
         id: laneId,
+        executionOrder: entries[0]?.executionOrder,
+        stageGroup,
         title,
         subtitle,
         phase,
@@ -938,6 +1186,7 @@ export function buildLiveSdlcTimeline(
         isActiveComponent: false,
         isParallelOverlap: false,
         summary: entries[entries.length - 1]?.summary || subtitle,
+        ...(laneSupportFiles.length > 0 ? { supportFiles: laneSupportFiles } : {}),
         children,
       })
     }
@@ -959,8 +1208,9 @@ export function buildLiveSdlcTimeline(
         '0_DISCOVERY_RIGOR',
         p0Entries,
         p0Status,
-        0,
-        6,
+        undefined,
+        undefined,
+        'phase0',
       )
 
       // Fase 1: Planificación y Scaffolding
@@ -981,8 +1231,9 @@ export function buildLiveSdlcTimeline(
         '1_STRATEGY_AND_PLAN',
         p1Entries,
         p1Status,
-        1,
-        6,
+        undefined,
+        undefined,
+        'phase1',
       )
 
       // Fase 1.5: Scaffolding por Proyecto (entre Fase 1 y Fase 2)
@@ -1023,8 +1274,9 @@ export function buildLiveSdlcTimeline(
           '1_5_PROJECT_SCAFFOLDING',
           p15Entries,
           p15Status,
-          2,
-          7,
+          undefined,
+          undefined,
+          'phase1_5',
         )
       }
     } else {
@@ -1071,215 +1323,394 @@ export function buildLiveSdlcTimeline(
       })
     }
 
-    // Fase 2: Expansión progresiva de componentes (Implementación vía Diseño + Sub-Agentes)
+    // Fase 2 en orden cronológico real de ejecución:
+    //   1) Fase 2.1 · Diseño Técnico (.spec.json) — orden topológico DAG
+    //   2) Fase 2.2 · Coordinación y Certificación Global de Contratos (barrera entre 2.1 y 2.3)
+    //   3) Fase 2.3 · Construcción Determinista en `coding` — orden topológico DAG
     if (isGenericSkeleton && iter === 1) {
       addPhaseLane(
         `iter${iter}:components-placeholder`,
-        'Fase 2 · Implementación de Componentes (por planificar)',
-        'Se expandirá automáticamente con cada componente del DAG al completar Fase 1',
+        'Fase 2 · Diseño, Certificación y Construcción (por planificar)',
+        'Se expandirá automáticamente en orden DAG (2.1 → 2.2 → 2.3) al completar Fase 1',
         '2_TECHNICAL_DESIGN_GATE',
         [],
         'planned',
-        2,
-        7,
+        undefined,
+        undefined,
+        'phase2_1_design',
       )
     } else {
-      const compsForIteration =
+      const unsortedCompsForIteration =
         iter === 1
           ? effectiveComponents
-          : effectiveComponents.filter((c) =>
-              iterEntries.some((e) => e.componentId === c.id) ||
-              (iter === maxIter && (c.status === 'READY' || c.status === 'IN_DESIGN' || c.status === 'IN_BUILD' || c.status === 'UNIT_TESTING' || c.status === 'FAILED')),
+          : effectiveComponents.filter(
+              (c) =>
+                iterEntries.some((e) => e.componentId === c.id) ||
+                (iter === maxIter &&
+                  (c.status === 'READY' ||
+                    c.status === 'IN_DESIGN' ||
+                    c.status === 'DESIGN_PENDING_APPROVAL' ||
+                    c.status === 'DESIGN_APPROVED' ||
+                    c.status === 'IN_BUILD' ||
+                    c.status === 'UNIT_TESTING' ||
+                    c.status === 'FAILED')),
             )
+      const compsForIteration = topologicalSortComponents(unsortedCompsForIteration, iterEntries)
+      const hasLegacyCompTracesInIter = iterEntries.some(
+        (e) =>
+          e.nodeName === 'phase2_gatekeeper' ||
+          e.nodeName === 'phase3_implement_component' ||
+          e.nodeName === 'phase3_unit_tests',
+      )
 
-      compsForIteration.forEach((comp, compIdx) => {
-        const compEntries = iterEntries.filter((e) => e.componentId === comp.id)
-        const children: TimelinePill[] = compEntries.map((e, i) =>
-          buildPillFromEntry(e, i, Math.max(1, compEntries.length)),
-        )
-
-        const hasLegacyCompTraces = compEntries.some(
-          (e) =>
-            e.nodeName === 'phase2_gatekeeper' ||
-            e.nodeName === 'phase3_implement_component' ||
-            e.nodeName === 'phase3_unit_tests',
-        )
-
-        // Proyectar las 2 actividades coordinadas de Fase 2 por componente (2.1 Especificación + 2.3 Construcción desde .spec.md)
-        // (preservando las 4 sub-etapas únicamente para sesiones históricas con trazas legacy).
-        const standardSteps: Array<{ nodeName: string; label: string; phase: SdlcPhase }> = hasLegacyCompTraces
-          ? [
-              { nodeName: 'phase2_technical_design', label: 'F2 · Diseño Técnico', phase: '2_TECHNICAL_DESIGN_GATE' },
-              { nodeName: 'phase2_gatekeeper', label: 'F2 · Gatekeeper Arquitectura', phase: '2_TECHNICAL_DESIGN_GATE' },
-              { nodeName: 'phase3_implement_component', label: 'F3 · Construcción de Código', phase: '3_COMPONENT_CONSTRUCTION' },
-              { nodeName: 'phase3_unit_tests', label: 'F3 · Pruebas Unitarias', phase: '3_COMPONENT_CONSTRUCTION' },
-            ]
-          : [
-              {
-                nodeName: 'phase2_design_component',
-                label: 'F2.1 · Especificación (.spec.md)',
-                phase: '2_TECHNICAL_DESIGN_GATE',
-              },
-              {
-                nodeName: 'phase2_implement_component',
-                label: 'F2.3 · Construcción (Sub-Agentes)',
-                phase: '2_TECHNICAL_DESIGN_GATE',
-              },
-            ]
-
-        standardSteps.forEach((step, sIdx) => {
-          const alreadyRecorded = compEntries.some(
-            (e) =>
-              e.nodeName === step.nodeName ||
-              (step.nodeName === 'phase2_design_component' && e.nodeName === 'phase2_technical_design'),
+      if (hasLegacyCompTracesInIter) {
+        // Retrocompatibilidad estricta con sesiones históricas basadas en el pipeline antiguo de 4 pasos por componente
+        compsForIteration.forEach((comp, compIdx) => {
+          const compEntries = iterEntries.filter((e) => e.componentId === comp.id)
+          const children: TimelinePill[] = compEntries.map((e, i) =>
+            buildPillFromEntry(e, i, Math.max(1, compEntries.length)),
           )
-          if (!alreadyRecorded) {
-            const isVerifiedFallback = comp.status === 'VERIFIED'
-            const isSpecCompleted =
-              step.nodeName === 'phase2_design_component' &&
-              (comp.status === 'DESIGN_PENDING_APPROVAL' ||
-                comp.status === 'DESIGN_APPROVED' ||
-                comp.status === 'IN_BUILD' ||
-                comp.status === 'UNIT_TESTING' ||
-                comp.status === 'VERIFIED')
-            const isNextActive =
-              !isVerifiedFallback &&
-              activeComponentId === comp.id &&
-              (step.nodeName === 'phase2_design_component'
-                ? comp.status === 'IN_DESIGN' || comp.status === 'READY'
-                : step.nodeName === 'phase2_implement_component'
-                  ? comp.status === 'IN_BUILD' || comp.status === 'DESIGN_APPROVED'
-                  : (step.nodeName === 'phase2_technical_design' && comp.status === 'IN_DESIGN') ||
-                    (step.nodeName === 'phase2_gatekeeper' && comp.status === 'DESIGN_APPROVED') ||
-                    (step.nodeName === 'phase3_implement_component' && comp.status === 'IN_BUILD') ||
-                    (step.nodeName === 'phase3_unit_tests' && comp.status === 'UNIT_TESTING'))
-            const stepStatus: SdlcActivityStatus =
-              isVerifiedFallback || isSpecCompleted
-                ? 'completed'
-                : isNextActive
-                  ? 'running'
-                  : 'planned'
-            const geom = computeBarGeometry(
-              undefined,
-              undefined,
-              timelineStartMs,
-              totalDurationMs,
-              sIdx,
-              standardSteps.length,
-            )
-            children.push(
-              registerPill({
-                id: `planned::iter${iter}::${comp.id}::${step.nodeName}`,
-                label: step.label,
-                nodeName: step.nodeName,
-                phase: step.phase,
-                iteration: iter,
-                kind: 'planned',
-                status: stepStatus,
-                componentId: comp.id,
-                dependsOn: sIdx === 0 ? [...(comp.dependsOn || [])] : [],
-                leftPct: geom.leftPct,
-                widthPct: geom.widthPct,
-                summary: isVerifiedFallback
-                  ? 'Implementación completada vía sub-agentes (componente listo para Fase 3 QA).'
-                  : isNextActive
-                    ? 'Diseño e implementación vía sub-agentes en ejecución.'
-                    : 'Actividad planificada en el DAG (Fase 2 · Implementación).',
-              }),
-            )
-          }
+          const legacySteps: Array<{ nodeName: string; label: string; phase: SdlcPhase }> = [
+            { nodeName: 'phase2_technical_design', label: 'F2 · Diseño Técnico', phase: '2_TECHNICAL_DESIGN_GATE' },
+            { nodeName: 'phase2_gatekeeper', label: 'F2 · Gatekeeper Arquitectura', phase: '2_TECHNICAL_DESIGN_GATE' },
+            { nodeName: 'phase3_implement_component', label: 'F3 · Construcción de Código', phase: '3_COMPONENT_CONSTRUCTION' },
+            { nodeName: 'phase3_unit_tests', label: 'F3 · Pruebas Unitarias', phase: '3_COMPONENT_CONSTRUCTION' },
+          ]
+          legacySteps.forEach((step, sIdx) => {
+            const alreadyRecorded = compEntries.some((e) => e.nodeName === step.nodeName)
+            if (!alreadyRecorded) {
+              const isVerifiedFallback = comp.status === 'VERIFIED'
+              const geom = computeBarGeometry(
+                undefined,
+                undefined,
+                timelineStartMs,
+                totalDurationMs,
+                nextPlannedSlotIdx++,
+                totalPlannedSlotsEstimate,
+                executedHorizonPct,
+              )
+              children.push(
+                registerPill({
+                  id: `planned::iter${iter}::${comp.id}::${step.nodeName}`,
+                  label: step.label,
+                  nodeName: step.nodeName,
+                  phase: step.phase,
+                  iteration: iter,
+                  kind: 'planned',
+                  status: isVerifiedFallback ? 'completed' : 'planned',
+                  componentId: comp.id,
+                  dependsOn: sIdx === 0 ? [...(comp.dependsOn || [])] : [],
+                  leftPct: geom.leftPct,
+                  widthPct: geom.widthPct,
+                  summary: 'Actividad planificada en el DAG (sesión legacy).',
+                }),
+              )
+            }
+          })
+          const starts = compEntries.map((e) => parseIsoMs(e.startedAt)).filter((x): x is number => x !== undefined)
+          const ends = compEntries
+            .map((e) => parseIsoMs(e.endedAt) ?? parseIsoMs(e.startedAt))
+            .filter((x): x is number => x !== undefined)
+          const cStart = starts.length > 0 ? Math.min(...starts) : undefined
+          const cEnd = ends.length > 0 ? Math.max(...ends) : undefined
+          const geom = computeBarGeometry(
+            cStart,
+            cEnd,
+            timelineStartMs,
+            totalDurationMs,
+            nextPlannedSlotIdx++,
+            totalPlannedSlotsEstimate,
+            executedHorizonPct,
+          )
+          const ev = safeState.unitEvidences?.[comp.id]
+          const isWaitingAssisted =
+            comp.status !== 'VERIFIED' &&
+            (Boolean(safeState.pendingAssistedExecution?.componentId === comp.id) ||
+              compEntries[compEntries.length - 1]?.status === 'waiting')
+          lanes.push({
+            id: `iter${iter}:comp:${comp.id}`,
+            dagOrderIndex: compIdx + 1,
+            stageGroup: 'legacy_components',
+            title: `${comp.id} · ${comp.name}`,
+            subtitle: comp.targetPath || comp.description,
+            phase:
+              comp.status === 'IN_DESIGN' || comp.status === 'DESIGN_APPROVED'
+                ? '2_TECHNICAL_DESIGN_GATE'
+                : '3_COMPONENT_CONSTRUCTION',
+            iteration: iter,
+            laneType: 'component',
+            componentId: comp.id,
+            dependsOn: [...(comp.dependsOn || [])],
+            status: isWaitingAssisted ? 'waiting' : mapComponentStatusToActivityStatus(comp.status),
+            startedAt: cStart !== undefined ? new Date(cStart).toISOString() : undefined,
+            endedAt: cEnd !== undefined ? new Date(cEnd).toISOString() : undefined,
+            durationMs: cStart !== undefined && cEnd !== undefined ? Math.max(0, cEnd - cStart) : undefined,
+            leftPct: geom.leftPct,
+            widthPct: geom.widthPct,
+            remediationCount: Math.max(
+              safeState.componentRepairCounts?.[comp.id] ?? 0,
+              compEntries.filter((e) => e.kind === 'remediation').length,
+            ),
+            hitlCount: compEntries.filter((e) => e.kind === 'hitl').length + (isWaitingAssisted ? 1 : 0),
+            verificationRoute: ev?.modo || (isWaitingAssisted ? 'assisted_hitl' : undefined),
+            isActiveComponent: activeComponentId === comp.id && iter === maxIter,
+            isParallelOverlap: false,
+            summary: ev?.resumen || compEntries[compEntries.length - 1]?.summary || comp.description,
+            children,
+          })
         })
+      } else {
+        // -------------------------------------------------------------------
+        // BLOQUE 1 — FASE 2.1: Diseño Técnico (.spec.json) en orden DAG exacto
+        // -------------------------------------------------------------------
+        compsForIteration.forEach((comp, compIdx) => {
+          const designEntries = iterEntries.filter(
+            (e) =>
+              e.componentId === comp.id &&
+              (e.nodeName === 'phase2_design_component' || e.nodeName === 'phase2_technical_design'),
+          )
+          const isDesignDone =
+            comp.status === 'DESIGN_PENDING_APPROVAL' ||
+            comp.status === 'DESIGN_APPROVED' ||
+            comp.status === 'IN_BUILD' ||
+            comp.status === 'UNIT_TESTING' ||
+            comp.status === 'VERIFIED' ||
+            comp.status === 'FAILED'
+          const isDesignWaitingHitl =
+            iter === maxIter &&
+            safeState.pendingPhase2GatekeeperHitl?.componentId === comp.id &&
+            safeState.pendingPhase2GatekeeperHitl?.origin === 'phase2_1_design'
+          const isDesignRunning =
+            iter === maxIter &&
+            !isDesignWaitingHitl &&
+            activeComponentId === comp.id &&
+            comp.status === 'IN_DESIGN'
 
-        const starts = compEntries.map((e) => parseIsoMs(e.startedAt)).filter((x): x is number => x !== undefined)
-        const ends = compEntries
-          .map((e) => parseIsoMs(e.endedAt) ?? parseIsoMs(e.startedAt))
-          .filter((x): x is number => x !== undefined)
-        const cStart = starts.length > 0 ? Math.min(...starts) : undefined
-        const cEnd = ends.length > 0 ? Math.max(...ends) : undefined
-        const geom = computeBarGeometry(
-          cStart,
-          cEnd,
-          timelineStartMs,
-          totalDurationMs,
-          compIdx + 2,
-          compsForIteration.length + 5,
-        )
-
-        const lastCompEntry = compEntries[compEntries.length - 1]
-        const isWaitingAssisted =
-          comp.status !== 'VERIFIED' &&
-          (Boolean(safeState.pendingAssistedExecution?.componentId === comp.id) ||
-            lastCompEntry?.status === 'waiting')
-
-        const laneStatus: SdlcActivityStatus = isWaitingAssisted
-          ? 'waiting'
-          : mapComponentStatusToActivityStatus(comp.status)
-
-        const ev = safeState.unitEvidences?.[comp.id]
-        const repairCount = Math.max(
-          safeState.componentRepairCounts?.[comp.id] ?? 0,
-          compEntries.filter((e) => e.kind === 'remediation').length,
-        )
-        const hitlCount = compEntries.filter((e) => e.kind === 'hitl').length + (isWaitingAssisted ? 1 : 0)
-
-        lanes.push({
-          id: `iter${iter}:comp:${comp.id}`,
-          title: `${comp.id} · ${comp.name}`,
-          subtitle: comp.targetPath || comp.description,
-          phase: hasLegacyCompTraces
-            ? comp.status === 'IN_DESIGN' || comp.status === 'DESIGN_APPROVED'
-              ? '2_TECHNICAL_DESIGN_GATE'
-              : '3_COMPONENT_CONSTRUCTION'
-            : '2_TECHNICAL_DESIGN_GATE',
-          iteration: iter,
-          laneType: 'component',
-          componentId: comp.id,
-          dependsOn: [...(comp.dependsOn || [])],
-          status: laneStatus,
-          startedAt: cStart !== undefined ? new Date(cStart).toISOString() : undefined,
-          endedAt: cEnd !== undefined ? new Date(cEnd).toISOString() : undefined,
-          durationMs: cStart !== undefined && cEnd !== undefined ? Math.max(0, cEnd - cStart) : undefined,
-          leftPct: geom.leftPct,
-          widthPct: geom.widthPct,
-          remediationCount: repairCount,
-          hitlCount,
-          verificationRoute: ev?.modo || (isWaitingAssisted ? 'assisted_hitl' : undefined),
-          isActiveComponent: activeComponentId === comp.id && iter === maxIter,
-          isParallelOverlap: false,
-          summary: ev?.resumen || compEntries[compEntries.length - 1]?.summary || comp.description,
-          children,
-        })
-      })
-
-      // Carril del Nodo de Coordinación Global de Diseños (Fase 2.2)
-      const coordEntries = iterEntries.filter((e) => e.nodeName === 'phase2_coordinate_designs')
-      const anyPendingApproval = compsForIteration.some((c) => c.status === 'DESIGN_PENDING_APPROVAL')
-      if (
-        coordEntries.length > 0 ||
-        safeState.phase2CoordinationPending ||
-        anyPendingApproval ||
-        (iter === 1 && effectiveComponents.length > 0)
-      ) {
-        const coordStatus: SdlcActivityStatus =
-          coordEntries.length > 0
-            ? coordEntries[coordEntries.length - 1].status
-            : safeState.phase2CoordinationPending
+          const designStatus: SdlcActivityStatus = isDesignWaitingHitl
+            ? 'waiting'
+            : isDesignRunning
               ? 'running'
+              : designEntries.length > 0
+                ? designEntries[designEntries.length - 1].status
+                : isDesignDone
+                  ? 'completed'
+                  : 'planned'
+
+          const starts = designEntries.map((e) => parseIsoMs(e.startedAt)).filter((x): x is number => x !== undefined)
+          const ends = designEntries
+            .map((e) => parseIsoMs(e.endedAt) ?? parseIsoMs(e.startedAt))
+            .filter((x): x is number => x !== undefined)
+          const dStart = starts.length > 0 ? Math.min(...starts) : undefined
+          const dEnd = ends.length > 0 ? Math.max(...ends) : undefined
+          const slotIdx = nextPlannedSlotIdx++
+          const geom = computeBarGeometry(
+            dStart,
+            dEnd,
+            timelineStartMs,
+            totalDurationMs,
+            slotIdx,
+            totalPlannedSlotsEstimate,
+            executedHorizonPct,
+          )
+          const designSupportFiles = Array.from(
+            new Set([
+              ...designEntries.flatMap((e) => e.supportFiles || []),
+              ...(comp.specFilePath ? [comp.specFilePath] : []),
+            ]),
+          )
+          const children: TimelinePill[] =
+            designEntries.length > 0
+              ? designEntries.map((e, i) => buildPillFromEntry(e, i, Math.max(1, designEntries.length)))
+              : [
+                  registerPill({
+                    id: `planned::iter${iter}::${comp.id}::phase2_design_component`,
+                    label: `F2.1 · Diseño (${comp.id})`,
+                    nodeName: 'phase2_design_component',
+                    phase: '2_TECHNICAL_DESIGN_GATE',
+                    iteration: iter,
+                    kind: isDesignWaitingHitl ? 'hitl' : 'planned',
+                    status: designStatus,
+                    componentId: comp.id,
+                    dependsOn: [...(comp.dependsOn || [])],
+                    leftPct: geom.leftPct,
+                    widthPct: geom.widthPct,
+                    summary: isDesignDone
+                      ? `Contrato .spec.json generado para ${comp.id}.`
+                      : isDesignRunning
+                        ? `Diseñando contrato técnico .spec.json para ${comp.id}...`
+                        : `Diseño técnico planificado (orden DAG #${compIdx + 1}).`,
+                    ...(designSupportFiles.length > 0 ? { supportFiles: designSupportFiles } : {}),
+                  }),
+                ]
+
+          lanes.push({
+            id: `iter${iter}:comp21:${comp.id}`,
+            executionOrder: designEntries[0]?.executionOrder,
+            dagOrderIndex: compIdx + 1,
+            stageGroup: 'phase2_1_design',
+            title: `#${compIdx + 1} · ${comp.id} · ${comp.name}`,
+            subtitle: comp.specFilePath || comp.description,
+            phase: '2_TECHNICAL_DESIGN_GATE',
+            iteration: iter,
+            laneType: 'component',
+            componentId: comp.id,
+            dependsOn: [...(comp.dependsOn || [])],
+            status: designStatus,
+            startedAt: dStart !== undefined ? new Date(dStart).toISOString() : undefined,
+            endedAt: dEnd !== undefined ? new Date(dEnd).toISOString() : undefined,
+            durationMs: dStart !== undefined && dEnd !== undefined ? Math.max(0, dEnd - dStart) : undefined,
+            leftPct: geom.leftPct,
+            widthPct: geom.widthPct,
+            remediationCount: designEntries.filter((e) => e.kind === 'remediation').length,
+            hitlCount: designEntries.filter((e) => e.kind === 'hitl').length + (isDesignWaitingHitl ? 1 : 0),
+            isActiveComponent: isDesignRunning || isDesignWaitingHitl,
+            isParallelOverlap: false,
+            summary: designEntries[designEntries.length - 1]?.summary || comp.description,
+            ...(designSupportFiles.length > 0 ? { supportFiles: designSupportFiles } : {}),
+            children,
+          })
+        })
+
+        // -------------------------------------------------------------------
+        // BLOQUE 2 — FASE 2.2: Coordinación y Certificación Global (ENTRE 2.1 y 2.3)
+        // -------------------------------------------------------------------
+        const coordEntries = iterEntries.filter(
+          (e) => e.nodeName === 'phase2_coordinate_designs' || e.nodeName === 'phase2_coordination_hitl',
+        )
+        const anyPendingApproval = compsForIteration.some((c) => c.status === 'DESIGN_PENDING_APPROVAL')
+        const isCoordWaitingHitl =
+          iter === maxIter &&
+          Boolean(safeState.pendingPhase2GatekeeperHitl) &&
+          safeState.pendingPhase2GatekeeperHitl?.origin !== 'phase2_1_design'
+        const coordStatus: SdlcActivityStatus = isCoordWaitingHitl
+          ? 'waiting'
+          : safeState.phase2CoordinationPending && iter === maxIter
+            ? 'running'
+            : coordEntries.length > 0
+              ? coordEntries[coordEntries.length - 1].status
               : safeState.phase2DesignApproved && !anyPendingApproval
                 ? 'completed'
                 : 'planned'
         addPhaseLane(
           `iter${iter}:phase2_coordination`,
-          'Fase 2.2 · Coordinación Global de Diseños',
+          'Fase 2.2 · Coordinación y Certificación Global de Contratos',
           safeState.phase2CoordinationReportPath
-            ? `Acta: ${safeState.phase2CoordinationReportPath}`
-            : 'Revisión y armonización de contratos, integraciones, arquitectura y requisitos de plataforma',
+            ? `Línea base certificada · Acta: ${safeState.phase2CoordinationReportPath}`
+            : 'Certificación determinista de contratos .spec.json (0 errores) antes de traducir a código en Fase 2.3',
           '2_TECHNICAL_DESIGN_GATE',
           coordEntries,
           coordStatus,
-          Math.max(2, compsForIteration.length + 2),
-          compsForIteration.length + 6,
+          undefined,
+          undefined,
+          'phase2_2_coordination',
         )
+
+        // -------------------------------------------------------------------
+        // BLOQUE 3 — FASE 2.3: Construcción Determinista (coding) en orden DAG exacto
+        // -------------------------------------------------------------------
+        compsForIteration.forEach((comp, compIdx) => {
+          const buildEntries = iterEntries.filter(
+            (e) =>
+              e.componentId === comp.id &&
+              (e.nodeName === 'phase2_implement_component' || e.nodeName === 'phase2_build_hitl'),
+          )
+          const isBuildWaitingHitl =
+            iter === maxIter && safeState.pendingPhase2BuildHitl?.componentId === comp.id
+          const isBuildRunning =
+            iter === maxIter &&
+            !isBuildWaitingHitl &&
+            activeComponentId === comp.id &&
+            (comp.status === 'IN_BUILD' || comp.status === 'DESIGN_APPROVED')
+
+          const buildStatus: SdlcActivityStatus = isBuildWaitingHitl
+            ? 'waiting'
+            : comp.status === 'VERIFIED'
+              ? 'completed'
+              : comp.status === 'FAILED'
+                ? 'failed'
+                : isBuildRunning
+                  ? 'running'
+                  : buildEntries.length > 0
+                    ? buildEntries[buildEntries.length - 1].status
+                    : 'planned'
+
+          const starts = buildEntries.map((e) => parseIsoMs(e.startedAt)).filter((x): x is number => x !== undefined)
+          const ends = buildEntries
+            .map((e) => parseIsoMs(e.endedAt) ?? parseIsoMs(e.startedAt))
+            .filter((x): x is number => x !== undefined)
+          const bStart = starts.length > 0 ? Math.min(...starts) : undefined
+          const bEnd = ends.length > 0 ? Math.max(...ends) : undefined
+          const slotIdx = nextPlannedSlotIdx++
+          const geom = computeBarGeometry(
+            bStart,
+            bEnd,
+            timelineStartMs,
+            totalDurationMs,
+            slotIdx,
+            totalPlannedSlotsEstimate,
+            executedHorizonPct,
+          )
+          const buildSupportFiles = Array.from(
+            new Set([
+              ...buildEntries.flatMap((e) => e.supportFiles || []),
+              ...(safeState.technicalSpecArtifacts?.[comp.id]?.executionLogPaths || []).slice(0, 4),
+            ]),
+          )
+          const children: TimelinePill[] =
+            buildEntries.length > 0
+              ? buildEntries.map((e, i) => buildPillFromEntry(e, i, Math.max(1, buildEntries.length)))
+              : [
+                  registerPill({
+                    id: `planned::iter${iter}::${comp.id}::phase2_implement_component`,
+                    label: `F2.3 · Construcción (${comp.id})`,
+                    nodeName: 'phase2_implement_component',
+                    phase: '2_TECHNICAL_DESIGN_GATE',
+                    iteration: iter,
+                    kind: isBuildWaitingHitl ? 'hitl' : 'planned',
+                    status: buildStatus,
+                    componentId: comp.id,
+                    dependsOn: [...(comp.dependsOn || [])],
+                    leftPct: geom.leftPct,
+                    widthPct: geom.widthPct,
+                    summary:
+                      comp.status === 'VERIFIED'
+                        ? `Código y tests traducidos y verificados para ${comp.id}.`
+                        : isBuildWaitingHitl
+                          ? safeState.pendingPhase2BuildHitl?.summary || `En pausa HITL de Fase 2.3 para ${comp.id}.`
+                          : isBuildRunning
+                            ? `Traduciendo contrato .spec.json a código en perfil coding para ${comp.id}...`
+                            : `Construcción planificada (orden DAG #${compIdx + 1}, tras Fase 2.2).`,
+                    ...(buildSupportFiles.length > 0 ? { supportFiles: buildSupportFiles } : {}),
+                  }),
+                ]
+
+          lanes.push({
+            id: `iter${iter}:comp23:${comp.id}`,
+            executionOrder: buildEntries[0]?.executionOrder,
+            dagOrderIndex: compIdx + 1,
+            stageGroup: 'phase2_3_build',
+            title: `#${compIdx + 1} · ${comp.id} · ${comp.name}`,
+            subtitle: comp.targetPath || comp.description,
+            phase: '2_TECHNICAL_DESIGN_GATE',
+            iteration: iter,
+            laneType: 'component',
+            componentId: comp.id,
+            dependsOn: [...(comp.dependsOn || [])],
+            status: buildStatus,
+            startedAt: bStart !== undefined ? new Date(bStart).toISOString() : undefined,
+            endedAt: bEnd !== undefined ? new Date(bEnd).toISOString() : undefined,
+            durationMs: bStart !== undefined && bEnd !== undefined ? Math.max(0, bEnd - bStart) : undefined,
+            leftPct: geom.leftPct,
+            widthPct: geom.widthPct,
+            remediationCount: buildEntries.filter((e) => e.kind === 'remediation').length,
+            hitlCount: buildEntries.filter((e) => e.kind === 'hitl').length + (isBuildWaitingHitl ? 1 : 0),
+            isActiveComponent: isBuildRunning || isBuildWaitingHitl,
+            isParallelOverlap: false,
+            summary: buildEntries[buildEntries.length - 1]?.summary || comp.description,
+            ...(buildSupportFiles.length > 0 ? { supportFiles: buildSupportFiles } : {}),
+            children,
+          })
+        })
       }
     }
 
@@ -1351,8 +1782,9 @@ export function buildLiveSdlcTimeline(
         '3_COMPONENT_CONSTRUCTION',
         hasUnimplementedComponents ? [] : p3QaEntries,
         p3Status,
-        3,
-        7,
+        undefined,
+        undefined,
+        'phase3_qa',
       )
     }
 
@@ -1379,8 +1811,9 @@ export function buildLiveSdlcTimeline(
         '4_E2E_BUSINESS_AUDIT',
         p4Entries,
         p4Status,
-        4,
-        7,
+        undefined,
+        undefined,
+        'phase4_e2e',
       )
     }
 
@@ -1395,15 +1828,16 @@ export function buildLiveSdlcTimeline(
             : 'skipped'
       addPhaseLane(
         `iter${iter}:phase5`,
-        'Fase 5 · RCA & Resolución de Errores',
+        'Fase 5 · RCA de Cobertura de Negocio (Post-Fase 4)',
         p5Entries.length > 0 || currentPhase === '5_STRATEGIC_RESILIENCE'
-          ? safeState.rcaDiagnosis?.failureSummary || 'Diseño de resolución de errores vía sub-agentes (modo fix)'
-          : 'Condicional (hasta 2 ciclos): diseña correcciones fichero a fichero vía sub_agent ante fallos de Fase 3/4',
+          ? safeState.rcaDiagnosis?.failureSummary || 'Análisis de requisitos de negocio y nueva línea base de diseño'
+          : 'Condicional (solo desde Fase 4): ante déficit de cobertura de negocio determina componentes afectados y nueva línea base (2.1 → 2.2 → Clean Slate → 2.3)',
         '5_STRATEGIC_RESILIENCE',
         p5Entries,
         p5Status,
-        5,
-        7,
+        undefined,
+        undefined,
+        'phase5_rca',
       )
     }
 
@@ -1425,8 +1859,9 @@ export function buildLiveSdlcTimeline(
         '6_DOCUMENTATION_PROJECTION',
         p6Entries,
         p6Status,
-        6,
-        7,
+        undefined,
+        undefined,
+        'phase6_docs',
       )
     }
 
@@ -1476,6 +1911,7 @@ export function buildLiveSdlcTimeline(
     activeComponentId,
     nextNodes,
     pendingPhase2GatekeeperHitl: safeState.pendingPhase2GatekeeperHitl ?? null,
+    pendingPhase2BuildHitl: safeState.pendingPhase2BuildHitl ?? null,
     pendingManualResolutionHitl: safeState.pendingManualResolutionHitl ?? null,
     timelineStartMs,
     timelineEndMs,

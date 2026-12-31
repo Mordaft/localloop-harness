@@ -271,9 +271,15 @@ async function runTests() {
       updatedAt: new Date().toISOString(),
     },
   }
+  multiState.businessApproval = {
+    approved: false,
+    stakeholderComments:
+      'Requisito de negocio no cubierto: Billiards.Engine (billiards/src/engine.ts) debe aplicar fricción en stepPhysics y Billiards.Hud (billiards/src/hud.ts) debe mostrar la velocidad con sufijo " m/s".',
+    evaluatedAt: new Date().toISOString(),
+  }
   multiState.e2eEvidences = {
     allAssertionsPassed: false,
-    error: 'Múltiples defectos E2E en billiards/src/engine.ts y billiards/src/hud.ts',
+    error: 'Requisito de negocio E2E no cubierto en billiards/src/engine.ts y billiards/src/hud.ts',
     productionReadinessGate: {
       passed: false,
       usedTether: true,
@@ -342,10 +348,15 @@ async function runTests() {
     if (target.endsWith('engine.ts')) {
       assert.ok(
         userPrompt.includes('stepPhysics'),
-        'El sub-agente en modo fix de Fase 2 debe recibir el contrato original y consumidores de stepPhysics',
+        'El sub-agente en recodificación limpia de Fase 2.3 debe recibir el contrato de stepPhysics',
       )
       return {
         sourceCode: 'export function stepPhysics(v: number): number { return v * 0.95 }\n',
+      }
+    }
+    if (target.endsWith('engine-utils.ts')) {
+      return {
+        sourceCode: 'export function clampSpeed(v: number): number { return Math.min(10, v) }\n',
       }
     }
     if (target.endsWith('hud.ts')) {
@@ -354,7 +365,7 @@ async function runTests() {
           "import { stepPhysics } from './engine'\nexport function renderSpeed(v: number): string { return `${stepPhysics(v)} m/s` }\n",
       }
     }
-    return { sourceCode: '// unchanged\n' }
+    return { sourceCode: 'export const noop = true\n' }
   })
 
   try {
@@ -395,7 +406,11 @@ async function runTests() {
     const sched3 = await node_component_scheduler(state)
     assert.equal(sched3.currentPhase, '3_COMPONENT_CONSTRUCTION')
     assert.equal(sched3.activeSkill, 'QA_Tester_Builder')
-    assert.deepEqual(repairedOrder, ['billiards/src/engine.ts', 'billiards/src/hud.ts'])
+    assert.deepEqual(repairedOrder, [
+      'billiards/src/engine.ts',
+      'billiards/src/engine-utils.ts',
+      'billiards/src/hud.ts',
+    ])
   } finally {
     setSubagentRunnerOverride(null)
   }
@@ -786,17 +801,20 @@ async function runTests() {
       'El fichero faltante upstream debe ir primero en orden topológico',
     )
 
-    // Si tras Ciclo #1 sigue fallando en Ciclo #2, sí escala a Fase 2 (`replan_phase2_then_phase3`)
+    // En Ciclo #2+, sigue siendo un fallo técnico de Fase 3 SIN déficit de negocio de Fase 4:
+    // el diseño cerrado de Fase 2.1/2.2 es INMUTABLE y NUNCA se reabre automáticamente.
     const cycle2Out = await node_phase5_resilience({
       ...codeOnlyState,
       phase5RcaCycles: 1,
     })
     assert.equal(
       cycle2Out.phase5RemediationPlan?.strategy,
-      'replan_phase2_then_phase3',
-      'En Ciclo #2+, si persiste fallo multi-componente tras reparación directa, debe escalar a Fase 2',
+      'direct_phase3_subagent_repair',
+      'En Ciclo #2+, un fallo de código de Fase 3 NUNCA debe reabrir Fase 2.1/2.2 (inmutabilidad de diseño)',
     )
-    assert.equal(cycle2Out.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+    assert.equal(cycle2Out.currentPhase, '3_COMPONENT_CONSTRUCTION')
+    assert.notEqual(cycle2Out.componentsGraph?.['Billiards.Engine']?.status, 'READY')
+    assert.notEqual(cycle2Out.componentsGraph?.['Billiards.Hud']?.status, 'READY')
 
     // Verificar trazabilidad en vivo de entrada y decisiones de Fase 5 en disco
     const phase5DebugMd = getVirtualFile(
@@ -806,9 +824,8 @@ async function runTests() {
       phase5DebugMd &&
         phase5DebugMd.includes('Entrada a Fase 5 — Origen: PHASE_3_QA_BUILD_FAILURE') &&
         phase5DebugMd.includes('Estrategia: `direct_phase3_subagent_repair`') &&
-        phase5DebugMd.includes('Estrategia: `replan_phase2_then_phase3`') &&
-        phase5DebugMd.includes('phase5RcaCycles=1 (> 0, escalado Ciclo #2+)'),
-      'debug/remediacion-fase-5.debug.md debe acumular ambos ciclos con origen, evaluación de compuertas y estrategia',
+        phase5DebugMd.includes('Autorización cambio de diseño (solo Fase 4 negocio):** `false`'),
+      'debug/remediacion-fase-5.debug.md debe registrar la inmutabilidad del diseño ante fallos de Fase 3',
     )
     const c1Json = JSON.parse(
       getVirtualFile('.localloop/billiards/doc/fase-5-resiliencia/debug/fase-5-ciclo-1.json') || '{}',
@@ -818,23 +835,16 @@ async function runTests() {
     )
     assert.equal(c1Json.triggerSource, 'PHASE_3_QA_BUILD_FAILURE')
     assert.equal(c1Json.decision?.strategy, 'direct_phase3_subagent_repair')
-    assert.equal(c2Json.decision?.strategy, 'replan_phase2_then_phase3')
-    assert.ok(
-      (c2Json.initialRoutingGates?.codeOnlyPhase3BypassBlockReasons || []).some((r: string) =>
-        r.includes('phase5RcaCycles=1'),
-      ),
-      'fase-5-ciclo-2.json debe registrar el motivo exacto por el que no se aplicó el bypass de Fase 2',
-    )
+    assert.equal(c2Json.decision?.strategy, 'direct_phase3_subagent_repair')
+    assert.equal(c2Json.initialRoutingGates?.designChangeAuthorized, false)
   }
 
   // =========================================================================
-  // 7. Regresión Prueba 45: entrada a Fase 5 directamente desde Fase 2.3
-  //    (componentes FAILED, qaBuildReport=null, .spec.json ya aprobados)
-  //    - Propaga errores reales de Fase 2.3 (`lastBuildErrorsByFile` / `lastBuildFailureReasons`)
-  //      en lugar de "Aserción técnica no superada".
-  //    - En Ciclo #1 elige `direct_phase2_3_rebuild` y devuelve los componentes a `DESIGN_APPROVED`
-  //      (sin reabrir Fase 2.1 ni Fase 2.2), despachando directamente a `IN_BUILD` en el scheduler.
-  //    - En Ciclo #2+ sí escala a `replan_phase2_then_phase3` (`READY`).
+  // 7. Inmutabilidad del diseño ante fallos de Fase 2.3 (sin déficit de negocio Fase 4):
+  //    - deriveRcaFromEvidence propaga los errores reales de Fase 2.3.
+  //    - Ni en Ciclo #1 ni en Ciclo #2 Fase 5 puede reabrir Fase 2.1 ni poner status = READY.
+  //    - En contraste, ante un rechazo de negocio en Fase 4 (1 o N componentes), Fase 5 SÍ
+  //      autoriza replan_phase2_then_phase3 con requiresCleanSlateRebuild=true.
   // =========================================================================
   {
     clearVirtualFiles()
@@ -967,40 +977,62 @@ async function runTests() {
       'deriveRcaFromEvidence debe propagar los errores reales de Fase 2.3',
     )
 
-    // 7b. Ciclo #1 desde Fase 2.3 -> direct_phase2_3_rebuild (DESIGN_APPROVED -> scheduler despacha directo a Fase 2.3 IN_BUILD)
+    // 7b. Ciclo #1 y Ciclo #2 desde Fase 2.3 (sin déficit de negocio Fase 4) -> NUNCA reabre Fase 2.1 (READY)
     const p23Cycle1 = await node_phase5_resilience(p23State)
-    assert.equal(
+    assert.notEqual(
       p23Cycle1.phase5RemediationPlan?.strategy,
-      'direct_phase2_3_rebuild',
-      'Ciclo #1 desde Fase 2.3 con .spec.json aprobados debe elegir direct_phase2_3_rebuild sin reabrir Fase 2.1/2.2',
+      'replan_phase2_then_phase3',
+      'Ciclo #1 de fallo técnico de Fase 2.3 NUNCA debe reabrir Fase 2.1/2.2',
     )
-    assert.equal(p23Cycle1.componentsGraph?.['Billiards.Engine']?.status, 'DESIGN_APPROVED')
-    assert.equal(p23Cycle1.componentsGraph?.['Billiards.Hud']?.status, 'DESIGN_APPROVED')
-    assert.equal(p23Cycle1.phase2DesignApproved, true)
+    assert.notEqual(p23Cycle1.componentsGraph?.['Billiards.Engine']?.status, 'READY')
+    assert.notEqual(p23Cycle1.componentsGraph?.['Billiards.Hud']?.status, 'READY')
 
-    const schedNext = await node_component_scheduler({
-      ...p23State,
-      ...p23Cycle1,
-      componentsGraph: p23Cycle1.componentsGraph || p23State.componentsGraph,
-    })
-    assert.equal(schedNext.activeComponentId, 'Billiards.Engine')
-    assert.equal(
-      schedNext.componentsGraph?.['Billiards.Engine']?.status,
-      'IN_BUILD',
-      'El scheduler debe despachar Billiards.Engine directamente a Fase 2.3 (IN_BUILD) sin pasar por Fase 2.1 (IN_DESIGN)',
-    )
-
-    // 7c. Ciclo #2+ desde Fase 2.3 -> sí escala a replan_phase2_then_phase3 (READY)
     const p23Cycle2 = await node_phase5_resilience({
       ...p23State,
       phase5RcaCycles: 1,
     })
-    assert.equal(
+    assert.notEqual(
       p23Cycle2.phase5RemediationPlan?.strategy,
       'replan_phase2_then_phase3',
-      'En Ciclo #2+, si persisten fallos en Fase 2.3, sí debe escalar a replan_phase2_then_phase3',
+      'Ni siquiera en Ciclo #2+ un fallo técnico de Fase 2.3 puede reabrir Fase 2.1/2.2',
     )
-    assert.equal(p23Cycle2.componentsGraph?.['Billiards.Engine']?.status, 'READY')
+    assert.notEqual(p23Cycle2.componentsGraph?.['Billiards.Engine']?.status, 'READY')
+
+    // 7c. Contraste positivo: rechazo de negocio en Fase 4 sobre 1 solo componente SÍ autoriza nueva línea base
+    const p4BizGapState: SDLCStateType = {
+      ...baseState,
+      currentPhase: '4_E2E_BUSINESS_AUDIT',
+      qaBuildReport: {
+        passed: true,
+        cycleNumber: 1,
+        executedAt: new Date().toISOString(),
+        usedTether: true,
+        summaryMarkdown: 'OK',
+        projects: [],
+        allImplicatedPaths: [],
+        allErrors: [],
+      },
+      businessApproval: {
+        approved: false,
+        stakeholderComments:
+          'Falta requisito de negocio en Billiards.Hud: debe mostrar también el contador de bolas entroneradas por jugador.',
+        evaluatedAt: new Date().toISOString(),
+      },
+    }
+    const p4BizRes = await node_phase5_resilience(p4BizGapState)
+    assert.equal(
+      p4BizRes.phase5RemediationPlan?.strategy,
+      'replan_phase2_then_phase3',
+      'Un déficit de cobertura de negocio en Fase 4 (incluso sobre 1 solo componente) SÍ autoriza nueva línea base acotada (2.1 -> 2.2 -> Clean Slate -> 2.3)',
+    )
+    assert.equal(p4BizRes.currentPhase, '2_TECHNICAL_DESIGN_GATE')
+    assert.equal(p4BizRes.componentsGraph?.['Billiards.Hud']?.status, 'READY')
+    assert.equal(p4BizRes.componentsGraph?.['Billiards.Engine']?.status, 'VERIFIED')
+    assert.equal(
+      p4BizRes.phase5RemediationPlan?.componentTasks?.['Billiards.Hud']?.requiresCleanSlateRebuild,
+      true,
+      'La nueva línea base debe exigir recodificación limpia completa (requiresCleanSlateRebuild: true)',
+    )
   }
 
   console.log('ALL PHASE 5 AUTO-REPLANNING TESTS PASSED!')
